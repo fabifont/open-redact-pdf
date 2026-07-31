@@ -1624,6 +1624,103 @@ fn build_partial_image_flate_pdf(width: u32, height: u32) -> Vec<u8> {
     pdf
 }
 
+fn build_partial_image_gray1_pdf(width: u32, height: u32) -> Vec<u8> {
+    // 1 bit per component DeviceGray, uncompressed: each row is
+    // ceil(width / 8) bytes. All bits set = white page-sized block.
+    let row_bytes = width.div_ceil(8) as usize;
+    let raw: Vec<u8> = vec![0xFF; row_bytes * height as usize];
+
+    let content =
+        "q\n160 0 0 160 72 600 cm\n/Im1 Do\nQ\nBT\n/F1 14 Tf\n72 760 Td\n(Above image) Tj\nET\n"
+            .to_string();
+
+    let mut pdf: Vec<u8> = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+    let catalog_offset = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let pages_offset = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n");
+    let page_offset = pdf.len();
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+    );
+    let content_offset = pdf.len();
+    pdf.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes());
+    pdf.extend_from_slice(content.as_bytes());
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    let font_offset = pdf.len();
+    pdf.extend_from_slice(
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+    let image_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} \
+         /ColorSpace /DeviceGray /BitsPerComponent 1 /Length {} >>\nstream\n",
+            raw.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&raw);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 7\n");
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in [
+        catalog_offset,
+        pages_offset,
+        page_offset,
+        content_offset,
+        font_offset,
+        image_offset,
+    ] {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(b"trailer\n<< /Size 7 /Root 1 0 R >>\n");
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+#[test]
+fn unsupported_image_partial_redaction_is_counted_and_warned() {
+    let pdf = build_partial_image_gray1_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+    let report = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 90.0,
+                y: 620.0,
+                width: 40.0,
+                height: 40.0,
+            }],
+            mode: None,
+            fill_color: None,
+            overlay_text: None,
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: None,
+            strip_attachments: None,
+            sanitize_hidden_ocgs: None,
+        })
+        .expect("apply should succeed");
+    // The 40x40 rect covers only part of the 160x160 drawn image, the
+    // codec (1 bpc) is outside the masking subset, so the whole image is
+    // dropped. That must land in the dedicated counter with a warning.
+    assert_eq!(report.image_draws_removed_unsupported, 1);
+    assert_eq!(report.image_draws_removed, 0);
+    assert_eq!(report.image_draws_masked, 0);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("removed entirely instead of partially masked")),
+        "expected an unsupported fallback warning, got: {:?}",
+        report.warnings
+    );
+}
+
 fn build_partial_image_jpeg_pdf(width: u32, height: u32) -> Vec<u8> {
     use jpeg_encoder::{ColorType, Encoder};
 

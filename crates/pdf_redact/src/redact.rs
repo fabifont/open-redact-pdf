@@ -25,6 +25,12 @@ pub struct ApplyReport {
     /// copy-on-write so multi-page-shared images are not affected.
     #[serde(default)]
     pub image_draws_masked: usize,
+    /// Count of Image XObject `Do` invocations that were removed entirely
+    /// because a partial overlap could not be masked: the image format is
+    /// outside the supported masking subset or its geometry could not be
+    /// computed. Always accompanied by a warning naming the XObject.
+    #[serde(default)]
+    pub image_draws_removed_unsupported: usize,
     pub annotations_removed: usize,
     /// Count of Form XObject copies produced by copy-on-write redaction, each
     /// of which carries the rewrite of a Form whose `BBox × Matrix × CTM`
@@ -156,10 +162,18 @@ pub fn apply_redactions(
             plan.fill_color,
         )?;
         report.image_draws_removed += outcome.removed_count;
+        report.image_draws_removed_unsupported += outcome.removed_unsupported_count;
         report.image_draws_masked += outcome.masked_count;
         if outcome.removed_count > 0 {
             report.warnings.push(format!(
                 "page {page_index}: intersecting images were removed at invocation level"
+            ));
+        }
+        if outcome.removed_unsupported_count > 0 {
+            report.warnings.push(format!(
+                "page {page_index}: image(s) {} removed entirely instead of partially masked \
+                 (geometry could not be computed)",
+                outcome.unsupported_names.join(", ")
             ));
         }
 
@@ -195,7 +209,7 @@ pub fn apply_redactions(
                 Ok(()) => {
                     cowed_image_originals.insert(*original_ref);
                 }
-                Err(PdfError::Unsupported(_)) => {
+                Err(PdfError::Unsupported(reason)) => {
                     for name in names {
                         fallback_image_to_drop(&mut operations, name);
                         partial_mask_fallback_names.push(name.clone());
@@ -203,7 +217,12 @@ pub fn apply_redactions(
                     let group_count = pixel_rects.len();
                     report.image_draws_masked =
                         report.image_draws_masked.saturating_sub(group_count);
-                    report.image_draws_removed += group_count;
+                    report.image_draws_removed_unsupported += group_count;
+                    let name_list = names.iter().cloned().collect::<Vec<_>>().join(", ");
+                    report.warnings.push(format!(
+                        "page {page_index}: image(s) {name_list} removed entirely instead of \
+                         partially masked: {reason}"
+                    ));
                 }
                 Err(other) => return Err(other),
             }
@@ -1193,6 +1212,11 @@ struct NeutralizationOutcome {
     partial_masks: Vec<PendingImageMask>,
     /// Count of full-drop replacements.
     removed_count: usize,
+    /// Count of full-drop replacements forced by an overlap that could
+    /// not be masked (format or geometry outside the supported subset).
+    removed_unsupported_count: usize,
+    /// Names of the XObjects counted in `removed_unsupported_count`.
+    unsupported_names: Vec<String>,
     /// Count of partial-mask rewrites.
     masked_count: usize,
 }
@@ -1266,11 +1290,18 @@ fn neutralize_image_operations_with_ctm(
                         // by mapping the union of intersecting target
                         // quads back into image-space coordinates.
                         match compute_image_pixel_rect(dict, total_transform, targets) {
-                            ImageOverlap::Full | ImageOverlap::Unsupported => {
+                            ImageOverlap::Full => {
                                 outcome.neutralized_names.push(name.to_string());
                                 operation.operator = "n".to_string();
                                 operation.operands.clear();
                                 outcome.removed_count += 1;
+                            }
+                            ImageOverlap::Unsupported => {
+                                outcome.neutralized_names.push(name.to_string());
+                                outcome.unsupported_names.push(name.to_string());
+                                operation.operator = "n".to_string();
+                                operation.operands.clear();
+                                outcome.removed_unsupported_count += 1;
                             }
                             ImageOverlap::Partial(pixel_rect) => {
                                 outcome.partial_masks.push(PendingImageMask {
