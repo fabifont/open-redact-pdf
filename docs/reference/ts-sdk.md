@@ -165,6 +165,8 @@ type ApplyReport = {
 
 `imageDrawsRemovedUnsupported` counts the Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Every one of them is accompanied by a warning naming the XObject.
 
+All three `imageDraws*` counters cover page-level image work only, so they are not a complete inventory: an image neutralized inside a Form XObject copy is counted in none of them, raises no warning, and its stream is retained in the output. See [Known Limitations](../internals/13-limitations.md).
+
 `formXObjectsRewritten` counts the per-page Form XObject copies produced by copy-on-write redaction — one per Form whose `BBox × Matrix × CTM` intersected a target.
 
 `overlayLabelsApplied` counts the overlay labels painted, including both per-target `label` values and the plan-level `overlayText` fallback.

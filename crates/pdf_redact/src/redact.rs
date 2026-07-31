@@ -1699,8 +1699,11 @@ fn overlay_stream_bytes(
             }
             let x = bounds.x + fit.size * 0.25;
             let y = bounds.y + fit.size * 0.2;
-            // Clip the label to the target bounds so an approximate
-            // advance width can never paint outside the redacted area.
+            // Clip the label to the target bounds so a label the 4pt
+            // legibility floor keeps too wide can never paint outside
+            // the target bounds. For a QuadGroup those bounds are the
+            // union bbox, a superset of the filled quads, so a label
+            // can still land over a gap between two quads.
             output.push_str("q\n");
             output.push_str(&format!(
                 "{} {} {} {} re\nW n\n",
@@ -2034,12 +2037,16 @@ fn redact_form_xobject(
     let redacted_inner_form_names: BTreeSet<String> = inner_overrides.keys().cloned().collect();
     // Inside Form XObjects we don't currently support partial pixel
     // masks (each Form's Resources are nested and a per-Form COW would
-    // need a deeper rewrite). Whole-invocation neutralization is still
-    // the conservative behaviour here. The fill_color parameter is
-    // ignored on this branch and any partial_masks returned would be
-    // dropped; in practice the inner content rarely contains an Image
-    // whose target overlap is partial AND format-supported, but record
-    // a warning if that ever happens so the silent loss is visible.
+    // need a deeper rewrite). Whole-invocation neutralization is the
+    // conservative behaviour here: the fill_color parameter is ignored
+    // on this branch, and every partial mask the call returns is forced
+    // into a whole-invocation drop just below.
+    //
+    // That drop is neither counted in any `image_draws_*` field nor
+    // warned about, and the dropped image object's stream survives in
+    // the output because the Form copy's Resources still name it. See
+    // docs/internals/13-limitations.md for the full statement of this
+    // gap and why it has not been closed yet.
     let inner_outcome = neutralize_image_operations_with_ctm(
         &mut new_ops,
         targets,
@@ -2148,12 +2155,17 @@ fn override_page_xobject_refs(
 }
 
 /// Rejects documents whose default Optional Content configuration marks any
-/// OCG as off. Content inside an off-by-default OCG is not shown to the
-/// reader but still lives in the content stream; a user who sees only the
+/// OCG as off, which is the path taken unless the caller opts in via
+/// `sanitizeHiddenOcgs`. Content inside an off-by-default OCG is not shown to
+/// the reader but still lives in the content stream; a user who sees only the
 /// visible page cannot select that text as a redaction target, so the engine
 /// would silently leave the hidden content in the saved PDF. Erroring up
-/// front is the same posture the engine takes for other silent-leak vectors
-/// (encrypted PDFs, Form XObjects that intersect targets, etc.).
+/// front is the same posture the engine takes for the other silent-leak
+/// vectors it refuses: encrypted documents outside the supported handler set,
+/// unsupported stream filters and predictors, composite font encodings
+/// outside `Identity-H` and the four Unicode-keyed CJK CMaps, Type3 fonts,
+/// and unknown operators on a redacted page. Form XObjects that intersect
+/// targets are not on that list; they are redacted through a per-page copy.
 fn reject_hidden_optional_content(file: &PdfFile) -> PdfResult<()> {
     let Some(PdfValue::Reference(root_ref)) = file.trailer.get("Root") else {
         return Ok(());

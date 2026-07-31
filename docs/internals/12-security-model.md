@@ -25,7 +25,7 @@ A visible black rectangle is not a redaction unless the underlying content is re
 ## 4. Defensive design choices
 
 - **Operator whitelist**: unknown operators on redacted pages cause hard errors rather than silently passing through
-- **Explicit unsupported errors**: unsupported stream filters or predictors, nested object streams (`parser.rs`), composite font encodings outside `Identity-H` and the four Unicode-keyed CJK CMaps, Type3 fonts, and documents with off-by-default Optional Content Groups all fail explicitly. Encrypted documents are decrypted at parse time for the handlers listed in §6 and rejected explicitly otherwise; Form XObjects that intersect targets are redacted via per-page copy-on-write rather than rejected
+- **Explicit unsupported errors**: unsupported stream filters or predictors, nested object streams (`parser.rs`), composite font encodings outside `Identity-H` and the four Unicode-keyed CJK CMaps, Type3 fonts, and documents with off-by-default Optional Content Groups all fail explicitly. The last of these fails explicitly unless the caller opts in with `sanitizeHiddenOcgs`, which strips the hidden runs instead of refusing the document. Encrypted documents are decrypted at parse time for the handlers listed in §6 and rejected explicitly otherwise; Form XObjects that intersect targets are redacted via per-page copy-on-write rather than rejected
 - **Decompression bomb protection**: 256 MiB limit on decoded stream size
 - **Page tree depth limit**: `MAX_PAGE_TREE_DEPTH = 64` prevents stack overflow from malformed trees
 - **Cycle detection**: applied in page tree traversal, `Prev` chain following, and reachable-ref collection
@@ -33,7 +33,7 @@ A visible black rectangle is not a redaction unless the underlying content is re
 
 ## 5. The "fail explicitly" philosophy
 
-Every unsupported feature returns `PdfError::Unsupported` or `PdfError::UnsupportedOption`. The engine never silently degrades. This is critical for redaction: silent degradation could mean unredacted content passes through to the output file without the caller being aware.
+Every unsupported feature returns `PdfError::Unsupported` or `PdfError::UnsupportedOption`. The engine never silently degrades, with the exception of the gaps §7 lists, chiefly image work inside a Form XObject copy, which is neither counted nor warned about and leaves the image stream in the output. This is critical for redaction: silent degradation could mean unredacted content passes through to the output file without the caller being aware.
 
 ## 6. Encrypted PDFs
 

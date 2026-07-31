@@ -138,6 +138,8 @@ Important counters:
 - `overlay_labels_clipped`: `Vec<OverlayLabelClip>`, one entry per target whose label did not fit inside the target bounds even at the smallest allowed font size
 - `warnings`
 
+The three `image_draws_*` counters cover page-level image work only, so they are not a complete inventory: an image neutralized inside a Form XObject copy is counted in none of them, raises no warning, and its stream is retained in the output. See [Known Limitations](../internals/13-limitations.md).
+
 ### `OverlayLabelClip`
 
 Re-exported from `pdf_redact`.
