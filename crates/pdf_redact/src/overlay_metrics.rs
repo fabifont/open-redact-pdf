@@ -1,13 +1,20 @@
 //! Advance-width metrics for the built-in Helvetica overlay font and the
 //! label size fitting rule.
 
-/// Helvetica advance width for a WinAnsi byte, in 1000-unit em space.
-/// The ASCII range carries the exact AFM values. The WinAnsi upper range
-/// uses a flat approximation: the emitter always clips the label to the
-/// target bounds, so an approximate width can cost fit quality but can
-/// never overflow into neighbouring content.
+/// Width used for the five cp1252 slots that encode no character
+/// (0x81, 0x8D, 0x8F, 0x90, 0x9D) and for the control ranges. Every byte
+/// `encode_overlay_label` can emit carries a real AFM advance below, so
+/// this value is unreachable through the label path.
 const DEFAULT_WIDTH: u64 = 556;
 
+/// Helvetica advance width for a WinAnsi byte, in 1000-unit em space.
+///
+/// Both halves carry the exact Adobe Helvetica AFM advances: printable
+/// ASCII first, then the WinAnsi (cp1252) upper range grouped by value.
+/// Accented composites take their base letter's advance, which is what
+/// the AFM records for them (`Agrave` is 667 like `A`, `eacute` is 556
+/// like `e`, and the dotless-i composites are 278 rather than the 222 of
+/// a plain `i`).
 pub(crate) fn helvetica_width(byte: u8) -> u64 {
     match byte {
         b' ' | b'!' | b',' | b'.' | b'/' | b':' | b';' => 278,
@@ -43,6 +50,73 @@ pub(crate) fn helvetica_width(byte: u8) -> u64 {
         b'w' => 722,
         b'{' | b'}' => 334,
         b'|' => 260,
+
+        // quotesinglbase, quoteleft, quoteright
+        0x82 | 0x91 | 0x92 => 222,
+        // brokenbar
+        0xA6 => 260,
+        // space (no-break), periodcentered, Igrave..Idieresis,
+        // igrave..idieresis
+        0xA0 | 0xB7 | 0xCC..=0xCF | 0xEC..=0xEF => 278,
+        // quotedblbase, circumflex, guilsinglleft, quotedblleft,
+        // quotedblright, tilde, guilsinglright, exclamdown, dieresis,
+        // hyphen, macron, twosuperior, threesuperior, acute, cedilla,
+        // onesuperior
+        0x84 | 0x88 | 0x8B | 0x93 | 0x94 | 0x98 | 0x9B | 0xA1 | 0xA8 | 0xAD | 0xAF | 0xB2
+        | 0xB3 | 0xB4 | 0xB8 | 0xB9 => 333,
+        // bullet
+        0x95 => 350,
+        // ordmasculine
+        0xBA => 365,
+        // ordfeminine
+        0xAA => 370,
+        // degree
+        0xB0 => 400,
+        // scaron, zcaron, ccedilla, yacute, ydieresis
+        0x9A | 0x9E | 0xE7 | 0xFD | 0xFF => 500,
+        // paragraph
+        0xB6 => 537,
+        // Euro, florin, dagger, daggerdbl, endash, cent, sterling,
+        // currency, yen, section, mu, guillemotleft, guillemotright,
+        // agrave..aring, egrave..edieresis, eth, ntilde,
+        // ograve..odieresis, ugrave..udieresis, thorn
+        0x80
+        | 0x83
+        | 0x86
+        | 0x87
+        | 0x96
+        | 0xA2..=0xA5
+        | 0xA7
+        | 0xAB
+        | 0xB5
+        | 0xBB
+        | 0xE0..=0xE5
+        | 0xE8..=0xEB
+        | 0xF0..=0xF6
+        | 0xF9..=0xFC
+        | 0xFE => 556,
+        // logicalnot, plusminus, multiply, divide
+        0xAC | 0xB1 | 0xD7 | 0xF7 => 584,
+        // Zcaron, questiondown, germandbls, oslash
+        0x8E | 0xBF | 0xDF | 0xF8 => 611,
+        // Scaron, Ydieresis, Agrave..Aring, Egrave..Edieresis, Yacute,
+        // Thorn
+        0x8A | 0x9F | 0xC0..=0xC5 | 0xC8..=0xCB | 0xDD | 0xDE => 667,
+        // Ccedilla, Eth, Ntilde, Ugrave..Udieresis
+        0xC7 | 0xD0 | 0xD1 | 0xD9..=0xDC => 722,
+        // copyright, registered
+        0xA9 | 0xAE => 737,
+        // Ograve..Odieresis, Oslash
+        0xD2..=0xD6 | 0xD8 => 778,
+        // onequarter, onehalf, threequarters
+        0xBC..=0xBE => 834,
+        // ae
+        0xE6 => 889,
+        // oe
+        0x9C => 944,
+        // ellipsis, perthousand, OE, emdash, trademark, AE
+        0x85 | 0x89 | 0x8C | 0x97 | 0x99 | 0xC6 => 1000,
+
         _ => DEFAULT_WIDTH,
     }
 }
@@ -97,12 +171,61 @@ pub(crate) fn fit_label_size(
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_label_size, label_advance_units};
+    use super::{DEFAULT_WIDTH, fit_label_size, helvetica_width, label_advance_units};
+
+    /// The cp1252 code points that encode no character.
+    const UNDEFINED_SLOTS: [u8; 5] = [0x81, 0x8D, 0x8F, 0x90, 0x9D];
 
     #[test]
     fn advance_sums_known_widths() {
         // '[' 278 + 'A' 667 + ']' 278
         assert_eq!(label_advance_units(b"[A]"), 1223);
+    }
+
+    #[test]
+    fn advance_sums_winansi_upper_range_widths() {
+        // 'A' with grave takes A's 667, 'e' with acute takes e's 556, and
+        // the AE ligature is a full 1000 em unit wide.
+        assert_eq!(helvetica_width(0xC0), 667);
+        assert_eq!(helvetica_width(0xE9), 556);
+        assert_eq!(helvetica_width(0xC6), 1000);
+        // "[ÀéÆ]" in WinAnsi: 278 + 667 + 556 + 1000 + 278
+        assert_eq!(label_advance_units(&[b'[', 0xC0, 0xE9, 0xC6, b']']), 2779);
+    }
+
+    #[test]
+    fn accented_label_is_not_oversized_against_a_flat_estimate() {
+        // The old flat 556 estimate charged 556 for every upper byte, so
+        // a run of wide glyphs was sized too large and then truncated by
+        // the clip without being reported. The real advances must be
+        // strictly wider here.
+        let wide = [0xC6_u8, 0xC6, 0xC6, 0xC6];
+        assert!(label_advance_units(&wide) > 556 * wide.len() as u64);
+    }
+
+    #[test]
+    fn undefined_cp1252_slots_are_the_only_default_width_users() {
+        for byte in UNDEFINED_SLOTS {
+            assert_eq!(helvetica_width(byte), DEFAULT_WIDTH);
+        }
+        // Exhaustive over Unicode: every byte the label encoder can emit
+        // carries a real AFM advance, so the fallback is unreachable
+        // through the label path.
+        for code in 0u32..=0x10FFFF {
+            let Some(character) = char::from_u32(code) else {
+                continue;
+            };
+            let Ok(encoded) = crate::overlay_label::encode_overlay_label(&character.to_string())
+            else {
+                continue;
+            };
+            for byte in encoded.bytes {
+                assert!(
+                    !UNDEFINED_SLOTS.contains(&byte),
+                    "U+{code:04X} encoded to undefined cp1252 slot {byte:#04X}"
+                );
+            }
+        }
     }
 
     #[test]
