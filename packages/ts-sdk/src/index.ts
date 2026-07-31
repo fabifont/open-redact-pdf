@@ -156,6 +156,8 @@ type RawApplyReport = {
   text_glyphs_removed: number;
   path_paints_removed: number;
   image_draws_removed: number;
+  image_draws_masked?: number;
+  image_draws_removed_unsupported?: number;
   annotations_removed: number;
   form_xobjects_rewritten?: number;
   warnings: string[];
@@ -213,6 +215,8 @@ function normalizeApplyReport(raw: RawApplyReport): ApplyReport {
     textGlyphsRemoved: raw.text_glyphs_removed,
     pathPaintsRemoved: raw.path_paints_removed,
     imageDrawsRemoved: raw.image_draws_removed,
+    imageDrawsMasked: raw.image_draws_masked ?? 0,
+    imageDrawsRemovedUnsupported: raw.image_draws_removed_unsupported ?? 0,
     annotationsRemoved: raw.annotations_removed,
     formXObjectsRewritten: raw.form_xobjects_rewritten ?? 0,
     warnings: raw.warnings,

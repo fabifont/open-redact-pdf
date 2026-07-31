@@ -20,6 +20,7 @@ Methods:
 
 - `PdfDocument::open(bytes: &[u8]) -> PdfResult<PdfDocument>` — opens an unencrypted PDF, or an encrypted PDF whose user password is empty
 - `PdfDocument::open_with_password(bytes: &[u8], password: &[u8]) -> PdfResult<PdfDocument>` — opens an encrypted PDF using the supplied password. The password is tried first as the user password, then as the owner password. Returns `PdfError::InvalidPassword` if neither authenticates.
+- `PdfDocument::open_with_certificate(bytes: &[u8], cert_der: &[u8], private_key_der: &[u8]) -> PdfResult<PdfDocument>`: opens an Adobe.PubSec-encrypted PDF with the recipient's DER-encoded X.509 certificate and PKCS#8 RSA private key. Returns `PdfError::InvalidPassword` when no recipient blob unwraps with the key, and `PdfError::Unsupported` for password-encrypted or unencrypted documents.
 - `PdfDocument::page_count(&self) -> usize`
 - `PdfDocument::page_size(&self, page_index: usize) -> PdfResult<PageSize>`
 - `PdfDocument::extract_text(&self, page_index: usize) -> PdfResult<PageText>` — results are cached per-page; repeated calls on the same page skip the content-stream walk
@@ -121,6 +122,8 @@ Important counters:
 - `text_glyphs_removed`
 - `path_paints_removed`
 - `image_draws_removed`
+- `image_draws_masked`: Image XObject draws whose stream was rewritten in place to mask only the targeted pixel region, via copy-on-write so images shared across pages are unaffected
+- `image_draws_removed_unsupported`: Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Always accompanied by a warning naming the XObject
 - `annotations_removed`
 - `form_xobjects_rewritten` — Form XObject per-page copies produced by copy-on-write redaction
 - `warnings`
@@ -161,6 +164,7 @@ document.apply_redactions(RedactionPlan {
     remove_intersecting_annotations: Some(true),
     strip_metadata: Some(true),
     strip_attachments: Some(true),
+    sanitize_hidden_ocgs: None,
 })?;
 
 let output = document.save()?;

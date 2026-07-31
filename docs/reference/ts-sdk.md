@@ -136,11 +136,17 @@ type ApplyReport = {
   textGlyphsRemoved: number
   pathPaintsRemoved: number
   imageDrawsRemoved: number
+  imageDrawsMasked: number
+  imageDrawsRemovedUnsupported: number
   annotationsRemoved: number
   formXObjectsRewritten: number
   warnings: string[]
 }
 ```
+
+`imageDrawsMasked` counts the Image XObject draws whose stream was rewritten in place to mask only the targeted pixel region, via copy-on-write so images shared across pages are unaffected.
+
+`imageDrawsRemovedUnsupported` counts the Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Every one of them is accompanied by a warning naming the XObject.
 
 `formXObjectsRewritten` counts the per-page Form XObject copies produced by copy-on-write redaction — one per Form whose `BBox × Matrix × CTM` intersected a target.
 

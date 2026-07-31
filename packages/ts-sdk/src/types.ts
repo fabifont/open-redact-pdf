@@ -93,6 +93,20 @@ export type ApplyReport = {
   textGlyphsRemoved: number;
   pathPaintsRemoved: number;
   imageDrawsRemoved: number;
+  /**
+   * Number of Image XObject draws whose underlying stream was rewritten in
+   * place to mask only the targeted pixel region, instead of being dropped
+   * entirely. Each masked image is copied on write, so images shared across
+   * pages are not affected.
+   */
+  imageDrawsMasked: number;
+  /**
+   * Number of Image XObject draws removed entirely because a partial overlap
+   * could not be masked: the image format is outside the supported masking
+   * subset or its geometry could not be computed. Always accompanied by a
+   * warning naming the XObject.
+   */
+  imageDrawsRemovedUnsupported: number;
   annotationsRemoved: number;
   /** Number of Form XObject per-page copies produced by copy-on-write redaction. */
   formXObjectsRewritten: number;
