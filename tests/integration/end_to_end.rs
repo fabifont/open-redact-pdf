@@ -603,6 +603,55 @@ fn overlay_text_is_stamped_over_redacted_regions() {
 }
 
 #[test]
+fn overlay_apply_supports_in_memory_extraction_and_reapply() {
+    use open_redact_pdf::{FillColor, RedactionMode};
+
+    fn overlay_plan(text: &str, x: f64, y: f64, w: f64, h: f64) -> RedactionPlan {
+        RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x,
+                y,
+                width: w,
+                height: h,
+            }],
+            mode: Some(RedactionMode::Redact),
+            fill_color: Some(FillColor { r: 0, g: 0, b: 0 }),
+            overlay_text: Some(text.to_string()),
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: Some(false),
+            strip_attachments: Some(false),
+            sanitize_hidden_ocgs: None,
+        }
+    }
+
+    let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    document
+        .apply_redactions(overlay_plan("REDACTED", 70.0, 695.0, 95.0, 30.0))
+        .expect("first apply should succeed");
+
+    // Both calls below fail before the fix with
+    // Unsupported("font resource /_ORP_Overlay could not be resolved").
+    let text = document
+        .extract_text(0)
+        .expect("in-memory extraction after an overlay apply should succeed");
+    assert!(text.text.contains("REDACTED"));
+
+    let report = document
+        .apply_redactions(overlay_plan("HIDDEN", 70.0, 660.0, 95.0, 25.0))
+        .expect("second in-memory apply should succeed");
+    assert!(report.pages_touched >= 1);
+
+    let saved = document.save().expect("save should succeed");
+    let reopened = PdfDocument::open(&saved).expect("saved pdf should reopen");
+    let final_text = reopened
+        .extract_text(0)
+        .expect("reopened extraction should succeed");
+    assert!(final_text.text.contains("REDACTED"));
+    assert!(final_text.text.contains("HIDDEN"));
+}
+
+#[test]
 fn overlay_text_rejected_for_strip_mode() {
     use open_redact_pdf::RedactionMode;
 

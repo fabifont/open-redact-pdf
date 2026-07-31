@@ -251,13 +251,15 @@ pub fn apply_redactions(
                 .map(|text| (OVERLAY_FONT_NAME, text));
             if overlay_spec.is_some() {
                 overlay_font_ref = Some(ensure_overlay_font(file, overlay_font_ref)?);
-                register_overlay_font_on_page(
+                let new_resources = register_overlay_font_on_page(
                     file,
                     page.page_ref,
                     &page.resources,
                     overlay_font_ref
                         .expect("overlay font must be allocated when overlay_spec is some"),
                 )?;
+                pages[page_index].resources = new_resources;
+                page = pages[page_index].clone();
             }
             // Wrap the rewritten page content in `q` / `Q` so any state
             // it leaves behind — clipping path, CTM, colour — is
@@ -1667,10 +1669,13 @@ fn register_overlay_font_on_page(
     page_ref: ObjectRef,
     effective_resources: &PdfDictionary,
     font_ref: ObjectRef,
-) -> PdfResult<()> {
+) -> PdfResult<PdfDictionary> {
     // Start from whatever /Font dict the page already has (direct or
     // inherited), extend it with our synthetic overlay font, and write the
-    // result back to the page's Resources as a direct dict.
+    // result back to the page's Resources as a direct dict. The merged
+    // dictionary is returned so the caller can refresh its `PageInfo`
+    // snapshot; a stale snapshot would leave later in-memory extraction or
+    // re-apply unable to resolve the overlay font name.
     let existing_fonts: PdfDictionary = match effective_resources.get("Font") {
         Some(value) => file.resolve_dict(value).cloned().unwrap_or_default(),
         None => PdfDictionary::new(),
@@ -1681,8 +1686,11 @@ fn register_overlay_font_on_page(
     new_resources.insert("Font".to_string(), PdfValue::Dictionary(new_fonts));
     match file.get_object_mut(page_ref)? {
         PdfObject::Value(PdfValue::Dictionary(page_dict)) => {
-            page_dict.insert("Resources".to_string(), PdfValue::Dictionary(new_resources));
-            Ok(())
+            page_dict.insert(
+                "Resources".to_string(),
+                PdfValue::Dictionary(new_resources.clone()),
+            );
+            Ok(new_resources)
         }
         _ => Err(PdfError::Corrupt(format!(
             "page {} {} is not a dictionary",
