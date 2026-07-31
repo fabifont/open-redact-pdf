@@ -23,6 +23,8 @@ under `0.x.y`, every minor bump may include behavioural changes that callers sho
 - **ts-sdk**: Expose masked and unsupported image counters in ApplyReport
 - **redact**: Correct Helvetica paren widths in overlay metrics
 - **redact**: Report vertically clipped labels and pin overlay clip structure
+- **targets**: Reject labels and overlay text in erase mode
+- **redact**: Use exact Helvetica widths for the WinAnsi upper range
 
 ## [0.6.0] — 2026-05-02
 
