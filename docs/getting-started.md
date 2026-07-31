@@ -52,12 +52,15 @@ let report = document.apply_redactions(RedactionPlan {
         y: 500.0,
         width: 120.0,
         height: 18.0,
+        label: Some("[FULLNAME_1]".to_string()),
     }],
+    mode: None,
     fill_color: None,
     overlay_text: None,
     remove_intersecting_annotations: Some(true),
     strip_metadata: Some(true),
     strip_attachments: Some(true),
+    sanitize_hidden_ocgs: None,
 })?;
 
 let sanitized = document.save()?;
@@ -86,6 +89,7 @@ applyRedactions(handle, {
     kind: "quadGroup",
     pageIndex: match.pageIndex,
     quads: match.quads,
+    label: "[ACCOUNT]",
   })),
   stripMetadata: true,
   stripAttachments: true,

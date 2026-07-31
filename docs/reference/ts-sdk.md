@@ -66,6 +66,7 @@ type RectTarget = {
   y: number
   width: number
   height: number
+  label?: string
 }
 ```
 
@@ -76,6 +77,7 @@ type QuadTarget = {
   kind: "quad"
   pageIndex: number
   points: [Point, Point, Point, Point]
+  label?: string
 }
 ```
 
@@ -86,8 +88,19 @@ type QuadGroupTarget = {
   kind: "quadGroup"
   pageIndex: number
   quads: Array<[Point, Point, Point, Point]>
+  label?: string
 }
 ```
+
+### Per-target `label`
+
+`label` is the placeholder text stamped over that target's fill in `"redact"` mode. When it is absent the plan-level `overlayText` is used instead. The call throws before the document is modified when:
+
+- the label is an empty string
+- the label is combined with `mode: "strip"`, which paints nothing
+- the label contains characters outside `WinAnsiEncoding`, since the overlay font is Helvetica with `/Encoding /WinAnsiEncoding`. The error names each offending character
+
+In `"erase"` mode no overlay is painted at all, so labels set on an erase-mode plan are never stamped.
 
 ### `RedactionMode`
 
@@ -140,15 +153,23 @@ type ApplyReport = {
   imageDrawsRemovedUnsupported: number
   annotationsRemoved: number
   formXObjectsRewritten: number
+  overlayLabelsApplied: number
+  overlayLabelsClipped: { pageIndex: number; targetIndex: number }[]
   warnings: string[]
 }
 ```
+
+`imageDrawsRemoved` counts the Image XObject draws removed whole because the targets covered the entire image. It counts intended full-coverage removals only and is disjoint from `imageDrawsRemovedUnsupported`.
 
 `imageDrawsMasked` counts the Image XObject draws whose stream was rewritten in place to mask only the targeted pixel region, via copy-on-write so images shared across pages are unaffected.
 
 `imageDrawsRemovedUnsupported` counts the Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Every one of them is accompanied by a warning naming the XObject.
 
 `formXObjectsRewritten` counts the per-page Form XObject copies produced by copy-on-write redaction — one per Form whose `BBox × Matrix × CTM` intersected a target.
+
+`overlayLabelsApplied` counts the overlay labels painted, including both per-target `label` values and the plan-level `overlayText` fallback.
+
+`overlayLabelsClipped` lists the targets whose label did not fit inside the target bounds even at the smallest allowed font size. `targetIndex` is the position of the target in the plan's `targets` array, not its position within the page. The clip is visual only: the label is painted inside a clipping rectangle matching the target bounds, while the full label text still lands in the page's text layer, so a clipped label extracts and searches in full.
 
 ## Example
 
@@ -170,6 +191,7 @@ const targets = matches.map((match) => ({
   kind: "quadGroup" as const,
   pageIndex: match.pageIndex,
   quads: match.quads,
+  label: "[ACCOUNT]",
 }))
 
 applyRedactions(handle, {

@@ -23,7 +23,7 @@ title: Roadmap
 - Redaction refuses documents whose default Optional Content configuration hides any layer (no silent leaks from off-by-default OCGs). Callers can opt in to sanitization via `sanitizeHiddenOcgs: true`, which strips `BDC /OC /<name> ... EMC` content gated by hidden OCGs and clears the catalog's hidden state on save.
 - Geometry target normalization for rects, quads, and quad groups
 - Three redaction modes: `strip` (remove bytes), `redact` (blank space + overlay), `erase` (blank space, no overlay)
-- `overlayText` labels stamped in `redact` mode, auto-sized to the target and coloured for contrast against the fill
+- Overlay labels stamped in `redact` mode, auto-sized to the target width and height and coloured for contrast against the fill. Each target can carry its own `label` that overrides the plan-level `overlayText`; label text is WinAnsi-encoded and anything outside `WinAnsiEncoding` is rejected with `UnsupportedOption`. Labels that still overflow at the smallest allowed size are clipped to the target bounds and listed in the report, with the full text preserved in the text layer
 - Tighter glyph bounding boxes (80% em-square height) to reduce adjacent-line false positives
 - Vector path bounds include the `v` and `y` curve shorthands so paths built only from those are still covered
 - Deterministic full-save rewrite with FlateDecode-compressed content streams

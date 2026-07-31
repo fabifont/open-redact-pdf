@@ -9,6 +9,7 @@ A browser-first PDF redaction engine built in Rust and compiled to WebAssembly. 
 ## Key properties
 
 - Redaction removes content from PDF structure — a visible rectangle alone is not a redaction
+- Per-target placeholder labels can be stamped inside each redacted region, sized to fit the target
 - Unredacted text stays searchable and selectable where the supported subset allows
 - Unsupported features return an explicit error rather than silently corrupting output
 - Deterministic full-document rewrite on every save

@@ -83,14 +83,9 @@ Two adjacent quads are merged if both:
 - `vertical_overlap ≥ min_height * 0.45` — they share enough vertical extent to be on the same line.
 - `horizontal_gap ≤ min_height * 0.8` — the gap between them is not too large.
 
-### Padding
+### No padding
 
-Each final merged quad is expanded outward:
-
-- `padding_x = max(height * 0.08, 0.6)` points on each side horizontally.
-- `padding_y = max(height * 0.12, 0.8)` points on each side vertically.
-
-This ensures the highlight visually covers ascenders, descenders, and tight sidebearings.
+Merged rects are converted to quads as they are. `expand_match_rect` is deliberately an identity function: an earlier version inflated each quad by a fraction of its height so highlights covered ascenders and descenders, but the same geometry is what feeds redaction targets, and in densely-packed CJK text the inflation over-selected neighbouring glyphs. Padding for visual highlighting belongs to the UI layer, which can inflate the returned quads without affecting what the engine removes.
 
 ## 7. Why it was coded this way
 

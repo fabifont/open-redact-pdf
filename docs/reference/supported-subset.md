@@ -36,7 +36,8 @@ This project intentionally targets a narrow, explicit MVP.
 - `Type0` with `Identity-H` (two-byte CIDs + `ToUnicode` maps) and Adobe's predefined Unicode-keyed CJK CMaps `UniGB-UCS2-H`, `UniKS-UCS2-H`, `UniJIS-UTF16-H`, and `UniCNS-UTF16-H` — for the predefined CMaps the byte stream is decoded directly to Unicode (UCS-2 BE for the `*-UCS2-H` pair, UTF-16 BE for the `*-UTF16-H` pair, including surrogate-pair SMP scalars); `ToUnicode` overrides are still consulted for BMP code units when present, and glyph widths fall back to the descendant font's `/DW`. To avoid silently mis-positioning glyphs, predefined-CMap fonts whose descendant `/W` array overrides any CID's width away from `/DW` are rejected explicitly; ToUnicode entries with 4-byte source codes (UTF-16 surrogate pairs) are silently skipped so a single SMP entry doesn't tank the parse.
 - Rectangle, quad, and quad-group redaction targets
 - Three redaction modes: `strip` (remove bytes), `redact` (blank space + overlay), `erase` (blank space, no overlay)
-- `overlayText` support for `redact` mode — labels are stamped inside each overlay rectangle using Helvetica sized to fit, with contrast-aware black or white text color against the fill
+- `overlayText` support for `redact` mode — labels are stamped inside each overlay rectangle using Helvetica sized to fit both the target width and its height, with contrast-aware black or white text color against the fill. Every target can also carry its own `label`, which takes precedence over `overlayText` for that target; labels are clipped to the target bounds when even the smallest allowed size overflows, and each clipped label is listed in `overlayLabelsClipped` / `overlay_labels_clipped`
+- Overlay label text limited to `WinAnsiEncoding` (Windows-1252), matching the Helvetica overlay font's `/Encoding /WinAnsiEncoding`
 - Metadata stripping for supported document layouts
 - Attachment stripping for supported embedded-file layouts
 
@@ -49,6 +50,7 @@ This project intentionally targets a narrow, explicit MVP.
 - Composite (Type0) fonts with encodings other than `Identity-H` and the four supported Unicode-keyed CMaps (`UniGB-UCS2-H`, `UniKS-UCS2-H`, `UniJIS-UTF16-H`, `UniCNS-UTF16-H`); vertical writing CMaps (`-V` variants) and registry-keyed CMaps such as `90ms-RKSJ-H` are rejected with an explicit error
 - Partial Image XObject rewriting for `Indexed`, `ICCBased`, `JBIG2Decode`, `JPXDecode`, `CCITTFaxDecode`, or `BitsPerComponent` other than 8 — these images fall back to whole-invocation neutralization (the `Do` is replaced with `n`). Supported partial-mask formats are raw / `FlateDecode` / `DCTDecode` over `DeviceGray` / `DeviceRGB` / `DeviceCMYK` at 8 bpc; the engine masks the affected pixel region with the plan's `fill_color` and copy-on-writes the image stream so multi-page-shared images are unaffected.
 - Stream filters outside the `FlateDecode` / `ASCII85Decode` / `ASCIIHexDecode` / `LZWDecode` / `RunLengthDecode` set (notably `DCTDecode`, `JBIG2Decode`, `JPXDecode`, `CCITTFaxDecode`)
+- Overlay label text outside `WinAnsiEncoding`. A plan whose `overlayText` or whose per-target `label` contains such a character returns `UnsupportedOption` naming every offending character, and the document is left untouched. This covers CJK, control characters, and any other code point the Helvetica overlay font cannot address
 
 ## Failure model
 

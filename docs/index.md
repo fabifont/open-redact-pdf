@@ -68,8 +68,8 @@ Deep technical documentation covering PDF spec concepts, implementation decision
 - Form XObjects traversed for text extraction, search, and copy-on-write redaction (text, vector paint, and Image `Do` invocations inside the Form), with nested Forms handled recursively
 - `Type1`, `TrueType`, and `Type0` / `Identity-H` text with `ToUnicode`, `WinAnsiEncoding`, `MacRomanEncoding`, `StandardEncoding`, and `/Encoding /Differences` decoding
 - Rectangle, quad, and quad-group redaction targets in canonical page space
-- Three redaction modes: `strip`, `redact` (default), and `erase`, with optional `overlayText` labels in `redact` mode
-- Conservative image redaction at invocation level
+- Three redaction modes: `strip`, `redact` (default), and `erase`, with optional labels in `redact` mode set per target or via the plan-level `overlayText` fallback
+- Image redaction with pixel-wise masking for partial overlaps in the supported raster subset, falling back to whole-invocation removal otherwise
 - Hidden-by-default Optional Content Groups are refused by default; callers can opt in via `sanitizeHiddenOcgs: true` to strip `BDC /OC /<name> ... EMC` content gated by hidden layers before redaction
 
 !!! warning "Fail-explicit design"

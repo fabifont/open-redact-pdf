@@ -96,7 +96,7 @@ Important fields:
 - `targets`
 - `mode` — controls visual output (see `RedactionMode`)
 - `fill_color`
-- `overlay_text`
+- `overlay_text`: label stamped on every target that carries no `label` of its own
 - `remove_intersecting_annotations`
 - `strip_metadata`
 - `strip_attachments`
@@ -112,6 +112,14 @@ Variants:
 - `Quad`
 - `QuadGroup`
 
+Every variant also carries `label: Option<String>` (`label` in JSON, omitted when `None`). It is the placeholder text stamped over that target's fill in `Redact` mode; when it is `None` the plan-level `overlay_text` is used instead. Rules enforced before the document is modified:
+
+- an empty label returns `UnsupportedOption`
+- a label combined with `RedactionMode::Strip` returns `UnsupportedOption`, because strip mode paints nothing
+- a label containing characters outside `WinAnsiEncoding` returns `UnsupportedOption` naming each offending character, because the overlay font is Helvetica with `/Encoding /WinAnsiEncoding`
+
+In `Erase` mode no overlay is painted at all, so labels set on an erase-mode plan are never stamped.
+
 ### `ApplyReport`
 
 Re-exported from `pdf_redact`.
@@ -121,12 +129,27 @@ Important counters:
 - `pages_touched`
 - `text_glyphs_removed`
 - `path_paints_removed`
-- `image_draws_removed`
+- `image_draws_removed`: Image XObject draws removed whole because the targets covered the entire image. This counts intended full-coverage removals only and is disjoint from `image_draws_removed_unsupported`
 - `image_draws_masked`: Image XObject draws whose stream was rewritten in place to mask only the targeted pixel region, via copy-on-write so images shared across pages are unaffected
 - `image_draws_removed_unsupported`: Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Always accompanied by a warning naming the XObject
 - `annotations_removed`
 - `form_xobjects_rewritten` — Form XObject per-page copies produced by copy-on-write redaction
+- `overlay_labels_applied`: overlay labels painted, counting both per-target `label` values and the plan-level `overlay_text` fallback
+- `overlay_labels_clipped`: `Vec<OverlayLabelClip>`, one entry per target whose label did not fit inside the target bounds even at the smallest allowed font size
 - `warnings`
+
+### `OverlayLabelClip`
+
+Re-exported from `pdf_redact`.
+
+```rust
+pub struct OverlayLabelClip {
+    pub page_index: usize,
+    pub target_index: usize,
+}
+```
+
+`target_index` is the position of the target in the plan's `targets` vector, not its position within the page. The clip is visual only: the label is painted inside a clipping rectangle matching the target bounds, while the full label text is still written into the page's text layer, so a clipped label extracts and searches in full.
 
 ### `PdfError`
 
@@ -153,6 +176,7 @@ let targets = matches
     .map(|match_| RedactionTarget::QuadGroup {
         page_index: match_.page_index,
         quads: match_.quads.into_iter().map(|quad| quad.points).collect(),
+        label: Some("[ACCOUNT]".to_string()),
     })
     .collect();
 

@@ -54,7 +54,9 @@ pub(crate) fn label_advance_units(bytes: &[u8]) -> u64 {
 pub(crate) struct LabelFit {
     pub size: f64,
     /// True when even the 4pt floor cannot fit the label inside the
-    /// bounds width; the emitter clips it and the report records it.
+    /// bounds, horizontally (advance plus side margins wider than the
+    /// bounds) or vertically (ink height taller than the bounds); the
+    /// emitter clips it and the report records it.
     pub clipped: bool,
 }
 

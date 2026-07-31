@@ -62,7 +62,7 @@ Cycles — a Form `Do`-ing itself, or two Forms referencing each other — are b
 
 Image XObjects and XObjects with an unknown subtype are skipped silently at this layer — they carry no text.
 
-Redaction of pages that invoke a Form XObject still fails explicitly. Extracting text from a Form is safe because it is a read-only operation on the Form's bytes; rewriting a Form's content stream in place would change it for every other page that shares it, which is not acceptable for redaction, and copy-on-write rewriting has not been implemented yet.
+Redaction of pages that invoke a Form XObject is supported. Rewriting a Form's content stream in place would change it for every other page that shares it, so the redaction pipeline instead makes a per-page copy of every Form whose `BBox × Matrix × CTM` intersects a target, rewrites the copy, and repoints the page's `Resources.XObject` entry at it. Nested Forms recurse the same way, capped at `MAX_FORM_REDACTION_DEPTH = 8` with a warning. See `09-redaction-pipeline.md §6`.
 
 ---
 

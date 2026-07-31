@@ -64,7 +64,7 @@ The visual representation of a character. In this engine, each glyph has a decod
 The coordinate system internal to a font, typically in 1/1000 em units. A glyph's local rectangle is expressed in glyph space and is transformed to **text space** by the font size scaling, then to **user space** by the **text matrix**, then to **normalized page space** by the **CTM** and **page transform**.
 
 ### Image XObject
-A stream containing raster pixel data. Placed on the page by setting the **CTM** before calling `Do`; the image maps to a 1×1 unit square in user space. The engine removes image XObjects whose page-space footprint intersects a redaction target. See `09-redaction-pipeline.md §6`.
+A stream containing raster pixel data. Placed on the page by setting the **CTM** before calling `Do`; the image maps to a 1×1 unit square in user space. An image whose page-space footprint is fully covered by targets has its `Do` replaced with `n`; a partial overlap has the targeted pixel region masked inside a copy-on-write copy of the stream, or, when the raster format is outside the supported subset, falls back to the same whole-invocation removal with a warning. See `09-redaction-pipeline.md §6`.
 
 ### Incremental update
 A revision appended to an existing PDF file without rewriting earlier content. A new xref table and trailer are appended; the trailer's `/Prev` key chains back to the previous xref. This engine reads the full `Prev` chain and flattens it into a single object map; the output is always a single-revision file. See `02-pdf-primer.md §5`.
@@ -178,8 +178,8 @@ A **redaction mode** in which targeted glyphs are removed with kern compensation
 ### Fail-explicit philosophy
 The engine's rule that unsupported PDF features must return `PdfError::Unsupported` or `PdfError::UnsupportedOption` rather than silently degrading. Silent degradation in a redaction context is a security defect: unredacted content may pass through without any error signal. See `12-security-model.md §5`.
 
-### Final CTM simulation
-The process of simulating the **CTM** through the entire rewritten content stream to determine what transformation was left active at the end. Required to correctly position the **overlay stream**, which must draw in page space regardless of what transformation the content stream ended in. See `09-redaction-pipeline.md §8`.
+### Final CTM
+The transformation left active at the end of a rewritten page content stream. The engine no longer simulates it: the rewritten operations are wrapped in a `q` / `Q` pair, so the graphics state is back to the page's initial CTM by the time the **overlay stream** bytes run, and `overlay_stream_bytes` is called with the identity matrix. See `09-redaction-pipeline.md §8`.
 
 ### Glyph advance
 The horizontal distance by which the **text matrix** advances after a glyph is placed. Computed as `(width_units / 1000) * font_size + character_spacing [+ word_spacing if space] * (horizontal_scaling / 100)`. See `06-text-system.md §3`.
@@ -202,8 +202,11 @@ The validated, page-space representation of a **redaction plan** after `normaliz
 ### Operator whitelist
 A fixed set of PDF content stream operators that the engine recognizes on pages undergoing redaction. Any operator not in the whitelist causes a hard error rather than silent pass-through. This prevents unknown operators from carrying redactable content that escapes the pipeline undetected. See `09-redaction-pipeline.md §3` and `12-security-model.md §4`.
 
+### Overlay label
+The placeholder text stamped inside a target's filled region in **Redact mode**, taken from the target's own `label` or, when it has none, from the plan-level `overlay_text`. Painted with a shared Type1 Helvetica registered under the resource name `_ORP_Overlay`, so label text must encode to `WinAnsiEncoding`. Sized by `fit_label_size` to the target's width and height and clipped to its bounds, with the full string always present in the text layer. See `09-redaction-pipeline.md §8a`.
+
 ### Overlay stream
-A content stream appended after a page's rewritten content stream in **Redact mode**. Contains `re`/`f` commands that paint filled colored rectangles over each target. The stream first inverts the **final CTM** and the **page transform** so that its coordinates are interpreted in page space regardless of what state the prior stream left. See `09-redaction-pipeline.md §8`.
+The bytes appended after a page's rewritten content stream in **Redact mode**, inside the same content stream object rather than a separate one. Contains the path and `f` commands that paint a filled quadrilateral over each target, plus the optional **overlay label** for each. Target geometry is mapped out of **normalized page space** by the inverse **page transform** before it is written; the `q` / `Q` wrap around the rewritten page operations is what guarantees the surrounding graphics state is the page's initial one. See `09-redaction-pipeline.md §8`.
 
 ### Page space
 Shorthand for **normalized page space** when used in prose. Coordinates in this space represent positions in the visible area of the page, with the origin at the lower-left corner of the CropBox and rotation already applied.
@@ -249,7 +252,7 @@ The sort order applied to extracted glyphs so that they form a left-to-right, to
 ## Rust Types
 
 ### `ApplyReport`
-A summary of the operations performed by one call to `apply_redactions`. Fields: `pages_touched`, `text_glyphs_removed`, `path_paints_removed`, `image_draws_removed`, `annotations_removed`, `warnings`. Defined in `crates/pdf_redact/src/redact.rs`.
+A summary of the operations performed by one call to `apply_redactions`. Fields: `pages_touched`, `text_glyphs_removed`, `path_paints_removed`, `image_draws_removed`, `image_draws_masked`, `image_draws_removed_unsupported`, `annotations_removed`, `form_xobjects_rewritten`, `overlay_labels_applied`, `overlay_labels_clipped`, `warnings`. The three image counters are disjoint: full-coverage removals, partial overlaps masked pixel-wise, and partial overlaps that could not be masked and were dropped whole. Defined in `crates/pdf_redact/src/redact.rs`.
 
 ### `Color`
 An RGB triple (`r: u8, g: u8, b: u8`) used for the fill color of the **overlay stream**. `Color::BLACK` is the default redaction color. Defined in `crates/pdf_graphics/src/geometry.rs`.
@@ -273,7 +276,7 @@ A minimal graphics state snapshot used by the content stream interpreter in `pdf
 A 3×3 affine matrix in six-element row-major form `[a, b, c, d, e, f]`. Used for every coordinate transform in the engine: CTM, text matrix, page transform. Key methods: `multiply`, `transform_point`, `inverse`, `identity`, `translate`, `scale`, `rotate_degrees`. Defined in `crates/pdf_graphics/src/geometry.rs`. See `05-graphics-state.md §2`.
 
 ### `NormalizedPageTarget`
-A validated, page-space redaction target for a single page. Contains `page_index`, a `Vec<Quad>` of page-space quads, and a pre-computed bounding `Rect`. Used by all intersection tests in the apply pipeline. Defined in `crates/pdf_targets/src/targets.rs`.
+A validated, page-space redaction target for a single page. Contains `page_index`, a `Vec<Quad>` of page-space quads, a pre-computed bounding `Rect`, the optional **overlay label**, and `plan_index` (the target's position in the caller's original `targets` vector, carried so per-target outcomes such as a clipped label can be reported against the input). Used by all intersection tests in the apply pipeline. Defined in `crates/pdf_targets/src/targets.rs`.
 
 ### `NormalizedRedactionPlan`
 The validated, engine-ready form of a **`RedactionPlan`**. Contains a `Vec<NormalizedPageTarget>`, resolved **`RedactionMode`**, `Color`, and boolean flags for annotation removal, metadata stripping, and attachment stripping. Defined in `crates/pdf_targets/src/targets.rs`.
@@ -283,6 +286,9 @@ A pair `(object_number: u32, generation: u16)` that uniquely identifies an **ind
 
 ### `Operation`
 A single parsed content stream instruction: an `operator: String` and a `Vec<PdfValue>` of operands. The engine operates on `Vec<Operation>` slices throughout the redaction pipeline. Defined in `crates/pdf_content/src/content.rs`.
+
+### `OverlayLabelClip`
+One entry of `ApplyReport.overlay_labels_clipped`: `page_index` plus `target_index`, where `target_index` is the target's position in the caller's original `targets` vector (its `NormalizedPageTarget::plan_index`), not its position within the page. Defined in `crates/pdf_redact/src/redact.rs`.
 
 ### `PageBox`
 The geometric description of one page: `media_box: Rect`, `crop_box: Rect`, and `rotate: i32`. Provides `normalized_transform()` to produce the **page transform** matrix and `size()` to compute the visible page dimensions. Defined in `crates/pdf_graphics/src/geometry.rs`.

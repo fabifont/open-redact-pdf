@@ -13,7 +13,7 @@ All coordinates are in normalized page space: crop-box-relative, with page rotat
 ### `Rect`
 
 ```
-Rect { page_index, x, y, width, height }
+Rect { page_index, x, y, width, height, label }
 ```
 
 An axis-aligned rectangle. The simplest and most common case. Used when the caller knows the approximate region to redact without needing glyph-level precision.
@@ -21,7 +21,7 @@ An axis-aligned rectangle. The simplest and most common case. Used when the call
 ### `Quad`
 
 ```
-Quad { page_index, points: [Point; 4] }
+Quad { page_index, points: [Point; 4], label }
 ```
 
 An arbitrary quadrilateral defined by four corner points in page space. Handles rotated or skewed text exactly. Points are conventionally ordered bottom-left, bottom-right, top-right, top-left, matching the PDF specification's quad point convention.
@@ -29,10 +29,16 @@ An arbitrary quadrilateral defined by four corner points in page space. Handles 
 ### `QuadGroup`
 
 ```
-QuadGroup { page_index, quads }
+QuadGroup { page_index, quads, label }
 ```
 
 A collection of quads that together form a single logical match — for example, the quads for each word in a multi-word phrase, or the quads spanning multiple lines. Grouped as a unit so the engine treats them as a single redaction target and can apply a single overlay across the group.
+
+### The shared `label` field
+
+Every variant carries `label: Option<String>`, serialized as `label` and omitted entirely when `None`. It is the **overlay label** stamped over that target's fill in `Redact` mode, and it takes precedence over the plan-level `overlay_text` for that target. The field is `#[serde(default)]`, so target JSON written before the field existed still deserializes.
+
+Anonymising several distinct values in one pass is the reason the field is per target rather than per plan: `[FULLNAME_1]` and `[IBAN_1]` can sit on two boxes of the same document without two apply passes.
 
 ## 3. Normalization (`normalize_plan`)
 
@@ -43,13 +49,15 @@ User-facing `RedactionPlan` values are converted to `NormalizedRedactionPlan` be
 - Validates that `QuadGroup` lists are non-empty.
 - Converts each `Rect` to a single-quad `NormalizedPageTarget` (four corners derived from x, y, width, height).
 - Converts each `QuadGroup` to a single `NormalizedPageTarget` carrying the full quad list and a pre-computed axis-aligned union bounding box.
-- Passes `overlay_text` through untouched when `mode` is `redact` or unset; rejects it with `UnsupportedOption` when `mode` is `strip` (strip paints nothing, so a label would have nothing to sit on top of) and when the string is empty.
+- Records each target's `plan_index`, its position in the caller's `targets` vector, so the apply pipeline can report per-target outcomes such as a clipped label against the input the caller wrote.
+- Passes `overlay_text` and each target's `label` through untouched when `mode` is `redact` or unset; rejects either with `UnsupportedOption` when `mode` is `strip` (strip paints nothing, so a label would have nothing to sit on top of) and when the string is empty.
 - Applies option defaults:
   - `mode` → `Redact`
   - `fill_color` → black
   - `remove_annotations` → `true`
   - `strip_metadata` → `false`
   - `strip_attachments` → `false`
+  - `sanitize_hidden_ocgs` → `false`
 
 Normalization is the only place where input validation occurs. All downstream pipeline stages receive already-validated data.
 
@@ -69,7 +77,7 @@ Precise polygon intersection (e.g. SAT or Sutherland-Hodgman) would be more accu
 | Mode | Text bytes | Glyph positioning | Visual overlay | Use case |
 |---|---|---|---|---|
 | `Strip` | Removed from stream | Text reflows | None | Minimal output size; layout preservation not required |
-| `Redact` | Kern-compensated in place | Preserved | Colored filled quad | Default; visually marks the redacted region with a solid rectangle |
+| `Redact` | Kern-compensated in place | Preserved | Colored filled quad, plus an optional label | Default; visually marks the redacted region with a solid rectangle |
 | `Erase` | Kern-compensated in place | Preserved | None | Clean appearance; redacted areas become blank space without a visible marker |
 
 `Strip` is simpler to implement but changes line lengths and can shift surrounding text. `Redact` and `Erase` both use kern compensation (see [Redaction Application Pipeline](09-redaction-pipeline.md)) to hold the positions of surrounding glyphs constant, which is critical for legal and regulatory documents where layout integrity is a requirement.

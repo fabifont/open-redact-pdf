@@ -32,6 +32,10 @@ Useful for:
 - search and regex results
 - future OCR or entity-driven workflows
 
+### Optional per-target label
+
+Every target type accepts an optional `label`, the placeholder text stamped over that target's fill in `redact` mode. It takes precedence over the plan-level `overlayText` for that target. Empty labels and labels on a `strip`-mode plan are rejected during normalization.
+
 ## Normalization rules
 
 Normalization is handled by `pdf_targets`.
@@ -67,7 +71,8 @@ Everything is compiled into page-space geometry before redaction is applied.
       "x": 72,
       "y": 500,
       "width": 120,
-      "height": 18
+      "height": 18,
+      "label": "[FULLNAME_1]"
     },
     {
       "kind": "quadGroup",

@@ -42,7 +42,11 @@ The WASM layer returns snake_case keys. The TS SDK normalizes these to camelCase
 | `page_index` | `pageIndex` |
 | `char_start` | `charStart` |
 | `text_glyphs_removed` | `textGlyphsRemoved` |
+| `overlay_labels_applied` | `overlayLabelsApplied` |
+| `overlay_labels_clipped[].target_index` | `overlayLabelsClipped[].targetIndex` |
 | `{ points: [...] }` quad shape | `[Point, Point, Point, Point]` |
+
+Report fields added after the first release are optional on the raw side and defaulted by the SDK (`?? 0`, `?? []`), so a report produced by an older wasm bundle still maps to a complete `ApplyReport`. Plan fields travel the other way without renaming: `RedactionPlan` and `RedactionTarget` already use `#[serde(rename)]` camelCase on the Rust side, so `pageIndex`, `overlayText`, and the per-target `label` cross the boundary as written.
 
 ## 6. Memory management
 

@@ -78,9 +78,19 @@ After the per-page neutralization completes, each pending mask is applied via `a
 3. Allocate a fresh `ObjectRef` for the masked stream; insert it into `file.objects`.
 4. Repoint the page's `Resources.XObject[name]` at the new ref via copy-on-write of any indirect XObject dictionary, so other pages that share the same image stream are unaffected.
 
-Unsupported image formats (`Indexed`, `ICCBased`, `JBIG2Decode`, `JPXDecode`, `CCITTFaxDecode`, non-8-bpc) and any decode error make `mask_image_region` return `PdfError::Unsupported`; in that case `apply_partial_mask` falls back to whole-invocation neutralization (the `Do` is rewritten to `n` and the original stream is queued for removal). The `ApplyReport.image_draws_masked` and `image_draws_removed` counters distinguish the two outcomes.
+Unsupported image formats (`Indexed`, `ICCBased`, `JBIG2Decode`, `JPXDecode`, `CCITTFaxDecode`, non-8-bpc) and any decode error make `mask_image_region` return `PdfError::Unsupported`; in that case the pending mask falls back to whole-invocation neutralization (the `Do` is rewritten to `n` and the original stream is queued for removal), the invocation is subtracted from the masked count, and a warning naming the XObjects and the reason is pushed onto the report.
 
-Inside Form XObject content streams the same neutralization runs but partial masks always fall back to drop, since per-Form COW would require a deeper rewrite of nested Resources.
+Three counters keep the three page-level outcomes apart, so a caller can never mistake a fallback for an intended removal:
+
+| Counter | Outcome |
+|---|---|
+| `image_draws_removed` | Full cover: the targets spanned the whole image, so dropping the `Do` was the intended result |
+| `image_draws_masked` | Partial overlap masked pixel-wise in a copy-on-write copy of the image stream |
+| `image_draws_removed_unsupported` | Partial overlap that could not be masked, so the whole invocation was dropped. Always paired with a warning naming the XObject |
+
+`ImageOverlap::Unsupported` (the geometry could not be computed) feeds the third counter directly at neutralization time; a `mask_image_region` failure moves an already-counted invocation from the second counter to the third.
+
+Inside Form XObject content streams the same neutralization runs but partial masks always fall back to drop, since per-Form COW would require a deeper rewrite of nested Resources. That fallback is the conservative direction (more pixels removed, never fewer), but it currently updates neither the counters above nor the warning list, so a report cannot be read as a complete inventory of image drops inside Forms.
 
 ### Step 9: `remove_annotations`
 
@@ -92,7 +102,7 @@ Converts the modified operator list back to content-stream bytes.
 
 ### Step 11: Overlay stream (Redact mode only)
 
-If the mode is `Redact`, `overlay_stream_bytes` generates a separate content stream that paints filled colored quads over each target. The overlay is appended as an additional content stream after the rewritten page content.
+If the mode is `Redact`, the rewritten operations are wrapped in a `q` / `Q` pair and `overlay_stream_bytes` produces the bytes that paint filled colored quads, plus any labels, over each target. Both halves are concatenated into the single new content stream written in Step 12; the overlay is not a separate stream object.
 
 ### Step 12: Write new content stream
 
@@ -152,19 +162,35 @@ Deferring to a post-loop cleanup also makes the page loop idempotent: each page 
 
 ## 8. Overlay generation
 
-`overlay_stream_bytes(targets, color, page_transform, final_ctm)` produces the content stream for the Redact-mode colored rectangle overlay.
+`overlay_stream_bytes(targets, color, page_transform, final_ctm, overlay)` produces the bytes for the Redact-mode colored rectangle overlay and its labels.
 
-The overlay is appended after the page's main content stream. At that point, the CTM may not be the identity matrix — the content stream may have left an active transformation. The overlay must draw in page space regardless of what the prior stream did.
+The overlay bytes are concatenated after the rewritten page operations, and those operations are wrapped in `q` / `Q` first. The wrap is what makes the overlay safe: whatever CTM, clipping path, or color the page content left active is discarded by the `Q`, so the overlay starts from the page's initial graphics state. The engine therefore passes `Matrix::identity()` as `final_ctm` and does not simulate the page's trailing CTM at all.
 
 Steps:
 
-1. Compute `final_page_ctm(operations)` by simulating the CTM through the entire rewritten content stream (same logic as vector neutralization).
-2. Compute the inverse of `page_transform` (the crop-box and rotation normalization applied to convert PDF coordinates to page space).
-3. Emit `q` to save the graphics state.
-4. Emit `cm` with the product of the inverse CTM and the inverse page transform, so that subsequent coordinates are interpreted in page space.
-5. Emit `rg` with the fill color.
-6. For each target quad: emit a `re` or path sequence followed by `f` to paint a filled rectangle or quadrilateral.
+1. Invert `final_ctm`. With the `q` / `Q` wrap in place this is the identity matrix, so the emitted `cm` is a no-op that exists only to keep the function honest if a caller ever passes a real CTM. A singular matrix returns `PdfError::Unsupported` rather than painting in an unknown space.
+2. Invert `page_transform` (the crop-box and rotation normalization applied to convert PDF coordinates to normalized page space). Unlike the CTM this inverse is not emitted as a `cm`: it is applied numerically to every target quad and bounds rectangle before the coordinates are formatted, so the emitted numbers are already in the page's default user space.
+3. Emit `q` to save the graphics state, then the `cm` from step 1.
+4. Emit `rg` with the fill color.
+5. For each target quad: emit the `m` / `l` / `h` path sequence followed by `f` to paint the filled quadrilateral.
+6. If any label is to be painted, emit `rg` again with white or black, whichever contrasts with the fill by perceived brightness, then for each target with a label (its own `label`, else the plan-level `overlay_text`) emit a `q`, a `re` + `W n` clip to the target bounds, a `BT` / `Tf` / `Td` / `Tj` / `ET` block, and a `Q`. See §8a.
 7. Emit `Q` to restore the graphics state.
+
+## 8a. Label painting
+
+Labels are only reachable in Redact mode, because that is the only branch that calls `overlay_stream_bytes` with overlay parameters.
+
+Before any page is touched, `validate_overlay_labels` runs `overlay_label::encode_overlay_label` over the plan-level `overlay_text` and every target `label`. The encoder maps each character to its WinAnsi (cp1252) byte, keeps printable ASCII verbatim, escapes `(`, `)`, and `\`, and writes every other byte as `\ooo`. A character with no WinAnsi byte returns `PdfError::UnsupportedOption` naming each offending character, so a rejected plan leaves the document exactly as it was. WinAnsi is the required alphabet because the overlay font is a Type1 Helvetica with `/Encoding /WinAnsiEncoding`, allocated once per document by `ensure_overlay_font` and registered into each labelled page's `Resources.Font` under `_ORP_Overlay`.
+
+`overlay_metrics::fit_label_size` picks the font size from the encoded bytes and the target bounds:
+
+- the height rule is 60% of the bounds height,
+- the width rule is `bounds_width / (advance_ems + 0.5)`, where the `0.5` covers the 0.25 em side margins,
+- the smaller of the two is clamped to `[4.0, 14.0]`.
+
+If the clamped size still overflows the bounds width, or if its ink height (`0.2 em` baseline offset plus `0.718 em` Helvetica cap height, `0.918 em` in total) still overflows the bounds height, the fit is marked clipped. The `re` + `W n` clip means an overflowing label is visually truncated rather than painted outside the redacted area, and each clipped target is reported as an `OverlayLabelClip { page_index, target_index }` where `target_index` is the target's `plan_index`, its position in the caller's original `targets` vector. The clip is a visual bound only: the full label string is in the `Tj` operand, so it extracts and searches in full.
+
+Per-byte advance widths come from a hand-written Helvetica table. The ASCII range carries exact AFM values; the WinAnsi upper range uses a flat 556 approximation, which can cost fit quality but cannot overflow the redacted area because of the clip.
 
 ## 9. Annotation removal
 
@@ -187,12 +213,14 @@ Additional rules applied regardless of intersection:
 | Deferred cleanup | Prevents removal of shared XObjects before all referencing pages are processed. Removing during the loop corrupts the object graph. |
 | Operator whitelist instead of blacklist | Unknown operators are rejected with an explicit error. A blacklist approach would silently pass through operators the engine does not understand, potentially allowing redacted content to survive in an unrecognized form. |
 | Kern compensation | Legal and regulatory documents depend on layout stability. Removing glyphs without compensation shifts surrounding text, changes line breaks, and may alter the visible meaning of adjacent content. |
-| Final CTM simulation for overlay | The overlay stream is appended after the page content stream. The content stream may have left any CTM active. Without inverting the final CTM, the overlay coordinates would be interpreted in whatever space the content stream ended in, not in page space. |
+| `q` / `Q` wrap around the rewritten page content | The overlay bytes follow the page content in the same stream, and that content may leave any CTM, clipping path, or color active. The wrap discards all of it, so the overlay draws from the page's initial graphics state instead of the state the content happened to end in. |
+| Clipping each label to its target bounds | The Helvetica advance table approximates the WinAnsi upper range, so a computed label width can be short. The clip makes any error truncate the label inside the redacted area instead of letting glyphs spill onto unredacted content. |
 | FileAttachment always removed | File attachments contain the attached file's bytes directly in the PDF. They do not appear in the content stream and are invisible to content-stream redaction. Always removing them closes the data exfiltration path. |
 
 ## 11. What would break
 
 - **Removing objects during the page loop:** Shared XObjects (logos, repeated images) disappear before other pages use them. The output PDF references missing objects and is corrupt in any conforming viewer.
-- **Not inverting the final CTM:** The overlay is drawn in the coordinate space left active by the content stream, not in page space. The colored rectangles appear at the wrong position, size, or orientation.
+- **Not wrapping the rewritten content in `q` / `Q`:** The overlay inherits whatever the page content left active. A stray clipping path re-clips every overlay rectangle to some earlier shape and a stray CTM moves them off the targets, so the redaction visual is defeated even though the content underneath was removed.
+- **Substituting a placeholder glyph for an unencodable label character:** The painted label and the text-layer string would disagree, and the label would silently misrepresent what was redacted. The encoder returns `UnsupportedOption` instead.
 - **Not removing FileAttachment annotations:** The attached file survives redaction. An adversary with access to the output PDF can extract the original unredacted document from the attachment.
 - **Using a blacklist for operators:** Any operator not in the blacklist passes through silently. A PDF crafted with a non-standard operator carrying redacted text would survive the pipeline unchallenged.

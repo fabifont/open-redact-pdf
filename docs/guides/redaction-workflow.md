@@ -39,11 +39,12 @@ The `mode` field on `RedactionPlan` controls the visual and structural output:
 
 - text glyphs intersecting a target are removed or replaced according to the selected mode
 - intersecting path paints are neutralized
-- intersecting image draws are removed conservatively at invocation level
+- image draws fully covered by targets are removed at invocation level; partial overlaps are masked pixel-wise inside a copy-on-write copy of the image stream, and partial overlaps the masker cannot handle fall back to whole-invocation removal counted in `imageDrawsRemovedUnsupported` with a warning naming the XObject
 - Form XObjects whose bounding quad intersects a target are redacted via per-page copy-on-write — the copy's content stream is rewritten for text, vector paint, and inner Image `Do` invocations, and nested Forms recurse up to depth 8
 - documents with hidden-by-default Optional Content Groups are refused outright so hidden-layer content cannot slip through
 - optional annotation removal can strip intersecting annotation objects from touched pages
-- when `overlayText` is set in `redact` mode, a Helvetica label is stamped inside each overlay rectangle, auto-sized to fit and coloured for contrast against the fill
+- in `redact` mode a Helvetica label is stamped inside each overlay rectangle, auto-sized to fit the target width and height and coloured for contrast against the fill. Each target's own `label` wins over the plan-level `overlayText`; a label that still overflows at the smallest allowed size is clipped to the target bounds and reported in `overlayLabelsClipped`, while its full text stays in the text layer
+- label text must be encodable in `WinAnsiEncoding`; anything outside it fails the apply with `UnsupportedOption` before the document is modified
 
 ## Save semantics
 

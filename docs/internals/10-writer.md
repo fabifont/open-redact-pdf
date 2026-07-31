@@ -70,22 +70,22 @@ To support both the leak-prevention property and the writer's mirror-input-shape
 - **Encrypt dictionary** — `decrypt_document_if_encrypted` removes it from `file.objects` immediately after the trailer's `/Encrypt` reference is stripped. Without this, the decrypted password verifiers (`/O`, `/U`, `/OE`, `/UE`, `/Perms`) would survive as a dangling unreferenced object in the saved file.
 - **ObjStm containers** — `materialize_object_streams` removes each ObjStm container after copying its members into the top-level objects map. Without this, the writer would re-emit the original Flate-compressed bytes — which mirror the pre-redaction state of every member dictionary.
 
-## 9. Why new content streams are uncompressed
+## 9. What the writer emits for stream data
 
-The redaction engine writes new content stream bytes without re-compression (no `FlateDecode` filter applied). Reasons:
+The writer does not compress or decompress stream payloads. `serialize_classic` and `serialize_with_xref_stream` emit each `PdfObject::Stream`'s `data` verbatim, updating only `/Length`. Whatever filter chain the stream dictionary declares is the filter chain the bytes are already in.
 
-- **Simplicity**: avoids re-encoding complexity for the rewriter.
-- **Debuggability**: uncompressed streams are human-readable during development and debugging.
-- The original compressed streams are replaced entirely, not patched.
-- **Trade-off**: slightly larger output files.
+Compression therefore happens at two other places:
 
-(Note: the modern path *does* Flate-compress the xref stream and every ObjStm body, because those are produced by the writer itself and the spec expects them compressed.)
+- **The redaction engine**, at the moment it builds a stream. `write_page_contents_without_removal` (rewritten page content) and the Form XObject copy-on-write path both run the serialized operators through `pdf_objects::flate_encode` and insert `/Filter /FlateDecode`. If `flate_encode` fails they fall back to the raw bytes and insert no `/Filter`, so the dictionary always matches the payload. `image_mask` likewise re-encodes masked raster pixels with `flate_encode` (`FlateDecode`) or as `DCTDecode` for JPEG input.
+- **The writer itself**, for the two structures it produces from scratch: the xref stream body and every ObjStm body, both Flate-compressed in `serializer.rs` because the spec expects them compressed.
+
+The practical consequence is that saved output carries no plaintext content-stream bytes from the rewrite. Streams the engine never touched keep their original filter chain and payload; the writer only rewrites their `/Length` and appends a newline before `endstream` when the payload does not already end in one.
 
 ## 10. The pdf_writer crate
 
 Still a one-function passthrough (`save_document` → `serialize_pdf`). It exists as a named boundary:
 
-- Allows future enhancements (object renumbering, content-stream compression, linearization) without touching `pdf_objects`.
+- Allows future enhancements (object renumbering, writer-side stream re-compression, linearization) without touching `pdf_objects`.
 - Keeps the dependency graph clean: callers depend on `pdf_writer`, not on `pdf_objects` serialization internals.
 
 ## 11. What would break
