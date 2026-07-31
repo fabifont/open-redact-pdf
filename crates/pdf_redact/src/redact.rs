@@ -37,7 +37,22 @@ pub struct ApplyReport {
     /// intersected at least one redaction target.
     #[serde(default)]
     pub form_xobjects_rewritten: usize,
+    /// Number of overlay labels painted (per-target labels plus the plan
+    /// level overlayText fallback).
+    #[serde(default)]
+    pub overlay_labels_applied: usize,
+    /// Targets whose label did not fit inside the target bounds even at
+    /// the 4pt floor. The label is painted clipped to the bounds; the
+    /// full text still lands in the text layer.
+    #[serde(default)]
+    pub overlay_labels_clipped: Vec<OverlayLabelClip>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayLabelClip {
+    pub page_index: usize,
+    pub target_index: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -249,18 +264,16 @@ pub fn apply_redactions(
         let serialized_ops = serialize_operations(&operations);
         let mut content_bytes: Vec<u8> = Vec::with_capacity(serialized_ops.len() + 16);
         if plan.mode == RedactionMode::Redact {
-            let overlay_spec = plan
-                .overlay_text
-                .as_deref()
-                .map(|text| (OVERLAY_FONT_NAME, text));
-            if overlay_spec.is_some() {
+            let any_label =
+                plan.overlay_text.is_some() || targets.iter().any(|target| target.label.is_some());
+            if any_label {
                 overlay_font_ref = Some(ensure_overlay_font(file, overlay_font_ref)?);
                 let new_resources = register_overlay_font_on_page(
                     file,
                     page.page_ref,
                     &page.resources,
                     overlay_font_ref
-                        .expect("overlay font must be allocated when overlay_spec is some"),
+                        .expect("overlay font must be allocated when labels are present"),
                 )?;
                 pages[page_index].resources = new_resources;
                 page = pages[page_index].clone();
@@ -285,9 +298,24 @@ pub fn apply_redactions(
                 plan.fill_color,
                 page.page_box.normalized_transform(),
                 Matrix::identity(),
-                overlay_spec,
+                any_label.then_some(OverlayParams {
+                    font_name: OVERLAY_FONT_NAME,
+                    fallback_text: plan.overlay_text.as_deref(),
+                }),
             )?;
-            content_bytes.extend_from_slice(&overlay);
+            report.overlay_labels_applied += overlay.labels_applied;
+            report
+                .overlay_labels_clipped
+                .extend(
+                    overlay
+                        .clipped_plan_indices
+                        .into_iter()
+                        .map(|target_index| OverlayLabelClip {
+                            page_index,
+                            target_index,
+                        }),
+                );
+            content_bytes.extend_from_slice(&overlay.bytes);
         } else {
             content_bytes.extend_from_slice(&serialized_ops);
         }
@@ -327,6 +355,11 @@ pub fn apply_redactions(
 fn validate_overlay_labels(plan: &NormalizedRedactionPlan) -> PdfResult<()> {
     if let Some(text) = plan.overlay_text.as_deref() {
         crate::overlay_label::encode_overlay_label(text)?;
+    }
+    for target in &plan.targets {
+        if let Some(label) = target.label.as_deref() {
+            crate::overlay_label::encode_overlay_label(label)?;
+        }
     }
     Ok(())
 }
@@ -1572,13 +1605,29 @@ fn write_page_contents_without_removal(
     Ok(())
 }
 
+/// Label painting inputs for one page: the resource name of the overlay
+/// font and the plan level text used for targets that carry no label of
+/// their own.
+struct OverlayParams<'a> {
+    font_name: &'a str,
+    fallback_text: Option<&'a str>,
+}
+
+/// Overlay content stream plus the per-target label outcomes the caller
+/// folds into the `ApplyReport`.
+struct OverlayStream {
+    bytes: Vec<u8>,
+    labels_applied: usize,
+    clipped_plan_indices: Vec<usize>,
+}
+
 fn overlay_stream_bytes(
     targets: &[&NormalizedPageTarget],
     color: Color,
     page_transform: Matrix,
     final_ctm: Matrix,
-    overlay: Option<(&str, &str)>,
-) -> PdfResult<Vec<u8>> {
+    overlay: Option<OverlayParams>,
+) -> PdfResult<OverlayStream> {
     let inverse_page_transform = page_transform.inverse().ok_or_else(|| {
         PdfError::Unsupported(
             "page transform is singular and cannot be used for overlay painting".to_string(),
@@ -1622,7 +1671,9 @@ fn overlay_stream_bytes(
         }
     }
 
-    if let Some((font_name, text)) = overlay {
+    let mut labels_applied = 0usize;
+    let mut clipped_plan_indices = Vec::new();
+    if let Some(params) = overlay {
         // Pick a text color that contrasts with the fill: white on dark fills,
         // black on light fills, by comparing perceived brightness.
         let brightness = 0.299 * red + 0.587 * green + 0.114 * blue;
@@ -1633,27 +1684,51 @@ fn overlay_stream_bytes(
         };
         output.push_str(&format!("{tr:.3} {tg:.3} {tb:.3} rg\n"));
         for target in targets {
-            // Fit the label vertically inside the target with a 20%
-            // top+bottom margin, capped at 14pt so redactions on very tall
-            // targets do not print comically large text.
+            let Some(label) = target.label.as_deref().or(params.fallback_text) else {
+                continue;
+            };
+            let encoded = crate::overlay_label::encode_overlay_label(label)?;
             let bounds = inverse_page_transform.transform_rect(target.bounds);
-            let height = bounds.height.abs();
-            let size = (height * 0.6).clamp(4.0, 14.0);
-            let x = bounds.x + size * 0.25;
-            let y = bounds.y + size * 0.2;
+            let fit = crate::overlay_metrics::fit_label_size(
+                crate::overlay_metrics::label_advance_units(&encoded.bytes),
+                bounds.width.abs(),
+                bounds.height.abs(),
+            );
+            if fit.clipped {
+                clipped_plan_indices.push(target.plan_index);
+            }
+            let x = bounds.x + fit.size * 0.25;
+            let y = bounds.y + fit.size * 0.2;
+            // Clip the label to the target bounds so an approximate
+            // advance width can never paint outside the redacted area.
+            output.push_str("q\n");
+            output.push_str(&format!(
+                "{} {} {} {} re\nW n\n",
+                format_number(bounds.x),
+                format_number(bounds.y),
+                format_number(bounds.width),
+                format_number(bounds.height)
+            ));
             output.push_str("BT\n");
-            output.push_str(&format!("/{} {} Tf\n", font_name, format_number(size)));
+            output.push_str(&format!(
+                "/{} {} Tf\n",
+                params.font_name,
+                format_number(fit.size)
+            ));
             output.push_str(&format!("{} {} Td\n", format_number(x), format_number(y)));
-            let encoded = crate::overlay_label::encode_overlay_label(text)?;
             output.push('(');
             output.push_str(&encoded.escaped);
-            output.push_str(") Tj\n");
-            output.push_str("ET\n");
+            output.push_str(") Tj\nET\nQ\n");
+            labels_applied += 1;
         }
     }
 
     output.push_str("Q\n");
-    Ok(output.into_bytes())
+    Ok(OverlayStream {
+        bytes: output.into_bytes(),
+        labels_applied,
+        clipped_plan_indices,
+    })
 }
 
 /// Synthetic resource name used for the shared Helvetica font that stamps

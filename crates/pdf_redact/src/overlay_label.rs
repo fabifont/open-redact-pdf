@@ -11,10 +11,8 @@ pub(crate) struct EncodedLabel {
     /// ASCII-only content for a PDF literal string: printable ASCII kept
     /// verbatim (with `(`, `)`, `\` escaped), everything else as `\ooo`.
     pub escaped: String,
-    /// The raw WinAnsi byte per character, for width metrics. Not read by
-    /// the current emitter, which only needs `escaped`; kept because label
-    /// width measurement has to see the same bytes the font will render.
-    #[allow(dead_code)]
+    /// The raw WinAnsi byte per character, for width metrics: label width
+    /// measurement has to see the same bytes the font will render.
     pub bytes: Vec<u8>,
 }
 

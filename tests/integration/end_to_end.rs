@@ -766,6 +766,158 @@ fn unencodable_overlay_label_fails_before_any_mutation() {
     );
 }
 
+fn labeled_rect(x: f64, y: f64, w: f64, h: f64, label: &str) -> RedactionTarget {
+    RedactionTarget::Rect {
+        page_index: 0,
+        x,
+        y,
+        width: w,
+        height: h,
+        label: Some(label.to_string()),
+    }
+}
+
+fn label_plan(targets: Vec<RedactionTarget>) -> RedactionPlan {
+    use open_redact_pdf::{FillColor, RedactionMode};
+    RedactionPlan {
+        targets,
+        mode: Some(RedactionMode::Redact),
+        fill_color: Some(FillColor { r: 0, g: 0, b: 0 }),
+        overlay_text: None,
+        remove_intersecting_annotations: Some(false),
+        strip_metadata: Some(false),
+        strip_attachments: Some(false),
+        sanitize_hidden_ocgs: None,
+    }
+}
+
+#[test]
+fn distinct_labels_stamp_in_a_single_pass() {
+    let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    let report = document
+        .apply_redactions(label_plan(vec![
+            labeled_rect(70.0, 695.0, 95.0, 30.0, "[NOME_1]"),
+            labeled_rect(70.0, 660.0, 95.0, 25.0, "[NOME_2]"),
+        ]))
+        .expect("apply should succeed");
+    assert_eq!(report.overlay_labels_applied, 2);
+    assert!(report.overlay_labels_clipped.is_empty());
+
+    let saved = document.save().expect("save should succeed");
+    let reopened = PdfDocument::open(&saved).expect("saved pdf should reopen");
+    let text = reopened
+        .extract_text(0)
+        .expect("extraction should succeed")
+        .text;
+    assert!(text.contains("[NOME_1]"), "got: {text}");
+    assert!(text.contains("[NOME_2]"), "got: {text}");
+}
+
+#[test]
+fn ten_adjacent_labels_survive_a_single_pass_intact() {
+    // Regression for the label corruption seen when distinct labels
+    // required one save and reopen cycle per label: adjacent word-sized
+    // boxes with 14pt leading, all labeled in one plan.
+    let mut targets = Vec::new();
+    for i in 0..10 {
+        let y = 700.0 - (i as f64) * 14.0;
+        targets.push(labeled_rect(
+            72.0,
+            y,
+            60.0,
+            12.0,
+            &format!("[FULLNAME_{}]", i + 1),
+        ));
+    }
+    let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    let report = document
+        .apply_redactions(label_plan(targets))
+        .expect("apply should succeed");
+    assert_eq!(report.overlay_labels_applied, 10);
+    assert!(
+        report.overlay_labels_clipped.is_empty(),
+        "word-sized boxes must fit their labels, got: {:?}",
+        report.overlay_labels_clipped
+    );
+
+    let saved = document.save().expect("save should succeed");
+    let reopened = PdfDocument::open(&saved).expect("saved pdf should reopen");
+    let text = reopened
+        .extract_text(0)
+        .expect("extraction should succeed")
+        .text;
+    for i in 1..=10 {
+        let label = format!("[FULLNAME_{i}]");
+        assert!(text.contains(&label), "missing {label} in: {text}");
+    }
+}
+
+#[test]
+fn oversized_label_is_clipped_and_reported_but_still_extractable() {
+    let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    let report = document
+        .apply_redactions(label_plan(vec![labeled_rect(
+            72.0,
+            700.0,
+            20.0,
+            10.0,
+            "[VERYLONGPLACEHOLDER_123]",
+        )]))
+        .expect("apply should succeed");
+    assert_eq!(report.overlay_labels_applied, 1);
+    assert_eq!(report.overlay_labels_clipped.len(), 1);
+    assert_eq!(report.overlay_labels_clipped[0].page_index, 0);
+    assert_eq!(report.overlay_labels_clipped[0].target_index, 0);
+
+    // Clipping is visual only: the text layer carries the full label, so
+    // the reversible dictionary round trip still works.
+    let saved = document.save().expect("save should succeed");
+    let reopened = PdfDocument::open(&saved).expect("saved pdf should reopen");
+    let text = reopened
+        .extract_text(0)
+        .expect("extraction should succeed")
+        .text;
+    assert!(text.contains("[VERYLONGPLACEHOLDER_123]"), "got: {text}");
+}
+
+#[test]
+fn plan_overlay_text_is_the_fallback_for_unlabeled_targets() {
+    use open_redact_pdf::{FillColor, RedactionMode};
+    let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    let report = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![
+                labeled_rect(70.0, 695.0, 95.0, 30.0, "[NOME_1]"),
+                RedactionTarget::Rect {
+                    page_index: 0,
+                    x: 70.0,
+                    y: 660.0,
+                    width: 95.0,
+                    height: 25.0,
+                    label: None,
+                },
+            ],
+            mode: Some(RedactionMode::Redact),
+            fill_color: Some(FillColor { r: 0, g: 0, b: 0 }),
+            overlay_text: Some("REDACTED".to_string()),
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: Some(false),
+            strip_attachments: Some(false),
+            sanitize_hidden_ocgs: None,
+        })
+        .expect("apply should succeed");
+    assert_eq!(report.overlay_labels_applied, 2);
+
+    let saved = document.save().expect("save should succeed");
+    let reopened = PdfDocument::open(&saved).expect("saved pdf should reopen");
+    let text = reopened
+        .extract_text(0)
+        .expect("extraction should succeed")
+        .text;
+    assert!(text.contains("[NOME_1]"), "got: {text}");
+    assert!(text.contains("REDACTED"), "got: {text}");
+}
+
 #[test]
 fn encoding_differences_array_resolves_glyph_names() {
     // /Encoding is a dict with /BaseEncoding /WinAnsiEncoding and a

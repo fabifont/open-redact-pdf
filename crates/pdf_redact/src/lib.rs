@@ -3,4 +3,4 @@ mod overlay_label;
 mod overlay_metrics;
 pub mod redact;
 
-pub use redact::{ApplyReport, PageRedactionPlan, apply_redactions};
+pub use redact::{ApplyReport, OverlayLabelClip, PageRedactionPlan, apply_redactions};

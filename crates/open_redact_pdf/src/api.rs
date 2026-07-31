@@ -183,5 +183,6 @@ impl PdfDocument {
 }
 
 pub use pdf_objects::PdfError;
+pub use pdf_redact::OverlayLabelClip;
 pub use pdf_targets::{FillColor, RedactionMode, RedactionPlan, RedactionTarget};
 pub use pdf_text::TextMatch;

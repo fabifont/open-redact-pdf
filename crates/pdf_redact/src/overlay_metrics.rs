@@ -1,9 +1,6 @@
 //! Advance-width metrics for the built-in Helvetica overlay font and the
 //! label size fitting rule.
 
-// consumed by the overlay emitter in the next change
-#![allow(dead_code)]
-
 /// Helvetica advance width for a WinAnsi byte, in 1000-unit em space.
 /// The ASCII range carries the exact AFM values. The WinAnsi upper range
 /// uses a flat approximation: the emitter always clips the label to the
