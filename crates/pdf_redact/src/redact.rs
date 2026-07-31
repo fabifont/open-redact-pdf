@@ -51,6 +51,10 @@ pub fn apply_redactions(
     pages: &mut [PageInfo],
     plan: &NormalizedRedactionPlan,
 ) -> PdfResult<ApplyReport> {
+    // Reject unencodable overlay labels before touching the document, so a
+    // rejected plan leaves the file exactly as it was.
+    validate_overlay_labels(plan)?;
+
     let mut report = ApplyReport::default();
     let page_targets = group_targets(plan);
 
@@ -316,6 +320,15 @@ pub fn apply_redactions(
     }
 
     Ok(report)
+}
+
+/// Check every overlay label the plan will stamp, so an unencodable label
+/// fails the whole apply up front instead of part way through the pages.
+fn validate_overlay_labels(plan: &NormalizedRedactionPlan) -> PdfResult<()> {
+    if let Some(text) = plan.overlay_text.as_deref() {
+        crate::overlay_label::encode_overlay_label(text)?;
+    }
+    Ok(())
 }
 
 /// Remove every entry of `candidates` from `file.objects` that no
@@ -1631,8 +1644,9 @@ fn overlay_stream_bytes(
             output.push_str("BT\n");
             output.push_str(&format!("/{} {} Tf\n", font_name, format_number(size)));
             output.push_str(&format!("{} {} Td\n", format_number(x), format_number(y)));
+            let encoded = crate::overlay_label::encode_overlay_label(text)?;
             output.push('(');
-            output.push_str(&escape_pdf_string(text));
+            output.push_str(&encoded.escaped);
             output.push_str(") Tj\n");
             output.push_str("ET\n");
         }
@@ -1697,22 +1711,6 @@ fn register_overlay_font_on_page(
             page_ref.object_number, page_ref.generation
         ))),
     }
-}
-
-fn escape_pdf_string(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    for character in text.chars() {
-        match character {
-            '(' | ')' | '\\' => {
-                output.push('\\');
-                output.push(character);
-            }
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            _ => output.push(character),
-        }
-    }
-    output
 }
 
 fn serialize_operations(operations: &[Operation]) -> Vec<u8> {

@@ -682,6 +682,77 @@ fn overlay_text_rejected_for_strip_mode() {
 }
 
 #[test]
+fn accented_overlay_label_round_trips_through_winansi() {
+    use open_redact_pdf::{FillColor, RedactionMode};
+
+    let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    document
+        .apply_redactions(RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 70.0,
+                y: 695.0,
+                width: 95.0,
+                height: 30.0,
+            }],
+            mode: Some(RedactionMode::Redact),
+            fill_color: Some(FillColor { r: 0, g: 0, b: 0 }),
+            overlay_text: Some("[CITTÀ_1]".to_string()),
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: Some(false),
+            strip_attachments: Some(false),
+            sanitize_hidden_ocgs: None,
+        })
+        .expect("apply should succeed");
+    let saved = document.save().expect("save should succeed");
+    let reopened = PdfDocument::open(&saved).expect("saved pdf should reopen");
+    let text = reopened.extract_text(0).expect("extraction should succeed");
+    assert!(
+        text.text.contains("[CITTÀ_1]"),
+        "accented label must survive the WinAnsi round trip, got: {}",
+        text.text
+    );
+}
+
+#[test]
+fn unencodable_overlay_label_fails_before_any_mutation() {
+    use open_redact_pdf::RedactionMode;
+
+    let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    let before = document
+        .extract_text(0)
+        .expect("extraction should succeed")
+        .text;
+    let err = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 70.0,
+                y: 695.0,
+                width: 95.0,
+                height: 30.0,
+            }],
+            mode: Some(RedactionMode::Redact),
+            fill_color: None,
+            overlay_text: Some("機密".to_string()),
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: Some(false),
+            strip_attachments: Some(false),
+            sanitize_hidden_ocgs: None,
+        })
+        .expect_err("non WinAnsi label must be rejected");
+    assert!(err.to_string().contains("WinAnsiEncoding"));
+    let after = document
+        .extract_text(0)
+        .expect("extraction should succeed")
+        .text;
+    assert_eq!(
+        before, after,
+        "a rejected plan must not mutate the document"
+    );
+}
+
+#[test]
 fn encoding_differences_array_resolves_glyph_names() {
     // /Encoding is a dict with /BaseEncoding /WinAnsiEncoding and a
     // /Differences array that remaps byte 0x40 to /AE (Æ) and 0x7B to /fi
