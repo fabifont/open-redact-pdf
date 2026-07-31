@@ -1,5 +1,6 @@
 mod image_mask;
 mod overlay_label;
+mod overlay_metrics;
 pub mod redact;
 
 pub use redact::{ApplyReport, PageRedactionPlan, apply_redactions};
