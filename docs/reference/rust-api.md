@@ -115,10 +115,10 @@ Variants:
 Every variant also carries `label: Option<String>` (`label` in JSON, omitted when `None`). It is the placeholder text stamped over that target's fill in `Redact` mode; when it is `None` the plan-level `overlay_text` is used instead. Rules enforced before the document is modified:
 
 - an empty label returns `UnsupportedOption`
-- a label combined with `RedactionMode::Strip` returns `UnsupportedOption`, because strip mode paints nothing
+- a label combined with `RedactionMode::Strip` or `RedactionMode::Erase` returns `UnsupportedOption`, because neither mode paints an overlay
 - a label containing characters outside `WinAnsiEncoding` returns `UnsupportedOption` naming each offending character, because the overlay font is Helvetica with `/Encoding /WinAnsiEncoding`
 
-In `Erase` mode no overlay is painted at all, so labels set on an erase-mode plan are never stamped.
+Only `Redact` paints an overlay. A plan that sets a target `label` or a plan-level `overlay_text` together with `Strip` or `Erase` is rejected with `UnsupportedOption` rather than having the text silently dropped.
 
 ### `ApplyReport`
 

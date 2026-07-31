@@ -50,7 +50,7 @@ User-facing `RedactionPlan` values are converted to `NormalizedRedactionPlan` be
 - Converts each `Rect` to a single-quad `NormalizedPageTarget` (four corners derived from x, y, width, height).
 - Converts each `QuadGroup` to a single `NormalizedPageTarget` carrying the full quad list and a pre-computed axis-aligned union bounding box.
 - Records each target's `plan_index`, its position in the caller's `targets` vector, so the apply pipeline can report per-target outcomes such as a clipped label against the input the caller wrote.
-- Passes `overlay_text` and each target's `label` through untouched when `mode` is `redact` or unset; rejects either with `UnsupportedOption` when `mode` is `strip` (strip paints nothing, so a label would have nothing to sit on top of) and when the string is empty.
+- Passes `overlay_text` and each target's `label` through untouched when `mode` is `redact` or unset; rejects either with `UnsupportedOption` when `mode` is `strip` or `erase` (neither paints an overlay, so a label would have nothing to sit on top of and would be dropped without a trace) and when the string is empty.
 - Applies option defaults:
   - `mode` → `Redact`
   - `fill_color` → black

@@ -97,10 +97,10 @@ type QuadGroupTarget = {
 `label` is the placeholder text stamped over that target's fill in `"redact"` mode. When it is absent the plan-level `overlayText` is used instead. The call throws before the document is modified when:
 
 - the label is an empty string
-- the label is combined with `mode: "strip"`, which paints nothing
+- the label is combined with `mode: "strip"` or `mode: "erase"`, neither of which paints an overlay
 - the label contains characters outside `WinAnsiEncoding`, since the overlay font is Helvetica with `/Encoding /WinAnsiEncoding`. The error names each offending character
 
-In `"erase"` mode no overlay is painted at all, so labels set on an erase-mode plan are never stamped.
+Only `"redact"` paints an overlay. A plan that sets a target `label` or a plan-level `overlayText` together with `"strip"` or `"erase"` is rejected with `UnsupportedOption` rather than having the text silently dropped.
 
 ### `RedactionMode`
 

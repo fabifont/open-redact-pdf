@@ -12,6 +12,8 @@ export type RectTarget = {
   /**
    * Optional per-target overlay label, stamped over this target's fill in
    * `"redact"` mode. Falls back to the plan-level `overlayText` when absent.
+   * Rejected with `UnsupportedOption` under `"strip"` and `"erase"`, which
+   * paint no overlay, so a label there would be dropped without a trace.
    */
   label?: string;
 };
@@ -24,6 +26,8 @@ export type QuadTarget = {
   /**
    * Optional per-target overlay label, stamped over this target's fill in
    * `"redact"` mode. Falls back to the plan-level `overlayText` when absent.
+   * Rejected with `UnsupportedOption` under `"strip"` and `"erase"`, which
+   * paint no overlay, so a label there would be dropped without a trace.
    */
   label?: string;
 };
@@ -36,6 +40,8 @@ export type QuadGroupTarget = {
   /**
    * Optional per-target overlay label, stamped over this target's fill in
    * `"redact"` mode. Falls back to the plan-level `overlayText` when absent.
+   * Rejected with `UnsupportedOption` under `"strip"` and `"erase"`, which
+   * paint no overlay, so a label there would be dropped without a trace.
    */
   label?: string;
 };

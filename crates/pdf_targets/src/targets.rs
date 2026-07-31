@@ -76,7 +76,9 @@ pub enum RedactionTarget {
         height: f64,
         /// Optional per-target overlay label, stamped over this target's
         /// fill in redact mode. Falls back to the plan level
-        /// `overlayText` when absent.
+        /// `overlayText` when absent. Rejected with `UnsupportedOption`
+        /// under strip and erase modes, which paint no overlay, so a
+        /// label there would be dropped without a trace.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
@@ -87,7 +89,9 @@ pub enum RedactionTarget {
         points: [Point; 4],
         /// Optional per-target overlay label, stamped over this target's
         /// fill in redact mode. Falls back to the plan level
-        /// `overlayText` when absent.
+        /// `overlayText` when absent. Rejected with `UnsupportedOption`
+        /// under strip and erase modes, which paint no overlay, so a
+        /// label there would be dropped without a trace.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
@@ -98,7 +102,9 @@ pub enum RedactionTarget {
         quads: Vec<[Point; 4]>,
         /// Optional per-target overlay label, stamped over this target's
         /// fill in redact mode. Falls back to the plan level
-        /// `overlayText` when absent.
+        /// `overlayText` when absent. Rejected with `UnsupportedOption`
+        /// under strip and erase modes, which paint no overlay, so a
+        /// label there would be dropped without a trace.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
@@ -173,9 +179,10 @@ pub fn normalize_plan(
                 "overlayText must not be empty".to_string(),
             ));
         }
-        if plan.mode == Some(RedactionMode::Strip) {
+        if mode_paints_nothing(plan.mode) {
             return Err(PdfError::UnsupportedOption(
-                "overlayText requires mode \"redact\" (strip mode paints nothing)".to_string(),
+                "overlayText requires mode \"redact\" (strip and erase modes paint nothing)"
+                    .to_string(),
             ));
         }
     }
@@ -279,6 +286,16 @@ fn validate_page(page_index: usize, page_sizes: &[pdf_graphics::Size]) -> PdfRes
     Ok(())
 }
 
+/// True for the modes whose apply path never emits an overlay. Only
+/// `Redact` paints, and an absent mode defaults to `Redact`, so a label
+/// combined with `Strip` or `Erase` would be discarded without a trace.
+fn mode_paints_nothing(plan_mode: Option<RedactionMode>) -> bool {
+    matches!(
+        plan_mode,
+        Some(RedactionMode::Strip) | Some(RedactionMode::Erase)
+    )
+}
+
 fn validate_label(label: Option<&str>, plan_mode: Option<RedactionMode>) -> PdfResult<()> {
     if let Some(label) = label {
         if label.is_empty() {
@@ -286,9 +303,10 @@ fn validate_label(label: Option<&str>, plan_mode: Option<RedactionMode>) -> PdfR
                 "target label must not be empty".to_string(),
             ));
         }
-        if plan_mode == Some(RedactionMode::Strip) {
+        if mode_paints_nothing(plan_mode) {
             return Err(PdfError::UnsupportedOption(
-                "target labels require mode \"redact\" (strip mode paints nothing)".to_string(),
+                "target labels require mode \"redact\" (strip and erase modes paint nothing)"
+                    .to_string(),
             ));
         }
     }
@@ -488,15 +506,131 @@ mod tests {
             strip_attachments: None,
             sanitize_hidden_ocgs: None,
         };
+        let message = normalize_plan(
+            plan,
+            &[Size {
+                width: 100.0,
+                height: 100.0,
+            }],
+        )
+        .expect_err("strip mode must reject labels")
+        .to_string();
         assert!(
-            normalize_plan(
-                plan,
-                &[Size {
-                    width: 100.0,
-                    height: 100.0,
-                }]
-            )
-            .is_err()
+            message.contains("strip and erase modes paint nothing"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn labels_are_rejected_for_erase_mode() {
+        use super::RedactionMode;
+        let plan = RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 10.0,
+                y: 20.0,
+                width: 50.0,
+                height: 40.0,
+                label: Some("[X]".to_string()),
+            }],
+            mode: Some(RedactionMode::Erase),
+            fill_color: None,
+            overlay_text: None,
+            remove_intersecting_annotations: None,
+            strip_metadata: None,
+            strip_attachments: None,
+            sanitize_hidden_ocgs: None,
+        };
+        let message = normalize_plan(
+            plan,
+            &[Size {
+                width: 100.0,
+                height: 100.0,
+            }],
+        )
+        .expect_err("erase mode must reject labels instead of dropping them")
+        .to_string();
+        assert!(
+            message.contains("target labels require mode \"redact\""),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("strip and erase modes paint nothing"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn overlay_text_is_rejected_for_erase_mode() {
+        use super::RedactionMode;
+        let plan = RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 10.0,
+                y: 20.0,
+                width: 50.0,
+                height: 40.0,
+                label: None,
+            }],
+            mode: Some(RedactionMode::Erase),
+            fill_color: None,
+            overlay_text: Some("[X]".to_string()),
+            remove_intersecting_annotations: None,
+            strip_metadata: None,
+            strip_attachments: None,
+            sanitize_hidden_ocgs: None,
+        };
+        let message = normalize_plan(
+            plan,
+            &[Size {
+                width: 100.0,
+                height: 100.0,
+            }],
+        )
+        .expect_err("erase mode must reject overlayText instead of dropping it")
+        .to_string();
+        assert!(
+            message.contains("overlayText requires mode \"redact\""),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("strip and erase modes paint nothing"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn overlay_text_is_rejected_for_strip_mode() {
+        use super::RedactionMode;
+        let plan = RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 10.0,
+                y: 20.0,
+                width: 50.0,
+                height: 40.0,
+                label: None,
+            }],
+            mode: Some(RedactionMode::Strip),
+            fill_color: None,
+            overlay_text: Some("[X]".to_string()),
+            remove_intersecting_annotations: None,
+            strip_metadata: None,
+            strip_attachments: None,
+            sanitize_hidden_ocgs: None,
+        };
+        let message = normalize_plan(
+            plan,
+            &[Size {
+                width: 100.0,
+                height: 100.0,
+            }],
+        )
+        .expect_err("strip mode must reject overlayText")
+        .to_string();
+        assert!(
+            message.contains("strip and erase modes paint nothing"),
+            "got: {message}"
         );
     }
 }
