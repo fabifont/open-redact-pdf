@@ -6,6 +6,24 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 and this project adheres to pre-1.0 [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 under `0.x.y`, every minor bump may include behavioural changes that callers should review.
 
+## [0.7.0] — 2026-07-31
+
+### Added
+
+- **targets**: Add optional per-target label to redaction targets
+- **redact**: Add Helvetica metrics and width fitted label sizing
+- **redact**: Stamp per-target overlay labels with clipping and reporting
+- **ts-sdk**: Expose per-target labels and overlay report fields
+
+### Fixed
+
+- **redact**: Count unsupported image fallbacks separately and warn
+- **redact**: Refresh page resources after overlay font registration
+- **redact**: Encode overlay labels as WinAnsi and reject unencodable text
+- **ts-sdk**: Expose masked and unsupported image counters in ApplyReport
+- **redact**: Correct Helvetica paren widths in overlay metrics
+- **redact**: Report vertically clipped labels and pin overlay clip structure
+
 ## [0.6.0] — 2026-05-02
 
 ### Added
