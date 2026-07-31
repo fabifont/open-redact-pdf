@@ -9,6 +9,11 @@ export type RectTarget = {
   y: number;
   width: number;
   height: number;
+  /**
+   * Optional per-target overlay label, stamped over this target's fill in
+   * `"redact"` mode. Falls back to the plan-level `overlayText` when absent.
+   */
+  label?: string;
 };
 
 /** Single quad redaction target. */
@@ -16,6 +21,11 @@ export type QuadTarget = {
   kind: "quad";
   pageIndex: number;
   points: [Point, Point, Point, Point];
+  /**
+   * Optional per-target overlay label, stamped over this target's fill in
+   * `"redact"` mode. Falls back to the plan-level `overlayText` when absent.
+   */
+  label?: string;
 };
 
 /** Multi-quad redaction target for visual text selections or grouped matches. */
@@ -23,6 +33,11 @@ export type QuadGroupTarget = {
   kind: "quadGroup";
   pageIndex: number;
   quads: Array<[Point, Point, Point, Point]>;
+  /**
+   * Optional per-target overlay label, stamped over this target's fill in
+   * `"redact"` mode. Falls back to the plan-level `overlayText` when absent.
+   */
+  label?: string;
 };
 
 /** Canonical redaction target union accepted by the engine. */
@@ -110,5 +125,17 @@ export type ApplyReport = {
   annotationsRemoved: number;
   /** Number of Form XObject per-page copies produced by copy-on-write redaction. */
   formXObjectsRewritten: number;
+  /**
+   * Number of overlay labels painted, counting both per-target `label` values
+   * and the plan-level `overlayText` fallback.
+   */
+  overlayLabelsApplied: number;
+  /**
+   * Targets whose label did not fit inside the target bounds even at the
+   * smallest allowed font size. The label is painted clipped to the bounds;
+   * the full text still lands in the text layer. `targetIndex` refers to the
+   * position in the plan's `targets` array.
+   */
+  overlayLabelsClipped: { pageIndex: number; targetIndex: number }[];
   warnings: string[];
 };

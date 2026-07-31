@@ -160,6 +160,8 @@ type RawApplyReport = {
   image_draws_removed_unsupported?: number;
   annotations_removed: number;
   form_xobjects_rewritten?: number;
+  overlay_labels_applied?: number;
+  overlay_labels_clipped?: { page_index: number; target_index: number }[];
   warnings: string[];
 };
 
@@ -219,6 +221,11 @@ function normalizeApplyReport(raw: RawApplyReport): ApplyReport {
     imageDrawsRemovedUnsupported: raw.image_draws_removed_unsupported ?? 0,
     annotationsRemoved: raw.annotations_removed,
     formXObjectsRewritten: raw.form_xobjects_rewritten ?? 0,
+    overlayLabelsApplied: raw.overlay_labels_applied ?? 0,
+    overlayLabelsClipped: (raw.overlay_labels_clipped ?? []).map((clip) => ({
+      pageIndex: clip.page_index,
+      targetIndex: clip.target_index,
+    })),
     warnings: raw.warnings,
   };
 }
