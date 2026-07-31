@@ -63,6 +63,11 @@ pub(crate) struct LabelFit {
 /// horizontal rule shrinks the size until the advance plus the side
 /// margins (0.25 em size on each side) fits the bounds width. 4pt is the
 /// legibility floor.
+///
+/// `clipped` is true whenever the 4pt floor forces the label past the
+/// bounds in either axis, because the emitter clips the label to those
+/// bounds and the report has to name every label the reader will see
+/// truncated.
 pub(crate) fn fit_label_size(
     advance_units: u64,
     bounds_width: f64,
@@ -76,8 +81,16 @@ pub(crate) fn fit_label_size(
         height_driven
     };
     let size = height_driven.min(width_driven).clamp(4.0, 14.0);
-    let clipped = size * (text_ems + 0.5) > bounds_width * (1.0 + 1e-6);
-    LabelFit { size, clipped }
+    let horizontal_overflow = size * (text_ems + 0.5) > bounds_width * (1.0 + 1e-6);
+    // Label ink reaches 0.918 em above the bounds bottom: 0.2 em of
+    // baseline offset (the emitter's vertical margin) plus 0.718 em of
+    // Helvetica cap height. Past that the clip rect cuts the glyph tops
+    // off, which counts as clipped just as much as running off the side.
+    let vertical_overflow = size * 0.918 > bounds_height * (1.0 + 1e-6);
+    LabelFit {
+        size,
+        clipped: horizontal_overflow || vertical_overflow,
+    }
 }
 
 #[cfg(test)]
@@ -110,6 +123,15 @@ mod tests {
     fn tiny_box_with_long_label_reports_clipped() {
         let advance = label_advance_units(b"[VERYLONGPLACEHOLDER_123]");
         let fit = fit_label_size(advance, 20.0, 10.0);
+        assert_eq!(fit.size, 4.0);
+        assert!(fit.clipped);
+    }
+
+    #[test]
+    fn short_wide_box_reports_clipped_from_the_height_floor() {
+        // 200pt of width is plenty, but 3pt of height cannot hold even the
+        // 4pt floor, so the clip rect truncates the glyphs vertically.
+        let fit = fit_label_size(label_advance_units(b"[X]"), 200.0, 3.0);
         assert_eq!(fit.size, 4.0);
         assert!(fit.clipped);
     }

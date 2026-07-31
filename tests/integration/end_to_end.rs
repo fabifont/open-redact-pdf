@@ -881,6 +881,119 @@ fn oversized_label_is_clipped_and_reported_but_still_extractable() {
 }
 
 #[test]
+fn label_too_tall_for_a_short_target_is_reported_clipped() {
+    // The box is wide enough for any label but only 3pt tall, so the 4pt
+    // floor overflows it vertically and the clip rect truncates the
+    // glyphs. Vertical non-fit must be reported just like horizontal.
+    let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    let report = document
+        .apply_redactions(label_plan(vec![labeled_rect(
+            72.0, 700.0, 200.0, 3.0, "[NOME_1]",
+        )]))
+        .expect("apply should succeed");
+    assert_eq!(report.overlay_labels_applied, 1);
+    assert_eq!(
+        report.overlay_labels_clipped.len(),
+        1,
+        "a label taller than its target must be reported, got: {:?}",
+        report.overlay_labels_clipped
+    );
+    assert_eq!(report.overlay_labels_clipped[0].page_index, 0);
+    assert_eq!(report.overlay_labels_clipped[0].target_index, 0);
+
+    // Clipping stays visual only: the full label is still in the text layer.
+    let saved = document.save().expect("save should succeed");
+    let reopened = PdfDocument::open(&saved).expect("saved pdf should reopen");
+    let text = reopened
+        .extract_text(0)
+        .expect("extraction should succeed")
+        .text;
+    assert!(text.contains("[NOME_1]"), "got: {text}");
+}
+
+#[test]
+fn label_is_wrapped_in_a_clip_matching_the_target_bounds() {
+    // The counters and the extracted text are both blind to the clip
+    // block, so pin the emitted structure: every label must be painted
+    // inside its own `q ... re W n ... Q` clipped to the target bounds,
+    // otherwise an approximate advance width could paint outside the
+    // redacted area.
+    use pdf_objects::{PdfObject, decode_stream};
+
+    let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    document
+        .apply_redactions(label_plan(vec![labeled_rect(
+            72.0,
+            700.0,
+            20.0,
+            10.0,
+            "[VERYLONGPLACEHOLDER_123]",
+        )]))
+        .expect("apply should succeed");
+    let saved = document.save().expect("save should succeed");
+
+    let parsed = parse_pdf(&saved).expect("saved pdf should reopen");
+    let content_ref = parsed.pages[0]
+        .content_refs
+        .first()
+        .expect("page should have a content stream");
+    let stream = match parsed
+        .file
+        .get_object(*content_ref)
+        .expect("content object")
+    {
+        PdfObject::Stream(stream) => stream,
+        _ => panic!("Contents should be a stream"),
+    };
+    let decoded = decode_stream(stream).expect("content should decode");
+    let text = String::from_utf8_lossy(&decoded);
+
+    // (a) the target bounds are installed as a clipping path, inside a
+    // `q`, before the label's own text object.
+    let clip_at = text
+        .find("72 700 20 10 re")
+        .unwrap_or_else(|| panic!("clip rect for the target bounds is missing in: {text}"));
+    assert!(
+        text[..clip_at].ends_with("q\n"),
+        "the clip must open its own graphics state, got: {:?}",
+        &text[clip_at.saturating_sub(20)..clip_at]
+    );
+    let after_clip = &text[clip_at..];
+    let w_n_at = after_clip
+        .find("W n")
+        .unwrap_or_else(|| panic!("clip rect is never turned into a clipping path in: {text}"));
+    let bt_at = after_clip
+        .find("BT")
+        .unwrap_or_else(|| panic!("label text object is missing in: {text}"));
+    let label_at = after_clip
+        .find("([VERYLONGPLACEHOLDER_123]) Tj")
+        .unwrap_or_else(|| panic!("label show operator is missing in: {text}"));
+    assert!(
+        w_n_at < bt_at && bt_at < label_at,
+        "expected `re` -> `W n` -> `BT` -> label, got offsets {w_n_at}/{bt_at}/{label_at}"
+    );
+
+    // (b) every `q` in the stream is matched by a `Q`, counted as whole
+    // operator tokens so operands and string contents cannot skew it.
+    let opens = text
+        .split_whitespace()
+        .filter(|token| *token == "q")
+        .count();
+    let closes = text
+        .split_whitespace()
+        .filter(|token| *token == "Q")
+        .count();
+    assert_eq!(
+        opens, closes,
+        "unbalanced graphics state in the emitted stream: {text}"
+    );
+    assert!(
+        opens >= 2,
+        "expected the page wrap plus the overlay's own q"
+    );
+}
+
+#[test]
 fn plan_overlay_text_is_the_fallback_for_unlabeled_targets() {
     use open_redact_pdf::{FillColor, RedactionMode};
     let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
