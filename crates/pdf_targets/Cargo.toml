@@ -14,3 +14,6 @@ name = "pdf_targets"
 pdf_graphics = { package = "open-redact-pdf-graphics", path = "../pdf_graphics", version = "0.6.0" }
 pdf_objects = { package = "open-redact-pdf-objects", path = "../pdf_objects", version = "0.6.0" }
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

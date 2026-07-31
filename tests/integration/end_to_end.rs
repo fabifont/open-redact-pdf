@@ -31,6 +31,7 @@ fn rectangle_redaction_removes_target_text_but_preserves_other_text() {
                 y: 695.0,
                 width: 95.0,
                 height: 30.0,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -77,6 +78,7 @@ fn search_derived_quads_can_drive_redaction() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -119,6 +121,7 @@ fn type0_fonts_with_tounicode_are_searchable_and_redactable() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -166,6 +169,7 @@ fn type0_ucs2_h_extracts_searches_redacts_cjk_text() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -217,6 +221,7 @@ fn type0_utf16_h_handles_surrogate_pair_redaction() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -317,6 +322,7 @@ fn incremental_update_reads_latest_revision_and_redacts() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -367,6 +373,7 @@ fn extgstate_font_text_is_extractable_and_redactable() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -420,6 +427,7 @@ fn inline_image_and_dictionary_operand_pages_are_parseable() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -465,6 +473,7 @@ fn ocg_hidden_layer_refuses_redaction() {
                 y: 695.0,
                 width: 95.0,
                 height: 30.0,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -575,6 +584,7 @@ fn overlay_text_is_stamped_over_redacted_regions() {
                 y: 695.0,
                 width: 95.0,
                 height: 30.0,
+                label: None,
             }],
             mode: Some(RedactionMode::Redact),
             fill_color: Some(FillColor { r: 0, g: 0, b: 0 }),
@@ -614,6 +624,7 @@ fn overlay_apply_supports_in_memory_extraction_and_reapply() {
                 y,
                 width: w,
                 height: h,
+                label: None,
             }],
             mode: Some(RedactionMode::Redact),
             fill_color: Some(FillColor { r: 0, g: 0, b: 0 }),
@@ -664,6 +675,7 @@ fn overlay_text_rejected_for_strip_mode() {
                 y: 695.0,
                 width: 95.0,
                 height: 30.0,
+                label: None,
             }],
             mode: Some(RedactionMode::Strip),
             fill_color: None,
@@ -694,6 +706,7 @@ fn accented_overlay_label_round_trips_through_winansi() {
                 y: 695.0,
                 width: 95.0,
                 height: 30.0,
+                label: None,
             }],
             mode: Some(RedactionMode::Redact),
             fill_color: Some(FillColor { r: 0, g: 0, b: 0 }),
@@ -731,6 +744,7 @@ fn unencodable_overlay_label_fails_before_any_mutation() {
                 y: 695.0,
                 width: 95.0,
                 height: 30.0,
+                label: None,
             }],
             mode: Some(RedactionMode::Redact),
             fill_color: None,
@@ -805,6 +819,7 @@ fn vector_v_and_y_curve_segments_are_included_in_path_bounds() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -885,6 +900,7 @@ fn form_xobject_does_not_block_redaction_when_target_is_on_page_content() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -939,6 +955,7 @@ fn nested_form_xobject_redaction_recurses_into_inner_forms() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -996,6 +1013,7 @@ fn form_xobject_redaction_rewrites_the_form_content_stream() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -1073,6 +1091,7 @@ fn winansi_encoded_simple_font_decodes_non_ascii_bytes() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -1125,6 +1144,7 @@ fn xref_stream_and_object_stream_fixture_is_parseable_and_redactable() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -1263,6 +1283,7 @@ fn nested_cm_operators_produce_page_space_quads() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -1340,6 +1361,7 @@ fn mac_roman_encoded_simple_font_decodes_mac_specific_bytes() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -1491,6 +1513,7 @@ fn bx_ex_compat_section_lets_redaction_proceed() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -1531,6 +1554,7 @@ fn apply_redactions_invalidates_cached_page_text() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -1585,6 +1609,7 @@ fn run_length_compressed_content_stream_is_readable_and_redactable() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -1638,6 +1663,7 @@ fn lzw_compressed_content_stream_is_readable_and_redactable() {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -1815,6 +1841,7 @@ fn unsupported_image_partial_redaction_is_counted_and_warned() {
                 y: 620.0,
                 width: 40.0,
                 height: 40.0,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -1987,6 +2014,7 @@ fn partial_image_flate_masks_pixels() {
                 y: 680.0,
                 width: 80.0,
                 height: 80.0,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -2043,6 +2071,7 @@ fn partial_image_jpeg_masks_pixels() {
                 y: 680.0,
                 width: 80.0,
                 height: 80.0,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -2108,6 +2137,7 @@ fn full_cover_image_drops_to_n() {
                 y: 580.0,
                 width: 200.0,
                 height: 200.0,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -2142,6 +2172,7 @@ fn partial_image_drops_original_ref_when_unreferenced() {
                 y: 680.0,
                 width: 80.0,
                 height: 80.0,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -2274,6 +2305,7 @@ fn partial_image_two_invocations_mask_both_rects() {
                     y: 680.0,
                     width: 80.0,
                     height: 80.0,
+                    label: None,
                 },
                 // Second-invocation bottom-left 16x16 px → page rect (300, 600)..(380, 680)
                 RedactionTarget::Rect {
@@ -2282,6 +2314,7 @@ fn partial_image_two_invocations_mask_both_rects() {
                     y: 600.0,
                     width: 80.0,
                     height: 80.0,
+                    label: None,
                 },
             ],
             mode: None,
@@ -2457,6 +2490,7 @@ fn form_xobject_redaction_and_partial_image_mask_compose_on_one_page() {
                     y: 140.0,
                     width: 220.0,
                     height: 40.0,
+                    label: None,
                 },
                 RedactionTarget::Rect {
                     page_index: 0,
@@ -2464,6 +2498,7 @@ fn form_xobject_redaction_and_partial_image_mask_compose_on_one_page() {
                     y: 680.0,
                     width: 80.0,
                     height: 80.0,
+                    label: None,
                 },
             ],
             mode: None,
@@ -2584,6 +2619,7 @@ fn overlay_isolated_from_unbalanced_clipping_path() {
                 y: 200.0,
                 width: 100.0,
                 height: 50.0,
+                label: None,
             }],
             mode: Some(RedactionMode::Redact),
             fill_color: Some(FillColor { r: 255, g: 0, b: 0 }),

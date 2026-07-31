@@ -74,18 +74,33 @@ pub enum RedactionTarget {
         y: f64,
         width: f64,
         height: f64,
+        /// Optional per-target overlay label, stamped over this target's
+        /// fill in redact mode. Falls back to the plan level
+        /// `overlayText` when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     #[serde(rename = "quad")]
     Quad {
         #[serde(rename = "pageIndex")]
         page_index: usize,
         points: [Point; 4],
+        /// Optional per-target overlay label, stamped over this target's
+        /// fill in redact mode. Falls back to the plan level
+        /// `overlayText` when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     #[serde(rename = "quadGroup")]
     QuadGroup {
         #[serde(rename = "pageIndex")]
         page_index: usize,
         quads: Vec<[Point; 4]>,
+        /// Optional per-target overlay label, stamped over this target's
+        /// fill in redact mode. Falls back to the plan level
+        /// `overlayText` when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
 }
 
@@ -118,6 +133,10 @@ pub struct NormalizedPageTarget {
     pub page_index: usize,
     pub quads: Vec<Quad>,
     pub bounds: Rect,
+    pub label: Option<String>,
+    /// Index of this target in the original plan's `targets` vector,
+    /// used to report per-target outcomes such as clipped labels.
+    pub plan_index: usize,
 }
 
 impl NormalizedPageTarget {
@@ -161,8 +180,9 @@ pub fn normalize_plan(
         }
     }
 
+    let plan_mode = plan.mode;
     let mut targets = Vec::new();
-    for target in plan.targets {
+    for (plan_index, target) in plan.targets.into_iter().enumerate() {
         let normalized = match target {
             RedactionTarget::Rect {
                 page_index,
@@ -170,8 +190,10 @@ pub fn normalize_plan(
                 y,
                 width,
                 height,
+                label,
             } => {
                 validate_page(page_index, page_sizes)?;
+                validate_label(label.as_deref(), plan_mode)?;
                 let rect = Rect {
                     x,
                     y,
@@ -184,20 +206,34 @@ pub fn normalize_plan(
                     page_index,
                     quads: vec![rect.to_quad()],
                     bounds: rect,
+                    label,
+                    plan_index,
                 }
             }
-            RedactionTarget::Quad { page_index, points } => {
+            RedactionTarget::Quad {
+                page_index,
+                points,
+                label,
+            } => {
                 validate_page(page_index, page_sizes)?;
+                validate_label(label.as_deref(), plan_mode)?;
                 let quad = Quad { points };
                 validate_rect(page_index, quad.bounding_rect(), page_sizes)?;
                 NormalizedPageTarget {
                     page_index,
                     quads: vec![quad],
                     bounds: quad.bounding_rect(),
+                    label,
+                    plan_index,
                 }
             }
-            RedactionTarget::QuadGroup { page_index, quads } => {
+            RedactionTarget::QuadGroup {
+                page_index,
+                quads,
+                label,
+            } => {
                 validate_page(page_index, page_sizes)?;
+                validate_label(label.as_deref(), plan_mode)?;
                 if quads.is_empty() {
                     return Err(PdfError::Parse(
                         "quadGroup target must contain at least one quad".to_string(),
@@ -216,6 +252,8 @@ pub fn normalize_plan(
                     page_index,
                     quads,
                     bounds,
+                    label,
+                    plan_index,
                 }
             }
         };
@@ -237,6 +275,22 @@ pub fn normalize_plan(
 fn validate_page(page_index: usize, page_sizes: &[pdf_graphics::Size]) -> PdfResult<()> {
     if page_index >= page_sizes.len() {
         return Err(PdfError::InvalidPageIndex(page_index));
+    }
+    Ok(())
+}
+
+fn validate_label(label: Option<&str>, plan_mode: Option<RedactionMode>) -> PdfResult<()> {
+    if let Some(label) = label {
+        if label.is_empty() {
+            return Err(PdfError::UnsupportedOption(
+                "target label must not be empty".to_string(),
+            ));
+        }
+        if plan_mode == Some(RedactionMode::Strip) {
+            return Err(PdfError::UnsupportedOption(
+                "target labels require mode \"redact\" (strip mode paints nothing)".to_string(),
+            ));
+        }
     }
     Ok(())
 }
@@ -281,6 +335,7 @@ mod tests {
                 y: 20.0,
                 width: 50.0,
                 height: 40.0,
+                label: None,
             }],
             mode: None,
             fill_color: None,
@@ -307,8 +362,125 @@ mod tests {
             targets: vec![RedactionTarget::QuadGroup {
                 page_index: 0,
                 quads: Vec::<[Point; 4]>::new(),
+                label: None,
             }],
             mode: None,
+            fill_color: None,
+            overlay_text: None,
+            remove_intersecting_annotations: None,
+            strip_metadata: None,
+            strip_attachments: None,
+            sanitize_hidden_ocgs: None,
+        };
+        assert!(
+            normalize_plan(
+                plan,
+                &[Size {
+                    width: 100.0,
+                    height: 100.0,
+                }]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn target_json_without_label_still_deserializes() {
+        let json = r#"{"kind":"rect","pageIndex":0,"x":1.0,"y":2.0,"width":3.0,"height":4.0}"#;
+        let target: RedactionTarget = serde_json::from_str(json).expect("legacy json should parse");
+        match target {
+            RedactionTarget::Rect { label, .. } => assert!(label.is_none()),
+            _ => panic!("expected rect target"),
+        }
+    }
+
+    #[test]
+    fn label_survives_normalization_with_plan_index() {
+        let plan = RedactionPlan {
+            targets: vec![
+                RedactionTarget::Rect {
+                    page_index: 0,
+                    x: 10.0,
+                    y: 20.0,
+                    width: 50.0,
+                    height: 40.0,
+                    label: None,
+                },
+                RedactionTarget::Rect {
+                    page_index: 0,
+                    x: 10.0,
+                    y: 80.0,
+                    width: 50.0,
+                    height: 40.0,
+                    label: Some("[FULLNAME_1]".to_string()),
+                },
+            ],
+            mode: None,
+            fill_color: None,
+            overlay_text: None,
+            remove_intersecting_annotations: None,
+            strip_metadata: None,
+            strip_attachments: None,
+            sanitize_hidden_ocgs: None,
+        };
+        let normalized = normalize_plan(
+            plan,
+            &[Size {
+                width: 200.0,
+                height: 300.0,
+            }],
+        )
+        .expect("plan should normalize");
+        assert_eq!(normalized.targets[0].label, None);
+        assert_eq!(normalized.targets[0].plan_index, 0);
+        assert_eq!(normalized.targets[1].label.as_deref(), Some("[FULLNAME_1]"));
+        assert_eq!(normalized.targets[1].plan_index, 1);
+    }
+
+    #[test]
+    fn empty_label_is_rejected() {
+        let plan = RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 10.0,
+                y: 20.0,
+                width: 50.0,
+                height: 40.0,
+                label: Some(String::new()),
+            }],
+            mode: None,
+            fill_color: None,
+            overlay_text: None,
+            remove_intersecting_annotations: None,
+            strip_metadata: None,
+            strip_attachments: None,
+            sanitize_hidden_ocgs: None,
+        };
+        assert!(
+            normalize_plan(
+                plan,
+                &[Size {
+                    width: 100.0,
+                    height: 100.0,
+                }]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn labels_are_rejected_for_strip_mode() {
+        use super::RedactionMode;
+        let plan = RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 10.0,
+                y: 20.0,
+                width: 50.0,
+                height: 40.0,
+                label: Some("[X]".to_string()),
+            }],
+            mode: Some(RedactionMode::Strip),
             fill_color: None,
             overlay_text: None,
             remove_intersecting_annotations: None,

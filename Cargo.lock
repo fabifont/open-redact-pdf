@@ -694,6 +694,7 @@ dependencies = [
  "open-redact-pdf-graphics",
  "open-redact-pdf-objects",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
