@@ -14,9 +14,10 @@
 //! password. The empty user password is accepted as a special case of
 //! the general user-password path.
 //!
-//! Public-key security handlers are not yet implemented and still fail
-//! up front with `PdfError::Unsupported`. They can be layered on top
-//! without changing this module's public surface.
+//! This module handles `/Filter /Standard` only and rejects any other
+//! filter name with `PdfError::Unsupported`. The public-key handler
+//! (`/Filter /Adobe.PubSec`) lives in `pubsec.rs` and was layered on
+//! top without changing this module's public surface.
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use aes::{Aes128, Aes256};

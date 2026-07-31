@@ -90,7 +90,10 @@ Three counters keep the three page-level outcomes apart, so a caller can never m
 
 `ImageOverlap::Unsupported` (the geometry could not be computed) feeds the third counter directly at neutralization time; a `mask_image_region` failure moves an already-counted invocation from the second counter to the third.
 
-Inside Form XObject content streams the same neutralization runs but partial masks always fall back to drop, since per-Form COW would require a deeper rewrite of nested Resources. That fallback is the conservative direction (more pixels removed, never fewer), but it currently updates neither the counters above nor the warning list, so a report cannot be read as a complete inventory of image drops inside Forms.
+Inside Form XObject content streams the same neutralization runs, but partial masks always fall back to drop, since per-Form COW would require a deeper rewrite of nested Resources. Two gaps follow, and both are open:
+
+- **The image stream survives in the output.** `redact_form_xobject` discards the `neutralized_names` its neutralization pass returns, so the deferred `remove_neutralized_xobjects` sweep that the page path runs never happens for these images, and the Form copy's `Resources.XObject` still names the stream. The `Do` is `n`, so the image no longer renders, but its raster bytes, including the pixels under the target, are written into the saved PDF and can be recovered by any tool that walks the object graph. The page-level path deletes the object; this path does not.
+- **Nothing is counted or warned.** Neither the counters above nor `warnings` are updated, so `ApplyReport` describes page-level image work only.
 
 ### Step 9: `remove_annotations`
 
@@ -130,7 +133,7 @@ The engine simulates the current transformation matrix (CTM) through the content
 - `Q` — pops the CTM stack.
 - `cm` — concatenates a matrix onto the current CTM.
 
-Path construction operators (`m`, `l`, `c`, `h`, `re`) accumulate path segments into a working path bounding box. The `v` and `y` bezier curve operators are whitelisted (accepted without error) but their control points are not accumulated into the bounding box — a known gap that could cause a slightly undersized bounds estimate for paths that use them.
+Path construction operators (`m`, `l`, `c`, `v`, `y`, `h`, `re`) accumulate path segments into a working path bounding box. The `v` and `y` bezier shorthands are expanded into full three-point `CurveTo` segments by inferring the control point the operator omits: `v` reuses the current path point as its first control point, and `y` reuses the endpoint as its second. Both therefore contribute to the bounding box exactly as a spelled-out `c` would.
 
 On any paint operator (`S`, `s`, `f`, `F`, `f*`, `B`, `B*`, `b`, `b*`), the engine inflates the path bounding box by the current stroke width and tests it against all targets. If any target intersects, the paint operator is replaced with `n`. The path is discarded; the surrounding non-intersecting paths are unaffected.
 
