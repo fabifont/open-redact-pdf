@@ -6,7 +6,7 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 and this project adheres to pre-1.0 [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 under `0.x.y`, every minor bump may include behavioural changes that callers should review.
 
-## [0.7.0] — 2026-07-31
+## [0.7.0] — 2026-08-01
 
 ### Added
 
@@ -25,6 +25,9 @@ under `0.x.y`, every minor bump may include behavioural changes that callers sho
 - **redact**: Report vertically clipped labels and pin overlay clip structure
 - **targets**: Reject labels and overlay text in erase mode
 - **redact**: Use exact Helvetica widths for the WinAnsi upper range
+- **redact**: Preserve copy-on-write image masks when registering overlay fonts
+- **redact**: Reject intersecting Form-contained images and over-depth Form recursion explicitly
+- **redact**: Clip and orient labels in a concrete target quad with AFM ink metrics
 
 ## [0.6.0] — 2026-05-02
 
