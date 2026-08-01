@@ -1935,11 +1935,10 @@ fn redact_form_xobject(
     depth: usize,
 ) -> PdfResult<(ObjectRef, usize)> {
     if depth >= MAX_FORM_REDACTION_DEPTH {
-        warnings.push(format!(
-            "Form XObject recursion depth {MAX_FORM_REDACTION_DEPTH} exceeded; nested Form \
-             redaction stopped — verify that deeper hidden content is not relied upon"
-        ));
-        return Ok((form_ref, 0));
+        return Err(PdfError::Unsupported(format!(
+            "Form XObject redaction exceeds the supported recursion depth of \
+             {MAX_FORM_REDACTION_DEPTH}"
+        )));
     }
     let original = match file.get_object(form_ref)? {
         PdfObject::Stream(stream) => stream.clone(),
@@ -2037,18 +2036,10 @@ fn redact_form_xobject(
         form_invocation_ctm,
     )?;
     let redacted_inner_form_names: BTreeSet<String> = inner_overrides.keys().cloned().collect();
-    // Inside Form XObjects we don't currently support partial pixel
-    // masks (each Form's Resources are nested and a per-Form COW would
-    // need a deeper rewrite). Whole-invocation neutralization is the
-    // conservative behaviour here: the fill_color parameter is ignored
-    // on this branch, and every partial mask the call returns is forced
-    // into a whole-invocation drop just below.
-    //
-    // That drop is neither counted in any `image_draws_*` field nor
-    // warned about, and the dropped image object's stream survives in
-    // the output because the Form copy's Resources still name it. See
-    // docs/internals/13-limitations.md for the full statement of this
-    // gap and why it has not been closed yet.
+    // Image streams inside Forms cannot yet be copy-on-write masked or
+    // removed from the copied Form's nested Resources safely. Refuse any
+    // intersecting image here instead of rewriting its Do to a visual no-op
+    // while leaving the sensitive raster bytes recoverable in the output.
     let inner_outcome = neutralize_image_operations_with_ctm(
         &mut new_ops,
         targets,
@@ -2058,20 +2049,15 @@ fn redact_form_xobject(
         form_invocation_ctm,
         Color::BLACK,
     )?;
-    if !inner_outcome.partial_masks.is_empty() {
-        // Force the partial-mask path to fall back to drop inside Forms.
-        for mask in inner_outcome.partial_masks {
-            for op in new_ops.iter_mut() {
-                if op.operator == "Do" {
-                    if let Some(PdfValue::Name(name)) = op.operands.first() {
-                        if *name == mask.xobject_name {
-                            op.operator = "n".to_string();
-                            op.operands.clear();
-                        }
-                    }
-                }
-            }
-        }
+    if inner_outcome.removed_count > 0
+        || inner_outcome.removed_unsupported_count > 0
+        || inner_outcome.masked_count > 0
+    {
+        return Err(PdfError::Unsupported(
+            "Image XObjects intersecting redaction targets inside Form XObjects are not \
+             supported safely"
+                .to_string(),
+        ));
     }
 
     let serialized = serialize_operations(&new_ops);
@@ -2685,8 +2671,13 @@ fn format_number(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_supported_operators;
+    use std::collections::BTreeMap;
+
+    use super::{MAX_FORM_REDACTION_DEPTH, ensure_supported_operators, redact_form_xobject};
     use pdf_content::Operation;
+    use pdf_graphics::Matrix;
+    use pdf_objects::{ObjectRef, PdfFile, XrefForm};
+    use pdf_targets::RedactionMode;
 
     #[test]
     fn accepts_common_graphics_state_operators() {
@@ -2768,5 +2759,35 @@ mod tests {
             },
         ];
         assert!(ensure_supported_operators(&after).is_err());
+    }
+
+    #[test]
+    fn form_redaction_depth_limit_fails_instead_of_leaving_content_untouched() {
+        let mut file = PdfFile {
+            version: "1.7".to_string(),
+            objects: BTreeMap::new(),
+            trailer: BTreeMap::new(),
+            max_object_number: 0,
+            xref_form: XrefForm::Classic,
+        };
+        let mut warnings = Vec::new();
+        let error = redact_form_xobject(
+            &mut file,
+            ObjectRef::new(1, 0),
+            &BTreeMap::new(),
+            &[],
+            Matrix::identity(),
+            Matrix::identity(),
+            RedactionMode::Redact,
+            &mut warnings,
+            MAX_FORM_REDACTION_DEPTH,
+        )
+        .expect_err("over-depth Form content must never pass through");
+
+        assert!(error.to_string().contains("supported recursion depth"));
+        assert!(
+            warnings.is_empty(),
+            "a hard failure should not be a warning"
+        );
     }
 }

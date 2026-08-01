@@ -2035,6 +2035,76 @@ fn build_partial_image_flate_pdf(width: u32, height: u32) -> Vec<u8> {
     pdf
 }
 
+fn build_form_image_pdf() -> Vec<u8> {
+    // A page invokes a unit-square Form through a 160pt placement CTM; the
+    // Form in turn invokes a 2x2 RGB Image XObject. Intersecting image work
+    // inside the Form must fail explicitly until nested-resource COW can
+    // remove or mask the actual raster stream.
+    let page_content = "q\n160 0 0 160 72 600 cm\n/Fm1 Do\nQ\n";
+    let form_content = "/Im1 Do\n";
+    let pixels = [
+        255_u8, 0, 0, 0, 255, 0, // top row
+        0, 0, 255, 255, 255, 255, // bottom row
+    ];
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+    let catalog_offset = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let pages_offset = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n");
+    let page_offset = pdf.len();
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /XObject << /Fm1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+    );
+    let page_content_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Length {} >>\nstream\n{page_content}endstream\nendobj\n",
+            page_content.len()
+        )
+        .as_bytes(),
+    );
+    let form_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] \
+             /Resources << /XObject << /Im1 6 0 R >> >> /Length {} >>\nstream\n\
+             {form_content}endstream\nendobj\n",
+            form_content.len()
+        )
+        .as_bytes(),
+    );
+    let image_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Type /XObject /Subtype /Image /Width 2 /Height 2 \
+             /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n",
+            pixels.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&pixels);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+    for offset in [
+        catalog_offset,
+        pages_offset,
+        page_offset,
+        page_content_offset,
+        form_offset,
+        image_offset,
+    ] {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(b"trailer\n<< /Size 7 /Root 1 0 R >>\n");
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
 fn build_partial_image_gray1_pdf(width: u32, height: u32) -> Vec<u8> {
     // 1 bit per component DeviceGray, uncompressed: each row is
     // ceil(width / 8) bytes. All bits set = white page-sized block.
@@ -2370,6 +2440,35 @@ fn partial_image_mask_survives_overlay_font_registration() {
     let reopened = PdfDocument::open(&saved).expect("saved PDF should reopen");
     let extracted = reopened.extract_text(0).expect("label should extract");
     assert!(extracted.text.contains("[IMAGE]"));
+}
+
+#[test]
+fn image_redaction_inside_a_form_fails_explicitly() {
+    let pdf = build_form_image_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("Form-image fixture should open");
+    let error = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 152.0,
+                y: 680.0,
+                width: 80.0,
+                height: 80.0,
+                label: None,
+            }],
+            mode: None,
+            fill_color: None,
+            overlay_text: None,
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: Some(false),
+            strip_attachments: Some(false),
+            sanitize_hidden_ocgs: None,
+        })
+        .expect_err("recoverable raster bytes inside a Form must not pass silently");
+    assert!(
+        error.to_string().contains("inside Form XObjects"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]
