@@ -9,8 +9,8 @@ A visible black rectangle is not a redaction unless the underlying content is re
 - Targeted text bytes are physically removed from or replaced in the content stream
 - In **Redact** mode: kern compensation preserves layout, and an overlay covers the resulting gap
 - In **Strip/Erase** modes: bytes are removed without overlay
-- Content inside a Form XObject that intersects a target is redacted through a per-page copy of that Form, so pages sharing the original are unaffected; nested Forms recurse to `MAX_FORM_REDACTION_DEPTH = 8`
-- An overlay label, when the plan sets one, is stamped only after the targeted content is removed, and its text is never derived from the removed content
+- Text and vector content inside a Form XObject that intersects a target is redacted through a per-page copy of that Form, so pages sharing the original are unaffected; nested Forms recurse up to `MAX_FORM_REDACTION_DEPTH = 8`, after which apply fails explicitly
+- An overlay label, when the plan sets one, is stamped only after the targeted content is removed, clipped and oriented inside a concrete target quad, and its text is never derived from the removed content
 - Metadata and attachments can be stripped
 - Output is a single-revision PDF — no old content is accessible via a `Prev` chain
 - `FileAttachment` annotations are always removed regardless of their position
@@ -19,13 +19,13 @@ A visible black rectangle is not a redaction unless the underlying content is re
 
 - Complete redaction of all copies of targeted content (text may appear in bookmarks, outlines, or destinations not parsed by this engine)
 - Redaction of content in unsupported font encodings, which is refused rather than partially applied
-- Removal of the underlying stream for an Image XObject neutralized inside a Form XObject copy: the `Do` is rewritten to `n` so the image no longer renders, but the stream is not deleted (see §7)
+- Image redaction inside a Form XObject: an intersecting inner image is rejected explicitly because nested-resource copy-on-write masking/removal is not implemented
 - Protection against PDF recovery or forensics on the original file
 
 ## 4. Defensive design choices
 
 - **Operator whitelist**: unknown operators on redacted pages cause hard errors rather than silently passing through
-- **Explicit unsupported errors**: unsupported stream filters or predictors, nested object streams (`parser.rs`), composite font encodings outside `Identity-H` and the four Unicode-keyed CJK CMaps, Type3 fonts, and documents with off-by-default Optional Content Groups all fail explicitly. The last of these fails explicitly unless the caller opts in with `sanitizeHiddenOcgs`, which strips the hidden runs instead of refusing the document. Encrypted documents are decrypted at parse time for the handlers listed in §6 and rejected explicitly otherwise; Form XObjects that intersect targets are redacted via per-page copy-on-write rather than rejected
+- **Explicit unsupported errors**: unsupported stream filters or predictors, nested object streams (`parser.rs`), composite font encodings outside `Identity-H` and the four Unicode-keyed CJK CMaps, Type3 fonts, over-depth Form recursion, Form-contained images that intersect targets, and documents with off-by-default Optional Content Groups all fail explicitly. The last of these fails explicitly unless the caller opts in with `sanitizeHiddenOcgs`, which strips the hidden runs instead of refusing the document. Encrypted documents are decrypted at parse time for the handlers listed in §6 and rejected explicitly otherwise; supported text/vector Form content is redacted via per-page copy-on-write
 - **Decompression bomb protection**: 256 MiB limit on decoded stream size
 - **Page tree depth limit**: `MAX_PAGE_TREE_DEPTH = 64` prevents stack overflow from malformed trees
 - **Cycle detection**: applied in page tree traversal, `Prev` chain following, and reachable-ref collection
@@ -33,7 +33,7 @@ A visible black rectangle is not a redaction unless the underlying content is re
 
 ## 5. The "fail explicitly" philosophy
 
-Every unsupported feature returns `PdfError::Unsupported` or `PdfError::UnsupportedOption`. The engine never silently degrades, with the exception of the gaps §7 lists, chiefly image work inside a Form XObject copy, which is neither counted nor warned about and leaves the image stream in the output. This is critical for redaction: silent degradation could mean unredacted content passes through to the output file without the caller being aware.
+Every unsupported feature returns `PdfError::Unsupported` or `PdfError::UnsupportedOption`. This is critical for redaction: silent degradation could mean unredacted content passes through to the output file without the caller being aware.
 
 ## 6. Encrypted PDFs
 
@@ -97,8 +97,8 @@ Writing encrypted PDFs is out of scope: the save path always emits a plaintext, 
 
 ## 7. Known security-relevant limitations
 
-- **Image streams neutralized inside a Form XObject copy are retained**: when the redaction pipeline rewrites a Form's content stream, an intersecting Image `Do` inside it becomes `n`, but `redact_form_xobject` discards the returned `neutralized_names`, so the page path's `remove_neutralized_xobjects` never runs for it and the Form copy's `Resources.XObject` still names the image. The image stops rendering, and its raster bytes, including the targeted region, remain in the saved file and are recoverable by anything that walks the object graph. The page-level path does delete the stream. This is the most serious open gap on this page
-- **Image work inside Form XObjects is not reported**: the same path updates none of the `image_draws_*` counters and pushes no warning, so `ApplyReport` accounts only for page-level image work and cannot be read as a complete inventory
+- **Image redaction inside Form XObjects is unsupported**: nested Form resources do not yet have the copy-on-write path needed to mask pixels or remove the referenced image stream. Any intersecting inner Image `Do` therefore returns `PdfError::Unsupported`; the engine does not return a visually redacted file with recoverable original raster bytes
+- **Image counters are page-level**: `image_draws_removed`, `image_draws_masked`, and `image_draws_removed_unsupported` describe successful page-level work. Form-contained image intersections return an error, so no successful report silently omits that work
 - **Quad intersection uses AABB approximation**: for rotated quads, narrow slivers may be missed
 - **Glyph names outside the Adobe Glyph List subset**: a `/Differences` entry naming a glyph the in-tree AGL subset does not carry decodes to `U+FFFD`, so that character cannot be found by text search. Geometry-based targeting still covers it
 - **Text in invisible mode (`Tr=3`)**: included in glyphs for redaction but excluded from search results — this is correct behavior, since you must be able to redact what you cannot see

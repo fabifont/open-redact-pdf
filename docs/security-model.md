@@ -18,24 +18,25 @@ Three modes are supported; all modes remove or neutralize targeted content befor
 
 The key invariant across all modes is that the underlying content is removed or neutralized first. The overlay in `redact` mode is a UI affordance, not a substitute for structural removal.
 
-Placeholder labels follow the same rule. In `redact` mode a label may be stamped inside each filled region, taken from the target's own `label` or the plan-level `overlayText`. The label is real page text written into the rewritten content stream, so it is extractable and searchable by design: it describes what was removed, it does not conceal anything. Labels never affect which content is removed.
+Placeholder labels follow the same rule. In `redact` mode a label may be stamped inside a concrete filled target quad, taken from the target's own `label` or the plan-level `overlayText`. The label is real page text written into the rewritten content stream, so it is extractable and searchable by design: it describes what was removed, it does not conceal anything. Labels never affect which content is removed. The label is oriented with the selected quad and clipped to that exact shape; quad groups use one concrete member rather than their union bounds.
 
 ## Current guarantees
 
 - Intersecting text glyphs are removed from rewritten text-showing operators.
 - Intersecting vector paint operations are neutralized.
 - Image draws fully covered by targets are removed at the image invocation level. Partial overlaps are masked pixel-wise inside a copy-on-write copy of the image stream, so the untargeted part of the image survives while the targeted pixels are overwritten with the plan's fill color.
-- Form XObjects whose bounding quad intersects a target are redacted via per-page copy-on-write (text glyphs, vector paint, and inner Image `Do` invocations), with nested Forms handled recursively.
+- Form XObjects whose bounding quad intersects a target are redacted via per-page copy-on-write for text glyphs and vector paint, with nested Forms handled recursively within the supported depth. Intersecting images inside Forms are rejected explicitly.
 - Documents whose default Optional Content configuration hides any layer are refused by default so hidden-layer text cannot slip through unredacted. Callers can opt in with `sanitizeHiddenOcgs: true`, which strips the content gated by those layers before redaction runs and clears the catalog's hidden state on save.
 - Optional intersecting annotations can be removed from touched pages.
 
 ## Current limitations
 
 - Partial image rewriting covers raw, `FlateDecode`, and `DCTDecode` rasters at 8 bits per component in `DeviceGray`, `DeviceRGB`, or `DeviceCMYK`. Anything else (`Indexed`, `ICCBased`, `JBIG2Decode`, `JPXDecode`, `CCITTFaxDecode`, other bit depths), and any partial overlap whose pixel geometry cannot be computed, falls back to removing the whole image invocation. At page level the fallback is never silent: it is counted in `image_draws_removed_unsupported` separately from intended full-coverage removals, always emits a warning naming the XObject, and the original image object is deleted from the document.
-- An Image XObject neutralized inside a redacted Form XObject keeps its stream in the output. The `Do` invocation becomes `n`, so the image no longer renders, but the object is not deleted and the Form copy's resources still reference it, so the targeted raster bytes remain in the saved file and are recoverable by any tool that reads the object graph rather than the rendered page. This applies only to images reached through a Form XObject; page-level image draws are deleted. It is also unreported: no counter and no warning covers it. Treat a document whose sensitive imagery sits inside a Form XObject as not yet safely redactable until this is fixed.
+- Image redaction inside a Form XObject is not implemented: if an inner image intersects a target, apply returns `Unsupported` rather than emitting an output that retains recoverable raster bytes. Form recursion beyond the supported depth likewise fails explicitly.
 - Metadata and attachment stripping are opt-in and limited to supported object layouts.
 - Composite fonts are limited to `Identity-H` with a `ToUnicode` map plus the four Unicode-keyed CJK CMaps `UniGB-UCS2-H`, `UniKS-UCS2-H`, `UniJIS-UTF16-H`, and `UniCNS-UTF16-H`; other CID encodings and all vertical (`-V`) variants still fail explicitly.
 - Overlay label text is limited to `WinAnsiEncoding`, because the overlay font is Helvetica with `/Encoding /WinAnsiEncoding`. A label outside that repertoire fails the apply with `UnsupportedOption` instead of being substituted, so a stamped label always says exactly what the caller asked for.
+- A target receiving a label must contain a non-degenerate parallelogram quad. Arbitrary non-parallelogram redaction geometry remains usable without labels, but cannot safely define the affine text frame and is rejected when labelled.
 
 ## Non-goals in the MVP
 

@@ -90,10 +90,7 @@ Three counters keep the three page-level outcomes apart, so a caller can never m
 
 `ImageOverlap::Unsupported` (the geometry could not be computed) feeds the third counter directly at neutralization time; a `mask_image_region` failure moves an already-counted invocation from the second counter to the third.
 
-Inside Form XObject content streams the same neutralization runs, but partial masks always fall back to drop, since per-Form COW would require a deeper rewrite of nested Resources. Two gaps follow, and both are open:
-
-- **The image stream survives in the output.** `redact_form_xobject` discards the `neutralized_names` its neutralization pass returns, so the deferred `remove_neutralized_xobjects` sweep that the page path runs never happens for these images, and the Form copy's `Resources.XObject` still names the stream. The `Do` is `n`, so the image no longer renders, but its raster bytes, including the pixels under the target, are written into the saved PDF and can be recovered by any tool that walks the object graph. The page-level path deletes the object; this path does not.
-- **Nothing is counted or warned.** Neither the counters above nor `warnings` are updated, so `ApplyReport` describes page-level image work only.
+Inside Form XObject content streams the geometry pass still detects image intersections, but apply returns `PdfError::Unsupported` as soon as it finds one. Per-Form image masking/removal needs a deeper copy-on-write rewrite of the Form's nested `Resources.XObject`; rewriting only the `Do` would stop rendering while retaining recoverable raster bytes. The three counters above therefore describe successful page-level image work only: Form-contained image work produces no report because the apply does not succeed.
 
 ### Step 9: `remove_annotations`
 
@@ -151,7 +148,7 @@ Form XObjects are handled intersection-aware. Each Form carries a `BBox` and an 
 
 When the resulting quad does not touch any target, the Form is left untouched and the page redacts normally. When it does touch a target, the engine allocates a per-page copy of the Form (a new `ObjectRef` with a cloned stream dictionary), rewrites the copy's content stream to strip the targeted glyph bytes — using the glyphs that were already tagged with that Form's ref during extraction — and re-emits the bytes with FlateDecode compression. The page's `Resources.XObject` entry is then rewritten on the page dictionary to point at the per-page copy, so other pages that still use the original Form are unaffected.
 
-If the Form's content itself invokes another Form whose bounding quad also intersects a target, the rewrite recurses: the inner Form is copied too, its content is rewritten, and the outer Form's own `Resources.XObject` is repointed at the inner copy. Recursion is capped at depth 8 with a warning. After the text rewrite, the same `neutralize_vector_operations` and `neutralize_image_operations` passes used on the page are invoked on the Form's operations — with the Form's invocation CTM threaded in as the base — so vector paint and `Do` of Image XObjects that fall under a target inside the Form are neutralized alongside the text.
+If the Form's content itself invokes another Form whose bounding quad also intersects a target, the rewrite recurses: the inner Form is copied too, its content is rewritten, and the outer Form's own `Resources.XObject` is repointed at the inner copy. Recursion is capped at depth 8; exceeding the cap returns `PdfError::Unsupported` rather than leaving deeper content untouched. After the text rewrite, vector neutralization runs with the Form's invocation CTM threaded in as the base. The image pass detects inner Image XObjects, but any intersection returns `Unsupported` because the nested raster stream cannot yet be safely masked or removed.
 
 Text extraction and search still recurse into Form XObjects — see `06-text-system.md §1`. The pipeline above is the redaction side of the story.
 
@@ -171,29 +168,31 @@ The overlay bytes are concatenated after the rewritten page operations, and thos
 
 Steps:
 
-1. Invert `final_ctm`. With the `q` / `Q` wrap in place this is the identity matrix, so the emitted `cm` is a no-op that exists only to keep the function honest if a caller ever passes a real CTM. A singular matrix returns `PdfError::Unsupported` rather than painting in an unknown space.
-2. Invert `page_transform` (the crop-box and rotation normalization applied to convert PDF coordinates to normalized page space). Unlike the CTM this inverse is not emitted as a `cm`: it is applied numerically to every target quad and bounds rectangle before the coordinates are formatted, so the emitted numbers are already in the page's default user space.
-3. Emit `q` to save the graphics state, then the `cm` from step 1.
+1. Invert `final_ctm`. With the `q` / `Q` wrap in place this is the identity matrix, but a singular matrix still returns `PdfError::Unsupported` rather than painting in an unknown space.
+2. Invert `page_transform` (the crop-box and rotation normalization applied to convert PDF coordinates to normalized page space), compose it with the inverse final CTM, and emit the result once as `cm`. All following paths and text matrices stay in normalized page space. Applying the page transform to the full coordinate system, rather than only transforming label origins numerically, keeps text upright on pages with `/Rotate`.
+3. Emit `q` to save the graphics state, then the composed `cm` from step 2.
 4. Emit `rg` with the fill color.
 5. For each target quad: emit the `m` / `l` / `h` path sequence followed by `f` to paint the filled quadrilateral.
-6. If any label is to be painted, emit `rg` again with white or black, whichever contrasts with the fill by perceived brightness, then for each target with a label (its own `label`, else the plan-level `overlay_text`) emit a `q`, a `re` + `W n` clip to the target bounds, a `BT` / `Tf` / `Td` / `Tj` / `ET` block, and a `Q`. See §8a.
+6. If any label is to be painted, emit `rg` again with white or black, whichever contrasts with the fill by perceived brightness. For each target with a label (its own `label`, else the plan-level `overlay_text`), choose its largest usable concrete parallelogram quad, emit a `q`, the quad's `m` / `l` / `h` path plus `W n`, then a `BT` / `Tf` / `Tm` / `Tj` / `ET` block oriented on the quad axes, and a `Q`. See §8a.
 7. Emit `Q` to restore the graphics state.
 
 ## 8a. Label painting
 
 Labels are only reachable in Redact mode, because that is the only branch that calls `overlay_stream_bytes` with overlay parameters.
 
-Before any page is touched, `validate_overlay_labels` runs `overlay_label::encode_overlay_label` over the plan-level `overlay_text` and every target `label`. The encoder maps each character to its WinAnsi (cp1252) byte, keeps printable ASCII verbatim, escapes `(`, `)`, and `\`, and writes every other byte as `\ooo`. A character with no WinAnsi byte returns `PdfError::UnsupportedOption` naming each offending character, so a rejected plan leaves the document exactly as it was. WinAnsi is the required alphabet because the overlay font is a Type1 Helvetica with `/Encoding /WinAnsiEncoding`, allocated once per document by `ensure_overlay_font` and registered into each labelled page's `Resources.Font` under `_ORP_Overlay`.
+Before any page is touched, `validate_overlay_labels` runs `overlay_label::encode_overlay_label` over the plan-level `overlay_text` and every target `label`, and verifies that every target receiving a label has a usable concrete quad. The encoder maps each character to its WinAnsi (cp1252) byte, keeps printable ASCII verbatim, escapes `(`, `)`, and `\`, and writes every other byte as `\ooo`. A character with no WinAnsi byte returns `PdfError::UnsupportedOption` naming each offending character, so a rejected plan leaves the document exactly as it was. WinAnsi is the required alphabet because the overlay font is a Type1 Helvetica with `/Encoding /WinAnsiEncoding`, allocated once per document by `ensure_overlay_font` and registered into each labelled page's `Resources.Font` under `_ORP_Overlay`.
 
-`overlay_metrics::fit_label_size` picks the font size from the encoded bytes and the target bounds:
+`label_frame` derives an affine text frame from a non-degenerate parallelogram quad. A `QuadGroup` chooses the largest usable member, never its union bounding box, so the label cannot cross a gap and cover unrelated content. A labelled target with no usable member returns `UnsupportedOption`. The selected quad's first-to-second edge is the text x-axis and its first-to-fourth edge is the y-axis; `Tm` carries those normalized axes so rotated and skewed targets receive correspondingly oriented labels.
+
+`overlay_metrics::fit_label_size` picks the font size from the encoded bytes and the selected quad's local width and height:
 
 - the height rule is 60% of the bounds height,
 - the width rule is `bounds_width / (advance_ems + 0.5)`, where the `0.5` covers the 0.25 em side margins,
 - the smaller of the two is clamped to `[4.0, 14.0]`.
 
-If the clamped size still overflows the bounds width, or if its ink height (`0.2 em` baseline offset plus `0.718 em` Helvetica cap height, `0.918 em` in total) still overflows the bounds height, the fit is marked clipped. The `re` + `W n` clip means an overflowing label is visually truncated rather than painted outside the redacted area, and each clipped target is reported as an `OverlayLabelClip { page_index, target_index }` where `target_index` is the target's `plan_index`, its position in the caller's original `targets` vector. The clip is a visual bound only: the full label string is in the `Tj` operand, so it extracts and searches in full.
+If the clamped size still overflows the local width, or if its AFM-derived glyph ink height still overflows the local height, the fit is marked clipped. Per-byte y-bounds include descenders and accented caps; the baseline is chosen to center the combined ink box vertically. The concrete quad's `W n` clip means an overflowing label is visually truncated rather than painted outside the redacted area, and each clipped target is reported as an `OverlayLabelClip { page_index, target_index }` where `target_index` is the target's `plan_index`, its position in the caller's original `targets` vector. The clip is a visual bound only: the full label string is in the `Tj` operand, so it extracts and searches in full.
 
-Per-byte advance widths come from a hand-written Helvetica table. The ASCII range carries exact AFM values; the WinAnsi upper range uses a flat 556 approximation, which can cost fit quality but cannot overflow the redacted area because of the clip.
+Per-byte advance widths and vertical ink bounds come from Helvetica AFM metrics. Euro, whose original AFM entry has no ink box, uses the full Helvetica font bounding box conservatively. Undefined cp1252 slots are not emitted by the encoder and use the same fallback.
 
 ## 9. Annotation removal
 
@@ -217,7 +216,7 @@ Additional rules applied regardless of intersection:
 | Operator whitelist instead of blacklist | Unknown operators are rejected with an explicit error. A blacklist approach would silently pass through operators the engine does not understand, potentially allowing redacted content to survive in an unrecognized form. |
 | Kern compensation | Legal and regulatory documents depend on layout stability. Removing glyphs without compensation shifts surrounding text, changes line breaks, and may alter the visible meaning of adjacent content. |
 | `q` / `Q` wrap around the rewritten page content | The overlay bytes follow the page content in the same stream, and that content may leave any CTM, clipping path, or color active. The wrap discards all of it, so the overlay draws from the page's initial graphics state instead of the state the content happened to end in. |
-| Clipping each label to its target bounds | The Helvetica advance table approximates the WinAnsi upper range, so a computed label width can be short. The clip makes any error truncate the label inside the redacted area instead of letting glyphs spill onto unredacted content. |
+| Clipping each label to one concrete target quad | Even a label held at the 4pt legibility floor can overflow a narrow target. The exact quad clip truncates it inside already-redacted geometry; using a quad group's union box would allow ink to cross unredacted gaps. |
 | FileAttachment always removed | File attachments contain the attached file's bytes directly in the PDF. They do not appear in the content stream and are invisible to content-stream redaction. Always removing them closes the data exfiltration path. |
 
 ## 11. What would break

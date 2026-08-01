@@ -10,6 +10,7 @@ Core product rules:
 - Unredacted text should remain searchable and selectable whenever the supported subset allows it.
 - Unsupported features must fail explicitly rather than silently degrade or corrupt output.
 - Page-space geometry is the canonical redaction input model. UI tools are adapters, not the engine.
+- Overlay labels are real page text and must stay clipped to concrete target geometry without undoing earlier resource rewrites.
 
 ## Repository map
 
@@ -67,6 +68,7 @@ Core product rules:
 - A visible black rectangle is not a redaction result unless the underlying targeted content is removed or neutralized.
 - Never introduce a fallback that rasterizes full pages without documenting it as a deliberate, constrained behavior.
 - When partial support is not safe, return an explicit `Unsupported` or `UnsupportedOption` error.
+- Reject intersecting Image XObjects inside Forms until nested-resource rewriting can remove or mask their raster bytes safely.
 
 ## Commit guidance
 

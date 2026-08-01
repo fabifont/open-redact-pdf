@@ -40,10 +40,10 @@ The `mode` field on `RedactionPlan` controls the visual and structural output:
 - text glyphs intersecting a target are removed or replaced according to the selected mode
 - intersecting path paints are neutralized
 - image draws fully covered by targets are removed at invocation level; partial overlaps are masked pixel-wise inside a copy-on-write copy of the image stream, and partial overlaps the masker cannot handle fall back to whole-invocation removal counted in `imageDrawsRemovedUnsupported` with a warning naming the XObject
-- Form XObjects whose bounding quad intersects a target are redacted via per-page copy-on-write — the copy's content stream is rewritten for text, vector paint, and inner Image `Do` invocations, and nested Forms recurse up to depth 8
+- Form XObjects whose bounding quad intersects a target are redacted via per-page copy-on-write for text and vector paint, with nested Forms recursing up to depth 8. Exceeding that depth, or intersecting an Image XObject inside a Form, fails explicitly because the nested raster stream cannot yet be removed or masked safely
 - documents with hidden-by-default Optional Content Groups are refused outright so hidden-layer content cannot slip through
 - optional annotation removal can strip intersecting annotation objects from touched pages
-- in `redact` mode a Helvetica label is stamped inside each overlay rectangle, auto-sized to fit the target width and height and coloured for contrast against the fill. Each target's own `label` wins over the plan-level `overlayText`; a label that still overflows at the smallest allowed size is clipped to the target bounds and reported in `overlayLabelsClipped`, while its full text stays in the text layer
+- in `redact` mode a Helvetica label is oriented inside one concrete target quad, auto-sized from exact WinAnsi advances and AFM-derived vertical ink metrics, and coloured for contrast against the fill. Each target's own `label` wins over the plan-level `overlayText`; a label that still overflows at the smallest allowed size is clipped to that quad and reported in `overlayLabelsClipped`, while its full text stays in the text layer. Quad groups use their largest usable member instead of the union bounds; labelled arbitrary quads that are not parallelograms fail explicitly
 - label text must be encodable in `WinAnsiEncoding`; anything outside it fails the apply with `UnsupportedOption` before the document is modified
 
 ## Save semantics

@@ -32,11 +32,13 @@ An arbitrary quadrilateral defined by four corner points in page space. Handles 
 QuadGroup { page_index, quads, label }
 ```
 
-A collection of quads that together form a single logical match — for example, the quads for each word in a multi-word phrase, or the quads spanning multiple lines. Grouped as a unit so the engine treats them as a single redaction target and can apply a single overlay across the group.
+A collection of quads that together form a single logical match — for example, the quads for each word in a multi-word phrase, or the quads spanning multiple lines. Grouped as a unit so the engine treats them as a single redaction target. Every quad receives the fill; an optional label is confined to one concrete quad and never spans the union-box gaps.
 
 ### The shared `label` field
 
 Every variant carries `label: Option<String>`, serialized as `label` and omitted entirely when `None`. It is the **overlay label** stamped over that target's fill in `Redact` mode, and it takes precedence over the plan-level `overlay_text` for that target. The field is `#[serde(default)]`, so target JSON written before the field existed still deserializes.
+
+The label uses a local text frame derived from a concrete target quad. A `Rect` always provides one. A labelled `Quad` must be a non-degenerate parallelogram; a labelled `QuadGroup` uses its largest non-degenerate parallelogram member. A group label therefore cannot paint through a gap between disjoint quads. If no usable quad exists, apply returns `UnsupportedOption` before mutating the document. The same requirement applies to every target when the plan-level `overlay_text` fallback is set.
 
 Anonymising several distinct values in one pass is the reason the field is per target rather than per plan: `[FULLNAME_1]` and `[IBAN_1]` can sit on two boxes of the same document without two apply passes.
 
@@ -51,6 +53,7 @@ User-facing `RedactionPlan` values are converted to `NormalizedRedactionPlan` be
 - Converts each `QuadGroup` to a single `NormalizedPageTarget` carrying the full quad list and a pre-computed axis-aligned union bounding box.
 - Records each target's `plan_index`, its position in the caller's `targets` vector, so the apply pipeline can report per-target outcomes such as a clipped label against the input the caller wrote.
 - Passes `overlay_text` and each target's `label` through untouched when `mode` is `redact` or unset; rejects either with `UnsupportedOption` when `mode` is `strip` or `erase` (neither paints an overlay, so a label would have nothing to sit on top of and would be dropped without a trace) and when the string is empty.
+- Before applying, validates that every target receiving a label has a usable concrete parallelogram quad and that every label is encodable in WinAnsi.
 - Applies option defaults:
   - `mode` → `Redact`
   - `fill_color` → black

@@ -34,7 +34,7 @@ Useful for:
 
 ### Optional per-target label
 
-Every target type accepts an optional `label`, the placeholder text stamped over that target's fill in `redact` mode. It takes precedence over the plan-level `overlayText` for that target. Empty labels and labels on a `strip`-mode plan are rejected during normalization.
+Every target type accepts an optional `label`, the placeholder text stamped inside one concrete target quad in `redact` mode. It takes precedence over the plan-level `overlayText`. Empty labels and labels on a `strip`- or `erase`-mode plan are rejected during normalization. Before apply mutates the document, it also rejects label text outside WinAnsi and targets without a non-degenerate parallelogram quad. Quad groups use their largest usable member rather than their union bounds, so a label never spans unredacted gaps.
 
 ## Normalization rules
 

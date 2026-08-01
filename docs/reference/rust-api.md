@@ -135,10 +135,10 @@ Important counters:
 - `annotations_removed`
 - `form_xobjects_rewritten` — Form XObject per-page copies produced by copy-on-write redaction
 - `overlay_labels_applied`: overlay labels painted, counting both per-target `label` values and the plan-level `overlay_text` fallback
-- `overlay_labels_clipped`: `Vec<OverlayLabelClip>`, one entry per target whose label did not fit inside the target bounds even at the smallest allowed font size
+- `overlay_labels_clipped`: `Vec<OverlayLabelClip>`, one entry per target whose label did not fit inside its selected concrete quad even at the smallest allowed font size
 - `warnings`
 
-The three `image_draws_*` counters cover page-level image work only, so they are not a complete inventory: an image neutralized inside a Form XObject copy is counted in none of them, raises no warning, and its stream is retained in the output. See [Known Limitations](../internals/13-limitations.md).
+The three `image_draws_*` counters cover page-level image work. If a target intersects an Image XObject inside a Form XObject, apply returns `PdfError::Unsupported` instead of retaining an unreported raster stream.
 
 ### `OverlayLabelClip`
 
@@ -151,7 +151,7 @@ pub struct OverlayLabelClip {
 }
 ```
 
-`target_index` is the position of the target in the plan's `targets` vector, not its position within the page. The clip is visual only: the label is painted inside a clipping rectangle matching the target bounds, while the full label text is still written into the page's text layer, so a clipped label extracts and searches in full.
+`target_index` is the position of the target in the plan's `targets` vector, not its position within the page. The clip is visual only: the label is painted inside the selected concrete target quad, while the full label text is still written into the page's text layer, so a clipped label extracts and searches in full. A labelled target must contain a non-degenerate parallelogram quad; quad groups use the largest such member, and unsupported geometry is rejected before mutation.
 
 ### `PdfError`
 

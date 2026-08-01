@@ -62,7 +62,7 @@ Cycles — a Form `Do`-ing itself, or two Forms referencing each other — are b
 
 Image XObjects and XObjects with an unknown subtype are skipped silently at this layer — they carry no text.
 
-Redaction of pages that invoke a Form XObject is supported. Rewriting a Form's content stream in place would change it for every other page that shares it, so the redaction pipeline instead makes a per-page copy of every Form whose `BBox × Matrix × CTM` intersects a target, rewrites the copy, and repoints the page's `Resources.XObject` entry at it. Nested Forms recurse the same way, capped at `MAX_FORM_REDACTION_DEPTH = 8` with a warning. See `09-redaction-pipeline.md §6`.
+Redaction of pages that invoke a Form XObject is supported for text and vector content. Rewriting a Form's content stream in place would change it for every other page that shares it, so the redaction pipeline instead makes a per-page copy of every Form whose `BBox × Matrix × CTM` intersects a target, rewrites the copy, and repoints the page's `Resources.XObject` entry at it. Nested Forms recurse the same way, capped at `MAX_FORM_REDACTION_DEPTH = 8`; exceeding the cap fails explicitly. An intersecting Image XObject inside a Form also fails explicitly until nested-resource copy-on-write can remove or mask its raster stream. See `09-redaction-pipeline.md §6`.
 
 ---
 

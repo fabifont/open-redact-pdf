@@ -99,6 +99,7 @@ type QuadGroupTarget = {
 - the label is an empty string
 - the label is combined with `mode: "strip"` or `mode: "erase"`, neither of which paints an overlay
 - the label contains characters outside `WinAnsiEncoding`, since the overlay font is Helvetica with `/Encoding /WinAnsiEncoding`. The error names each offending character
+- the target has no non-degenerate parallelogram quad from which a safe text frame can be derived. Quad groups use their largest usable concrete member rather than their union bounds
 
 Only `"redact"` paints an overlay. A plan that sets a target `label` or a plan-level `overlayText` together with `"strip"` or `"erase"` is rejected with `UnsupportedOption` rather than having the text silently dropped.
 
@@ -165,13 +166,13 @@ type ApplyReport = {
 
 `imageDrawsRemovedUnsupported` counts the Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Every one of them is accompanied by a warning naming the XObject.
 
-All three `imageDraws*` counters cover page-level image work only, so they are not a complete inventory: an image neutralized inside a Form XObject copy is counted in none of them, raises no warning, and its stream is retained in the output. See [Known Limitations](../internals/13-limitations.md).
+All three `imageDraws*` counters cover page-level image work. If a target intersects an Image XObject inside a Form XObject, apply throws an explicit unsupported error instead of retaining an unreported raster stream.
 
 `formXObjectsRewritten` counts the per-page Form XObject copies produced by copy-on-write redaction — one per Form whose `BBox × Matrix × CTM` intersected a target.
 
 `overlayLabelsApplied` counts the overlay labels painted, including both per-target `label` values and the plan-level `overlayText` fallback.
 
-`overlayLabelsClipped` lists the targets whose label did not fit inside the target bounds even at the smallest allowed font size. `targetIndex` is the position of the target in the plan's `targets` array, not its position within the page. The clip is visual only: the label is painted inside a clipping rectangle matching the target bounds, while the full label text still lands in the page's text layer, so a clipped label extracts and searches in full.
+`overlayLabelsClipped` lists the targets whose label did not fit inside its selected concrete quad even at the smallest allowed font size. `targetIndex` is the position of the target in the plan's `targets` array, not its position within the page. The clip is visual only: the label is painted inside that quad, while the full label text still lands in the page's text layer, so a clipped label extracts and searches in full. A labelled target must contain a non-degenerate parallelogram quad; quad groups use the largest such member, and unsupported geometry is rejected before mutation.
 
 ## Example
 
