@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use pdf_content::{
     Operation, PaintOperator, PathSegment, parse_content_stream, parse_page_contents,
 };
-use pdf_graphics::{Color, Matrix, Point, Rect};
+use pdf_graphics::{Color, Matrix, Point, Quad, Rect};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfString, PdfValue, decode_stream, flate_encode, serialize_value,
@@ -41,9 +41,9 @@ pub struct ApplyReport {
     /// level overlayText fallback).
     #[serde(default)]
     pub overlay_labels_applied: usize,
-    /// Targets whose label did not fit inside the target bounds even at
-    /// the 4pt floor. The label is painted clipped to the bounds; the
-    /// full text still lands in the text layer.
+    /// Targets whose label did not fit inside its selected concrete quad
+    /// even at the 4pt floor. The label is painted clipped to that quad;
+    /// the full text still lands in the text layer.
     #[serde(default)]
     pub overlay_labels_clipped: Vec<OverlayLabelClip>,
     pub warnings: Vec<String>,
@@ -352,8 +352,8 @@ pub fn apply_redactions(
     Ok(report)
 }
 
-/// Check every overlay label the plan will stamp, so an unencodable label
-/// fails the whole apply up front instead of part way through the pages.
+/// Check every overlay label and its concrete text frame, so unsupported text
+/// or geometry fails the whole apply before any page is mutated.
 fn validate_overlay_labels(plan: &NormalizedRedactionPlan) -> PdfResult<()> {
     if let Some(text) = plan.overlay_text.as_deref() {
         crate::overlay_label::encode_overlay_label(text)?;
@@ -361,6 +361,9 @@ fn validate_overlay_labels(plan: &NormalizedRedactionPlan) -> PdfResult<()> {
     for target in &plan.targets {
         if let Some(label) = target.label.as_deref() {
             crate::overlay_label::encode_overlay_label(label)?;
+        }
+        if target.label.is_some() || plan.overlay_text.is_some() {
+            label_frame(target)?;
         }
     }
     Ok(())
@@ -1623,6 +1626,94 @@ struct OverlayStream {
     clipped_plan_indices: Vec<usize>,
 }
 
+/// A local text coordinate frame contained by one concrete target quad.
+/// Quad groups choose their largest usable quad so one label never spans a
+/// gap between disjoint redaction regions.
+#[derive(Debug, Clone, Copy)]
+struct LabelFrame {
+    quad: Quad,
+    origin: Point,
+    x_axis: Point,
+    y_axis: Point,
+    width: f64,
+    height: f64,
+    area: f64,
+}
+
+fn label_frame(target: &NormalizedPageTarget) -> PdfResult<LabelFrame> {
+    let mut best: Option<LabelFrame> = None;
+    for &quad in &target.quads {
+        let [a, b, c, d] = quad.points;
+        let ux = b.x - a.x;
+        let uy = b.y - a.y;
+        let vx = d.x - a.x;
+        let vy = d.y - a.y;
+        let width = ux.hypot(uy);
+        let height = vx.hypot(vy);
+        let cross = ux * vy - uy * vx;
+        if !width.is_finite()
+            || !height.is_finite()
+            || width <= 1e-9
+            || height <= 1e-9
+            || cross <= 1e-9 * width * height
+        {
+            continue;
+        }
+
+        // A PDF text matrix is affine, so a label can be guaranteed to stay
+        // inside the target only when the chosen quad is a parallelogram.
+        let expected_c = Point {
+            x: b.x + d.x - a.x,
+            y: b.y + d.y - a.y,
+        };
+        let tolerance = 1e-6 * width.max(height).max(1.0);
+        if (c.x - expected_c.x).hypot(c.y - expected_c.y) > tolerance {
+            continue;
+        }
+
+        let frame = LabelFrame {
+            quad,
+            origin: a,
+            x_axis: Point {
+                x: ux / width,
+                y: uy / width,
+            },
+            y_axis: Point {
+                x: vx / height,
+                y: vy / height,
+            },
+            width,
+            height,
+            area: cross,
+        };
+        if best.is_none_or(|current| frame.area > current.area) {
+            best = Some(frame);
+        }
+    }
+
+    best.ok_or_else(|| {
+        PdfError::UnsupportedOption(
+            "overlay labels require at least one non-degenerate parallelogram quad per target"
+                .to_string(),
+        )
+    })
+}
+
+fn push_quad_path(output: &mut String, quad: Quad) {
+    let [a, b, c, d] = quad.points;
+    output.push_str(&format!(
+        "{} {} m\n{} {} l\n{} {} l\n{} {} l\nh\n",
+        format_number(a.x),
+        format_number(a.y),
+        format_number(b.x),
+        format_number(b.y),
+        format_number(c.x),
+        format_number(c.y),
+        format_number(d.x),
+        format_number(d.y)
+    ));
+}
+
 fn overlay_stream_bytes(
     targets: &[&NormalizedPageTarget],
     color: Color,
@@ -1641,6 +1732,10 @@ fn overlay_stream_bytes(
                 .to_string(),
         )
     })?;
+    // Keep all geometry and text in normalized page space, then map that
+    // coordinate system back into PDF user space once. Transforming only
+    // positions would leave text sideways on pages with /Rotate.
+    let overlay_transform = inverse_page_transform.multiply(inverse_final_ctm);
     let red = f64::from(color.r) / 255.0;
     let green = f64::from(color.g) / 255.0;
     let blue = f64::from(color.b) / 255.0;
@@ -1648,28 +1743,18 @@ fn overlay_stream_bytes(
     output.push_str("q\n");
     output.push_str(&format!(
         "{} {} {} {} {} {} cm\n",
-        format_number(inverse_final_ctm.a),
-        format_number(inverse_final_ctm.b),
-        format_number(inverse_final_ctm.c),
-        format_number(inverse_final_ctm.d),
-        format_number(inverse_final_ctm.e),
-        format_number(inverse_final_ctm.f)
+        format_number(overlay_transform.a),
+        format_number(overlay_transform.b),
+        format_number(overlay_transform.c),
+        format_number(overlay_transform.d),
+        format_number(overlay_transform.e),
+        format_number(overlay_transform.f)
     ));
     output.push_str(&format!("{red:.3} {green:.3} {blue:.3} rg\n"));
     for target in targets {
         for quad in &target.quads {
-            let [a, b, c, d] = quad.transform(inverse_page_transform).points;
-            output.push_str(&format!(
-                "{} {} m\n{} {} l\n{} {} l\n{} {} l\nh\nf\n",
-                format_number(a.x),
-                format_number(a.y),
-                format_number(b.x),
-                format_number(b.y),
-                format_number(c.x),
-                format_number(c.y),
-                format_number(d.x),
-                format_number(d.y)
-            ));
+            push_quad_path(&mut output, *quad);
+            output.push_str("f\n");
         }
     }
 
@@ -1690,37 +1775,41 @@ fn overlay_stream_bytes(
                 continue;
             };
             let encoded = crate::overlay_label::encode_overlay_label(label)?;
-            let bounds = inverse_page_transform.transform_rect(target.bounds);
-            let fit = crate::overlay_metrics::fit_label_size(
-                crate::overlay_metrics::label_advance_units(&encoded.bytes),
-                bounds.width.abs(),
-                bounds.height.abs(),
-            );
+            let frame = label_frame(target)?;
+            let fit =
+                crate::overlay_metrics::fit_label_size(&encoded.bytes, frame.width, frame.height);
             if fit.clipped {
                 clipped_plan_indices.push(target.plan_index);
             }
-            let x = bounds.x + fit.size * 0.25;
-            let y = bounds.y + fit.size * 0.2;
-            // Clip the label to the target bounds so a label the 4pt
-            // legibility floor keeps too wide can never paint outside
-            // the target bounds. For a QuadGroup those bounds are the
-            // union bbox, a superset of the filled quads, so a label
-            // can still land over a gap between two quads.
+            let baseline = Point {
+                x: frame.origin.x
+                    + frame.x_axis.x * fit.size * 0.25
+                    + frame.y_axis.x * fit.baseline_offset,
+                y: frame.origin.y
+                    + frame.x_axis.y * fit.size * 0.25
+                    + frame.y_axis.y * fit.baseline_offset,
+            };
+            // Clip to the same concrete quad that owns the label. A group
+            // never uses its union bounds, so label ink cannot cross a gap
+            // and obscure unrelated content.
             output.push_str("q\n");
-            output.push_str(&format!(
-                "{} {} {} {} re\nW n\n",
-                format_number(bounds.x),
-                format_number(bounds.y),
-                format_number(bounds.width),
-                format_number(bounds.height)
-            ));
+            push_quad_path(&mut output, frame.quad);
+            output.push_str("W n\n");
             output.push_str("BT\n");
             output.push_str(&format!(
                 "/{} {} Tf\n",
                 params.font_name,
                 format_number(fit.size)
             ));
-            output.push_str(&format!("{} {} Td\n", format_number(x), format_number(y)));
+            output.push_str(&format!(
+                "{} {} {} {} {} {} Tm\n",
+                format_number(frame.x_axis.x),
+                format_number(frame.x_axis.y),
+                format_number(frame.y_axis.x),
+                format_number(frame.y_axis.y),
+                format_number(baseline.x),
+                format_number(baseline.y)
+            ));
             output.push('(');
             output.push_str(&encoded.escaped);
             output.push_str(") Tj\nET\nQ\n");
@@ -2673,11 +2762,28 @@ fn format_number(value: f64) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{MAX_FORM_REDACTION_DEPTH, ensure_supported_operators, redact_form_xobject};
+    use super::{
+        MAX_FORM_REDACTION_DEPTH, OverlayParams, ensure_supported_operators, label_frame,
+        overlay_stream_bytes, redact_form_xobject,
+    };
     use pdf_content::Operation;
-    use pdf_graphics::Matrix;
+    use pdf_graphics::{Color, Matrix, Point, Quad, Rect};
     use pdf_objects::{ObjectRef, PdfFile, XrefForm};
-    use pdf_targets::RedactionMode;
+    use pdf_targets::{NormalizedPageTarget, RedactionMode};
+
+    fn target(quads: Vec<Quad>) -> NormalizedPageTarget {
+        let mut bounds = quads[0].bounding_rect();
+        for quad in &quads[1..] {
+            bounds = bounds.union(&quad.bounding_rect());
+        }
+        NormalizedPageTarget {
+            page_index: 0,
+            quads,
+            bounds,
+            label: Some("[SECRET]".to_string()),
+            plan_index: 0,
+        }
+    }
 
     #[test]
     fn accepts_common_graphics_state_operators() {
@@ -2759,6 +2865,113 @@ mod tests {
             },
         ];
         assert!(ensure_supported_operators(&after).is_err());
+    }
+
+    #[test]
+    fn overlay_maps_the_whole_page_space_for_rotated_pages() {
+        let normalized = target(vec![
+            Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 60.0,
+                height: 15.0,
+            }
+            .to_quad(),
+        ]);
+        let overlay = overlay_stream_bytes(
+            &[&normalized],
+            Color::BLACK,
+            Matrix::rotate_degrees(90),
+            Matrix::identity(),
+            Some(OverlayParams {
+                font_name: "ORPLabel",
+                fallback_text: None,
+            }),
+        )
+        .expect("rotated overlay should serialize");
+        let text = String::from_utf8(overlay.bytes).expect("overlay is ASCII");
+
+        assert!(
+            text.contains("0 -1 1 0 0 0 cm"),
+            "the inverse page rotation must apply to paths and text: {text}"
+        );
+        assert!(
+            text.contains("1 0 0 1 "),
+            "the label's local text frame should remain upright in normalized page space: {text}"
+        );
+    }
+
+    #[test]
+    fn overlay_label_uses_the_rotated_quad_frame_and_clip() {
+        let quad = Quad {
+            points: [
+                Point::new(100.0, 100.0),
+                Point::new(140.0, 120.0),
+                Point::new(130.0, 140.0),
+                Point::new(90.0, 120.0),
+            ],
+        };
+        let normalized = target(vec![quad]);
+        let overlay = overlay_stream_bytes(
+            &[&normalized],
+            Color::BLACK,
+            Matrix::identity(),
+            Matrix::identity(),
+            Some(OverlayParams {
+                font_name: "ORPLabel",
+                fallback_text: None,
+            }),
+        )
+        .expect("rotated-quad overlay should serialize");
+        let text = String::from_utf8(overlay.bytes).expect("overlay is ASCII");
+
+        assert!(
+            text.contains("100 100 m\n140 120 l\n130 140 l\n90 120 l\nh\nW n"),
+            "the label clip must be the concrete rotated quad: {text}"
+        );
+        assert!(
+            text.contains("0.8944 0.4472 -0.4472 0.8944 "),
+            "the text matrix must follow the quad axes: {text}"
+        );
+    }
+
+    #[test]
+    fn quad_group_label_chooses_one_concrete_quad_instead_of_the_union() {
+        let small = Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 20.0,
+            height: 5.0,
+        }
+        .to_quad();
+        let large = Rect {
+            x: 100.0,
+            y: 100.0,
+            width: 50.0,
+            height: 12.0,
+        }
+        .to_quad();
+        let normalized = target(vec![small, large]);
+
+        let frame = label_frame(&normalized).expect("group has usable label quads");
+        assert_eq!(frame.quad, large);
+        assert_eq!(frame.width, 50.0);
+        assert_eq!(frame.height, 12.0);
+    }
+
+    #[test]
+    fn non_parallelogram_label_geometry_fails_explicitly() {
+        let normalized = target(vec![Quad {
+            points: [
+                Point::new(10.0, 10.0),
+                Point::new(50.0, 10.0),
+                Point::new(45.0, 30.0),
+                Point::new(10.0, 30.0),
+            ],
+        }]);
+
+        let error = label_frame(&normalized).expect_err("unsafe label geometry must be rejected");
+        assert!(error.to_string().contains("parallelogram quad"));
     }
 
     #[test]

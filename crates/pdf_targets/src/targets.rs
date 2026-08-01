@@ -74,8 +74,8 @@ pub enum RedactionTarget {
         y: f64,
         width: f64,
         height: f64,
-        /// Optional per-target overlay label, stamped over this target's
-        /// fill in redact mode. Falls back to the plan level
+        /// Optional per-target overlay label, stamped inside this target's
+        /// concrete quad in redact mode. Falls back to the plan level
         /// `overlayText` when absent. Rejected with `UnsupportedOption`
         /// under strip and erase modes, which paint no overlay, so a
         /// label there would be dropped without a trace.
@@ -87,8 +87,9 @@ pub enum RedactionTarget {
         #[serde(rename = "pageIndex")]
         page_index: usize,
         points: [Point; 4],
-        /// Optional per-target overlay label, stamped over this target's
-        /// fill in redact mode. Falls back to the plan level
+        /// Optional per-target overlay label, stamped inside this target's
+        /// quad in redact mode. A labelled quad must be a non-degenerate
+        /// parallelogram so the text frame and clip cannot escape it. Falls back to the plan level
         /// `overlayText` when absent. Rejected with `UnsupportedOption`
         /// under strip and erase modes, which paint no overlay, so a
         /// label there would be dropped without a trace.
@@ -100,8 +101,9 @@ pub enum RedactionTarget {
         #[serde(rename = "pageIndex")]
         page_index: usize,
         quads: Vec<[Point; 4]>,
-        /// Optional per-target overlay label, stamped over this target's
-        /// fill in redact mode. Falls back to the plan level
+        /// Optional per-target overlay label, stamped inside the largest
+        /// non-degenerate parallelogram quad in this group in redact mode.
+        /// Falls back to the plan level
         /// `overlayText` when absent. Rejected with `UnsupportedOption`
         /// under strip and erase modes, which paint no overlay, so a
         /// label there would be dropped without a trace.
@@ -116,6 +118,9 @@ pub struct RedactionPlan {
     pub mode: Option<RedactionMode>,
     #[serde(rename = "fillColor")]
     pub fill_color: Option<FillColor>,
+    /// Fallback label for targets without their own label. Because it is
+    /// applied per target, every target must contain at least one
+    /// non-degenerate parallelogram quad when this is set.
     #[serde(rename = "overlayText")]
     pub overlay_text: Option<String>,
     #[serde(rename = "removeIntersectingAnnotations")]

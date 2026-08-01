@@ -912,12 +912,11 @@ fn label_too_tall_for_a_short_target_is_reported_clipped() {
 }
 
 #[test]
-fn label_is_wrapped_in_a_clip_matching_the_target_bounds() {
+fn label_is_wrapped_in_a_clip_matching_its_concrete_quad() {
     // The counters and the extracted text are both blind to the clip
     // block, so pin the emitted structure: every label must be painted
-    // inside its own `q ... re W n ... Q` clipped to the target bounds,
-    // otherwise an approximate advance width could paint outside the
-    // redacted area.
+    // inside its own `q ... m/l/h W n ... Q` clipped to the actual target
+    // quad, never a bounding rectangle that can include unredacted space.
     use pdf_objects::{PdfObject, decode_stream};
 
     let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
@@ -948,11 +947,12 @@ fn label_is_wrapped_in_a_clip_matching_the_target_bounds() {
     let decoded = decode_stream(stream).expect("content should decode");
     let text = String::from_utf8_lossy(&decoded);
 
-    // (a) the target bounds are installed as a clipping path, inside a
-    // `q`, before the label's own text object.
+    // (a) the concrete target quad is installed as a clipping path, inside
+    // a `q`, before the label's own text object.
+    let clip_path = "72 700 m\n92 700 l\n92 710 l\n72 710 l\nh\nW n";
     let clip_at = text
-        .find("72 700 20 10 re")
-        .unwrap_or_else(|| panic!("clip rect for the target bounds is missing in: {text}"));
+        .find(clip_path)
+        .unwrap_or_else(|| panic!("clip path for the target quad is missing in: {text}"));
     assert!(
         text[..clip_at].ends_with("q\n"),
         "the clip must open its own graphics state, got: {:?}",
@@ -961,7 +961,7 @@ fn label_is_wrapped_in_a_clip_matching_the_target_bounds() {
     let after_clip = &text[clip_at..];
     let w_n_at = after_clip
         .find("W n")
-        .unwrap_or_else(|| panic!("clip rect is never turned into a clipping path in: {text}"));
+        .unwrap_or_else(|| panic!("quad is never turned into a clipping path in: {text}"));
     let bt_at = after_clip
         .find("BT")
         .unwrap_or_else(|| panic!("label text object is missing in: {text}"));
@@ -970,7 +970,7 @@ fn label_is_wrapped_in_a_clip_matching_the_target_bounds() {
         .unwrap_or_else(|| panic!("label show operator is missing in: {text}"));
     assert!(
         w_n_at < bt_at && bt_at < label_at,
-        "expected `re` -> `W n` -> `BT` -> label, got offsets {w_n_at}/{bt_at}/{label_at}"
+        "expected quad -> `W n` -> `BT` -> label, got offsets {w_n_at}/{bt_at}/{label_at}"
     );
 
     // (b) every `q` in the stream is matched by a `Q`, counted as whole

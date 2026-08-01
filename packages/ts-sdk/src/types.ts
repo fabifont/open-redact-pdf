@@ -10,7 +10,7 @@ export type RectTarget = {
   width: number;
   height: number;
   /**
-   * Optional per-target overlay label, stamped over this target's fill in
+   * Optional per-target overlay label, stamped inside this target's concrete quad in
    * `"redact"` mode. Falls back to the plan-level `overlayText` when absent.
    * Rejected with `UnsupportedOption` under `"strip"` and `"erase"`, which
    * paint no overlay, so a label there would be dropped without a trace.
@@ -24,8 +24,9 @@ export type QuadTarget = {
   pageIndex: number;
   points: [Point, Point, Point, Point];
   /**
-   * Optional per-target overlay label, stamped over this target's fill in
-   * `"redact"` mode. Falls back to the plan-level `overlayText` when absent.
+   * Optional per-target overlay label, stamped inside this target's quad in
+   * `"redact"` mode. The quad must be a non-degenerate parallelogram. Falls
+   * back to the plan-level `overlayText` when absent.
    * Rejected with `UnsupportedOption` under `"strip"` and `"erase"`, which
    * paint no overlay, so a label there would be dropped without a trace.
    */
@@ -38,8 +39,9 @@ export type QuadGroupTarget = {
   pageIndex: number;
   quads: Array<[Point, Point, Point, Point]>;
   /**
-   * Optional per-target overlay label, stamped over this target's fill in
-   * `"redact"` mode. Falls back to the plan-level `overlayText` when absent.
+   * Optional per-target overlay label, stamped inside the largest
+   * non-degenerate parallelogram quad in this group in `"redact"` mode.
+   * Falls back to the plan-level `overlayText` when absent.
    * Rejected with `UnsupportedOption` under `"strip"` and `"erase"`, which
    * paint no overlay, so a label there would be dropped without a trace.
    */
@@ -63,6 +65,10 @@ export type RedactionPlan = {
   targets: RedactionTarget[];
   mode?: RedactionMode;
   fillColor?: { r: number; g: number; b: number };
+  /**
+   * Fallback label for targets without their own label. Every target must
+   * contain a non-degenerate parallelogram quad when this is set.
+   */
   overlayText?: string | null;
   removeIntersectingAnnotations?: boolean;
   stripMetadata?: boolean;
@@ -137,8 +143,8 @@ export type ApplyReport = {
    */
   overlayLabelsApplied: number;
   /**
-   * Targets whose label did not fit inside the target bounds even at the
-   * smallest allowed font size. The label is painted clipped to the bounds;
+   * Targets whose label did not fit inside its selected concrete quad even at
+   * the smallest allowed font size. The label is painted clipped to that quad;
    * the full text still lands in the text layer. `targetIndex` refers to the
    * position in the plan's `targets` array.
    */
