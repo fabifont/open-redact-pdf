@@ -2323,6 +2323,56 @@ fn partial_image_flate_masks_pixels() {
 }
 
 #[test]
+fn partial_image_mask_survives_overlay_font_registration() {
+    use pdf_objects::PdfObject;
+
+    let pdf = build_partial_image_flate_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+    let report = document
+        .apply_redactions(label_plan(vec![labeled_rect(
+            152.0, 680.0, 80.0, 80.0, "[IMAGE]",
+        )]))
+        .expect("image masking plus a label should succeed");
+    assert_eq!(report.image_draws_masked, 1);
+    assert_eq!(report.overlay_labels_applied, 1);
+
+    let saved = document.save().expect("save");
+    let (_, _, pixels) = decode_flate_image(&saved);
+    for y in 0..16u32 {
+        for x in 16..32u32 {
+            let offset = ((y * 32 + x) * 3) as usize;
+            assert_eq!(
+                &pixels[offset..offset + 3],
+                &[0, 0, 0],
+                "masked pixel ({x},{y}) was restored by a later resource rewrite"
+            );
+        }
+    }
+
+    let parsed = parse_pdf(&saved).expect("saved PDF should reopen");
+    let image_streams = parsed
+        .file
+        .objects
+        .values()
+        .filter(|object| {
+            matches!(
+                object,
+                PdfObject::Stream(stream)
+                    if stream.dict.get("Subtype").and_then(|value| value.as_name()) == Some("Image")
+            )
+        })
+        .count();
+    assert_eq!(
+        image_streams, 1,
+        "the original unmasked image must not survive as an orphan object"
+    );
+
+    let reopened = PdfDocument::open(&saved).expect("saved PDF should reopen");
+    let extracted = reopened.extract_text(0).expect("label should extract");
+    assert!(extracted.text.contains("[IMAGE]"));
+}
+
+#[test]
 fn partial_image_jpeg_masks_pixels() {
     let pdf = build_partial_image_jpeg_pdf(32, 32);
     let mut document = PdfDocument::open(&pdf).expect("fixture should open");

@@ -151,10 +151,6 @@ pub fn apply_redactions(
         report.form_xobjects_rewritten += form_redactions.len();
         if !form_redactions.is_empty() {
             override_page_xobject_refs(file, &mut pages[page_index], &form_redactions)?;
-            // Refresh local snapshot so downstream code (annotation
-            // removal, overlay font registration, deferred removals)
-            // sees the post-override resources state.
-            page = pages[page_index].clone();
         }
 
         let glyph_removals = collect_glyph_removals(&page_glyphs, &targets);
@@ -246,6 +242,12 @@ pub fn apply_redactions(
                 Err(other) => return Err(other),
             }
         }
+
+        // Partial image masking rewires the authoritative PageInfo resource
+        // dictionary in `pages`. Refresh the local snapshot before any later
+        // resource rewrite (notably overlay-font registration), otherwise a
+        // stale snapshot can restore the original unmasked Image XObject.
+        page = pages[page_index].clone();
 
         // Defer XObject removal so shared objects stay available for other pages
         let mut neutralized_names = outcome.neutralized_names;
