@@ -319,6 +319,141 @@ fn text_item_offsets_stay_valid_across_synthetic_word_breaks() {
 }
 
 #[test]
+fn text_item_offsets_widen_when_visual_order_splices_items() {
+    // Nothing else in the corpus makes an item's byte range wider than the
+    // item's own text, so redefining `byte_end` as `byte_start + text.len()`
+    // used to pass the whole suite. tc-spread-items.pdf forces the widening:
+    // a character spacing wider than the advance itself spreads one show
+    // operator's glyphs far enough apart for a second operator's glyphs to
+    // land between them. The page reads "SPREAD ITEMS\nKLMN\nPR T" where
+    // "KM" and "LN" are one operator each and interleave, and where "PT"
+    // has "R" plus a synthetic word break inside its span.
+    let document = PdfDocument::open(&fixture("tc-spread-items.pdf")).expect("fixture should open");
+    let page = document.extract_text(0).expect("extraction should succeed");
+    assert_eq!(page.text, "SPREAD ITEMS\nKLMN\nPR T");
+    assert!(!page.items.is_empty(), "fixture should produce items");
+
+    // Every range is a valid char boundary pair, and the slice always holds
+    // every character the item drew.
+    let mut slices = Vec::new();
+    for item in &page.items {
+        let slice = page
+            .text
+            .get(item.byte_start..item.byte_end)
+            .unwrap_or_else(|| {
+                panic!(
+                    "offsets {}..{} are not a char boundary of the visual text",
+                    item.byte_start, item.byte_end
+                )
+            });
+        for character in item.text.chars() {
+            assert!(
+                slice.contains(character),
+                "slice {slice:?} must contain every character of item {:?}",
+                item.text
+            );
+        }
+        slices.push((item, slice));
+    }
+
+    // At least one item widened: the slice is strictly longer than the item's
+    // own text because visual order put other characters inside its span.
+    let widened = slices
+        .iter()
+        .filter(|(item, slice)| slice.len() > item.text.len())
+        .collect::<Vec<_>>();
+    assert!(
+        !widened.is_empty(),
+        "no item widened, so the offsets carry no more information than \
+         byte_start + text.len(): {:?}",
+        page.items
+    );
+
+    // A widened slice keeps the item's own first and last character at its
+    // ends, with the spliced characters strictly inside, and holds the
+    // item's characters in order. It is not a contiguous substring: the
+    // whole point is that other glyphs sit between them.
+    for (item, slice) in &widened {
+        let mut item_chars = item.text.chars();
+        let mut wanted = item_chars.next();
+        for character in slice.chars() {
+            if Some(character) == wanted {
+                wanted = item_chars.next();
+            }
+        }
+        assert!(
+            wanted.is_none(),
+            "item {:?} should appear in order inside its slice {slice:?}",
+            item.text
+        );
+        assert_eq!(
+            slice.chars().next(),
+            item.text.chars().next(),
+            "a widened slice must start on the item's own first character"
+        );
+        assert_eq!(
+            slice.chars().next_back(),
+            item.text.chars().next_back(),
+            "a widened slice must end on the item's own last character"
+        );
+    }
+
+    // The interleaved pair widens both ways: "KM" covers "KLM" and "LN"
+    // covers "LMN", each three bytes for two drawn characters.
+    let widened_texts = widened
+        .iter()
+        .map(|(item, slice)| (item.text.as_str(), *slice))
+        .collect::<Vec<_>>();
+    assert!(
+        widened_texts.contains(&("KM", "KLM")) && widened_texts.contains(&("LN", "LMN")),
+        "expected the interleaved pair to widen both ways, got {widened_texts:?}"
+    );
+    // The spliced pair swallows a foreign glyph and a synthetic word break.
+    assert!(
+        widened_texts.contains(&("PT", "PR T")),
+        "expected the spliced item to swallow a word break, got {widened_texts:?}"
+    );
+
+    // At least two items' ranges overlap. "KM" and "LN" overlap without
+    // either containing the other, which no single-item widening could fake.
+    let overlapping = page
+        .items
+        .iter()
+        .enumerate()
+        .flat_map(|(index, left)| {
+            page.items[index + 1..]
+                .iter()
+                .map(move |right| (left, right))
+        })
+        .filter(|(left, right)| {
+            left.byte_start < right.byte_end && right.byte_start < left.byte_end
+        })
+        .count();
+    assert!(
+        overlapping >= 2,
+        "expected at least two overlapping item ranges, found {overlapping}"
+    );
+    let km = page
+        .items
+        .iter()
+        .find(|item| item.text == "KM")
+        .expect("KM item");
+    let ln = page
+        .items
+        .iter()
+        .find(|item| item.text == "LN")
+        .expect("LN item");
+    assert!(
+        km.byte_start < ln.byte_start && ln.byte_start < km.byte_end && km.byte_end < ln.byte_end,
+        "KM {}..{} and LN {}..{} should interleave, not nest",
+        km.byte_start,
+        km.byte_end,
+        ln.byte_start,
+        ln.byte_end
+    );
+}
+
+#[test]
 fn text_item_offsets_are_bytes_not_char_counts() {
     // type0-utf16-h.pdf renders "\u{20000}中": two chars, seven UTF-8 bytes.
     // A char-counting offset and a byte offset agree only at position zero

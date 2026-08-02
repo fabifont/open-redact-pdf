@@ -942,6 +942,87 @@ writeFixture("tj-kerned-words.pdf", {
   trailer: { Root: { ref: [1, 0] } },
 });
 
+// Item byte ranges widen when visual reading order moves other glyphs
+// between an item's own first and last character, and nothing in the
+// committed corpus made that happen: every item's range was exactly its
+// own text, so a regression that redefined the range as
+// `byte_start + text.len()` would have gone unnoticed. This page forces
+// the widening two ways.
+//
+// A character spacing larger than the 7.2pt advance itself blows each
+// show operator's glyphs far enough apart that a second operator's
+// glyphs fit between them. Note that Tc alone cannot open a gap inside
+// one operator: a glyph's bbox width is its full advance, character
+// spacing included, so consecutive glyphs of the same operator always
+// touch. Splicing a second operator through the first is what puts a
+// foreign glyph, and the positional word break that follows it, inside
+// the first item's range.
+//
+// Line one interleaves two operators symmetrically under 4 Tc: K M at 72
+// and L N at 77 land as K L M N, so each item's range covers three
+// characters instead of two and the two ranges overlap without either
+// containing the other.
+//
+// Line two splices a single tight glyph into a wider 12 Tc pair: P T and
+// R land as P R T, and because R ends 4pt before T starts (above the
+// 1.152pt word-break threshold for 12pt text) a synthetic space falls
+// inside the P T item's range too.
+//
+// The two spacings differ because both lines are also graded against the
+// pdftotext oracle, and poppler measures a glyph's extent from its real
+// ink width rather than from the advance. Sweeping the interleave over
+// 2 to 8 Tc against 2 to 10pt offsets, the two engines agree on this
+// page up to 6 Tc and diverge above it, poppler reading the spread pair
+// as two words where this engine reads one. 4 Tc with a 5pt offset sits
+// in the interior of the agreeing region rather than on its edge. The
+// splice line needs the wider 12 Tc to leave room for a word break and
+// agrees there anyway. The font carries an explicit 600/1000 width for
+// every code for the same reason: leaving the widths implicit would have
+// the two engines place the glyphs differently and turn the differential
+// gates into a comparison of two layouts.
+writeFixture("tc-spread-items.pdf", {
+  objects: [
+    { id: 1, value: { Type: "/Catalog", Pages: { ref: [2, 0] } } },
+    { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
+    basePageObjects({
+      pageId: 3,
+      pagesId: 2,
+      contentId: 4,
+      resources: { Font: { F1: { ref: [5, 0] } } },
+    }),
+    {
+      id: 4,
+      stream: {
+        dict: {},
+        data:
+          "BT\n/F1 12 Tf\n" +
+          // Plain anchor line so the page's token statistics are not
+          // decided entirely by the two adversarial lines.
+          "0 Tc\n1 0 0 1 72 700 Tm\n(SPREAD ITEMS) Tj\n" +
+          // Symmetric interleave: K@72 M@83.2 and L@77 N@88.2.
+          "4 Tc\n1 0 0 1 72 660 Tm\n(KM) Tj\n" +
+          "1 0 0 1 77 660 Tm\n(LN) Tj\n" +
+          // Splice plus word break: P@72 T@91.2 with R@80 between them.
+          "12 Tc\n1 0 0 1 72 620 Tm\n(PT) Tj\n" +
+          "0 Tc\n1 0 0 1 80 620 Tm\n(R) Tj\nET\n",
+      },
+    },
+    {
+      id: 5,
+      value: {
+        Type: "/Font",
+        Subtype: "/Type1",
+        BaseFont: "/Helvetica",
+        Encoding: "/WinAnsiEncoding",
+        FirstChar: 32,
+        LastChar: 126,
+        Widths: Array.from({ length: 95 }, () => 600),
+      },
+    },
+  ],
+  trailer: { Root: { ref: [1, 0] } },
+});
+
 // Vector path that uses the v and y Bezier curve operators (single-control
 // shorthand for c). The path traces a filled curved shape directly under the
 // text, so that a redaction target on the text forces the engine to
