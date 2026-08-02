@@ -23,6 +23,8 @@ under `0.x.y`, every minor bump may include behavioural changes that callers sho
 - **text**: Choose the page reading frame by total glyph weight
 - **text**: Lower the word gap threshold to the measured plateau
 - Re-export TextItem from the facade
+- **text**: Give match quad coalescing a total order
+- **ts-sdk**: Drop the inert vendor module declaration
 
 ## [0.7.0] — 2026-08-01
 
