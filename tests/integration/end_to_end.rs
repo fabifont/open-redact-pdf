@@ -67,6 +67,46 @@ fn word_spacing_widens_only_the_single_byte_space_line() {
 }
 
 #[test]
+fn rotated_page_text_is_searchable_in_reading_order() {
+    // rotated-text.pdf draws "Rotated Secret" with Tm 0 1 -1 0, so every
+    // glyph advances upward. Axis-aligned line clustering puts each glyph
+    // on its own line in reverse order, which makes search fail entirely.
+    let document = PdfDocument::open(&fixture("rotated-text.pdf")).expect("fixture should open");
+
+    let matches = document
+        .search_text(0, "Rotated Secret")
+        .expect("search should succeed");
+    assert_eq!(matches.len(), 1, "expected one match, got {matches:?}");
+    assert_eq!(
+        matches[0].text, "Rotated Secret",
+        "the rotated line must come back in reading order"
+    );
+    // Match coalescing (`coalesce_match_quads`) still works on
+    // axis-aligned rects: it merges left-to-right and requires vertical
+    // overlap, so the stacked per-glyph boxes of a vertical line never
+    // join and the match reports one quad per glyph. Every glyph is
+    // covered, so redaction stays correct, but the highlight is not yet
+    // a single box. Tightening the coalescer along the baseline is
+    // separate work from line clustering.
+    assert_eq!(
+        matches[0].quads.len(),
+        "Rotated Secret".chars().count(),
+        "axis-aligned coalescing leaves one quad per glyph on a vertical line"
+    );
+
+    for query in ["Rot", "ted", "Secret"] {
+        assert_eq!(
+            document
+                .search_text(0, query)
+                .expect("search should succeed")
+                .len(),
+            1,
+            "query {query} should match once on the rotated page"
+        );
+    }
+}
+
+#[test]
 fn rectangle_redaction_removes_target_text_but_preserves_other_text() {
     let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
     let report = document

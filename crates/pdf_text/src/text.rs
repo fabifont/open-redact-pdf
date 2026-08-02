@@ -256,19 +256,19 @@ impl PageSearchIndex {
 fn build_visual_display(page: &ExtractedPageText) -> (Vec<char>, Vec<Option<usize>>) {
     let mut lines = build_visual_lines(page);
     for line in &mut lines {
-        line.sort_by(|left, right| {
-            page.glyphs[*left]
-                .bbox
-                .x
-                .partial_cmp(&page.glyphs[*right].bbox.x)
+        let dir = line.dir;
+        line.indices.sort_by(|left, right| {
+            glyph_along_extent(&page.glyphs[*left], dir)
+                .0
+                .partial_cmp(&glyph_along_extent(&page.glyphs[*right], dir).0)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
     }
     lines.sort_by(|left, right| {
-        let left_y = average_line_center_y(page, left);
-        let right_y = average_line_center_y(page, right);
-        right_y
-            .partial_cmp(&left_y)
+        let left_perp = average_line_perp(page, left);
+        let right_perp = average_line_perp(page, right);
+        right_perp
+            .partial_cmp(&left_perp)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
@@ -279,12 +279,14 @@ fn build_visual_display(page: &ExtractedPageText) -> (Vec<char>, Vec<Option<usiz
             display_chars.push('\n');
             display_to_glyph.push(None);
         }
-        let mut previous_rect: Option<Rect> = None;
-        for glyph_index in line {
+        // (end of the previous glyph along the baseline, its bbox height).
+        let mut previous: Option<(f64, f64)> = None;
+        for glyph_index in &line.indices {
             let glyph = &page.glyphs[*glyph_index];
-            if let Some(previous) = previous_rect {
-                let gap = glyph.bbox.x - previous.max_x();
-                let threshold = previous.height.min(glyph.bbox.height).max(1.0) * 0.3;
+            let (along_start, along_end) = glyph_along_extent(glyph, line.dir);
+            if let Some((previous_end, previous_height)) = previous {
+                let gap = along_start - previous_end;
+                let threshold = previous_height.min(glyph.bbox.height).max(1.0) * 0.3;
                 if gap > threshold {
                     display_chars.push(' ');
                     display_to_glyph.push(None);
@@ -292,47 +294,51 @@ fn build_visual_display(page: &ExtractedPageText) -> (Vec<char>, Vec<Option<usiz
             }
             display_chars.push(glyph.text);
             display_to_glyph.push(Some(*glyph_index));
-            previous_rect = Some(glyph.bbox);
+            previous = Some((along_end, glyph.bbox.height));
         }
     }
     (display_chars, display_to_glyph)
 }
 
 /// Per-line aggregates maintained during the greedy grouping pass.
-/// `anchor_y` is the y-centre of the first glyph placed on the line
-/// and never changes — using a fixed reference instead of a running
-/// mean prevents accumulated drift letting near-boundary glyphs from
-/// adjacent rows creep in. `height_ref` is the maximum glyph bbox
-/// height seen so far; updates are O(1) on each join.
+/// `dir` is the writing direction of the glyph that seeded the line, so
+/// glyphs on a different writing axis can never join it. `anchor_perp`
+/// is the perpendicular coordinate of that same first glyph and never
+/// changes — using a fixed reference instead of a running mean prevents
+/// accumulated drift letting near-boundary glyphs from adjacent rows
+/// creep in. `height_ref` is the maximum glyph bbox height seen so far;
+/// updates are O(1) on each join.
 struct LineCluster {
     indices: Vec<usize>,
-    anchor_y: f64,
+    dir: (f64, f64),
+    anchor_perp: f64,
     height_ref: f64,
 }
 
-fn build_visual_lines(page: &ExtractedPageText) -> Vec<Vec<usize>> {
+fn build_visual_lines(page: &ExtractedPageText) -> Vec<LineCluster> {
     let mut indices = (0..page.glyphs.len())
         .filter(|i| page.glyphs[*i].visible)
         .collect::<Vec<_>>();
-    // Deterministic sort: primary y descending, secondary x ascending,
-    // with no threshold-based bucketing. A tolerant bucket (e.g. 1.5 pt)
-    // produced an intransitive comparator — two close-but-distinct lines
-    // would interleave in the sorted output, scrambling their characters
-    // once per-line x-sorting ran. Line grouping itself is handled by
-    // the anchor-based check below, which tolerates intra-line y jitter
-    // from subscripts or baseline adjustments via the proportional
-    // `height_ref * 0.10` window.
+    // Deterministic sort: primary perpendicular coordinate descending,
+    // secondary along-baseline start ascending, with no threshold-based
+    // bucketing. A tolerant bucket (e.g. 1.5 pt) produced an intransitive
+    // comparator — two close-but-distinct lines would interleave in the
+    // sorted output, scrambling their characters once per-line sorting
+    // ran. Both keys are derived from the glyph alone, so the comparator
+    // stays a total order even when the page mixes writing directions.
+    // For horizontal text they are exactly the bbox y-centre and bbox.x.
+    // Line grouping itself is handled by the anchor-based check below,
+    // which tolerates intra-line jitter from subscripts or baseline
+    // adjustments via the proportional `height_ref * 0.10` window.
     indices.sort_by(|left, right| {
-        let left_center = glyph_center_y(&page.glyphs[*left]);
-        let right_center = glyph_center_y(&page.glyphs[*right]);
-        right_center
-            .partial_cmp(&left_center)
+        let (left_perp, left_along) = glyph_sort_key(&page.glyphs[*left]);
+        let (right_perp, right_along) = glyph_sort_key(&page.glyphs[*right]);
+        right_perp
+            .partial_cmp(&left_perp)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| {
-                page.glyphs[*left]
-                    .bbox
-                    .x
-                    .partial_cmp(&page.glyphs[*right].bbox.x)
+                left_along
+                    .partial_cmp(&right_along)
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
     });
@@ -340,13 +346,15 @@ fn build_visual_lines(page: &ExtractedPageText) -> Vec<Vec<usize>> {
     let mut clusters: Vec<LineCluster> = Vec::new();
     for glyph_index in indices {
         let glyph = &page.glyphs[glyph_index];
-        let glyph_center = glyph_center_y(glyph);
+        let glyph_dir = glyph_baseline_dir(glyph);
         let glyph_height = glyph.bbox.height;
-        let glyph_x = glyph.bbox.x;
 
         let target = clusters.iter_mut().find(|cluster| {
-            let last_x = cluster.indices.last().map(|i| page.glyphs[*i].bbox.x);
-            glyph_fits_line(cluster, glyph_center, glyph_height, glyph_x, last_x)
+            let last_along = cluster
+                .indices
+                .last()
+                .map(|i| glyph_along_extent(&page.glyphs[*i], cluster.dir).0);
+            glyph_fits_line(cluster, glyph, glyph_dir, last_along)
         });
 
         match target {
@@ -358,7 +366,8 @@ fn build_visual_lines(page: &ExtractedPageText) -> Vec<Vec<usize>> {
             }
             None => clusters.push(LineCluster {
                 indices: vec![glyph_index],
-                anchor_y: glyph_center,
+                dir: glyph_dir,
+                anchor_perp: glyph_axis_coords(glyph, glyph_dir).1,
                 // Floor at 1pt to keep the tolerance non-degenerate when
                 // the first glyph happens to be zero-height (defensive
                 // only; real glyphs always have positive bbox height).
@@ -366,56 +375,118 @@ fn build_visual_lines(page: &ExtractedPageText) -> Vec<Vec<usize>> {
             }),
         }
     }
-    clusters.into_iter().map(|c| c.indices).collect()
+    clusters
 }
 
-/// Anchor-based line membership check. A glyph fits the line iff its
-/// y-centre is within `height_ref * 0.10` of the line's fixed anchor,
-/// AND its bbox.x does not fall meaningfully behind the most-recently
-/// placed glyph's bbox.x (the x-monotonicity guard, unchanged from the
-/// pre-existing logic). The `1e-6` epsilon keeps rows exactly at the
-/// boundary distance on the split side.
+/// Anchor-based line membership check, expressed in the line's own axes.
+/// A glyph fits the line iff it is written along the same axis, its
+/// perpendicular coordinate is within `height_ref * 0.10` of the line's
+/// fixed anchor, AND its along-baseline start does not fall meaningfully
+/// behind the most-recently placed glyph's (the monotonicity guard,
+/// unchanged in substance from the pre-existing logic). The `1e-6`
+/// epsilon keeps rows exactly at the boundary distance on the split side.
 fn glyph_fits_line(
     cluster: &LineCluster,
-    glyph_center: f64,
-    glyph_height: f64,
-    glyph_bbox_x: f64,
-    last_bbox_x: Option<f64>,
+    glyph: &Glyph,
+    glyph_dir: (f64, f64),
+    last_along_start: Option<f64>,
 ) -> bool {
-    let new_height_ref = cluster.height_ref.max(glyph_height);
-    let y_tolerance = new_height_ref * 0.10;
-    if (glyph_center - cluster.anchor_y).abs() + 1e-6 >= y_tolerance {
+    // Same writing axis. The dot product of two unit vectors exceeds
+    // 0.999 only for directions within ~2.6 degrees of each other, so a
+    // glyph rotated away from the line — or running backwards along the
+    // same axis — starts a line of its own.
+    if cluster.dir.0 * glyph_dir.0 + cluster.dir.1 * glyph_dir.1 <= 0.999 {
         return false;
     }
-    // X-monotonicity guard. A row of text has glyphs whose starting
-    // x coordinates ascend monotonically; a new glyph whose start x
-    // sits meaningfully before the last-encountered glyph's start x
-    // is almost certainly on a different visual row that happens to
-    // be only a point or two apart in y. Use `bbox.x` of each glyph
-    // (not `bbox.max_x()`) because aggressive TJ-array kerning in
-    // compressed text blocks makes successive glyph bboxes overlap
-    // heavily; the start-x of the most-recently appended glyph is a
-    // reliable "line watermark" thanks to the (y-desc, x-asc) feeder
-    // sort.
-    if let Some(last_x) = last_bbox_x {
+    let glyph_height = glyph.bbox.height;
+    let new_height_ref = cluster.height_ref.max(glyph_height);
+    let perp_tolerance = new_height_ref * 0.10;
+    let glyph_perp = glyph_axis_coords(glyph, cluster.dir).1;
+    if (glyph_perp - cluster.anchor_perp).abs() + 1e-6 >= perp_tolerance {
+        return false;
+    }
+    // Monotonicity guard. A row of text has glyphs whose starting
+    // coordinates ascend monotonically along the baseline; a new glyph
+    // that starts meaningfully before the last-encountered glyph is
+    // almost certainly on a different visual row that happens to be
+    // only a point or two away perpendicular to it. Compare the *start*
+    // of each glyph's along-baseline extent (not its end) because
+    // aggressive TJ-array kerning in compressed text blocks makes
+    // successive glyph boxes overlap heavily; the start of the
+    // most-recently appended glyph is a reliable "line watermark"
+    // thanks to the (perp-desc, along-asc) feeder sort.
+    if let Some(last_along) = last_along_start {
         let kerning_slack = 1.0;
-        if glyph_bbox_x + kerning_slack < last_x {
+        if glyph_along_extent(glyph, cluster.dir).0 + kerning_slack < last_along {
             return false;
         }
     }
     true
 }
 
-fn average_line_center_y(page: &ExtractedPageText, line: &[usize]) -> f64 {
+fn average_line_perp(page: &ExtractedPageText, line: &LineCluster) -> f64 {
     let total = line
+        .indices
         .iter()
-        .map(|glyph_index| glyph_center_y(&page.glyphs[*glyph_index]))
+        .map(|glyph_index| glyph_axis_coords(&page.glyphs[*glyph_index], line.dir).1)
         .sum::<f64>();
-    total / line.len().max(1) as f64
+    total / line.indices.len().max(1) as f64
 }
 
-fn glyph_center_y(glyph: &Glyph) -> f64 {
-    glyph.bbox.y + glyph.bbox.height / 2.0
+/// Feeder-sort key for the grouping pass: the glyph's perpendicular
+/// coordinate and the start of its along-baseline extent, both measured
+/// in the glyph's *own* writing direction. Deriving both from a single
+/// glyph keeps the comparator transitive on pages that mix directions.
+fn glyph_sort_key(glyph: &Glyph) -> (f64, f64) {
+    let dir = glyph_baseline_dir(glyph);
+    (
+        glyph_axis_coords(glyph, dir).1,
+        glyph_along_extent(glyph, dir).0,
+    )
+}
+
+/// Unit vector along the glyph's advance direction in page space. Derived
+/// from the glyph quad's first edge, so it stays correct for rotated and
+/// skewed text where the axis-aligned bounding rect does not. A glyph
+/// whose advance is zero has no edge to measure and falls back to the
+/// horizontal axis; on a rotated line such a glyph lands on a line of its
+/// own, which is the pre-existing behaviour for every rotated glyph.
+fn glyph_baseline_dir(glyph: &Glyph) -> (f64, f64) {
+    let [start, advance_corner, _, _] = glyph.quad.points;
+    let (dx, dy) = (advance_corner.x - start.x, advance_corner.y - start.y);
+    let length = dx.hypot(dy);
+    if length <= 1e-9 {
+        (1.0, 0.0)
+    } else {
+        (dx / length, dy / length)
+    }
+}
+
+/// Glyph centre projected onto the line's own axes: distance along the
+/// baseline, and distance perpendicular to it. The centre is taken from
+/// the bounding rect, which is the same point as the quad's centre — a
+/// glyph quad is a parallelogram, so its bounding rect is centred on it.
+/// For `dir = (1.0, 0.0)` this returns exactly (centre x, centre y).
+fn glyph_axis_coords(glyph: &Glyph, dir: (f64, f64)) -> (f64, f64) {
+    let centre_x = glyph.bbox.x + glyph.bbox.width / 2.0;
+    let centre_y = glyph.bbox.y + glyph.bbox.height / 2.0;
+    (
+        centre_x * dir.0 + centre_y * dir.1,
+        -centre_x * dir.1 + centre_y * dir.0,
+    )
+}
+
+/// The glyph's extent along `dir`, as (start, end). For `dir = (1.0, 0.0)`
+/// this returns exactly (bbox.x, bbox.max_x()).
+fn glyph_along_extent(glyph: &Glyph, dir: (f64, f64)) -> (f64, f64) {
+    let mut start = f64::INFINITY;
+    let mut end = f64::NEG_INFINITY;
+    for point in glyph.quad.points {
+        let along = point.x * dir.0 + point.y * dir.1;
+        start = start.min(along);
+        end = end.max(along);
+    }
+    (start, end)
 }
 
 fn normalize_search_text(input: &str) -> String {
@@ -2233,8 +2304,9 @@ fn operand_string(operation: &Operation, index: usize) -> PdfResult<&pdf_objects
 mod tests {
     use super::{
         CompositeEncoding, CompositeFont, DecodedGlyph, ExtractedPageText, Glyph, LoadedFont,
-        SimpleEncoding, SimpleEncodingBase, SimpleFont, build_search_index, coalesce_match_quads,
-        decode_composite_glyphs, decode_font_glyphs, search_page_text,
+        SimpleEncoding, SimpleEncodingBase, SimpleFont, build_search_index, build_visual_lines,
+        coalesce_match_quads, decode_composite_glyphs, decode_font_glyphs, glyph_along_extent,
+        glyph_axis_coords, glyph_baseline_dir, search_page_text,
     };
     use pdf_graphics::{Point, Quad, Rect};
     use std::collections::BTreeMap;
@@ -2565,6 +2637,124 @@ mod tests {
             width_units: 600.0,
             source_form: None,
         }
+    }
+
+    /// Same 9.5 x 12.0 box as `make_glyph`, rotated a quarter turn
+    /// counter-clockwise: the advance runs up the page at a fixed column,
+    /// exactly like `Tm 0 1 -1 0`. Point order matches `Rect::to_quad`
+    /// after that transform, so `points[1] - points[0]` is the advance.
+    fn make_rotated_glyph(text: char, column: f64, along: f64) -> Glyph {
+        let quad = Quad {
+            points: [
+                Point {
+                    x: column + 12.0,
+                    y: along,
+                },
+                Point {
+                    x: column + 12.0,
+                    y: along + 9.5,
+                },
+                Point {
+                    x: column,
+                    y: along + 9.5,
+                },
+                Point {
+                    x: column,
+                    y: along,
+                },
+            ],
+        };
+        let mut glyph = make_glyph(text, 0.0, 0.0);
+        glyph.bbox = quad.bounding_rect();
+        glyph.quad = quad;
+        glyph
+    }
+
+    #[test]
+    fn horizontal_glyph_axes_reduce_to_the_page_axes() {
+        // The direction-aware helpers must be exact no-ops on upright
+        // text: the projections are what the clustering pass used to read
+        // straight off the bounding rect, so any drift here would move
+        // every horizontal line in the corpus.
+        let glyph = make_glyph('a', 12.0, 100.0);
+        let dir = glyph_baseline_dir(&glyph);
+        assert_eq!(dir, (1.0, 0.0), "an upright glyph advances along +x");
+        let (along, perp) = glyph_axis_coords(&glyph, dir);
+        assert_eq!(along, glyph.bbox.x + glyph.bbox.width / 2.0);
+        assert_eq!(
+            perp,
+            glyph.bbox.y + glyph.bbox.height / 2.0,
+            "perpendicular coordinate must equal the old y-centre"
+        );
+        let (start, end) = glyph_along_extent(&glyph, dir);
+        assert_eq!(start, glyph.bbox.x, "extent start must equal bbox.x");
+        assert_eq!(end, glyph.bbox.max_x(), "extent end must equal bbox.max_x");
+    }
+
+    #[test]
+    fn quarter_turn_glyph_reports_its_own_baseline_direction() {
+        let glyph = make_rotated_glyph('a', 40.0, 100.0);
+        let dir = glyph_baseline_dir(&glyph);
+        assert_eq!(dir, (0.0, 1.0), "a quarter-turn glyph advances along +y");
+        let (start, end) = glyph_along_extent(&glyph, dir);
+        assert_eq!((start, end), (100.0, 109.5), "extent runs up the page");
+        let (_, perp) = glyph_axis_coords(&glyph, dir);
+        assert_eq!(
+            perp, -46.0,
+            "perpendicular coordinate is the negated column"
+        );
+    }
+
+    #[test]
+    fn rotated_glyphs_share_one_visual_line_in_reading_order() {
+        // Three glyphs advancing up the page at a fixed column. Clustering
+        // on bounding rects put each one on its own line, in reverse, so
+        // "Rot" could not match and "toR" could.
+        let glyphs = "Rot"
+            .chars()
+            .enumerate()
+            .map(|(index, character)| {
+                make_rotated_glyph(character, 40.0, 100.0 + index as f64 * 9.5)
+            })
+            .collect::<Vec<_>>();
+        let page = ExtractedPageText {
+            page_index: 0,
+            text: "Rot".to_string(),
+            items: Vec::new(),
+            glyphs,
+        };
+        assert_eq!(
+            search_page_text(&page, "Rot").len(),
+            1,
+            "the rotated glyphs must form one line in reading order"
+        );
+        assert!(
+            search_page_text(&page, "toR").is_empty(),
+            "reversed reading order must not match"
+        );
+    }
+
+    #[test]
+    fn glyphs_on_different_writing_axes_never_share_a_line() {
+        // A horizontal glyph and a quarter-turn glyph whose centres land
+        // on the same perpendicular coordinate. Without the writing-axis
+        // check they would merge into one nonsense line.
+        let rotated = make_rotated_glyph('B', 40.0, 100.0);
+        let (_, rotated_perp) = glyph_axis_coords(&rotated, glyph_baseline_dir(&rotated));
+        let horizontal = make_glyph('A', 10.0, rotated_perp - 6.0);
+        let (_, horizontal_perp) = glyph_axis_coords(&horizontal, (1.0, 0.0));
+        assert_eq!(
+            horizontal_perp, rotated_perp,
+            "the two glyphs must be perpendicular-coincident for this test to bite"
+        );
+        let page = ExtractedPageText {
+            page_index: 0,
+            text: "AB".to_string(),
+            items: Vec::new(),
+            glyphs: vec![horizontal, rotated],
+        };
+        let lines = build_visual_lines(&page);
+        assert_eq!(lines.len(), 2, "different writing axes must not merge");
     }
 
     #[test]
