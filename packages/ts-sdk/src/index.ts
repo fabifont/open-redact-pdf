@@ -168,7 +168,7 @@ export function extractText(handle: PdfHandle, pageIndex: number): PageText {
  * too; only their offsets carry the visual order.
  *
  * Payload note: this returns one object per glyph, so a dense page yields
- * thousands of them. Treat it as opt-in — request it for the page a tool
+ * thousands of them. Treat it as opt-in: request it for the page a tool
  * is actually working on rather than for every page of a document.
  */
 export function getPageGlyphs(handle: PdfHandle, pageIndex: number): Glyph[] {

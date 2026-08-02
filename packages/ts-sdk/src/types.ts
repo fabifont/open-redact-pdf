@@ -106,8 +106,11 @@ export type TextItem = {
   /**
    * Byte offset one past the item's last character in the visual-order
    * page text. Equals `byteStart` plus the item's own UTF-8 length when
-   * visual ordering kept the item's glyphs adjacent, and spans a little
-   * more when it did not.
+   * visual ordering kept the item's glyphs adjacent. When it did not, the
+   * range widens to the smallest span holding all of the item's
+   * characters, which can swallow synthetic word breaks and other items
+   * entirely. Two items' ranges can therefore overlap, so the slice is
+   * an extent and not a substring to attribute to this item.
    */
   byteEnd: number;
 };

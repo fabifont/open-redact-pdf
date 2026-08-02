@@ -38,10 +38,15 @@ pub struct PageText {
     /// Human-readable page text assembled from the supported extraction subset.
     pub text: String,
     /// Structured text items with bounding geometry suitable for later
-    /// authoring tools, one per text-showing operator in the order the
-    /// content stream draws them. That is not the order their
-    /// `byte_start` offsets run in: sort by `byte_start` to walk the
-    /// items in reading order.
+    /// authoring tools, one per text-showing operation in the order the
+    /// content stream draws them. An operation is not an operator: a `TJ`
+    /// array yields one item per string element, so a single operator can
+    /// produce several items. Draw order is not the order the items'
+    /// `byte_start` offsets run in. Sorting by `byte_start` gets close to
+    /// reading order, but only approximately: an item's byte range widens
+    /// to cover anything visual ordering placed between its own first and
+    /// last character, so two items' ranges can overlap and no sort of
+    /// whole items can separate them.
     pub items: Vec<TextItem>,
 }
 
@@ -160,8 +165,8 @@ impl PdfDocument {
     /// Extracts page text and geometry for the current supported subset,
     /// choosing the order the text is assembled in.
     ///
-    /// The option changes `text` only. `items` — their text, their
-    /// geometry, and their `byte_start` / `byte_end` — are identical in
+    /// The option changes `text` only. `items`, including their text,
+    /// their geometry, and their `byte_start` / `byte_end`, are identical in
     /// both modes, because an item's offsets record where its glyphs
     /// landed *visually*, which is a property of the page and not of the
     /// string this call happened to return.

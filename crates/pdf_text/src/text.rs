@@ -31,11 +31,13 @@ pub struct TextItem {
     /// [`ExtractedPageText::text`], so `text.get(byte_start..byte_end)` is
     /// always `Some`.
     ///
-    /// For an item whose glyphs stayed adjacent in visual order — the
-    /// common case — that slice is exactly [`TextItem::text`]. When visual
+    /// For an item whose glyphs stayed adjacent in visual order, the
+    /// common case, that slice is exactly [`TextItem::text`]. When visual
     /// ordering moved another item's glyphs, or a word break, in between,
     /// the slice widens to the smallest span holding all of this item's
-    /// characters, so it contains `text` rather than equalling it.
+    /// characters. It then holds every character of `text`, in order, but
+    /// with the spliced characters between them, so it is not a substring
+    /// equal to `text` and two items' spans can overlap.
     pub byte_end: usize,
 }
 
@@ -459,8 +461,8 @@ fn build_visual_display(glyphs: &[Glyph]) -> (Vec<char>, Vec<Option<usize>>) {
     }
     // Lines are ordered against each other in one common frame. A line's
     // own perpendicular coordinate is meaningless outside its own writing
-    // direction — for upright text it is a y, for a quarter-turn run it is
-    // a signed x — so comparing them directly would splice a vertical
+    // direction (for upright text it is a y, for a quarter-turn run it is
+    // a signed x), so comparing them directly would splice a vertical
     // margin label into the middle of the horizontal reading flow at a
     // position decided by an unrelated axis.
     let frame = dominant_line_direction(&lines);
@@ -505,7 +507,7 @@ fn build_visual_display(glyphs: &[Glyph]) -> (Vec<char>, Vec<Option<usize>>) {
 /// `dir` is the writing direction of the glyph that seeded the line, so
 /// glyphs on a different writing axis can never join it. `anchor_perp`
 /// is the perpendicular coordinate of that same first glyph and never
-/// changes — using a fixed reference instead of a running mean prevents
+/// changes, because using a fixed reference instead of a running mean prevents
 /// accumulated drift letting near-boundary glyphs from adjacent rows
 /// creep in. `height_ref` is the maximum glyph bbox height seen so far;
 /// updates are O(1) on each join.
@@ -523,7 +525,7 @@ fn build_visual_lines(glyphs: &[Glyph]) -> Vec<LineCluster> {
     // Deterministic sort: primary perpendicular coordinate descending,
     // secondary along-baseline start ascending, with no threshold-based
     // bucketing. A tolerant bucket (e.g. 1.5 pt) produced an intransitive
-    // comparator — two close-but-distinct lines would interleave in the
+    // comparator: two close-but-distinct lines would interleave in the
     // sorted output, scrambling their characters once per-line sorting
     // ran. Both keys are derived from the glyph alone, so the comparator
     // stays a total order even when the page mixes writing directions.
@@ -604,8 +606,8 @@ fn glyph_fits_line(
 ) -> bool {
     // Same writing axis. The dot product of two unit vectors exceeds
     // 0.999 only for directions within ~2.6 degrees of each other, so a
-    // glyph rotated away from the line — or running backwards along the
-    // same axis — starts a line of its own.
+    // glyph rotated away from the line, or running backwards along the
+    // same axis, starts a line of its own.
     if cluster.dir.0 * glyph_dir.0 + cluster.dir.1 * glyph_dir.1 <= 0.999 {
         return false;
     }
@@ -629,8 +631,8 @@ fn glyph_fits_line(
     // line's anchor, because it reads the feeder order as if it were
     // the along-baseline order, and that only holds between glyphs the
     // feeder could actually order. Glyphs whose perpendicular
-    // coordinates agree to within floating-point residue — every glyph
-    // of an off-axis line, where the projections mix x and y — are fed
+    // coordinates agree to within floating-point residue, which covers
+    // every glyph of an off-axis line where the projections mix x and y, are fed
     // in an order decided by that residue, and rejecting them here is
     // what shredded an angled line into one cluster per glyph. Their
     // order is not this function's problem: it is settled by sorting
@@ -720,7 +722,7 @@ fn glyph_baseline_dir(glyph: &Glyph) -> (f64, f64) {
 
 /// Glyph centre projected onto the line's own axes: distance along the
 /// baseline, and distance perpendicular to it. The centre is taken from
-/// the bounding rect, which is the same point as the quad's centre — a
+/// the bounding rect, which is the same point as the quad's centre: a
 /// glyph quad is a parallelogram, so its bounding rect is centred on it.
 /// For `dir = (1.0, 0.0)` this returns exactly (centre x, centre y).
 fn glyph_axis_coords(glyph: &Glyph, dir: (f64, f64)) -> (f64, f64) {
@@ -3279,6 +3281,22 @@ mod tests {
         assert_eq!(
             wide.content_order_text, "ab",
             "an inferred word break must not leak into the content-stream string"
+        );
+    }
+
+    #[test]
+    fn word_gap_ratio_stays_inside_the_measured_plateau() {
+        // The pair above pins behaviour at one gap each side of the current
+        // ratio, which any value in a wide range would satisfy. The ratio
+        // itself was not chosen from those two glyphs: it comes from
+        // sweeping the real-document differential corpus against poppler,
+        // where every gate stays green from 0.08 to 0.18 and words start
+        // joining above 0.20. Assert the plateau directly so a tuning pass
+        // that walks the ratio out of the measured band fails here rather
+        // than only on a corpus this repository cannot commit.
+        assert!(
+            (0.08..=0.18).contains(&WORD_GAP_HEIGHT_RATIO),
+            "word gap ratio {WORD_GAP_HEIGHT_RATIO} left the measured 0.08 to 0.18 plateau"
         );
     }
 

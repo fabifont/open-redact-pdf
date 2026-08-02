@@ -60,12 +60,13 @@ _DIAGONAL = "poppler shreds 45-degree text into two-character fragments"
 #
 # diagonal-text is the one exception to that direction and needs saying
 # out loud: poppler does not drop the diagonal line, it shreds it into
-# eight two-character fragments, so gate G lands at 0.2500, *below* its
-# band, because ORP emits the two real tokens and the oracle emits eight
-# false ones. What keeps that from hiding a real defect is gate D, which
-# is in band at exactly 1.0000 and stays graded: every non-space character
-# poppler sees, ORP sees, so nothing is lost or invented. Only the gates
-# that compare token *shape* are silenced.
+# eight fragments (six two-character and two one-character), so gate G
+# lands at 0.2500, *below* its band, because ORP emits the two real
+# tokens and the oracle emits eight false ones. What keeps that from
+# hiding a real defect is gate D, which is in band at exactly 1.0000 and
+# stays graded: every non-space character poppler sees, ORP sees, so
+# nothing is lost or invented. Only the gates that compare token *shape*
+# are silenced.
 #
 # All six carry Rust integration coverage too: type0-utf16-h is pinned by
 # an assert_eq! on the whole extracted string, diagonal-text by an
@@ -149,11 +150,14 @@ def test_gate_d_nonspace_parity(devtool_bin, pdf_page):
     extractor emitting every glyph twice would score 2.0. Never relax it to
     a lower bound only.
 
-    This gate never skips. On the oracle-divergent pages the upper bound is
-    dropped and the lower bound is still enforced, because that lower bound
-    is the character-loss alarm and it is the one property here that cannot
-    be faked. Skipping the whole test on those pages would leave losing the
-    hidden OCG block or the surrogate pair completely unguarded.
+    This gate never skips for oracle divergence. On the oracle-divergent
+    pages the upper bound is dropped and the lower bound is still
+    enforced, because that lower bound is the character-loss alarm and it
+    is the one property here that cannot be faked. It does still skip on a
+    page the oracle reads as empty, which is the shared guard every gate
+    here carries. Skipping the whole test on the divergent pages would
+    leave losing the hidden OCG block or the surrogate pair completely
+    unguarded.
     """
     pdf, _ = pdf_page
     orp, oracle = _texts(devtool_bin, pdf_page)

@@ -21,6 +21,10 @@ apps/demo-web/tsconfig.tsbuildinfo
 /*.pdf
 docs/pdf-specs/
 
+# Agent workspace: plans and notes that quote extracted document text.
+.superpowers/
+docs/superpowers/
+
 # Differential harness: local venv, opt-in corpus copies, and Python caches.
 tests/differential/.venv/
 tests/differential/local-corpus/

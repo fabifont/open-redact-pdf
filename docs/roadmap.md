@@ -39,7 +39,7 @@ title: Roadmap
 
 The original MVP roadmap is complete. Future improvements that would broaden coverage beyond the MVP scope:
 
-- Direction-aware match coalescing. Line clustering follows each glyph's baseline, but match quads are still merged in axis-aligned rects, so a rotated match comes back as one quad per glyph (covering, but not shaped like the line).
+- Direction-aware match coalescing. Line clustering follows each glyph's baseline, but match quads are still merged in axis-aligned rects, and that fails in opposite directions at different angles. On a quarter turn nothing merges: the match comes back as one quad per glyph, which tile the line exactly, so coverage is right and only the highlight shape suffers. On a diagonal the axis-aligned boxes overlap so heavily that everything merges into one box spanning the line's full diagonal extent, measured at 56.0 x 56.0 pt against a true rotated extent of 64.8 x 14.4 pt on `diagonal-text.pdf`, a factor of 3.36. That second regime over-removes, because the box covers glyphs the query never matched.
 - Vertical writing-mode CMaps (`-V` variants) and registry-keyed predefined CMaps (e.g. `90ms-RKSJ-H`) for Type0 fonts that don't decode directly to Unicode.
 - ECDH key-agreement recipients (`KeyAgreeRecipientInfo`) under `/Filter /Adobe.PubSec`, and `/SubFilter /adbe.pkcs7.s3` (V=1 RC4-40, deprecated).
 - Partial image rewriting for `Indexed`, `ICCBased`, `JBIG2Decode`, `JPXDecode`, and `CCITTFaxDecode` formats and for `BitsPerComponent` other than 8 (these currently fall back to whole-invocation drop).
