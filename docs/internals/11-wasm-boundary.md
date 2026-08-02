@@ -50,6 +50,8 @@ Report fields added after the first release are optional on the raw side and def
 
 The casing is not uniform in the outbound direction either. `GlyphInfo`, returned by `getPageGlyphs`, carries `#[serde(rename_all = "camelCase")]` on the Rust side, so `widthUnits` arrives already camelCased and the SDK's raw glyph shape reads camelCase names. `TextItem` and `ApplyReport` do not, and are renamed by the SDK. The split is a wart worth resolving before 1.0; until then, the SDK's `Raw*` types are the authoritative statement of what each payload looks like on the wire.
 
+There is no second copy of that statement. The `WasmModule` interface and the `Raw*` types in `packages/ts-sdk/src/index.ts` are the only place the wire shape is written down, and the dynamic `import()` of the vendored glue is cast to `WasmModule` at the call site. An earlier `packages/ts-sdk/src/vendor.d.ts` tried to declare the vendored module by its relative path; TypeScript rejects that (TS2436, an ambient module declaration cannot name a relative module), and `skipLibCheck` hid the error while the file typed nothing. It has been deleted. Regenerating the bundle rewrites `packages/ts-sdk/vendor/pdf-wasm/pdf_wasm.d.ts` from the Rust signatures, so when a wasm export changes, `index.ts` is the one file to update by hand.
+
 ## 6. Memory management
 
 - `freePdf(handle)` calls the generated `.free()` method to release WASM heap memory
