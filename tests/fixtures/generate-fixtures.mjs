@@ -872,6 +872,76 @@ writeFixture("word-spacing-tw.pdf", {
   trailer: { Root: { ref: [1, 0] } },
 });
 
+// Word gaps expressed purely by position, the way a layout engine that
+// places every word itself emits them: no space glyph appears anywhere in
+// the content stream. The engine advances 7.2pt per glyph here (12pt
+// Helvetica with no /Widths, so the 600-unit fallback applies), so
+// "Mario" occupies 72..108 and the Td that follows puts "Rossi" at 112
+// for a 4pt gap. The second line is the control: "Pa" ends at 86.4 and
+// "olo" starts at 86.9, a 0.5pt gap that sits below the word-break
+// threshold (9.6pt glyph height * 0.12 = 1.152pt) and must stay one token.
+//
+// Each line is anchored with Tm rather than an absolute Td on purpose. A
+// Td with a non-zero ty raises the content-order line-break flag, and that
+// break would supply a token boundary the extractor has not actually
+// inferred, hiding the very defect this fixture exists to reproduce. Only
+// the intra-line word jumps use Td, which is what the producers do.
+writeFixture("positional-word-gaps.pdf", {
+  objects: [
+    { id: 1, value: { Type: "/Catalog", Pages: { ref: [2, 0] } } },
+    { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
+    basePageObjects({
+      pageId: 3,
+      pagesId: 2,
+      contentId: 4,
+      resources: { Font: { F1: { ref: [5, 0] } } },
+    }),
+    {
+      id: 4,
+      stream: {
+        dict: {},
+        data:
+          "BT\n/F1 12 Tf\n" +
+          "1 0 0 1 72 700 Tm\n(Mario) Tj\n40 0 Td\n(Rossi) Tj\n" +
+          "1 0 0 1 72 660 Tm\n(Pa) Tj\n14.9 0 Td\n(olo) Tj\nET\n",
+      },
+    },
+    fontObject,
+  ],
+  trailer: { Root: { ref: [1, 0] } },
+});
+
+// The same defect expressed through TJ array adjustments instead of Td:
+// the only thing separating "Mario" from "Rossi" is a -900 kern, which at
+// 12pt moves the pen 10.8pt to the right. The second line carries a -20
+// kern inside a single word, worth 0.24pt, which is what stops a fix from
+// treating every TJ adjustment as a word break. Lines are anchored with Tm
+// for the same reason as positional-word-gaps.pdf.
+writeFixture("tj-kerned-words.pdf", {
+  objects: [
+    { id: 1, value: { Type: "/Catalog", Pages: { ref: [2, 0] } } },
+    { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
+    basePageObjects({
+      pageId: 3,
+      pagesId: 2,
+      contentId: 4,
+      resources: { Font: { F1: { ref: [5, 0] } } },
+    }),
+    {
+      id: 4,
+      stream: {
+        dict: {},
+        data:
+          "BT\n/F1 12 Tf\n" +
+          "1 0 0 1 72 700 Tm\n[(Mario) -900 (Rossi)] TJ\n" +
+          "1 0 0 1 72 660 Tm\n[(Ro) -20 (ssi)] TJ\nET\n",
+      },
+    },
+    fontObject,
+  ],
+  trailer: { Root: { ref: [1, 0] } },
+});
+
 // Vector path that uses the v and y Bezier curve operators (single-control
 // shorthand for c). The path traces a filled curved shape directly under the
 // text, so that a redaction target on the text forces the engine to

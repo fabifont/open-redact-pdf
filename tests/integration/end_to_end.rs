@@ -145,6 +145,96 @@ fn text_at_non_axis_angles_is_searchable_in_reading_order() {
 }
 
 #[test]
+fn positional_word_gaps_extract_as_separate_words() {
+    let document =
+        PdfDocument::open(&fixture("positional-word-gaps.pdf")).expect("fixture should open");
+    let text = document
+        .extract_text(0)
+        .expect("extraction should succeed")
+        .text;
+    assert!(
+        text.contains("Mario Rossi"),
+        "expected a word break, got: {text:?}"
+    );
+    assert!(
+        !text.contains("MarioRossi"),
+        "words must not be glued: {text:?}"
+    );
+    assert!(
+        text.contains("Paolo"),
+        "a sub-threshold positional gap must not split a word: {text:?}"
+    );
+}
+
+#[test]
+fn tj_kerned_word_gaps_extract_as_separate_words() {
+    let document = PdfDocument::open(&fixture("tj-kerned-words.pdf")).expect("fixture should open");
+    let text = document
+        .extract_text(0)
+        .expect("extraction should succeed")
+        .text;
+    assert!(
+        text.contains("Mario Rossi"),
+        "expected a word break, got: {text:?}"
+    );
+    assert!(
+        !text.contains("Ro ssi"),
+        "an intra-word kern must not split: {text:?}"
+    );
+}
+
+#[test]
+fn content_stream_order_stays_available_behind_an_option() {
+    use open_redact_pdf::{ExtractOptions, TextOrder};
+
+    // positional-word-gaps.pdf is the fixture whose two orders differ, so
+    // it is the one that can tell the branches apart: the content stream
+    // draws five words with no space glyph in it, and only the visual
+    // string has the inferred breaks. Asking for ContentStream and getting
+    // the visual string back would pass every assertion below on
+    // rotated-text.pdf alone.
+    let glued =
+        PdfDocument::open(&fixture("positional-word-gaps.pdf")).expect("fixture should open");
+    assert_eq!(
+        glued
+            .extract_text_with_options(
+                0,
+                &ExtractOptions {
+                    order: TextOrder::ContentStream,
+                },
+            )
+            .expect("content order extraction should succeed")
+            .text,
+        "MarioRossiPaolo",
+        "content-stream order must stay unspaced"
+    );
+    assert_eq!(
+        glued
+            .extract_text(0)
+            .expect("visual extraction should succeed")
+            .text,
+        "Mario Rossi\nPaolo",
+        "the default must be visual reading order"
+    );
+
+    let document = PdfDocument::open(&fixture("rotated-text.pdf")).expect("fixture should open");
+    let content = document
+        .extract_text_with_options(
+            0,
+            &ExtractOptions {
+                order: TextOrder::ContentStream,
+            },
+        )
+        .expect("content order extraction should succeed");
+    assert!(content.text.contains("Rotated Secret"));
+
+    let visual = document
+        .extract_text(0)
+        .expect("visual extraction should succeed");
+    assert!(visual.text.contains("Rotated Secret"));
+}
+
+#[test]
 fn rectangle_redaction_removes_target_text_but_preserves_other_text() {
     let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
     let report = document

@@ -1,14 +1,14 @@
 """Extraction gates against the poppler oracle.
 
-Files listed in KNOWN_BAD fail today because extract_text returns the raw
-content-stream string with no inferred word breaks. They xfail only while
-the metric is genuinely out of bounds, so the SP3 fix flips them to real
-passes rather than to XPASS, and a regression after that fix lands is a
-plain failure rather than a return to xfail.
+Every gate here is a plain assertion. The four local-corpus producers that
+used to xfail (Buddy, ING, marzo, sanitized-4) express their word gaps
+positionally rather than with space glyphs, and they failed for as long as
+extraction reported the raw content-stream string; they pass for real now
+that it reports visual reading order, so a regression is a plain failure
+and not a return to xfail.
 
-A partial fix that leaves a file out of bounds still reports xfail, which
-is green. Whoever lands the fix must therefore check that the xfail count
-reaches zero, not merely that the suite is green.
+The only remaining xfail in this suite lives in test_encoding.py and covers
+sanitized-4's encoding-map hole, which is a separate defect.
 """
 
 import tomllib
@@ -20,14 +20,6 @@ import pytest
 from oracles import poppler
 
 THRESHOLDS = tomllib.loads((Path(__file__).parent / "thresholds.toml").read_text())
-
-# Producers whose word gaps are positional rather than explicit space
-# glyphs. The first three lose every gap. sanitized-4 loses only some, but
-# on its worst page 27 of the 29 oracle tokens it misses are still present
-# as substrings of the extracted text, which is the same defect: the
-# characters arrive, the word breaks do not. Its remaining handful of
-# genuinely absent tokens per page is the encoding hole that gate E covers.
-KNOWN_BAD = {"Buddy.pdf", "ING.pdf", "marzo.pdf", "sanitized-4.pdf"}
 
 GATE_A, GATE_C, GATE_D, GATE_G = "A", "C", "D", "G"
 
@@ -41,7 +33,10 @@ _DIAGONAL = "poppler shreds 45-degree text into two-character fragments"
 
 # Gate pairs poppler cannot grade, keyed by fixture and then by gate so that
 # no gate is silenced anywhere without a measured out-of-band value behind
-# it. Measured on page 0 of each fixture:
+# it. Measured on page 0 of each fixture, and re-measured after extraction
+# moved to visual reading order: every value below is unchanged by that
+# move, and a sweep of the whole fixture corpus finds no other page out of
+# band on any gate, so no entry has become unnecessary.
 #
 #   fixture               gate A   gate C recall/jaccard   gate D   gate G
 #   ocg-base-state-off    1.0455   1.0000 / 0.5000         2.0909   2.0000
@@ -103,11 +98,6 @@ def _require_gradable(pdf, gate):
         pytest.skip(f"{pdf.name} gate {gate}: {reason}")
 
 
-def _maybe_xfail(pdf, gate):
-    if pdf.name in KNOWN_BAD:
-        pytest.xfail(f"{pdf.name} fails {gate} until the SP3 spacing fix lands")
-
-
 @pytest.mark.poppler
 def test_gate_a_mean_token_length(devtool_bin, pdf_page):
     pdf, _ = pdf_page
@@ -118,8 +108,6 @@ def test_gate_a_mean_token_length(devtool_bin, pdf_page):
         pytest.skip("oracle produced no tokens for this page")
     ratio = metrics.mean_len(metrics.tokenize(orp)) / metrics.mean_len(oracle_tokens)
     bounds = THRESHOLDS["gate_a"]
-    if not bounds["mean_ratio_min"] <= ratio <= bounds["mean_ratio_max"]:
-        _maybe_xfail(pdf, "gate A")
     assert bounds["mean_ratio_min"] <= ratio <= bounds["mean_ratio_max"], f"mean ratio {ratio:.3f}"
 
 
@@ -134,8 +122,6 @@ def test_gate_b_glued_token_rate(devtool_bin, pdf_page):
     pdf, page = pdf_page
     orp = devtool.extract(devtool_bin, pdf, page)["text"]
     rate = metrics.glued_rate(metrics.tokenize(orp))
-    if rate > THRESHOLDS["gate_b"]["glued_rate_max"]:
-        _maybe_xfail(pdf, "gate B")
     assert rate <= THRESHOLDS["gate_b"]["glued_rate_max"], f"glued rate {rate:.4f}"
 
 
@@ -150,8 +136,6 @@ def test_gate_c_token_recall(devtool_bin, pdf_page):
     got_recall = metrics.recall(orp_tokens, oracle_tokens)
     got_jaccard = metrics.jaccard(orp_tokens, oracle_tokens)
     bounds = THRESHOLDS["gate_c"]
-    if got_recall < bounds["recall_min"] or got_jaccard < bounds["jaccard_min"]:
-        _maybe_xfail(pdf, "gate C")
     assert got_recall >= bounds["recall_min"], f"recall {got_recall:.4f}"
     assert got_jaccard >= bounds["jaccard_min"], f"jaccard {got_jaccard:.4f}"
 
@@ -200,8 +184,6 @@ def test_gate_g_token_count_ratio(devtool_bin, pdf_page):
         pytest.skip("oracle produced no tokens for this page")
     ratio = len(metrics.tokenize(orp)) / len(oracle_tokens)
     bounds = THRESHOLDS["gate_g"]
-    if not bounds["token_count_ratio_min"] <= ratio <= bounds["token_count_ratio_max"]:
-        _maybe_xfail(pdf, "gate G")
     assert bounds["token_count_ratio_min"] <= ratio <= bounds["token_count_ratio_max"], (
         f"token count ratio {ratio:.3f}"
     )

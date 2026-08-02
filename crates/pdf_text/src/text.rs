@@ -72,20 +72,78 @@ pub struct Glyph {
     pub source_form: Option<ObjectRef>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ExtractedPageText {
-    pub page_index: usize,
-    pub text: String,
-    pub items: Vec<TextItem>,
-    pub glyphs: Vec<Glyph>,
+/// Which of the two orders an extraction call reports.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TextOrder {
+    /// Visual reading order: glyphs clustered into lines along their own
+    /// baseline, lines ordered down the page, word breaks inferred from
+    /// inter-glyph gaps. This is what a human reads and what search
+    /// indexes, so it is the default.
+    #[default]
+    Visual,
+    /// The order the content stream draws in, which for many producers is
+    /// neither reading order nor spaced into words. Kept reachable for
+    /// debugging producer quirks; never a substitute for `Visual`.
+    ContentStream,
+}
+
+/// Caller-facing knobs for a single extraction call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtractOptions {
+    pub order: TextOrder,
 }
 
 #[derive(Debug, Clone)]
-pub struct PageSearchIndex {
+pub struct ExtractedPageText {
+    pub page_index: usize,
+    /// Visual reading order: lines clustered along the baseline, with
+    /// inferred word breaks. This is what callers should search and index.
+    pub text: String,
+    /// Raw content-stream order, kept for debugging producer quirks.
+    pub content_order_text: String,
+    pub items: Vec<TextItem>,
+    pub glyphs: Vec<Glyph>,
+    /// `text` as characters, one entry per char, including the synthetic
+    /// spaces and line breaks. Parallel to `display_to_glyph`.
+    pub display_chars: Vec<char>,
+    /// For each entry of `display_chars`, the index into `glyphs` the
+    /// character came from, or `None` for a synthetic space or line break.
+    pub display_to_glyph: Vec<Option<usize>>,
+}
+
+impl ExtractedPageText {
+    /// Assembles a page from the interpreter's output, computing the
+    /// visual-order display artefacts exactly once. Extraction and search
+    /// then read the same two arrays, so what a caller reads back and what
+    /// a query matches against agree by construction rather than by two
+    /// code paths happening to stay in step.
+    fn assemble(
+        page_index: usize,
+        content_order_text: String,
+        items: Vec<TextItem>,
+        glyphs: Vec<Glyph>,
+    ) -> Self {
+        let (display_chars, display_to_glyph) = build_visual_display(&glyphs);
+        Self {
+            page_index,
+            text: display_chars.iter().collect(),
+            content_order_text,
+            items,
+            glyphs,
+            display_chars,
+            display_to_glyph,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PageSearchIndex<'a> {
     normalized_text: String,
     normalized_to_display: Vec<usize>,
-    display_chars: Vec<char>,
-    display_to_glyph: Vec<Option<usize>>,
+    display_chars: &'a [char],
+    display_to_glyph: &'a [Option<usize>],
 }
 
 pub fn analyze_page_text(
@@ -219,12 +277,14 @@ fn expand_match_rect(rect: Rect) -> Rect {
     rect
 }
 
-fn build_search_index(page: &ExtractedPageText) -> PageSearchIndex {
-    let (display_chars, display_to_glyph) = build_visual_display(page);
+/// Folds the page's stored display characters into the normalized form
+/// queries are matched against. The display artefacts themselves are not
+/// rebuilt here: they were computed once when the page was assembled.
+fn build_search_index(page: &ExtractedPageText) -> PageSearchIndex<'_> {
     let mut normalized_text = String::new();
     let mut normalized_to_display = Vec::new();
     let mut previous_was_whitespace = false;
-    for (display_index, character) in display_chars.iter().copied().enumerate() {
+    for (display_index, character) in page.display_chars.iter().copied().enumerate() {
         if character.is_whitespace() {
             if !previous_was_whitespace {
                 normalized_text.push(' ');
@@ -247,25 +307,25 @@ fn build_search_index(page: &ExtractedPageText) -> PageSearchIndex {
     PageSearchIndex {
         normalized_text,
         normalized_to_display,
-        display_chars,
-        display_to_glyph,
+        display_chars: &page.display_chars,
+        display_to_glyph: &page.display_to_glyph,
     }
 }
 
-impl PageSearchIndex {
+impl PageSearchIndex<'_> {
     fn normalized_to_glyph(&self, display_index: usize) -> Option<usize> {
         self.display_to_glyph.get(display_index).copied().flatten()
     }
 }
 
-fn build_visual_display(page: &ExtractedPageText) -> (Vec<char>, Vec<Option<usize>>) {
-    let mut lines = build_visual_lines(page);
+fn build_visual_display(glyphs: &[Glyph]) -> (Vec<char>, Vec<Option<usize>>) {
+    let mut lines = build_visual_lines(glyphs);
     for line in &mut lines {
         let dir = line.dir;
         line.indices.sort_by(|left, right| {
-            glyph_along_extent(&page.glyphs[*left], dir)
+            glyph_along_extent(&glyphs[*left], dir)
                 .0
-                .partial_cmp(&glyph_along_extent(&page.glyphs[*right], dir).0)
+                .partial_cmp(&glyph_along_extent(&glyphs[*right], dir).0)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
     }
@@ -277,8 +337,8 @@ fn build_visual_display(page: &ExtractedPageText) -> (Vec<char>, Vec<Option<usiz
     // position decided by an unrelated axis.
     let frame = dominant_line_direction(&lines);
     lines.sort_by(|left, right| {
-        let left_perp = average_line_perp(page, left, frame);
-        let right_perp = average_line_perp(page, right, frame);
+        let left_perp = average_line_perp(glyphs, left, frame);
+        let right_perp = average_line_perp(glyphs, right, frame);
         right_perp
             .partial_cmp(&left_perp)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -294,7 +354,7 @@ fn build_visual_display(page: &ExtractedPageText) -> (Vec<char>, Vec<Option<usiz
         // (end of the previous glyph along the baseline, its bbox height).
         let mut previous: Option<(f64, f64)> = None;
         for glyph_index in &line.indices {
-            let glyph = &page.glyphs[*glyph_index];
+            let glyph = &glyphs[*glyph_index];
             let (along_start, along_end) = glyph_along_extent(glyph, line.dir);
             if let Some((previous_end, previous_height)) = previous {
                 let gap = along_start - previous_end;
@@ -328,9 +388,9 @@ struct LineCluster {
     height_ref: f64,
 }
 
-fn build_visual_lines(page: &ExtractedPageText) -> Vec<LineCluster> {
-    let mut indices = (0..page.glyphs.len())
-        .filter(|i| page.glyphs[*i].visible)
+fn build_visual_lines(glyphs: &[Glyph]) -> Vec<LineCluster> {
+    let mut indices = (0..glyphs.len())
+        .filter(|i| glyphs[*i].visible)
         .collect::<Vec<_>>();
     // Deterministic sort: primary perpendicular coordinate descending,
     // secondary along-baseline start ascending, with no threshold-based
@@ -344,8 +404,8 @@ fn build_visual_lines(page: &ExtractedPageText) -> Vec<LineCluster> {
     // which tolerates intra-line jitter from subscripts or baseline
     // adjustments via the proportional `height_ref * 0.10` window.
     indices.sort_by(|left, right| {
-        let (left_perp, left_along) = glyph_sort_key(&page.glyphs[*left]);
-        let (right_perp, right_along) = glyph_sort_key(&page.glyphs[*right]);
+        let (left_perp, left_along) = glyph_sort_key(&glyphs[*left]);
+        let (right_perp, right_along) = glyph_sort_key(&glyphs[*right]);
         right_perp
             .partial_cmp(&left_perp)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -358,7 +418,7 @@ fn build_visual_lines(page: &ExtractedPageText) -> Vec<LineCluster> {
 
     let mut clusters: Vec<LineCluster> = Vec::new();
     for glyph_index in indices {
-        let glyph = &page.glyphs[glyph_index];
+        let glyph = &glyphs[glyph_index];
         let glyph_dir = glyph_baseline_dir(glyph);
         let glyph_height = glyph.bbox.height;
 
@@ -366,7 +426,7 @@ fn build_visual_lines(page: &ExtractedPageText) -> Vec<LineCluster> {
             let last_along = cluster
                 .indices
                 .last()
-                .map(|i| glyph_along_extent(&page.glyphs[*i], cluster.dir).0);
+                .map(|i| glyph_along_extent(&glyphs[*i], cluster.dir).0);
             glyph_fits_line(cluster, glyph, glyph_dir, last_along)
         });
 
@@ -461,11 +521,11 @@ fn glyph_fits_line(
 /// Mean perpendicular coordinate of the line's glyphs, measured in
 /// `frame` rather than in the line's own direction, so that lines written
 /// on different axes are comparable numbers.
-fn average_line_perp(page: &ExtractedPageText, line: &LineCluster, frame: (f64, f64)) -> f64 {
+fn average_line_perp(glyphs: &[Glyph], line: &LineCluster, frame: (f64, f64)) -> f64 {
     let total = line
         .indices
         .iter()
-        .map(|glyph_index| glyph_axis_coords(&page.glyphs[*glyph_index], frame).1)
+        .map(|glyph_index| glyph_axis_coords(&glyphs[*glyph_index], frame).1)
         .sum::<f64>();
     total / line.indices.len().max(1) as f64
 }
@@ -606,12 +666,12 @@ fn interpret_page_text(
         0,
     )?;
 
-    Ok(ExtractedPageText {
+    Ok(ExtractedPageText::assemble(
         page_index,
-        text: context.text,
-        items: context.items,
-        glyphs: context.glyphs,
-    })
+        context.text,
+        context.items,
+        context.glyphs,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2371,14 +2431,40 @@ fn operand_string(operation: &Operation, index: usize) -> PdfResult<&pdf_objects
 #[cfg(test)]
 mod tests {
     use super::{
-        CompositeEncoding, CompositeFont, DecodedGlyph, ExtractedPageText, Glyph, LoadedFont,
-        SimpleEncoding, SimpleEncodingBase, SimpleFont, WORD_GAP_HEIGHT_RATIO, build_search_index,
-        build_visual_display, build_visual_lines, coalesce_match_quads, decode_composite_glyphs,
-        decode_font_glyphs, glyph_along_extent, glyph_axis_coords, glyph_baseline_dir,
-        search_page_text,
+        CompositeEncoding, CompositeFont, DecodedGlyph, ExtractOptions, ExtractedPageText, Glyph,
+        LoadedFont, SimpleEncoding, SimpleEncodingBase, SimpleFont, TextOrder,
+        WORD_GAP_HEIGHT_RATIO, build_search_index, build_visual_lines, coalesce_match_quads,
+        decode_composite_glyphs, decode_font_glyphs, glyph_along_extent, glyph_axis_coords,
+        glyph_baseline_dir, search_page_text,
     };
     use pdf_graphics::{Matrix, Point, Quad, Rect};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn extract_options_round_trip_through_their_wire_names() {
+        // Nothing in the engine consumes these wire names yet: the wasm
+        // boundary still calls the default-options wrapper. Pinning them
+        // here is what stops the published spelling from drifting before
+        // the first caller arrives.
+        assert_eq!(
+            serde_json::to_string(&ExtractOptions::default()).expect("serialize"),
+            r#"{"order":"visual"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ExtractOptions {
+                order: TextOrder::ContentStream,
+            })
+            .expect("serialize"),
+            r#"{"order":"contentStream"}"#
+        );
+        // `default` on the container means an absent field is the visual
+        // order rather than a deserialization error.
+        let empty: ExtractOptions = serde_json::from_str("{}").expect("deserialize");
+        assert!(matches!(empty.order, TextOrder::Visual));
+        let explicit: ExtractOptions =
+            serde_json::from_str(r#"{"order":"contentStream"}"#).expect("deserialize");
+        assert!(matches!(explicit.order, TextOrder::ContentStream));
+    }
 
     fn empty_composite(encoding: CompositeEncoding) -> CompositeFont {
         CompositeFont {
@@ -2760,17 +2846,14 @@ mod tests {
         glyph
     }
 
-    fn display_string(page: &ExtractedPageText) -> String {
-        build_visual_display(page).0.into_iter().collect()
-    }
-
-    fn page_of(text: &str, glyphs: Vec<Glyph>) -> ExtractedPageText {
-        ExtractedPageText {
-            page_index: 0,
-            text: text.to_string(),
-            items: Vec::new(),
-            glyphs,
-        }
+    /// A page assembled the way the interpreter assembles one, so `text`
+    /// and the display artefacts are computed from the glyphs rather than
+    /// seeded. `content_text` is the content-stream order string, which is
+    /// what the interpreter would have accumulated while drawing: it is
+    /// deliberately allowed to differ from the visual display, because
+    /// telling those two apart is the whole point of this module.
+    fn page_of(content_text: &str, glyphs: Vec<Glyph>) -> ExtractedPageText {
+        ExtractedPageText::assemble(0, content_text.to_string(), Vec::new(), glyphs)
     }
 
     #[test]
@@ -2808,13 +2891,12 @@ mod tests {
                 .collect::<Vec<_>>();
             let page = page_of("Angled", glyphs);
             assert_eq!(
-                build_visual_lines(&page).len(),
+                build_visual_lines(&page.glyphs).len(),
                 1,
                 "{degrees} degrees: the line must stay in one cluster"
             );
             assert_eq!(
-                display_string(&page),
-                "Angled",
+                page.text, "Angled",
                 "{degrees} degrees: wrong reading order"
             );
         }
@@ -2849,11 +2931,11 @@ mod tests {
         }
         let page = page_of("ABCDEF", glyphs);
         assert_eq!(
-            build_visual_lines(&page).len(),
+            build_visual_lines(&page.glyphs).len(),
             2,
             "a row that restarts must not join the row above it"
         );
-        assert_eq!(display_string(&page), "ABCD\nEF");
+        assert_eq!(page.text, "ABCD\nEF");
     }
 
     #[test]
@@ -2898,7 +2980,7 @@ mod tests {
         );
 
         let page = page_of("AlphaBravoVert", glyphs);
-        assert_eq!(display_string(&page), "Vert\nAlpha\nBravo");
+        assert_eq!(page.text, "Vert\nAlpha\nBravo");
     }
 
     #[test]
@@ -2938,7 +3020,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
         );
-        let lines = build_visual_lines(&page_of("", glyphs.clone()));
+        let lines = build_visual_lines(&glyphs);
         assert_eq!(lines.len(), 4, "three body lines and one stamp");
         assert_eq!(
             lines.iter().map(|line| line.indices.len()).max(),
@@ -2948,8 +3030,7 @@ mod tests {
 
         let page = page_of("", glyphs);
         assert_eq!(
-            display_string(&page),
-            "Alpha one\nBravo two\nCharlie three\nCONFIDENTIAL COPY",
+            page.text, "Alpha one\nBravo two\nCharlie three\nCONFIDENTIAL COPY",
             "the body must read top to bottom regardless of the stamp"
         );
     }
@@ -3001,12 +3082,7 @@ mod tests {
                 make_rotated_glyph(character, 40.0, 100.0 + index as f64 * 9.5)
             })
             .collect::<Vec<_>>();
-        let page = ExtractedPageText {
-            page_index: 0,
-            text: "Rot".to_string(),
-            items: Vec::new(),
-            glyphs,
-        };
+        let page = page_of("Rot", glyphs);
         assert_eq!(
             search_page_text(&page, "Rot").len(),
             1,
@@ -3031,13 +3107,8 @@ mod tests {
             horizontal_perp, rotated_perp,
             "the two glyphs must be perpendicular-coincident for this test to bite"
         );
-        let page = ExtractedPageText {
-            page_index: 0,
-            text: "AB".to_string(),
-            items: Vec::new(),
-            glyphs: vec![horizontal, rotated],
-        };
-        let lines = build_visual_lines(&page);
+        let page = page_of("AB", vec![horizontal, rotated]);
+        let lines = build_visual_lines(&page.glyphs);
         assert_eq!(lines.len(), 2, "different writing axes must not merge");
     }
 
@@ -3067,8 +3138,12 @@ mod tests {
                 make_glyph_with_height('b', 10.1, 0.0, 12.0),
             ],
         );
-        assert_eq!(display_string(&tight), "ab", "tight gap must not split");
+        assert_eq!(tight.text, "ab", "tight gap must not split");
 
+        // The content stream drew two glyphs and no space, so the two
+        // fields must disagree here: the inferred break belongs to the
+        // visual string only, and the content-order string is what a
+        // caller asking for `TextOrder::ContentStream` gets back.
         let wide = page_of(
             "ab",
             vec![
@@ -3076,7 +3151,11 @@ mod tests {
                 make_glyph_with_height('b', 12.5, 0.0, 12.0),
             ],
         );
-        assert_eq!(display_string(&wide), "a b", "wide gap must split");
+        assert_eq!(wide.text, "a b", "wide gap must split");
+        assert_eq!(
+            wide.content_order_text, "ab",
+            "an inferred word break must not leak into the content-stream string"
+        );
     }
 
     #[test]
@@ -3088,12 +3167,7 @@ mod tests {
             .enumerate()
             .map(|(i, c)| make_glyph(c, i as f64 * 10.0, 100.0))
             .collect();
-        let page = ExtractedPageText {
-            page_index: 0,
-            text: "café and tea".to_string(),
-            items: Vec::new(),
-            glyphs,
-        };
+        let page = page_of("café and tea", glyphs);
         let matches = search_page_text(&page, "and");
         assert_eq!(matches.len(), 1, "should find exactly one 'and'");
         assert_eq!(
@@ -3110,12 +3184,7 @@ mod tests {
             .enumerate()
             .map(|(i, c)| make_glyph(c, i as f64 * 10.0, 100.0))
             .collect();
-        let page = ExtractedPageText {
-            page_index: 0,
-            text: "aé b".to_string(),
-            items: Vec::new(),
-            glyphs,
-        };
+        let page = page_of("aé b", glyphs);
         let index = build_search_index(&page);
         assert_eq!(
             index.normalized_to_display.len(),
@@ -3181,12 +3250,7 @@ mod tests {
             make_glyph_with_height('B', 72.0, row_b_y, h),
             make_glyph_with_height('C', 72.0, row_c_y, h),
         ];
-        let page = ExtractedPageText {
-            page_index: 0,
-            text: "ABC".to_string(),
-            items: Vec::new(),
-            glyphs,
-        };
+        let page = page_of("ABC", glyphs);
         let matches_ab = search_page_text(&page, "AB");
         assert!(
             matches_ab.is_empty(),
@@ -3221,12 +3285,7 @@ mod tests {
             // between them in the display string.
             make_glyph_with_height('W', 18.0, -0.96, 6.4),
         ];
-        let page = ExtractedPageText {
-            page_index: 0,
-            text: "HW".to_string(),
-            items: Vec::new(),
-            glyphs,
-        };
+        let page = page_of("HW", glyphs);
         let matches = search_page_text(&page, "HW");
         assert_eq!(
             matches.len(),

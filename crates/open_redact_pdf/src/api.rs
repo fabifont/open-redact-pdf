@@ -114,12 +114,28 @@ impl PdfDocument {
         Ok(page.page_box.size().into())
     }
 
-    /// Extracts page text and geometry for the current supported subset.
+    /// Extracts page text and geometry for the current supported subset,
+    /// in visual reading order.
     pub fn extract_text(&self, page_index: usize) -> PdfResult<PageText> {
+        self.extract_text_with_options(page_index, &ExtractOptions::default())
+    }
+
+    /// Extracts page text and geometry for the current supported subset,
+    /// choosing the order the text is assembled in. Only `text` changes
+    /// with the option; `items` and their geometry do not.
+    pub fn extract_text_with_options(
+        &self,
+        page_index: usize,
+        options: &ExtractOptions,
+    ) -> PdfResult<PageText> {
         let extracted = self.cached_page_text(page_index)?;
+        let text = match options.order {
+            TextOrder::Visual => extracted.text.clone(),
+            TextOrder::ContentStream => extracted.content_order_text.clone(),
+        };
         Ok(PageText {
             page_index,
-            text: extracted.text.clone(),
+            text,
             items: extracted.items.clone(),
         })
     }
@@ -185,4 +201,4 @@ impl PdfDocument {
 pub use pdf_objects::PdfError;
 pub use pdf_redact::OverlayLabelClip;
 pub use pdf_targets::{FillColor, RedactionMode, RedactionPlan, RedactionTarget};
-pub use pdf_text::TextMatch;
+pub use pdf_text::{ExtractOptions, TextMatch, TextOrder};
