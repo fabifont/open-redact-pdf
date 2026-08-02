@@ -2302,6 +2302,26 @@ mod tests {
     }
 
     #[test]
+    fn word_spacing_survives_a_differences_remap_of_code_32() {
+        // The converse of the /Differences case above: 9.3.3 keys word
+        // spacing on the code, not on the glyph, so code 32 keeps its Tw
+        // even when an /Encoding remaps it to something that is not a space.
+        let mut differences = BTreeMap::new();
+        differences.insert(0x20u8, "bullet".to_string());
+        let glyphs = decode_font_glyphs(&LoadedFont::Simple(simple_font(differences)), b" ")
+            .expect("simple decode");
+        assert_eq!(
+            glyph_text(&glyphs[0]),
+            "\u{2022}",
+            "code 32 renders a bullet"
+        );
+        assert!(
+            glyphs[0].applies_word_spacing,
+            "code 32 must receive Tw whatever glyph it maps to"
+        );
+    }
+
+    #[test]
     fn ucs2_h_decodes_bmp_codes_directly_to_unicode() {
         // "中文" as UCS-2 BE = [0x4E,0x2D, 0x65,0x87]. No ToUnicode map.
         let font = empty_composite(CompositeEncoding::Ucs2H);

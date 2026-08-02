@@ -21,6 +21,52 @@ fn extracts_text_from_simple_fixture() {
 }
 
 #[test]
+fn word_spacing_widens_only_the_single_byte_space_line() {
+    // word-spacing-tw.pdf draws two lines under `20 Tw`, both three glyphs
+    // wide at 600/1000 em and 12pt, so each line's glyphs advance
+    // 3 * 0.6 * 12 = 21.6pt before word spacing:
+    //
+    //   "A B" in Helvetica, whose space is the single-byte code 32
+    //   "C D" in Identity-H, whose space is the two-byte code <0020>
+    //
+    // PDF 32000-1 § 9.3.3 applies Tw to the single-byte character code 32
+    // only, so the simple line must gain the full 20pt and the composite
+    // line must gain nothing, even though both spaces decode to U+0020.
+    // Anything that keys word spacing off the decoded text instead of the
+    // code width widens the composite line too and fails here.
+    let document = PdfDocument::open(&fixture("word-spacing-tw.pdf")).expect("fixture should open");
+    let extracted = document
+        .extract_text(0)
+        .expect("text extraction should succeed");
+    assert_eq!(extracted.text, "A B\nC D");
+    assert_eq!(extracted.items.len(), 2, "one item per show-text operation");
+
+    let simple = &extracted.items[0];
+    let composite = &extracted.items[1];
+    assert_eq!(simple.text, "A B");
+    assert_eq!(composite.text, "C D");
+
+    let glyph_advance = 3.0 * 0.6 * 12.0;
+    let word_spacing = 20.0;
+    assert!(
+        (simple.bbox.width - (glyph_advance + word_spacing)).abs() < 0.5,
+        "single-byte space must receive Tw: expected width {}, got {}",
+        glyph_advance + word_spacing,
+        simple.bbox.width
+    );
+    assert!(
+        (composite.bbox.width - glyph_advance).abs() < 0.5,
+        "two-byte composite space must not receive Tw: expected width {}, got {}",
+        glyph_advance,
+        composite.bbox.width
+    );
+    assert!(
+        (simple.bbox.width - composite.bbox.width - word_spacing).abs() < 0.5,
+        "the only difference between the two lines must be the 20pt of word spacing"
+    );
+}
+
+#[test]
 fn rectangle_redaction_removes_target_text_but_preserves_other_text() {
     let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
     let report = document

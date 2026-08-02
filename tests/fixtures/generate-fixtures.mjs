@@ -721,6 +721,91 @@ writeFixture("type0-utf16-h.pdf", {
   trailer: { Root: { ref: [1, 0] } },
 });
 
+// Non-zero word spacing (Tw) on two lines that decode to the same text
+// through different code widths. PDF 32000-1 § 9.3.3 applies Tw to the
+// single-byte character code 32 only, so the simple Helvetica line must
+// pick up the extra 20 units on its space while the Identity-H line,
+// whose space is the two-byte code <0020>, must not. Both fonts advance
+// 600/1000 em per glyph (Helvetica has no /Widths so the engine's 600
+// fallback applies; the CIDFont declares DW 600), which makes the two
+// lines geometrically identical apart from the word spacing.
+writeFixture("word-spacing-tw.pdf", {
+  objects: [
+    { id: 1, value: { Type: "/Catalog", Pages: { ref: [2, 0] } } },
+    { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
+    basePageObjects({
+      pageId: 3,
+      pagesId: 2,
+      contentId: 4,
+      resources: { Font: { F1: { ref: [5, 0] }, F2: { ref: [6, 0] } } },
+    }),
+    {
+      id: 4,
+      stream: {
+        dict: {},
+        data:
+          // Simple font: the space is the single-byte code 32, so Tw applies.
+          "BT\n/F1 12 Tf\n20 Tw\n72 700 Td\n(A B) Tj\nET\n" +
+          // Identity-H: <0043 0020 0044> is "C D", but its space is a
+          // two-byte code, so Tw must not apply.
+          "BT\n/F2 12 Tf\n20 Tw\n72 660 Td\n<004300200044> Tj\nET\n",
+      },
+    },
+    fontObject,
+    {
+      id: 6,
+      value: {
+        Type: "/Font",
+        Subtype: "/Type0",
+        BaseFont: "/DemoCIDFont",
+        Encoding: "/Identity-H",
+        DescendantFonts: [{ ref: [7, 0] }],
+        ToUnicode: { ref: [8, 0] },
+      },
+    },
+    {
+      id: 7,
+      value: {
+        Type: "/Font",
+        Subtype: "/CIDFontType2",
+        BaseFont: "/DemoCIDFont",
+        CIDSystemInfo: {
+          Registry: "Adobe",
+          Ordering: "Identity",
+          Supplement: 0,
+        },
+        DW: 600,
+      },
+    },
+    {
+      id: 8,
+      stream: {
+        dict: {},
+        data:
+          "/CIDInit /ProcSet findresource begin\n" +
+          "12 dict begin\n" +
+          "begincmap\n" +
+          "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n" +
+          "/CMapName /Adobe-Identity-UCS def\n" +
+          "/CMapType 2 def\n" +
+          "1 begincodespacerange\n" +
+          "<0000> <FFFF>\n" +
+          "endcodespacerange\n" +
+          "3 beginbfchar\n" +
+          "<0043> <0043>\n" +
+          "<0020> <0020>\n" +
+          "<0044> <0044>\n" +
+          "endbfchar\n" +
+          "endcmap\n" +
+          "CMapName currentdict /CMap defineresource pop\n" +
+          "end\n" +
+          "end\n",
+      },
+    },
+  ],
+  trailer: { Root: { ref: [1, 0] } },
+});
+
 // Vector path that uses the v and y Bezier curve operators (single-control
 // shorthand for c). The path traces a filled curved shape directly under the
 // text, so that a redaction target on the text forces the engine to
