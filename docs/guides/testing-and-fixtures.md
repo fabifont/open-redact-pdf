@@ -93,7 +93,9 @@ Thresholds live in `tests/differential/thresholds.toml` and were measured, not g
 
 Gate D is the character-loss canary and its band is two-sided on purpose: the ratio is unbounded above, so an extractor that emitted every glyph twice would score 2.0. Do not relax it to a lower bound only. Gate G exists because gates A through C all improve monotonically as a word-gap threshold drops, so without it a tuning pass could shatter real words and still look better.
 
-Gates A, C, D, and G skip on the small set of pages where poppler's own output drops content that is really there, listed with a reason each in `ORACLE_DIVERGENT` in `tests/differential/test_extract_spacing.py`. That covers optional-content visibility, which poppler applies and this engine deliberately does not, sub-point row merging, and one surrogate-pair decode. Gates B and E need no oracle and keep running on those pages.
+A few fixture pages cannot be graded against poppler, because poppler's own output drops content that is really there: optional-content visibility, which poppler applies and this engine deliberately does not, sub-point row merging, and one surrogate-pair decode. `ORACLE_DIVERGENT` in `tests/differential/test_extract_spacing.py` records those exemptions keyed by fixture **and** by gate, each one backed by a measured out-of-band value. Gate pairs that are in band are not exempt, so gate C still grades the dense-layout fixtures, where it currently scores a perfect recall and Jaccard and is the strongest regression signal the committed corpus has for visual ordering.
+
+Gate D never skips. On an exempt page it drops its upper bound and still enforces its lower bound, because every measured divergence runs one way: poppler losing content can only make extraction look richer than the oracle, never poorer. Keeping the lower bound means losing the hidden optional-content block or the surrogate pair is still caught.
 
 ### Fixture coverage gap
 

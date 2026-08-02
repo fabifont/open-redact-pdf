@@ -14,8 +14,13 @@ order-insensitive metrics. The gates and their measured thresholds live in
 one protects against.
 
 Gates that fail today on known-bad inputs call `pytest.xfail` only when the
-metric is actually out of bounds, so a later fix flips them to green rather
-than to XPASS. A partial fix cannot pass silently.
+metric is actually out of bounds, so a later fix flips them to real passes
+rather than to XPASS, and a regression after that fix is a plain failure
+rather than a return to xfail.
+
+A partial fix that leaves a file out of bounds still reports xfail, which
+still looks green. Whoever lands the fix must therefore confirm the xfail
+count reaches zero, not merely that the suite is green.
 
 ## Running it
 
