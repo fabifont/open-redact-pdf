@@ -1,0 +1,16 @@
+[project]
+name = "orp-differential"
+version = "0.0.0"
+requires-python = ">=3.10"
+dependencies = ["pytest>=8"]
+
+[project.optional-dependencies]
+oracles = ["pymupdf>=1.24"]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+markers = [
+    "poppler: requires the pdftotext binary",
+    "pymupdf: requires the PyMuPDF module",
+    "local_corpus: requires the gitignored real PDFs in the repo root",
+]

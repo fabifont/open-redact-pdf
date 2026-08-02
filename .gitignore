@@ -20,3 +20,9 @@ apps/demo-web/tsconfig.tsbuildinfo
 # repo root so that committed fixtures under tests/fixtures/ are unaffected.
 /*.pdf
 docs/pdf-specs/
+
+# Differential harness: local venv, opt-in corpus copies, and Python caches.
+tests/differential/.venv/
+tests/differential/local-corpus/
+.pytest_cache/
+__pycache__/
