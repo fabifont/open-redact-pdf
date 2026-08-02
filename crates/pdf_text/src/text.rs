@@ -264,9 +264,16 @@ fn build_visual_display(page: &ExtractedPageText) -> (Vec<char>, Vec<Option<usiz
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
     }
+    // Lines are ordered against each other in one common frame. A line's
+    // own perpendicular coordinate is meaningless outside its own writing
+    // direction — for upright text it is a y, for a quarter-turn run it is
+    // a signed x — so comparing them directly would splice a vertical
+    // margin label into the middle of the horizontal reading flow at a
+    // position decided by an unrelated axis.
+    let frame = dominant_line_direction(&lines);
     lines.sort_by(|left, right| {
-        let left_perp = average_line_perp(page, left);
-        let right_perp = average_line_perp(page, right);
+        let left_perp = average_line_perp(page, left, frame);
+        let right_perp = average_line_perp(page, right, frame);
         right_perp
             .partial_cmp(&left_perp)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -378,13 +385,23 @@ fn build_visual_lines(page: &ExtractedPageText) -> Vec<LineCluster> {
     clusters
 }
 
+/// Perpendicular distance below which two glyphs are on the same row by
+/// definition. No layout separates two rows by a millionth of a point,
+/// and page-space coordinates cannot carry more residue than that: a
+/// 14400 pt maximum page dimension against a 1e-16 relative epsilon,
+/// a few matrix operations deep, is on the order of 1e-11 pt. Both
+/// failure directions are therefore harmless, which is what makes a
+/// fixed epsilon defensible here and not in the ordering key.
+const SAME_ROW_PERP_EPSILON: f64 = 1e-6;
+
 /// Anchor-based line membership check, expressed in the line's own axes.
 /// A glyph fits the line iff it is written along the same axis, its
 /// perpendicular coordinate is within `height_ref * 0.10` of the line's
-/// fixed anchor, AND its along-baseline start does not fall meaningfully
-/// behind the most-recently placed glyph's (the monotonicity guard,
-/// unchanged in substance from the pre-existing logic). The `1e-6`
-/// epsilon keeps rows exactly at the boundary distance on the split side.
+/// fixed anchor, AND, when it sits on a *measurably* different
+/// perpendicular coordinate, its along-baseline start does not fall
+/// behind the most-recently placed glyph's. The `1e-6` epsilon on the
+/// tolerance test keeps rows exactly at the boundary distance on the
+/// split side.
 fn glyph_fits_line(
     cluster: &LineCluster,
     glyph: &Glyph,
@@ -401,36 +418,63 @@ fn glyph_fits_line(
     let glyph_height = glyph.bbox.height;
     let new_height_ref = cluster.height_ref.max(glyph_height);
     let perp_tolerance = new_height_ref * 0.10;
-    let glyph_perp = glyph_axis_coords(glyph, cluster.dir).1;
-    if (glyph_perp - cluster.anchor_perp).abs() + 1e-6 >= perp_tolerance {
+    let perp_distance = (glyph_axis_coords(glyph, cluster.dir).1 - cluster.anchor_perp).abs();
+    if perp_distance + 1e-6 >= perp_tolerance {
         return false;
     }
-    // Monotonicity guard. A row of text has glyphs whose starting
-    // coordinates ascend monotonically along the baseline; a new glyph
-    // that starts meaningfully before the last-encountered glyph is
-    // almost certainly on a different visual row that happens to be
-    // only a point or two away perpendicular to it. Compare the *start*
-    // of each glyph's along-baseline extent (not its end) because
-    // aggressive TJ-array kerning in compressed text blocks makes
-    // successive glyph boxes overlap heavily; the start of the
-    // most-recently appended glyph is a reliable "line watermark"
-    // thanks to the (perp-desc, along-asc) feeder sort.
-    if let Some(last_along) = last_along_start {
-        let kerning_slack = 1.0;
-        if glyph_along_extent(glyph, cluster.dir).0 + kerning_slack < last_along {
-            return false;
+    // Monotonicity guard. Two rows can sit closer than the tolerance
+    // above, and then the only thing that separates them is that the
+    // second row restarts: a glyph whose along-baseline start falls
+    // behind the most-recently placed glyph's belongs to a different
+    // row. Compare the *start* of each glyph's extent (not its end)
+    // because aggressive TJ-array kerning in compressed text blocks
+    // makes successive glyph boxes overlap heavily; the start of the
+    // most-recently appended glyph is a reliable "line watermark".
+    //
+    // The guard only applies to a glyph that is measurably off the
+    // line's anchor, because it reads the feeder order as if it were
+    // the along-baseline order, and that only holds between glyphs the
+    // feeder could actually order. Glyphs whose perpendicular
+    // coordinates agree to within floating-point residue — every glyph
+    // of an off-axis line, where the projections mix x and y — are fed
+    // in an order decided by that residue, and rejecting them here is
+    // what shredded an angled line into one cluster per glyph. Their
+    // order is not this function's problem: it is settled by sorting
+    // each finished line along its own baseline.
+    if perp_distance > SAME_ROW_PERP_EPSILON {
+        if let Some(last_along) = last_along_start {
+            let kerning_slack = 1.0;
+            if glyph_along_extent(glyph, cluster.dir).0 + kerning_slack < last_along {
+                return false;
+            }
         }
     }
     true
 }
 
-fn average_line_perp(page: &ExtractedPageText, line: &LineCluster) -> f64 {
+/// Mean perpendicular coordinate of the line's glyphs, measured in
+/// `frame` rather than in the line's own direction, so that lines written
+/// on different axes are comparable numbers.
+fn average_line_perp(page: &ExtractedPageText, line: &LineCluster, frame: (f64, f64)) -> f64 {
     let total = line
         .indices
         .iter()
-        .map(|glyph_index| glyph_axis_coords(&page.glyphs[*glyph_index], line.dir).1)
+        .map(|glyph_index| glyph_axis_coords(&page.glyphs[*glyph_index], frame).1)
         .sum::<f64>();
     total / line.indices.len().max(1) as f64
+}
+
+/// The direction the page is mostly written in: the direction of the line
+/// carrying the most glyphs, taking the first such line so the choice is
+/// stable. A page with no glyphs, or one written entirely upright, yields
+/// the page's own axes, which makes the cross-line ordering reduce to
+/// "topmost first" exactly as it does for horizontal-only documents.
+fn dominant_line_direction(lines: &[LineCluster]) -> (f64, f64) {
+    lines
+        .iter()
+        .min_by_key(|line| std::cmp::Reverse(line.indices.len()))
+        .map(|line| line.dir)
+        .unwrap_or((1.0, 0.0))
 }
 
 /// Feeder-sort key for the grouping pass: the glyph's perpendicular
@@ -2304,11 +2348,11 @@ fn operand_string(operation: &Operation, index: usize) -> PdfResult<&pdf_objects
 mod tests {
     use super::{
         CompositeEncoding, CompositeFont, DecodedGlyph, ExtractedPageText, Glyph, LoadedFont,
-        SimpleEncoding, SimpleEncodingBase, SimpleFont, build_search_index, build_visual_lines,
-        coalesce_match_quads, decode_composite_glyphs, decode_font_glyphs, glyph_along_extent,
-        glyph_axis_coords, glyph_baseline_dir, search_page_text,
+        SimpleEncoding, SimpleEncodingBase, SimpleFont, build_search_index, build_visual_display,
+        build_visual_lines, coalesce_match_quads, decode_composite_glyphs, decode_font_glyphs,
+        glyph_along_extent, glyph_axis_coords, glyph_baseline_dir, search_page_text,
     };
-    use pdf_graphics::{Point, Quad, Rect};
+    use pdf_graphics::{Matrix, Point, Quad, Rect};
     use std::collections::BTreeMap;
 
     fn empty_composite(encoding: CompositeEncoding) -> CompositeFont {
@@ -2668,6 +2712,166 @@ mod tests {
         glyph.bbox = quad.bounding_rect();
         glyph.quad = quad;
         glyph
+    }
+
+    /// A glyph laid out the way the engine lays one out: the same
+    /// 9.5 x 12.0 text-space box as `make_glyph`, advanced along the text
+    /// baseline and pushed through `text_to_page`. Building the quad from
+    /// a matrix rather than by hand reproduces the floating-point residue
+    /// real page coordinates carry.
+    fn make_transformed_glyph(text: char, along: f64, text_to_page: Matrix) -> Glyph {
+        let local = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 9.5,
+            height: 12.0,
+        };
+        let quad = local
+            .to_quad()
+            .transform(Matrix::translate(along, 0.0).multiply(text_to_page));
+        let mut glyph = make_glyph(text, 0.0, 0.0);
+        glyph.bbox = quad.bounding_rect();
+        glyph.quad = quad;
+        glyph
+    }
+
+    fn display_string(page: &ExtractedPageText) -> String {
+        build_visual_display(page).0.into_iter().collect()
+    }
+
+    fn page_of(text: &str, glyphs: Vec<Glyph>) -> ExtractedPageText {
+        ExtractedPageText {
+            page_index: 0,
+            text: text.to_string(),
+            items: Vec::new(),
+            glyphs,
+        }
+    }
+
+    #[test]
+    fn angled_lines_group_and_read_correctly_at_every_angle() {
+        // The clustering keys are constant along a line only in exact
+        // arithmetic. At any angle that is not a multiple of 90 degrees
+        // the projections mix x and y, so they carry residue, the feeder
+        // sort orders glyphs of one line by that residue, and a
+        // restart-guard that trusts the feeder order rejects every glyph
+        // from its own line. Each of these angles produced one cluster
+        // per glyph, and no search hit at all, before the guard was
+        // restricted to glyphs that are measurably off the line.
+        for degrees in [
+            -45.0, -1.0, -0.35, -0.1, 0.0, 0.35, 1.0, 5.0, 15.0, 45.0, 60.0, 89.0, 90.0, 180.0,
+            270.0,
+        ] {
+            let radians: f64 = degrees * std::f64::consts::PI / 180.0;
+            // Five decimals is what a producer writes into a Tm operand.
+            let round = |value: f64| (value * 1e5).round() / 1e5;
+            let (cos, sin) = (round(radians.cos()), round(radians.sin()));
+            let text_to_page = Matrix {
+                a: cos,
+                b: sin,
+                c: -sin,
+                d: cos,
+                e: 200.0,
+                f: 300.0,
+            };
+            let glyphs = "Angled"
+                .chars()
+                .enumerate()
+                .map(|(index, character)| {
+                    make_transformed_glyph(character, index as f64 * 9.5, text_to_page)
+                })
+                .collect::<Vec<_>>();
+            let page = page_of("Angled", glyphs);
+            assert_eq!(
+                build_visual_lines(&page).len(),
+                1,
+                "{degrees} degrees: the line must stay in one cluster"
+            );
+            assert_eq!(
+                display_string(&page),
+                "Angled",
+                "{degrees} degrees: wrong reading order"
+            );
+        }
+    }
+
+    #[test]
+    fn nearly_coincident_rows_are_split_by_the_restart_guard() {
+        // Two rows 0.5pt apart with 12pt boxes: the anchor tolerance is
+        // 1.2pt, so the perpendicular test alone merges them and only the
+        // restart guard separates them. This is the case the guard exists
+        // for, and it stays armed because the rows are measurably apart.
+        // The lower row is the shorter one so that every one of its
+        // glyphs starts behind the upper row's last glyph; a glyph at or
+        // past that watermark is allowed to join, which is long-standing
+        // behaviour of this guard and not what the test is about.
+        let mut glyphs = Vec::new();
+        for (index, character) in "ABCD".chars().enumerate() {
+            glyphs.push(make_glyph_with_height(
+                character,
+                10.0 + index as f64 * 10.0,
+                694.0,
+                12.0,
+            ));
+        }
+        for (index, character) in "EF".chars().enumerate() {
+            glyphs.push(make_glyph_with_height(
+                character,
+                10.0 + index as f64 * 10.0,
+                693.5,
+                12.0,
+            ));
+        }
+        let page = page_of("ABCDEF", glyphs);
+        assert_eq!(
+            build_visual_lines(&page).len(),
+            2,
+            "a row that restarts must not join the row above it"
+        );
+        assert_eq!(display_string(&page), "ABCD\nEF");
+    }
+
+    #[test]
+    fn a_vertical_run_does_not_split_the_horizontal_reading_flow() {
+        // Two upright lines and a quarter-turn label that sits above both
+        // of them at x = 500. Measured in its own frame the label's
+        // perpendicular coordinate is +500, which falls between the two
+        // upright lines' y coordinates and splices the label between
+        // them. Measured in the page's dominant frame it is the label's
+        // y, which puts it where it actually is: above both.
+        let upright = |text: &str, x: f64, y: f64| {
+            text.chars()
+                .enumerate()
+                .map(|(index, character)| {
+                    make_transformed_glyph(character, index as f64 * 9.5, Matrix::translate(x, y))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut glyphs = upright("Alpha", 60.0, 700.0);
+        glyphs.extend(upright("Bravo", 60.0, 300.0));
+        glyphs.extend(
+            "Vert"
+                .chars()
+                .enumerate()
+                .map(|(index, character)| {
+                    make_transformed_glyph(
+                        character,
+                        index as f64 * 9.5,
+                        Matrix::rotate_degrees(270).multiply(Matrix::translate(500.0, 760.0)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let label_dir = glyph_baseline_dir(&glyphs[glyphs.len() - 1]);
+        assert_eq!(label_dir, (0.0, -1.0), "the label must read downwards");
+        assert_eq!(
+            glyph_axis_coords(&glyphs[glyphs.len() - 1], label_dir).1,
+            506.0,
+            "and its own-frame perpendicular coordinate must sit between the two upright lines"
+        );
+
+        let page = page_of("AlphaBravoVert", glyphs);
+        assert_eq!(display_string(&page), "Vert\nAlpha\nBravo");
     }
 
     #[test]

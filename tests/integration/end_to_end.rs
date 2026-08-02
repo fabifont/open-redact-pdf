@@ -107,6 +107,44 @@ fn rotated_page_text_is_searchable_in_reading_order() {
 }
 
 #[test]
+fn text_at_non_axis_angles_is_searchable_in_reading_order() {
+    // angled-text.pdf is tilted 0.35 degrees, the angle a producer emits
+    // for an angled stamp or a signature block; diagonal-text.pdf is a
+    // full 45 degrees. Both matrices carry the five-decimal mantissas a
+    // producer writes, so no two glyphs on a line land on coordinates
+    // that compare exactly equal. Line grouping keyed on a quantity that
+    // is constant along the line only in exact arithmetic orders those
+    // glyphs by floating-point residue instead, and the line is shredded
+    // into one cluster per glyph, which makes search fail entirely.
+    for (name, phrase) in [
+        ("angled-text.pdf", "Angled Secret"),
+        ("diagonal-text.pdf", "Diagonal Secret"),
+    ] {
+        let document = PdfDocument::open(&fixture(name)).expect("fixture should open");
+        let matches = document
+            .search_text(0, phrase)
+            .expect("search should succeed");
+        assert_eq!(
+            matches.len(),
+            1,
+            "{name}: expected one match, got {matches:?}"
+        );
+        assert_eq!(
+            matches[0].text, phrase,
+            "{name}: the line must come back in reading order"
+        );
+        assert_eq!(
+            document
+                .search_text(0, "Secret")
+                .expect("search should succeed")
+                .len(),
+            1,
+            "{name}: a partial query must match once"
+        );
+    }
+}
+
+#[test]
 fn rectangle_redaction_removes_target_text_but_preserves_other_text() {
     let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
     let report = document

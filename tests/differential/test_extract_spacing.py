@@ -37,6 +37,7 @@ _OCG = (
 )
 _DENSE = "poppler merges sub-point rows and loses repeated tokens"
 _SMP = "poppler drops the U+20000 surrogate pair this fixture exists to cover"
+_DIAGONAL = "poppler shreds 45-degree text into two-character fragments"
 
 # Gate pairs poppler cannot grade, keyed by fixture and then by gate so that
 # no gate is silenced anywhere without a measured out-of-band value behind
@@ -48,21 +49,35 @@ _SMP = "poppler drops the U+20000 surrogate pair this fixture exists to cover"
 #   sub-pt-dense-layout   1.0889   1.0000 / 1.0000         1.4000   1.2857
 #   type0-utf16-h         2.0000   0.0000 / 0.0000         2.0000   1.0000
 #   ultra-dense-layout    0.9722   1.0000 / 1.0000         1.0938   1.1250
+#   diagonal-text         4.0000   0.0000 / 0.0000         1.0000   0.2500
 #
-# Seven of those twenty combinations are in band and are deliberately not
-# exempt: gate A on all but type0-utf16-h, gate C on the two dense layouts,
-# and gate G on type0-utf16-h. A perfect gate C on the dense layouts is the
-# strongest regression signal the committed corpus has for visual ordering.
+# Eight of those twenty-four combinations are in band and are deliberately
+# not exempt: gate A on all but type0-utf16-h and diagonal-text, gate C on
+# the two dense layouts, gate G on type0-utf16-h, and gate D on
+# diagonal-text. A perfect gate C on the dense layouts is the strongest
+# regression signal the committed corpus has for visual ordering.
 #
-# Every out-of-band value sits above its band, never below. poppler's own
-# output drops content that is really on the page, so it can only make ORP
-# look richer than the oracle, never poorer. Gate D therefore keeps its
-# lower bound on these pages and relaxes only its upper bound.
+# Every out-of-band value on the first five sits above its band, never
+# below: poppler's output drops content that is really on the page, so it
+# can only make ORP look richer than the oracle, never poorer. Gate D
+# therefore keeps its lower bound on those pages and relaxes only its
+# upper bound.
 #
-# All five carry Rust integration coverage too: type0-utf16-h is pinned by
-# an assert_eq! on the whole extracted string, the other four by contains
+# diagonal-text is the one exception to that direction and needs saying
+# out loud: poppler does not drop the diagonal line, it shreds it into
+# eight two-character fragments, so gate G lands at 0.2500, *below* its
+# band, because ORP emits the two real tokens and the oracle emits eight
+# false ones. What keeps that from hiding a real defect is gate D, which
+# is in band at exactly 1.0000 and stays graded: every non-space character
+# poppler sees, ORP sees, so nothing is lost or invented. Only the gates
+# that compare token *shape* are silenced.
+#
+# All six carry Rust integration coverage too: type0-utf16-h is pinned by
+# an assert_eq! on the whole extracted string, diagonal-text by an
+# assert_eq! on the search match text, the other four by contains
 # assertions on the lines that matter.
 ORACLE_DIVERGENT = {
+    "diagonal-text.pdf": {GATE_A: _DIAGONAL, GATE_C: _DIAGONAL, GATE_G: _DIAGONAL},
     "ocg-base-state-off.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "ocg-hidden-content.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "sub-pt-dense-layout.pdf": {GATE_D: _DENSE, GATE_G: _DENSE},

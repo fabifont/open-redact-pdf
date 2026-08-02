@@ -541,6 +541,72 @@ writeFixture("rotated-text.pdf", {
   trailer: { Root: { ref: [1, 0] } },
 });
 
+// A text matrix rotated by `degrees` counter-clockwise about (x, y).
+// Entries are rounded to five decimals, which is what real producers
+// write and is also the worst case for the engine: the mantissas are
+// awkward, so no two glyphs on the line land on coordinates that compare
+// exactly equal. PDF numbers have no exponent form, so plain decimals
+// are also the only legal spelling.
+function rotationTm(degrees, x, y) {
+  const radians = (degrees * Math.PI) / 180;
+  const round = (value) => Number(value.toFixed(5));
+  const cos = round(Math.cos(radians));
+  const sin = round(Math.sin(radians));
+  return `${cos} ${sin} ${-sin} ${cos} ${x} ${y} Tm`;
+}
+
+// Text at an angle that is not a multiple of 90 degrees: the slight tilt
+// a producer emits for an angled stamp or a signature block. The glyph
+// geometry does not land on exact matrix entries, so line grouping cannot
+// lean on coordinates comparing exactly equal. Kept separate from the
+// full diagonal below because poppler grades this one fine.
+writeFixture("angled-text.pdf", {
+  objects: [
+    { id: 1, value: { Type: "/Catalog", Pages: { ref: [2, 0] } } },
+    { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
+    basePageObjects({
+      pageId: 3,
+      pagesId: 2,
+      contentId: 4,
+      resources: { Font: { F1: { ref: [5, 0] } } },
+    }),
+    {
+      id: 4,
+      stream: {
+        dict: {},
+        data: `BT\n/F1 18 Tf\n${rotationTm(0.35, 72, 400)}\n(Angled Secret) Tj\nET\n`,
+      },
+    },
+    fontObject,
+  ],
+  trailer: { Root: { ref: [1, 0] } },
+});
+
+// A full diagonal. Its own fixture because pdftotext shreds 45-degree text
+// into two-character fragments, so the differential gates that compare
+// token shape against poppler cannot grade this page.
+writeFixture("diagonal-text.pdf", {
+  objects: [
+    { id: 1, value: { Type: "/Catalog", Pages: { ref: [2, 0] } } },
+    { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
+    basePageObjects({
+      pageId: 3,
+      pagesId: 2,
+      contentId: 4,
+      resources: { Font: { F1: { ref: [5, 0] } } },
+    }),
+    {
+      id: 4,
+      stream: {
+        dict: {},
+        data: `BT\n/F1 18 Tf\n${rotationTm(45, 100, 200)}\n(Diagonal Secret) Tj\nET\n`,
+      },
+    },
+    fontObject,
+  ],
+  trailer: { Root: { ref: [1, 0] } },
+});
+
 writeFixture("type0-search.pdf", {
   objects: [
     { id: 1, value: { Type: "/Catalog", Pages: { ref: [2, 0] } } },
