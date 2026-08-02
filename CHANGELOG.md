@@ -6,6 +6,23 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 and this project adheres to pre-1.0 [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 under `0.x.y`, every minor bump may include behavioural changes that callers should review.
 
+## [0.8.0] — 2026-08-02
+
+### Added
+
+- **text**: Return visual reading order from text extraction
+- **text**: Redefine item offsets as byte ranges into the visual text
+- Expose per glyph geometry through the facade and sdk
+
+### Fixed
+
+- Give orp-devtool bounded error kinds and a single argv scan
+- **text**: Apply word spacing only to single byte code 32
+- **text**: Cluster visual lines along the glyph baseline direction
+- **text**: Order visual lines stably across writing angles
+- **text**: Choose the page reading frame by total glyph weight
+- **text**: Lower the word gap threshold to the measured plateau
+
 ## [0.7.0] — 2026-08-01
 
 ### Added
