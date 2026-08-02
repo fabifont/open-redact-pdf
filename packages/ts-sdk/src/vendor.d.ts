@@ -22,6 +22,16 @@ declare module "../vendor/pdf-wasm/pdf_wasm" {
       byte_end: number;
     }>;
   };
+  export function getPageGlyphs(
+    handle: unknown,
+    pageIndex: number
+  ): Array<{
+    text: string;
+    bbox: { x: number; y: number; width: number; height: number };
+    quad: WasmQuad;
+    visible: boolean;
+    widthUnits: number;
+  }>;
   export function searchText(
     handle: unknown,
     pageIndex: number,

@@ -257,6 +257,36 @@ fn text_item_offsets_slice_the_visual_text() {
 }
 
 #[test]
+fn page_glyphs_expose_per_glyph_geometry() {
+    let document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    let glyphs = document
+        .page_glyphs(0)
+        .expect("glyph geometry should be available");
+    assert!(!glyphs.is_empty(), "fixture should produce glyphs");
+
+    let first = &glyphs[0];
+    assert!(!first.text.is_empty());
+    assert!(first.bbox.width > 0.0 && first.bbox.height > 0.0);
+    assert!(first.width_units > 0.0);
+
+    // Glyphs come back in content-stream draw order, and every visible
+    // glyph's quad must sit inside the page box.
+    let size = document.page_size(0).expect("page size");
+    for glyph in glyphs.iter().filter(|g| g.visible) {
+        for point in glyph.quad.points {
+            assert!(
+                point.x >= -1.0 && point.x <= size.width + 1.0,
+                "glyph quad escaped the page horizontally: {point:?}"
+            );
+            assert!(
+                point.y >= -1.0 && point.y <= size.height + 1.0,
+                "glyph quad escaped the page vertically: {point:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn text_item_offsets_stay_valid_across_synthetic_word_breaks() {
     // positional-word-gaps.pdf draws "MarioRossiPaolo" with no space glyph
     // anywhere in the content stream; the visual text is "Mario Rossi\nPaolo",

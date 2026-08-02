@@ -1,7 +1,8 @@
-import type { ApplyReport, PageSize, PageText, RedactionPlan, TextMatch } from "./types";
+import type { ApplyReport, Glyph, PageSize, PageText, RedactionPlan, TextMatch } from "./types";
 
 export type {
   ApplyReport,
+  Glyph,
   PageSize,
   PageText,
   RedactionMode,
@@ -27,6 +28,7 @@ type WasmModule = {
   getPageCount(handle: PdfHandle): number;
   getPageSize(handle: PdfHandle, pageIndex: number): PageSize;
   extractText(handle: PdfHandle, pageIndex: number): RawPageText;
+  getPageGlyphs(handle: PdfHandle, pageIndex: number): RawGlyph[];
   searchText(handle: PdfHandle, pageIndex: number, query: string): RawTextMatch[];
   applyRedactions(handle: PdfHandle, plan: RedactionPlan): RawApplyReport;
   savePdf(handle: PdfHandle): Uint8Array;
@@ -53,6 +55,15 @@ type RawTextMatch = {
   text: string;
   page_index: number;
   quads: RawQuad[];
+};
+// Unlike the other DTOs the engine serializes, GlyphInfo is camelCase on
+// the wire, so this shape reads camelCase names.
+type RawGlyph = {
+  text: string;
+  bbox: { x: number; y: number; width: number; height: number };
+  quad: RawQuad;
+  visible: boolean;
+  widthUnits: number;
 };
 
 let wasmModule: WasmModule | null = null;
@@ -146,6 +157,22 @@ export function extractText(handle: PdfHandle, pageIndex: number): PageText {
   return normalizePageText(requireWasm().extractText(handle, pageIndex));
 }
 
+/**
+ * Returns per-glyph geometry for a page, in content-stream draw order.
+ *
+ * Draw order is not the visual reading order {@link extractText} returns.
+ * It is the order the glyphs exist in, which is why it can carry every
+ * glyph including invisible ones; for reading order, walk
+ * `extractText(...).items` instead.
+ *
+ * Payload note: this returns one object per glyph, so a dense page yields
+ * thousands of them. Treat it as opt-in — request it for the page a tool
+ * is actually working on rather than for every page of a document.
+ */
+export function getPageGlyphs(handle: PdfHandle, pageIndex: number): Glyph[] {
+  return requireWasm().getPageGlyphs(handle, pageIndex).map(normalizeGlyph);
+}
+
 /** Searches page text in visual order and returns page-space match quads. */
 export function searchText(handle: PdfHandle, pageIndex: number, query: string): TextMatch[] {
   return requireWasm().searchText(handle, pageIndex, query).map(normalizeTextMatch);
@@ -196,6 +223,16 @@ function normalizePageText(raw: RawPageText): PageText {
       byteStart: item.byte_start,
       byteEnd: item.byte_end,
     })),
+  };
+}
+
+function normalizeGlyph(raw: RawGlyph): Glyph {
+  return {
+    text: raw.text,
+    bbox: raw.bbox,
+    quad: normalizeQuad(raw.quad),
+    visible: raw.visible,
+    widthUnits: raw.widthUnits,
   };
 }
 

@@ -112,6 +112,35 @@ export type TextItem = {
   byteEnd: number;
 };
 
+/**
+ * Geometry for a single laid-out glyph, in normalized page-space units.
+ *
+ * Returned by {@link getPageGlyphs}, never as part of {@link PageText}: a
+ * dense page produces thousands of these objects, so glyph geometry is
+ * opt-in and should be requested for the pages that need it rather than
+ * for every page up front.
+ */
+export type Glyph = {
+  /** The glyph's decoded text, a single character in the supported subset. */
+  text: string;
+  /** Axis-aligned bounds of the glyph. */
+  bbox: { x: number; y: number; width: number; height: number };
+  /** The glyph's four corners, which unlike `bbox` keep rotation and skew. */
+  quad: [Point, Point, Point, Point];
+  /**
+   * False when the glyph was drawn in text rendering mode 3 (invisible),
+   * as in the text layer of a scanned page. Invisible glyphs are reported
+   * because redaction still has to remove them, but they never appear in
+   * extracted text or in search results.
+   */
+  visible: boolean;
+  /**
+   * Raw advance width in 1/1000 em font units, before the text matrix,
+   * font size, and horizontal scaling are applied.
+   */
+  widthUnits: number;
+};
+
 /** Extracted text and geometry for a page. */
 export type PageText = {
   pageIndex: number;

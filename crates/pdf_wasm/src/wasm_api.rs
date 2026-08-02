@@ -63,6 +63,16 @@ pub fn extract_text(handle: &PdfHandle, page_index: usize) -> Result<JsValue, Js
     serde_wasm_bindgen::to_value(&page_text).map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
+#[wasm_bindgen(js_name = getPageGlyphs)]
+pub fn get_page_glyphs(handle: &PdfHandle, page_index: usize) -> Result<JsValue, JsValue> {
+    let glyphs = handle
+        .document
+        .borrow()
+        .page_glyphs(page_index)
+        .map_err(to_js_error)?;
+    serde_wasm_bindgen::to_value(&glyphs).map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
 #[wasm_bindgen(js_name = searchText)]
 pub fn search_text(
     handle: &PdfHandle,

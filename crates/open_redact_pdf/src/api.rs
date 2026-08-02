@@ -45,6 +45,39 @@ pub struct PageText {
     pub items: Vec<TextItem>,
 }
 
+/// Geometry for a single laid-out glyph, in normalized page space.
+///
+/// This is a stable projection of the engine's internal glyph record, not
+/// the record itself: the internal one also carries the content-stream
+/// coordinates the redaction rewriter needs (which operator, which byte
+/// range, which Form XObject), and those are implementation detail that
+/// must stay free to change.
+///
+/// Retrieved through [`PdfDocument::page_glyphs`], which is deliberately a
+/// separate call from [`PdfDocument::extract_text`]: a dense page yields
+/// one of these per glyph, so it is opt-in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlyphInfo {
+    /// The glyph's decoded text. A single character in the supported
+    /// subset, held as a `String` so the type survives future decoding
+    /// that maps one glyph to several characters.
+    pub text: String,
+    /// Axis-aligned bounds of the glyph in normalized page space.
+    pub bbox: Rect,
+    /// The glyph's four corners in normalized page space, which unlike
+    /// [`GlyphInfo::bbox`] keep the rotation and skew of the text matrix.
+    pub quad: Quad,
+    /// False when the glyph was drawn in text rendering mode 3 (invisible),
+    /// as in the text layer of a scanned page. Invisible glyphs are
+    /// reported because redaction still has to remove them, but they are
+    /// excluded from extracted text and from search results.
+    pub visible: bool,
+    /// Raw advance width in 1/1000 em font units, before the text matrix,
+    /// font size, and horizontal scaling are applied.
+    pub width_units: f64,
+}
+
 /// Parsed PDF document handle used for inspection, redaction, and save.
 pub struct PdfDocument {
     parsed: ParsedDocument,
@@ -157,6 +190,35 @@ impl PdfDocument {
         })
     }
 
+    /// Returns per-glyph geometry for a page, in the order the content
+    /// stream draws the glyphs.
+    ///
+    /// That is *not* the visual reading order [`PdfDocument::extract_text`]
+    /// returns. Draw order is the order the glyphs exist in, so it can
+    /// carry every glyph, including the invisible ones that visual
+    /// ordering has no row for. Callers that want reading order should
+    /// walk [`PageText::items`] instead, which is ordered and carries the
+    /// byte offsets into the visual text.
+    ///
+    /// Separate from `extract_text` on purpose: a dense page returns
+    /// thousands of these, so paying for them should be a decision, not a
+    /// side effect of asking for the text. The result is derived from the
+    /// same cached extraction, so calling both costs one page walk.
+    pub fn page_glyphs(&self, page_index: usize) -> PdfResult<Vec<GlyphInfo>> {
+        let extracted = self.cached_page_text(page_index)?;
+        Ok(extracted
+            .glyphs
+            .iter()
+            .map(|glyph| GlyphInfo {
+                text: glyph.text.to_string(),
+                bbox: glyph.bbox,
+                quad: glyph.quad,
+                visible: glyph.visible,
+                width_units: glyph.width_units,
+            })
+            .collect())
+    }
+
     /// Searches page text in visual glyph order and returns page-space match geometry.
     pub fn search_text(&self, page_index: usize, query: &str) -> PdfResult<Vec<TextMatch>> {
         let extracted = self.cached_page_text(page_index)?;
@@ -215,6 +277,7 @@ impl PdfDocument {
     }
 }
 
+pub use pdf_graphics::{Point, Quad, Rect};
 pub use pdf_objects::PdfError;
 pub use pdf_redact::OverlayLabelClip;
 pub use pdf_targets::{FillColor, RedactionMode, RedactionPlan, RedactionTarget};
