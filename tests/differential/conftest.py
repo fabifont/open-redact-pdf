@@ -38,7 +38,9 @@ def _devtool_path():
     override = os.environ.get("ORP_DEVTOOL")
     if override:
         return Path(override)
-    return REPO_ROOT / "target" / "release" / "orp-devtool"
+    target_dir = os.environ.get("CARGO_TARGET_DIR")
+    root = Path(target_dir) if target_dir else REPO_ROOT / "target"
+    return root / "release" / "orp-devtool"
 
 
 @pytest.fixture(scope="session")
@@ -72,8 +74,9 @@ def pytest_generate_tests(metafunc):
     if "pdf_page" not in metafunc.fixturenames:
         return
     binary = _devtool_path()
+    corpus = _corpus_files(metafunc.config)
     params, ids = [], []
-    for pdf in _corpus_files(metafunc.config):
+    for pdf in corpus:
         try:
             page_count = devtool.info(binary, pdf)["pageCount"]
         except Exception as error:
@@ -87,6 +90,16 @@ def pytest_generate_tests(metafunc):
         for page in range(page_count):
             params.append((pdf, page))
             ids.append(f"{pdf.name}::p{page}")
+    if corpus and not params:
+        # Every file failed, which in practice means the binary is missing or
+        # unrunnable. Empty parametrization makes every gate vanish and the
+        # run exit zero, so refuse to collect instead of reporting green.
+        raise pytest.UsageError(
+            f"no devtool output for any of the {len(corpus)} corpus files; "
+            f"tried {binary}. Build it with "
+            "`cargo build --release -p orp-devtool` or point ORP_DEVTOOL at "
+            "an existing binary."
+        )
     metafunc.parametrize("pdf_page", params, ids=ids)
 
 
