@@ -2458,7 +2458,7 @@ mod tests {
         let rect = Rect {
             x,
             y,
-            width: 8.0,
+            width: 9.5,
             height,
         };
         Glyph {
@@ -2476,6 +2476,21 @@ mod tests {
             width_units: 600.0,
             source_form: None,
         }
+    }
+
+    #[test]
+    fn glyph_helper_uses_a_realistic_intra_word_advance() {
+        // Guards the whole search-index test suite: the helper lays glyphs
+        // at pitch 10.0, so its advance must leave a gap far below any
+        // word-break threshold. A gap of 2.0 injects a space between every
+        // letter once the threshold drops below 0.167 of the glyph height.
+        let first = make_glyph_with_height('a', 0.0, 0.0, 12.0);
+        let second = make_glyph_with_height('b', 10.0, 0.0, 12.0);
+        let gap = second.bbox.x - first.bbox.max_x();
+        assert!(
+            gap < 12.0 * 0.12,
+            "intra-word gap {gap} must stay under the word-break threshold"
+        );
     }
 
     #[test]
