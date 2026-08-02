@@ -36,7 +36,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install wasm-pack
-        run: cargo install wasm-pack --locked
+        run: cargo install wasm-pack --version 0.15.0 --locked
       - name: Verify release version
         run: node scripts/check-release-version.mjs "${RELEASE_TAG}"
       - name: Install JS dependencies
@@ -69,7 +69,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Install wasm-pack
-        run: cargo install wasm-pack --locked
+        run: cargo install wasm-pack --version 0.15.0 --locked
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
       - name: Build publishable SDK artifacts

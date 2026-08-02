@@ -12,6 +12,10 @@ build: wasm
 wasm:
     node scripts/build-wasm.mjs
 
+# Build the WASM bundle and check it against the gzip size budget
+check-wasm-size: wasm
+    node scripts/check-wasm-size.mjs
+
 # Build the TS SDK only
 sdk:
     pnpm --filter @fabifont/open-redact-pdf build

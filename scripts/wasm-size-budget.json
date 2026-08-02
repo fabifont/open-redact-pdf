@@ -1,0 +1,6 @@
+{
+  "gzipBytes": 440000,
+  "measuredGzipBytes": 406485,
+  "measuredOn": "2026-08-03",
+  "note": "Budget on packages/ts-sdk/vendor/pdf-wasm/pdf_wasm_bg.wasm compressed with node zlib gzip level 9, the only compressor this number is expressed in. Measured with [profile.release] opt-level z, lto, codegen-units 1 on rustc 1.94.0 and wasm-pack 0.15.0. Headroom is 8.2%. Raising this number is a deliberate act: put the new measurement and the reason for the growth in the same commit."
+}

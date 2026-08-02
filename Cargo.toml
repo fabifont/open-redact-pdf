@@ -46,3 +46,17 @@ serde-wasm-bindgen = "0.6"
 serde_json = "1.0"
 wasm-bindgen = { version = "0.2", features = ["serde-serialize"] }
 wasm-bindgen-test = "0.3"
+
+# Tuned for the browser bundle, which is the artifact this project ships. Every
+# byte here is downloaded by every user of the demo and the TS SDK.
+# Measured on the wasm bundle: opt-level "z" plus lto plus a single codegen unit
+# takes it from 1,693,042 to 1,056,204 raw bytes and from 599,414 to 406,485
+# gzip bytes, a 32.2% transfer reduction. wasm-pack keeps running wasm-opt at
+# its default -O on top; do not add -Oz, it shrinks raw but grows gzip.
+# The cost is native speed: opt-level "z" is about 1.7x slower than opt-level 3
+# on native extraction, which only affects the dev-only orp-devtool harness.
+# `scripts/check-wasm-size.mjs` guards the result against regressions.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
