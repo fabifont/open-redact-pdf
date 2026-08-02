@@ -9,6 +9,7 @@ members = [
     "crates/pdf_redact",
     "crates/pdf_writer",
     "crates/pdf_wasm",
+    "tools/orp-devtool",
 ]
 resolver = "2"
 

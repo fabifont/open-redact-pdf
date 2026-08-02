@@ -715,6 +715,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "orp-devtool"
+version = "0.0.0"
+dependencies = [
+ "open-redact-pdf",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pdf_wasm"
 version = "0.7.0"
 dependencies = [
