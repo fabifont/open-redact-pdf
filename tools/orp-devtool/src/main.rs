@@ -6,6 +6,52 @@ use std::process::ExitCode;
 use open_redact_pdf::{PdfDocument, RedactionPlan};
 use serde::Serialize;
 
+/// Error carried out of every fallible path in this tool.
+///
+/// `kind` is a bounded, machine-facing token assigned at the error site, so a
+/// harness can group failures without parsing prose. It never embeds a path or
+/// any other per-run value; `message` is the human-facing text and may.
+#[derive(Debug)]
+struct CliError {
+    kind: &'static str,
+    message: String,
+}
+
+impl CliError {
+    /// Argument parsing failure.
+    fn usage(message: impl Into<String>) -> Self {
+        Self {
+            kind: "usage",
+            message: message.into(),
+        }
+    }
+
+    /// Filesystem read or write failure.
+    fn io(message: impl Into<String>) -> Self {
+        Self {
+            kind: "io",
+            message: message.into(),
+        }
+    }
+
+    /// Redaction plan deserialization failure.
+    fn plan_json(message: impl Into<String>) -> Self {
+        Self {
+            kind: "plan_json",
+            message: message.into(),
+        }
+    }
+
+    /// Any failure reported by the engine facade, plus the (practically
+    /// unreachable) case of engine-produced values that cannot be serialized.
+    fn engine(message: impl Into<String>) -> Self {
+        Self {
+            kind: "engine",
+            message: message.into(),
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Command {
     Info {
@@ -49,7 +95,7 @@ struct InfoOutput {
 
 #[derive(Serialize)]
 struct ErrorBody {
-    kind: String,
+    kind: &'static str,
     message: String,
 }
 
@@ -58,7 +104,20 @@ struct ErrorOutput {
     error: ErrorBody,
 }
 
-fn parse_args(args: &[String]) -> Result<Command, String> {
+/// Reads the value that follows a value-taking flag.
+fn value_at(args: &[String], index: usize, name: &str) -> Result<String, CliError> {
+    args.get(index)
+        .cloned()
+        .ok_or_else(|| CliError::usage(format!("{name} requires a value")))
+}
+
+/// Single pass over argv producing both the subcommand and the global flags.
+///
+/// Globals are resolved here rather than in a second scan so that flag values
+/// can never be re-read as flags: in `--query --pretty`, `--pretty` is the
+/// query and not a request to pretty-print.
+fn parse_args(args: &[String]) -> Result<(Command, Globals), CliError> {
+    let mut globals = Globals::default();
     let mut rest: Vec<&String> = Vec::new();
     let mut page: Option<String> = None;
     let mut query: Option<String> = None;
@@ -67,25 +126,30 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 
     let mut index = 0;
     while index < args.len() {
-        let arg = args[index].as_str();
-        let mut take_value = |name: &str| -> Result<String, String> {
-            index += 1;
-            args.get(index)
-                .cloned()
-                .ok_or_else(|| format!("{name} requires a value"))
-        };
-        match arg {
-            "--page" => page = Some(take_value("--page")?),
-            "--query" => query = Some(take_value("--query")?),
-            "--plan" => plan = Some(take_value("--plan")?),
-            "--out" => out = Some(take_value("--out")?),
-            "--pretty" | "--password" => {
-                if arg == "--password" {
-                    index += 1;
-                }
+        match args[index].as_str() {
+            "--page" => {
+                index += 1;
+                page = Some(value_at(args, index, "--page")?);
             }
+            "--query" => {
+                index += 1;
+                query = Some(value_at(args, index, "--query")?);
+            }
+            "--plan" => {
+                index += 1;
+                plan = Some(value_at(args, index, "--plan")?);
+            }
+            "--out" => {
+                index += 1;
+                out = Some(value_at(args, index, "--out")?);
+            }
+            "--password" => {
+                index += 1;
+                globals.password = Some(value_at(args, index, "--password")?);
+            }
+            "--pretty" => globals.pretty = true,
             other if other.starts_with("--") => {
-                return Err(format!("unknown flag {other}"));
+                return Err(CliError::usage(format!("unknown flag {other}")));
             }
             _ => rest.push(&args[index]),
         }
@@ -94,87 +158,78 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 
     let subcommand = rest
         .first()
-        .ok_or_else(|| "expected a subcommand".to_string())?
+        .ok_or_else(|| CliError::usage("expected a subcommand"))?
         .as_str();
     let path = rest
         .get(1)
         .map(|value| value.to_string())
-        .ok_or_else(|| "expected a pdf path".to_string())?;
+        .ok_or_else(|| CliError::usage("expected a pdf path"))?;
+    if let Some(extra) = rest.get(2) {
+        return Err(CliError::usage(format!(
+            "unexpected extra argument {extra}"
+        )));
+    }
 
-    match subcommand {
-        "info" => Ok(Command::Info { path }),
+    let command = match subcommand {
+        "info" => Command::Info { path },
         "extract" => {
             let page = match page.as_deref() {
                 None | Some("all") => None,
-                Some(value) => Some(
-                    value
-                        .parse::<usize>()
-                        .map_err(|_| format!("--page expects a number or all, got {value}"))?,
-                ),
+                Some(value) => Some(value.parse::<usize>().map_err(|_| {
+                    CliError::usage(format!("--page expects a number or all, got {value}"))
+                })?),
             };
-            Ok(Command::Extract { page, path })
+            Command::Extract { page, path }
         }
-        "search" => Ok(Command::Search {
+        "search" => Command::Search {
             page: page
-                .ok_or_else(|| "search requires --page".to_string())?
+                .ok_or_else(|| CliError::usage("search requires --page"))?
                 .parse::<usize>()
-                .map_err(|_| "--page expects a number".to_string())?,
-            query: query.ok_or_else(|| "search requires --query".to_string())?,
+                .map_err(|_| CliError::usage("--page expects a number"))?,
+            query: query.ok_or_else(|| CliError::usage("search requires --query"))?,
             path,
-        }),
-        "apply" => Ok(Command::Apply {
-            plan: plan.ok_or_else(|| "apply requires --plan".to_string())?,
-            out: out.ok_or_else(|| "apply requires --out".to_string())?,
+        },
+        "apply" => Command::Apply {
+            plan: plan.ok_or_else(|| CliError::usage("apply requires --plan"))?,
+            out: out.ok_or_else(|| CliError::usage("apply requires --out"))?,
             path,
-        }),
-        other => Err(format!("unknown subcommand {other}")),
-    }
+        },
+        other => return Err(CliError::usage(format!("unknown subcommand {other}"))),
+    };
+
+    Ok((command, globals))
 }
 
-fn parse_globals(args: &[String]) -> Globals {
-    let mut globals = Globals::default();
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--pretty" => globals.pretty = true,
-            "--password" => {
-                index += 1;
-                globals.password = args.get(index).cloned();
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    globals
-}
-
-fn open(path: &str, globals: &Globals) -> Result<PdfDocument, String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+fn open(path: &str, globals: &Globals) -> Result<PdfDocument, CliError> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| CliError::io(format!("cannot read {path}: {error}")))?;
     match globals.password.as_deref() {
         Some(password) => PdfDocument::open_with_password(&bytes, password.as_bytes()),
         None => PdfDocument::open(&bytes),
     }
-    .map_err(|error| format!("{error}"))
+    .map_err(|error| CliError::engine(format!("{error}")))
 }
 
-fn emit<T: Serialize>(value: &T, pretty: bool) -> Result<(), String> {
+fn emit<T: Serialize>(value: &T, pretty: bool) -> Result<(), CliError> {
     let rendered = if pretty {
         serde_json::to_string_pretty(value)
     } else {
         serde_json::to_string(value)
     }
-    .map_err(|error| format!("{error}"))?;
+    .map_err(|error| CliError::engine(format!("cannot serialize result: {error}")))?;
     println!("{rendered}");
     Ok(())
 }
 
-fn run(command: Command, globals: &Globals) -> Result<(), String> {
+fn run(command: Command, globals: &Globals) -> Result<(), CliError> {
     match command {
         Command::Info { path } => {
             let document = open(&path, globals)?;
             let mut pages = Vec::new();
             for index in 0..document.page_count() {
-                let size = document.page_size(index).map_err(|e| format!("{e}"))?;
+                let size = document
+                    .page_size(index)
+                    .map_err(|e| CliError::engine(format!("{e}")))?;
                 pages.push(PageSummary {
                     index,
                     width: size.width,
@@ -193,13 +248,19 @@ fn run(command: Command, globals: &Globals) -> Result<(), String> {
             let document = open(&path, globals)?;
             match page {
                 Some(index) => {
-                    let text = document.extract_text(index).map_err(|e| format!("{e}"))?;
+                    let text = document
+                        .extract_text(index)
+                        .map_err(|e| CliError::engine(format!("{e}")))?;
                     emit(&text, globals.pretty)
                 }
                 None => {
                     let mut all = Vec::new();
                     for index in 0..document.page_count() {
-                        all.push(document.extract_text(index).map_err(|e| format!("{e}"))?);
+                        all.push(
+                            document
+                                .extract_text(index)
+                                .map_err(|e| CliError::engine(format!("{e}")))?,
+                        );
                     }
                     emit(&all, globals.pretty)
                 }
@@ -209,20 +270,24 @@ fn run(command: Command, globals: &Globals) -> Result<(), String> {
             let document = open(&path, globals)?;
             let matches = document
                 .search_text(page, &query)
-                .map_err(|e| format!("{e}"))?;
+                .map_err(|e| CliError::engine(format!("{e}")))?;
             emit(&matches, globals.pretty)
         }
         Command::Apply { plan, out, path } => {
             let mut document = open(&path, globals)?;
-            let plan_bytes =
-                std::fs::read(&plan).map_err(|error| format!("cannot read {plan}: {error}"))?;
-            let plan: RedactionPlan =
-                serde_json::from_slice(&plan_bytes).map_err(|error| format!("{error}"))?;
+            let plan_bytes = std::fs::read(&plan)
+                .map_err(|error| CliError::io(format!("cannot read {plan}: {error}")))?;
+            let plan: RedactionPlan = serde_json::from_slice(&plan_bytes).map_err(|error| {
+                CliError::plan_json(format!("cannot parse plan {plan}: {error}"))
+            })?;
             let report = document
                 .apply_redactions(plan)
-                .map_err(|e| format!("{e}"))?;
-            let saved = document.save().map_err(|e| format!("{e}"))?;
-            std::fs::write(&out, saved).map_err(|error| format!("cannot write {out}: {error}"))?;
+                .map_err(|e| CliError::engine(format!("{e}")))?;
+            let saved = document
+                .save()
+                .map_err(|e| CliError::engine(format!("{e}")))?;
+            std::fs::write(&out, saved)
+                .map_err(|error| CliError::io(format!("cannot write {out}: {error}")))?;
             emit(&report, globals.pretty)
         }
     }
@@ -230,17 +295,10 @@ fn run(command: Command, globals: &Globals) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let globals = parse_globals(&args);
-    let result = parse_args(&args).and_then(|command| run(command, &globals));
+    let result = parse_args(&args).and_then(|(command, globals)| run(command, &globals));
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            let kind = message
-                .split(':')
-                .next()
-                .unwrap_or("Error")
-                .trim()
-                .to_string();
+        Err(CliError { kind, message }) => {
             let body = ErrorOutput {
                 error: ErrorBody { kind, message },
             };
@@ -255,17 +313,16 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, parse_args};
+    use super::{Command, Globals, parse_args, run};
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
 
     #[test]
     fn parses_extract_with_page_number() {
-        let args = vec![
-            "extract".to_string(),
-            "--page".to_string(),
-            "2".to_string(),
-            "in.pdf".to_string(),
-        ];
-        let command = parse_args(&args).expect("extract should parse");
+        let (command, _globals) =
+            parse_args(&args(&["extract", "--page", "2", "in.pdf"])).expect("extract should parse");
         match command {
             Command::Extract { page, path, .. } => {
                 assert_eq!(page, Some(2));
@@ -277,13 +334,9 @@ mod tests {
 
     #[test]
     fn parses_extract_all_pages() {
-        let args = vec![
-            "extract".to_string(),
-            "--page".to_string(),
-            "all".to_string(),
-            "in.pdf".to_string(),
-        ];
-        match parse_args(&args).expect("extract all should parse") {
+        let (command, _globals) = parse_args(&args(&["extract", "--page", "all", "in.pdf"]))
+            .expect("extract all should parse");
+        match command {
             Command::Extract { page, .. } => assert_eq!(page, None),
             other => panic!("expected Extract, got {other:?}"),
         }
@@ -291,14 +344,84 @@ mod tests {
 
     #[test]
     fn rejects_unknown_subcommand() {
-        let args = vec!["frobnicate".to_string(), "in.pdf".to_string()];
-        let error = parse_args(&args).expect_err("unknown subcommand must fail");
-        assert!(error.contains("frobnicate"), "got: {error}");
+        let error =
+            parse_args(&args(&["frobnicate", "in.pdf"])).expect_err("unknown subcommand must fail");
+        assert!(
+            error.message.contains("frobnicate"),
+            "got: {}",
+            error.message
+        );
     }
 
     #[test]
     fn rejects_missing_path() {
-        let args = vec!["info".to_string()];
-        assert!(parse_args(&args).is_err());
+        assert!(parse_args(&args(&["info"])).is_err());
+    }
+
+    #[test]
+    fn usage_failure_reports_the_usage_kind() {
+        let error =
+            parse_args(&args(&["frobnicate", "in.pdf"])).expect_err("unknown subcommand must fail");
+        assert_eq!(error.kind, "usage");
+    }
+
+    #[test]
+    fn io_failure_reports_the_io_kind_without_leaking_the_path_into_kind() {
+        let path = "/nonexistent-orp-devtool-fixture.pdf";
+        let error = run(
+            Command::Info {
+                path: path.to_string(),
+            },
+            &Globals::default(),
+        )
+        .expect_err("a missing file must fail");
+        assert_eq!(error.kind, "io");
+        assert!(error.message.contains(path), "got: {}", error.message);
+    }
+
+    #[test]
+    fn flag_shaped_query_value_is_not_read_as_a_global() {
+        let (command, globals) = parse_args(&args(&[
+            "search", "--page", "0", "--query", "--pretty", "doc.pdf",
+        ]))
+        .expect("a flag-shaped query value should parse");
+        match command {
+            Command::Search { query, path, .. } => {
+                assert_eq!(query, "--pretty");
+                assert_eq!(path, "doc.pdf");
+            }
+            other => panic!("expected Search, got {other:?}"),
+        }
+        assert!(
+            !globals.pretty,
+            "--pretty consumed as a query value must not enable pretty printing"
+        );
+    }
+
+    #[test]
+    fn password_without_a_value_is_a_usage_error() {
+        let error =
+            parse_args(&args(&["info", "in.pdf", "--password"])).expect_err("must require a value");
+        assert_eq!(error.kind, "usage");
+        assert!(
+            error.message.contains("--password"),
+            "got: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn password_value_is_captured_as_a_global() {
+        let (_command, globals) =
+            parse_args(&args(&["info", "--password", "hunter2", "in.pdf"])).expect("should parse");
+        assert_eq!(globals.password.as_deref(), Some("hunter2"));
+    }
+
+    #[test]
+    fn rejects_extra_positional_arguments() {
+        let error =
+            parse_args(&args(&["info", "a.pdf", "b.pdf"])).expect_err("extra positional must fail");
+        assert_eq!(error.kind, "usage");
+        assert!(error.message.contains("b.pdf"), "got: {}", error.message);
     }
 }
