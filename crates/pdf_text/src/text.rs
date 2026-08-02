@@ -22,8 +22,21 @@ pub struct TextItem {
     pub text: String,
     pub bbox: Rect,
     pub quad: Option<Quad>,
-    pub char_start: Option<usize>,
-    pub char_end: Option<usize>,
+    /// Byte offset of the item's first character in the visual-order
+    /// [`ExtractedPageText::text`]. Always a char boundary of that string,
+    /// never an offset into `content_order_text` and never a character
+    /// count.
+    pub byte_start: usize,
+    /// Byte offset one past the item's last character in the visual-order
+    /// [`ExtractedPageText::text`], so `text.get(byte_start..byte_end)` is
+    /// always `Some`.
+    ///
+    /// For an item whose glyphs stayed adjacent in visual order — the
+    /// common case — that slice is exactly [`TextItem::text`]. When visual
+    /// ordering moved another item's glyphs, or a word break, in between,
+    /// the slice widens to the smallest span holding all of this item's
+    /// characters, so it contains `text` rather than equalling it.
+    pub byte_end: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,7 +66,6 @@ pub struct Glyph {
     pub text: char,
     pub bbox: Rect,
     pub quad: Quad,
-    pub page_char_index: usize,
     pub operation_index: usize,
     pub location: GlyphLocation,
     /// False when the glyph was rendered with Tr=3 (invisible mode).
@@ -113,19 +125,40 @@ pub struct ExtractedPageText {
     pub display_to_glyph: Vec<Option<usize>>,
 }
 
+/// An item as the interpreter produces it: one show operator's text and
+/// geometry, plus the half-open range of `glyphs` that operator drew.
+/// Where those glyphs land in the visual text is not knowable until every
+/// glyph on the page has been placed, so the byte range that turns this
+/// into a [`TextItem`] is resolved during assembly.
+struct PendingTextItem {
+    text: String,
+    bbox: Rect,
+    quad: Option<Quad>,
+    glyph_start: usize,
+    glyph_end: usize,
+}
+
 impl ExtractedPageText {
     /// Assembles a page from the interpreter's output, computing the
     /// visual-order display artefacts exactly once. Extraction and search
     /// then read the same two arrays, so what a caller reads back and what
     /// a query matches against agree by construction rather than by two
-    /// code paths happening to stay in step.
+    /// code paths happening to stay in step. Item byte ranges are resolved
+    /// here for the same reason: they point into the string built two lines
+    /// above them, not into a string a second pass rebuilt.
     fn assemble(
         page_index: usize,
         content_order_text: String,
-        items: Vec<TextItem>,
+        items: Vec<PendingTextItem>,
         glyphs: Vec<Glyph>,
     ) -> Self {
         let (display_chars, display_to_glyph) = build_visual_display(&glyphs);
+        let byte_prefix = display_byte_prefix(&display_chars);
+        let glyph_to_display = invert_display_to_glyph(&display_to_glyph, glyphs.len());
+        let items = items
+            .into_iter()
+            .map(|item| resolve_item_bytes(item, &glyph_to_display, &byte_prefix))
+            .collect();
         Self {
             page_index,
             text: display_chars.iter().collect(),
@@ -135,6 +168,78 @@ impl ExtractedPageText {
             display_chars,
             display_to_glyph,
         }
+    }
+}
+
+/// Byte offset of every display character, plus a final entry holding the
+/// total byte length. Built once per page so resolving an item's range is
+/// two lookups rather than a walk from the start of the string.
+fn display_byte_prefix(display_chars: &[char]) -> Vec<usize> {
+    let mut prefix = Vec::with_capacity(display_chars.len() + 1);
+    let mut offset = 0usize;
+    prefix.push(offset);
+    for character in display_chars {
+        offset += character.len_utf8();
+        prefix.push(offset);
+    }
+    prefix
+}
+
+/// Inverse of `display_to_glyph`: for each glyph, the display position it
+/// occupies, or `None` for a glyph the visual pass left out (invisible
+/// glyphs, which are kept for redaction but never shown). Every glyph is
+/// emitted at most once, so the inverse is a plain scatter.
+fn invert_display_to_glyph(
+    display_to_glyph: &[Option<usize>],
+    glyph_count: usize,
+) -> Vec<Option<usize>> {
+    let mut glyph_to_display = vec![None; glyph_count];
+    for (display_index, glyph_index) in display_to_glyph.iter().enumerate() {
+        if let Some(glyph_index) = glyph_index {
+            if let Some(slot) = glyph_to_display.get_mut(*glyph_index) {
+                *slot = Some(display_index);
+            }
+        }
+    }
+    glyph_to_display
+}
+
+/// Turns one show operator's glyph range into a byte range of the visual
+/// text: the span from the first to the last display position any of its
+/// glyphs occupies. Visual ordering can move a run's glyphs apart, so the
+/// span is the smallest one containing all of them rather than a run of
+/// exactly the item's own characters.
+fn resolve_item_bytes(
+    item: PendingTextItem,
+    glyph_to_display: &[Option<usize>],
+    byte_prefix: &[usize],
+) -> TextItem {
+    let mut first: Option<usize> = None;
+    let mut last: Option<usize> = None;
+    for glyph_index in item.glyph_start..item.glyph_end {
+        let Some(Some(display_index)) = glyph_to_display.get(glyph_index).copied() else {
+            continue;
+        };
+        first = Some(first.map_or(display_index, |current: usize| current.min(display_index)));
+        last = Some(last.map_or(display_index, |current: usize| current.max(display_index)));
+    }
+    // An item exists only because at least one visible glyph produced a
+    // character, and every visible glyph is placed in the visual display,
+    // so both ends are always found in practice. The empty range keeps a
+    // hypothetical gap slicing cleanly instead of panicking.
+    let (byte_start, byte_end) = match (first, last) {
+        (Some(first), Some(last)) => (
+            byte_prefix.get(first).copied().unwrap_or(0),
+            byte_prefix.get(last + 1).copied().unwrap_or(0),
+        ),
+        _ => (0, 0),
+    };
+    TextItem {
+        text: item.text,
+        bbox: item.bbox,
+        quad: item.quad,
+        byte_start,
+        byte_end,
     }
 }
 
@@ -1134,7 +1239,7 @@ impl Default for RuntimeTextState {
 
 struct TextContext {
     text: String,
-    items: Vec<TextItem>,
+    items: Vec<PendingTextItem>,
     glyphs: Vec<Glyph>,
     pending_line_break: bool,
     /// The Form XObject reference whose content is currently being
@@ -1271,7 +1376,7 @@ fn show_text(
         PdfError::Unsupported(format!("font resource /{font_name} could not be resolved"))
     })?;
     let scaling = text_state.horizontal_scaling / 100.0;
-    let item_start = context.text.chars().count();
+    let item_glyph_start = context.glyphs.len();
     let mut item_quad: Option<Rect> = None;
     let mut item_text = String::new();
     let decoded_glyphs = decode_font_glyphs(font, &string.0)?;
@@ -1305,13 +1410,11 @@ fn show_text(
             None => bbox,
         });
         for character in decoded.text.chars() {
-            let page_char_index = context.text.chars().count();
             let visible = text_state.text_render_mode != 3;
             context.glyphs.push(Glyph {
                 text: character,
                 bbox,
                 quad,
-                page_char_index,
                 operation_index,
                 source_form: context.current_form,
                 location: match show_operand {
@@ -1342,8 +1445,7 @@ fn show_text(
     }
 
     if !item_text.is_empty() {
-        let item_end = context.text.chars().count();
-        context.items.push(TextItem {
+        context.items.push(PendingTextItem {
             text: item_text,
             bbox: item_quad.unwrap_or(Rect {
                 x: 0.0,
@@ -1352,8 +1454,8 @@ fn show_text(
                 height: 0.0,
             }),
             quad: item_quad.map(Rect::to_quad),
-            char_start: Some(item_start),
-            char_end: Some(item_end),
+            glyph_start: item_glyph_start,
+            glyph_end: context.glyphs.len(),
         });
     }
     Ok(())
@@ -2781,7 +2883,6 @@ mod tests {
             text,
             bbox: rect,
             quad: rect.to_quad(),
-            page_char_index: 0,
             operation_index: 0,
             location: super::GlyphLocation::Direct {
                 operand_index: 0,

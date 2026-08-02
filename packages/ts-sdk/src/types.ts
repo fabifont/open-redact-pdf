@@ -96,8 +96,20 @@ export type TextItem = {
   text: string;
   bbox: { x: number; y: number; width: number; height: number };
   quad?: [Point, Point, Point, Point];
-  charStart?: number;
-  charEnd?: number;
+  /**
+   * Byte offset of the item's first character in the visual-order page
+   * text, measured in UTF-8 bytes and not in JavaScript string units.
+   * Slice with a UTF-8 view of the text, or use the offsets purely as
+   * ordering keys.
+   */
+  byteStart: number;
+  /**
+   * Byte offset one past the item's last character in the visual-order
+   * page text. Equals `byteStart` plus the item's own UTF-8 length when
+   * visual ordering kept the item's glyphs adjacent, and spans a little
+   * more when it did not.
+   */
+  byteEnd: number;
 };
 
 /** Extracted text and geometry for a page. */

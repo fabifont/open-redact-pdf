@@ -37,7 +37,11 @@ pub struct PageText {
     pub page_index: usize,
     /// Human-readable page text assembled from the supported extraction subset.
     pub text: String,
-    /// Structured text items with bounding geometry suitable for later authoring tools.
+    /// Structured text items with bounding geometry suitable for later
+    /// authoring tools, one per text-showing operator in the order the
+    /// content stream draws them. That is not the order their
+    /// `byte_start` offsets run in: sort by `byte_start` to walk the
+    /// items in reading order.
     pub items: Vec<TextItem>,
 }
 
@@ -121,8 +125,21 @@ impl PdfDocument {
     }
 
     /// Extracts page text and geometry for the current supported subset,
-    /// choosing the order the text is assembled in. Only `text` changes
-    /// with the option; `items` and their geometry do not.
+    /// choosing the order the text is assembled in.
+    ///
+    /// The option changes `text` only. `items` — their text, their
+    /// geometry, and their `byte_start` / `byte_end` — are identical in
+    /// both modes, because an item's offsets record where its glyphs
+    /// landed *visually*, which is a property of the page and not of the
+    /// string this call happened to return.
+    ///
+    /// So with [`TextOrder::Visual`] (the default, and what
+    /// [`PdfDocument::extract_text`] returns) `text.get(byte_start..byte_end)`
+    /// slices the string in this same [`PageText`]. With
+    /// [`TextOrder::ContentStream`] it does not: the offsets still index
+    /// the visual string, which that call did not return. Callers that
+    /// want both the content-stream string and sliceable offsets should
+    /// call [`PdfDocument::extract_text`] for the second.
     pub fn extract_text_with_options(
         &self,
         page_index: usize,

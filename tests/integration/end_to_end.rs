@@ -235,6 +235,92 @@ fn content_stream_order_stays_available_behind_an_option() {
 }
 
 #[test]
+fn text_item_offsets_slice_the_visual_text() {
+    let document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    let page = document.extract_text(0).expect("extraction should succeed");
+    assert!(!page.items.is_empty(), "fixture should produce items");
+    for item in &page.items {
+        let slice = page
+            .text
+            .get(item.byte_start..item.byte_end)
+            .unwrap_or_else(|| {
+                panic!(
+                    "offsets {}..{} are not a char boundary of the visual text",
+                    item.byte_start, item.byte_end
+                )
+            });
+        assert_eq!(
+            slice, item.text,
+            "item offsets must slice the visual text exactly"
+        );
+    }
+}
+
+#[test]
+fn text_item_offsets_stay_valid_across_synthetic_word_breaks() {
+    // positional-word-gaps.pdf draws "MarioRossiPaolo" with no space glyph
+    // anywhere in the content stream; the visual text is "Mario Rossi\nPaolo",
+    // so the characters an item drew can be separated in that string by a
+    // synthetic space or line break the item never produced. The offsets must
+    // still land on char boundaries, and the slice must still carry every
+    // character the item drew.
+    let document =
+        PdfDocument::open(&fixture("positional-word-gaps.pdf")).expect("fixture should open");
+    let page = document.extract_text(0).expect("extraction should succeed");
+    assert!(!page.items.is_empty(), "fixture should produce items");
+    for item in &page.items {
+        let slice = page
+            .text
+            .get(item.byte_start..item.byte_end)
+            .unwrap_or_else(|| {
+                panic!(
+                    "offsets {}..{} are not a char boundary of the visual text",
+                    item.byte_start, item.byte_end
+                )
+            });
+        for character in item.text.chars() {
+            assert!(
+                slice.contains(character),
+                "slice {slice:?} must contain every character of item {:?}",
+                item.text
+            );
+        }
+    }
+}
+
+#[test]
+fn text_item_offsets_are_bytes_not_char_counts() {
+    // type0-utf16-h.pdf renders "\u{20000}中": two chars, seven UTF-8 bytes.
+    // A char-counting offset and a byte offset agree only at position zero
+    // here, so the end offset alone separates the two definitions.
+    let document = PdfDocument::open(&fixture("type0-utf16-h.pdf")).expect("fixture should open");
+    let page = document.extract_text(0).expect("extraction should succeed");
+    assert_eq!(page.text, "\u{20000}中");
+    assert!(!page.items.is_empty(), "fixture should produce items");
+    for item in &page.items {
+        let slice = page
+            .text
+            .get(item.byte_start..item.byte_end)
+            .unwrap_or_else(|| {
+                panic!(
+                    "offsets {}..{} are not a char boundary of the visual text",
+                    item.byte_start, item.byte_end
+                )
+            });
+        assert_eq!(
+            slice, item.text,
+            "item offsets must slice the visual text exactly"
+        );
+    }
+    let last = page.items.last().expect("fixture should produce items");
+    assert_eq!(
+        last.byte_end,
+        page.text.len(),
+        "the final item must end at the byte length of the visual text"
+    );
+}
+
+#[test]
 fn rectangle_redaction_removes_target_text_but_preserves_other_text() {
     let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
     let report = document

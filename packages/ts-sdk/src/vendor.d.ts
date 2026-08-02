@@ -18,8 +18,8 @@ declare module "../vendor/pdf-wasm/pdf_wasm" {
       text: string;
       bbox: { x: number; y: number; width: number; height: number };
       quad?: WasmQuad | null;
-      char_start?: number;
-      char_end?: number;
+      byte_start: number;
+      byte_end: number;
     }>;
   };
   export function searchText(

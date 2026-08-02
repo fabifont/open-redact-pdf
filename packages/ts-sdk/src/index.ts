@@ -41,8 +41,8 @@ type RawTextItem = {
   text: string;
   bbox: { x: number; y: number; width: number; height: number };
   quad?: RawQuad | null;
-  char_start?: number;
-  char_end?: number;
+  byte_start: number;
+  byte_end: number;
 };
 type RawPageText = {
   page_index: number;
@@ -193,8 +193,8 @@ function normalizePageText(raw: RawPageText): PageText {
       text: item.text,
       bbox: item.bbox,
       quad: item.quad ? normalizeQuad(item.quad) : undefined,
-      charStart: item.char_start,
-      charEnd: item.char_end,
+      byteStart: item.byte_start,
+      byteEnd: item.byte_end,
     })),
   };
 }
