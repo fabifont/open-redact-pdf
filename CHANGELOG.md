@@ -22,6 +22,7 @@ under `0.x.y`, every minor bump may include behavioural changes that callers sho
 - **text**: Order visual lines stably across writing angles
 - **text**: Choose the page reading frame by total glyph weight
 - **text**: Lower the word gap threshold to the measured plateau
+- Re-export TextItem from the facade
 
 ## [0.7.0] — 2026-08-01
 
