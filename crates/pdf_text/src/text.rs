@@ -464,16 +464,34 @@ fn average_line_perp(page: &ExtractedPageText, line: &LineCluster, frame: (f64, 
     total / line.indices.len().max(1) as f64
 }
 
-/// The direction the page is mostly written in: the direction of the line
-/// carrying the most glyphs, taking the first such line so the choice is
-/// stable. A page with no glyphs, or one written entirely upright, yields
-/// the page's own axes, which makes the cross-line ordering reduce to
-/// "topmost first" exactly as it does for horizontal-only documents.
+/// The direction the page is mostly written in: the direction carrying
+/// the most glyphs *in total*, not the direction of the single longest
+/// line. A rotated watermark or a vertical margin stamp is routinely
+/// longer than any one body line while being a small fraction of the
+/// page, and letting it pick the frame ranks every body line by its
+/// centre x instead of its y, so the page reads in order of line width.
+/// Directions are bucketed with the same tolerance line membership uses,
+/// so two lines of one paragraph cannot land in different buckets over a
+/// last-bit difference. The first bucket to reach the maximum wins, which
+/// makes the choice stable. A page with no glyphs yields the page's own
+/// axes, and so does any page written entirely upright, which makes the
+/// cross-line ordering reduce to "topmost first" exactly as it does for
+/// horizontal-only documents.
 fn dominant_line_direction(lines: &[LineCluster]) -> (f64, f64) {
-    lines
+    let mut weights: Vec<((f64, f64), usize)> = Vec::new();
+    for line in lines {
+        let bucket = weights
+            .iter_mut()
+            .find(|(dir, _)| dir.0 * line.dir.0 + dir.1 * line.dir.1 > 0.999);
+        match bucket {
+            Some((_, weight)) => *weight += line.indices.len(),
+            None => weights.push((line.dir, line.indices.len())),
+        }
+    }
+    weights
         .iter()
-        .min_by_key(|line| std::cmp::Reverse(line.indices.len()))
-        .map(|line| line.dir)
+        .min_by_key(|(_, weight)| std::cmp::Reverse(*weight))
+        .map(|(dir, _)| *dir)
         .unwrap_or((1.0, 0.0))
 }
 
@@ -2838,7 +2856,9 @@ mod tests {
         // perpendicular coordinate is +500, which falls between the two
         // upright lines' y coordinates and splices the label between
         // them. Measured in the page's dominant frame it is the label's
-        // y, which puts it where it actually is: above both.
+        // y, which puts it where it actually is: above both. Which
+        // direction wins the frame is pinned separately, by
+        // `a_long_rotated_stamp_does_not_reframe_the_whole_page`.
         let upright = |text: &str, x: f64, y: f64| {
             text.chars()
                 .enumerate()
@@ -2872,6 +2892,59 @@ mod tests {
 
         let page = page_of("AlphaBravoVert", glyphs);
         assert_eq!(display_string(&page), "Vert\nAlpha\nBravo");
+    }
+
+    #[test]
+    fn a_long_rotated_stamp_does_not_reframe_the_whole_page() {
+        // Three upright body lines and a quarter-turn margin stamp that is
+        // longer than any single one of them but shorter than all of them
+        // together. Choosing the page frame from the largest single line
+        // hands it to the stamp, and then every body line is ranked by its
+        // centre x, so the page reads in order of increasing line width
+        // instead of top to bottom. Weighing the directions by total
+        // glyphs keeps the page upright, 31 glyphs to 17.
+        let upright = |text: &str, y: f64| {
+            text.chars()
+                .enumerate()
+                .map(|(index, character)| {
+                    make_transformed_glyph(
+                        character,
+                        index as f64 * 9.5,
+                        Matrix::translate(60.0, y),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut glyphs = upright("Alpha one", 760.0);
+        glyphs.extend(upright("Bravo two", 740.0));
+        glyphs.extend(upright("Charlie three", 720.0));
+        glyphs.extend(
+            "CONFIDENTIAL COPY"
+                .chars()
+                .enumerate()
+                .map(|(index, character)| {
+                    make_transformed_glyph(
+                        character,
+                        index as f64 * 9.5,
+                        Matrix::rotate_degrees(270).multiply(Matrix::translate(520.0, 290.0)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let lines = build_visual_lines(&page_of("", glyphs.clone()));
+        assert_eq!(lines.len(), 4, "three body lines and one stamp");
+        assert_eq!(
+            lines.iter().map(|line| line.indices.len()).max(),
+            Some(17),
+            "the stamp must be the single longest line for this test to bite"
+        );
+
+        let page = page_of("", glyphs);
+        assert_eq!(
+            display_string(&page),
+            "Alpha one\nBravo two\nCharlie three\nCONFIDENTIAL COPY",
+            "the body must read top to bottom regardless of the stamp"
+        );
     }
 
     #[test]
