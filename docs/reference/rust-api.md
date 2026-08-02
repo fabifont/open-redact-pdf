@@ -53,7 +53,7 @@ pub struct PageText {
 
 `text` is a human-readable page string assembled from the extracted glyphs. `extract_text` assembles it in visual reading order: glyphs are clustered into lines along their own baseline, lines are ordered down the page, and word breaks are inferred from inter-glyph gaps.
 
-`items` carry geometry for authoring workflows such as selection-driven redaction. There is one item per text-showing operator, in the order the content stream draws them, which is not reading order. Sort them by `byte_start` to walk them in approximate reading order.
+`items` carry geometry for authoring workflows such as selection-driven redaction. There is one item per text-showing *operation*, which is not the same as one per operator: a `TJ` array yields one item per string element it contains, so `[(Mario) -900 (Rossi)] TJ` produces two. Items come back in the order the content stream draws them, which is not reading order. Sort them by `byte_start` to walk them in approximate reading order.
 
 ### `ExtractOptions`
 

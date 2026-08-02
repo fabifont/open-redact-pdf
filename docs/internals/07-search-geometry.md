@@ -78,8 +78,10 @@ Individual per-glyph quads are merged into a smaller set of visually coherent hi
 
 Quads are sorted before merging:
 
-- Different visual lines: by descending Y center (top-to-bottom).
-- Same visual line (Y centers within 1.5 pt): by ascending X (left-to-right).
+- Different visual lines: by descending `rect.y`, the rect's bottom edge (top-to-bottom).
+- Same visual line (bottom edges within 1.5 pt): by ascending `rect.x` (left-to-right).
+
+The 1.5 pt figure is used as a comparator branch rather than as a bucketing key, which is what makes the comparator intransitive. See `13-limitations.md`.
 
 ### Merge condition
 
@@ -90,7 +92,12 @@ Two adjacent quads are merged if both:
 
 ### Axis-aligned, unlike the clustering above
 
-Coalescing is the one stage that still assumes upright text. It reduces each glyph quad to its axis-aligned bounding rect before sorting and merging, so on a rotated line the merge conditions rarely hold and the match comes back as one quad per glyph. Every matched glyph is still covered, so redaction stays correct, but the highlight geometry is per-glyph rather than per-word, and on a diagonal line the per-glyph bounding rects over-cover the true rotated extent. See `13-limitations.md` for the measured numbers and the known total-order panic in the sort.
+Coalescing is the one stage that still assumes upright text. It reduces each glyph quad to its axis-aligned bounding rect before sorting and merging, and the two conditions above are then measured on boxes that no longer describe the line. The failure has two regimes, in opposite directions:
+
+- **Quarter turns.** The line runs perpendicular to the axis the merge conditions test, so `horizontal_gap` between vertically stacked glyphs is negative but `vertical_overlap` is zero, and nothing merges. `search_text(0, "Secret")` on `rotated-text.pdf` returns six quads, one per glyph. They tile the line exactly, with no gap, so coverage is correct and only the highlight shape suffers.
+- **Diagonals.** Here the bounding boxes of neighbouring glyphs overlap heavily, so the conditions *over*-hold and everything merges into a single axis-aligned box spanning the line's full diagonal extent. `search_text(0, "Secret")` on `diagonal-text.pdf` returns one quad of 56.0 × 56.0 pt against a true rotated extent of 64.8 × 14.4 pt, a factor of 3.36. That direction matters more than the first: the box covers glyphs the query never matched, so a redaction driven straight from these quads removes more than the caller asked for.
+
+See `13-limitations.md` for the same numbers alongside the known total-order panic in the sort.
 
 ### No padding
 

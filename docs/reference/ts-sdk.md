@@ -152,7 +152,7 @@ type PageText = {
 }
 ```
 
-`text` is in visual reading order. `items` are not: there is one item per text-showing operator, in the order the content stream draws them. Sort them by `byteStart` to walk them in approximate reading order.
+`text` is in visual reading order. `items` are not: there is one item per text-showing *operation*, in the order the content stream draws them. That is not one per operator, because a `TJ` array yields one item per string element it contains. Sort them by `byteStart` to walk them in approximate reading order.
 
 ### `TextItem`
 
