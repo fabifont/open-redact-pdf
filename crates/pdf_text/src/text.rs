@@ -894,6 +894,11 @@ struct DecodedGlyph {
     width_units: f64,
     byte_start: usize,
     byte_end: usize,
+    /// True only when this glyph came from the single-byte character code
+    /// 32. PDF 32000-1 9.3.3 applies the `Tw` word-spacing parameter to
+    /// that code alone: never to a multi-byte code, and never because the
+    /// decoded text happens to be U+0020.
+    applies_word_spacing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1075,7 +1080,7 @@ fn show_text(
     for decoded in decoded_glyphs {
         let advance = ((decoded.width_units / 1000.0) * text_state.font_size
             + text_state.character_spacing
-            + if decoded.text == " " {
+            + if decoded.applies_word_spacing {
                 text_state.word_spacing
             } else {
                 0.0
@@ -1728,6 +1733,9 @@ fn decode_font_glyphs(font: &LoadedFont, bytes: &[u8]) -> PdfResult<Vec<DecodedG
                     width_units,
                     byte_start: byte_index,
                     byte_end: byte_index + 1,
+                    // Simple-font codes are always single-byte, so the raw
+                    // code alone decides whether `Tw` applies (9.3.3).
+                    applies_word_spacing: byte == 0x20,
                 }
             })
             .collect()),
@@ -2046,6 +2054,12 @@ fn decode_utf16be_lossy(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// Every encoding supported here (`Identity-H`, `*-UCS2-H`, `*-UTF16-H`)
+/// is a two-byte CMap, so no glyph produced by this function comes from a
+/// single-byte code and none of them may receive word spacing
+/// (PDF 32000-1 9.3.3). `applies_word_spacing` is therefore `false`
+/// throughout; a future single-byte composite CMap would have to set it
+/// from its own code length.
 fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<DecodedGlyph>> {
     if bytes.len() % 2 != 0 {
         return Err(PdfError::Corrupt(
@@ -2069,6 +2083,7 @@ fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<
                     width_units,
                     byte_start: byte_index,
                     byte_end: byte_index + 2,
+                    applies_word_spacing: false,
                 });
                 byte_index += 2;
             }
@@ -2090,6 +2105,7 @@ fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<
                     width_units: font.default_width,
                     byte_start: byte_index,
                     byte_end: byte_index + 2,
+                    applies_word_spacing: false,
                 });
                 byte_index += 2;
             }
@@ -2116,6 +2132,7 @@ fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<
                         width_units: font.default_width,
                         byte_start: byte_index,
                         byte_end: byte_index + 4,
+                        applies_word_spacing: false,
                     });
                     byte_index += 4;
                 } else if (0xDC00..=0xDFFF).contains(&code) {
@@ -2125,6 +2142,7 @@ fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<
                         width_units: font.default_width,
                         byte_start: byte_index,
                         byte_end: byte_index + 2,
+                        applies_word_spacing: false,
                     });
                     byte_index += 2;
                 } else {
@@ -2138,6 +2156,7 @@ fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<
                         width_units: font.default_width,
                         byte_start: byte_index,
                         byte_end: byte_index + 2,
+                        applies_word_spacing: false,
                     });
                     byte_index += 2;
                 }
@@ -2213,8 +2232,9 @@ fn operand_string(operation: &Operation, index: usize) -> PdfResult<&pdf_objects
 #[cfg(test)]
 mod tests {
     use super::{
-        CompositeEncoding, CompositeFont, DecodedGlyph, ExtractedPageText, Glyph,
-        build_search_index, coalesce_match_quads, decode_composite_glyphs, search_page_text,
+        CompositeEncoding, CompositeFont, DecodedGlyph, ExtractedPageText, Glyph, LoadedFont,
+        SimpleEncoding, SimpleEncodingBase, SimpleFont, build_search_index, coalesce_match_quads,
+        decode_composite_glyphs, decode_font_glyphs, search_page_text,
     };
     use pdf_graphics::{Point, Quad, Rect};
     use std::collections::BTreeMap;
@@ -2228,8 +2248,57 @@ mod tests {
         }
     }
 
+    fn simple_font(differences: BTreeMap<u8, String>) -> SimpleFont {
+        SimpleFont {
+            widths: vec![278.0; 256],
+            first_char: 0,
+            unicode_map: BTreeMap::new(),
+            encoding: SimpleEncoding {
+                base: SimpleEncodingBase::WinAnsi,
+                differences,
+            },
+        }
+    }
+
     fn glyph_text(g: &DecodedGlyph) -> &str {
         g.text.as_str()
+    }
+
+    #[test]
+    fn word_spacing_applies_only_to_single_byte_code_32() {
+        // PDF 32000-1 9.3.3: Tw applies to every occurrence of the
+        // single-byte character code 32, and to nothing else. Neither the
+        // decoded text nor the glyph the code maps to is part of the test.
+        let glyphs = decode_font_glyphs(&LoadedFont::Simple(simple_font(BTreeMap::new())), b"A B")
+            .expect("simple decode");
+        assert_eq!(glyphs.len(), 3);
+        assert!(!glyphs[0].applies_word_spacing, "'A' is not code 32");
+        assert!(glyphs[1].applies_word_spacing, "single-byte code 32");
+        assert!(!glyphs[2].applies_word_spacing, "'B' is not code 32");
+
+        // A /Differences entry that maps some other code to the space glyph
+        // must not pull word spacing along with it.
+        let mut differences = BTreeMap::new();
+        differences.insert(0x41u8, "space".to_string());
+        let mapped = decode_font_glyphs(&LoadedFont::Simple(simple_font(differences)), b"A")
+            .expect("simple decode");
+        assert_eq!(glyph_text(&mapped[0]), " ", "code 0x41 renders as a space");
+        assert!(
+            !mapped[0].applies_word_spacing,
+            "a space glyph at a code other than 32 must not receive Tw"
+        );
+
+        // Identity-H code 0x0020 decodes to U+0020 through the ASCII CID
+        // fallback, but it is a two-byte code, so Tw must not apply.
+        let composite = empty_composite(CompositeEncoding::IdentityH);
+        let wide = decode_composite_glyphs(&composite, &[0x00, 0x20]).expect("composite decode");
+        assert_eq!(wide.len(), 1);
+        assert_eq!(glyph_text(&wide[0]), " ");
+        assert_eq!(wide[0].byte_end - wide[0].byte_start, 2);
+        assert!(
+            !wide[0].applies_word_spacing,
+            "a two-byte composite space must not receive Tw"
+        );
     }
 
     #[test]
