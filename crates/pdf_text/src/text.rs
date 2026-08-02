@@ -125,6 +125,27 @@ pub struct ExtractedPageText {
     /// For each entry of `display_chars`, the index into `glyphs` the
     /// character came from, or `None` for a synthetic space or line break.
     pub display_to_glyph: Vec<Option<usize>>,
+    /// For each entry of `glyphs`, the visual line it joined, numbered in
+    /// the order the lines are emitted into `display_chars`, or `None` for
+    /// a glyph the visual pass left out (invisible glyphs). Indexes
+    /// `line_dirs`. Kept crate-private: it is the shared line grouping the
+    /// display and the search geometry are both derived from, not a
+    /// published view of the page.
+    ///
+    /// The narrow index type keeps the entry at eight bytes; a page would
+    /// need four billion lines to overflow it, which needs more glyphs than
+    /// a 32-bit address space can hold.
+    // Only the unit tests read this so far; the expectation is scoped to
+    // the non-test build so that it goes stale, and fails the build, the
+    // moment the match-geometry pass starts consuming it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by match geometry"))]
+    pub(crate) glyph_lines: Vec<Option<u32>>,
+    /// Writing direction of each visual line, parallel to the line index
+    /// stored in `glyph_lines`. A line's own baseline direction, not the
+    /// page's dominant one, so a quarter-turn run reports the axis it
+    /// actually advances along.
+    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by match geometry"))]
+    pub(crate) line_dirs: Vec<(f64, f64)>,
 }
 
 /// An item as the interpreter produces it: one show operator's text and
@@ -154,7 +175,12 @@ impl ExtractedPageText {
         items: Vec<PendingTextItem>,
         glyphs: Vec<Glyph>,
     ) -> Self {
-        let (display_chars, display_to_glyph) = build_visual_display(&glyphs);
+        let VisualDisplay {
+            display_chars,
+            display_to_glyph,
+            glyph_lines,
+            line_dirs,
+        } = build_visual_display(&glyphs);
         let byte_prefix = display_byte_prefix(&display_chars);
         let glyph_to_display = invert_display_to_glyph(&display_to_glyph, glyphs.len());
         let items = items
@@ -169,6 +195,8 @@ impl ExtractedPageText {
             glyphs,
             display_chars,
             display_to_glyph,
+            glyph_lines,
+            line_dirs,
         }
     }
 }
@@ -448,7 +476,19 @@ impl PageSearchIndex<'_> {
     }
 }
 
-fn build_visual_display(glyphs: &[Glyph]) -> (Vec<char>, Vec<Option<usize>>) {
+/// One visual-order pass over a page. The line arrays are numbered against
+/// the display arrays produced in the same pass, so a consumer reading a
+/// glyph's line and a consumer reading the display string are talking about
+/// the same line; recomputing either separately is what would let them
+/// drift.
+struct VisualDisplay {
+    display_chars: Vec<char>,
+    display_to_glyph: Vec<Option<usize>>,
+    glyph_lines: Vec<Option<u32>>,
+    line_dirs: Vec<(f64, f64)>,
+}
+
+fn build_visual_display(glyphs: &[Glyph]) -> VisualDisplay {
     let mut lines = build_visual_lines(glyphs);
     for line in &mut lines {
         let dir = line.dir;
@@ -474,6 +514,11 @@ fn build_visual_display(glyphs: &[Glyph]) -> (Vec<char>, Vec<Option<usize>>) {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    // Recorded after the cross-line sort, so a line index means the same
+    // thing to a glyph consumer and to a reader of the display string.
+    let line_dirs = lines.iter().map(|line| line.dir).collect::<Vec<_>>();
+    let mut glyph_lines = vec![None; glyphs.len()];
+
     let mut display_chars = Vec::new();
     let mut display_to_glyph = Vec::new();
     for (line_index, line) in lines.iter().enumerate() {
@@ -497,10 +542,16 @@ fn build_visual_display(glyphs: &[Glyph]) -> (Vec<char>, Vec<Option<usize>>) {
             }
             display_chars.push(glyph.text);
             display_to_glyph.push(Some(*glyph_index));
+            glyph_lines[*glyph_index] = Some(line_index as u32);
             previous = Some((along_end, glyph.bbox.height));
         }
     }
-    (display_chars, display_to_glyph)
+    VisualDisplay {
+        display_chars,
+        display_to_glyph,
+        glyph_lines,
+        line_dirs,
+    }
 }
 
 /// Per-line aggregates maintained during the greedy grouping pass.
@@ -3236,6 +3287,83 @@ mod tests {
         let page = page_of("AB", vec![horizontal, rotated]);
         let lines = build_visual_lines(&page.glyphs);
         assert_eq!(lines.len(), 2, "different writing axes must not merge");
+    }
+
+    #[test]
+    fn rotated_page_records_one_visual_line_with_its_own_direction() {
+        // Three glyphs advancing up the page at a fixed column. The
+        // recorded direction has to be the line's own baseline, not the
+        // page's dominant axis, or a consumer would project the run onto
+        // the wrong axis.
+        let glyphs = "Rot"
+            .chars()
+            .enumerate()
+            .map(|(index, character)| {
+                make_rotated_glyph(character, 40.0, 100.0 + index as f64 * 9.5)
+            })
+            .collect::<Vec<_>>();
+        let page = page_of("Rot", glyphs);
+        assert_eq!(
+            page.glyph_lines,
+            vec![Some(0), Some(0), Some(0)],
+            "a quarter-turn run is one visual line"
+        );
+        assert_eq!(
+            page.line_dirs,
+            vec![(0.0, 1.0)],
+            "the line direction runs up the page"
+        );
+    }
+
+    #[test]
+    fn line_indices_follow_display_order_not_draw_order() {
+        // The lower row is drawn first, so an index taken before the
+        // cross-line sort would number it 0 and disagree with the line
+        // the display string emits first.
+        let mut glyphs = "cd"
+            .chars()
+            .enumerate()
+            .map(|(index, character)| make_glyph(character, index as f64 * 10.0, 0.0))
+            .collect::<Vec<_>>();
+        glyphs.extend(
+            "ab".chars()
+                .enumerate()
+                .map(|(index, character)| make_glyph(character, index as f64 * 10.0, 40.0)),
+        );
+        let page = page_of("cdab", glyphs);
+        assert_eq!(page.text, "ab\ncd", "the upper row reads first");
+        assert_eq!(
+            page.glyph_lines,
+            vec![Some(1), Some(1), Some(0), Some(0)],
+            "each glyph reports the display line it was emitted on"
+        );
+        assert_eq!(
+            page.line_dirs,
+            vec![(1.0, 0.0), (1.0, 0.0)],
+            "both rows are horizontal"
+        );
+    }
+
+    #[test]
+    fn invisible_glyphs_join_no_visual_line() {
+        // Invisible glyphs are kept for redaction but excluded from the
+        // visual pass, so they have no line to report.
+        let mut hidden = make_glyph('x', 30.0, 0.0);
+        hidden.visible = false;
+        let page = page_of(
+            "abx",
+            vec![
+                make_glyph('a', 0.0, 0.0),
+                make_glyph('b', 10.0, 0.0),
+                hidden,
+            ],
+        );
+        assert_eq!(page.text, "ab", "an invisible glyph is not displayed");
+        assert_eq!(
+            page.glyph_lines,
+            vec![Some(0), Some(0), None],
+            "the excluded glyph has no visual line"
+        );
     }
 
     #[test]
