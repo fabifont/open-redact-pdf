@@ -8,28 +8,31 @@ Search must operate on visual text — the text a reader sees — not on raw con
 
 ## 2. Visual display construction (`build_visual_display`)
 
-The pipeline begins by converting the flat glyph list produced by the text extractor into a visually ordered sequence of characters.
+The pipeline begins by converting the flat glyph list produced by the text extractor into a visually ordered sequence of characters. This runs once, in `ExtractedPageText::assemble`, and its two output arrays are stored on the page. Search does not rebuild them, and neither does extraction: both read the same stored arrays, so what a caller reads back and what a query matches against agree by construction rather than by two code paths happening to stay in step. `06-text-system.md §5` describes the same pass from the extraction side.
 
 ### `build_visual_lines`
 
-Groups visible glyphs into lines using an anchor-based y-proximity check:
+Groups visible glyphs into lines with a greedy pass expressed in each line's own axes, not in the page's:
 
-1. Pre-sort all glyphs by `center_y` descending, then by `x` ascending (top-to-bottom, left-to-right within each approximate row).
-2. Walk the sorted list. For each glyph, scan existing lines in order. A glyph joins a line if both conditions hold:
-   - **Y-anchor check.** `|glyph_center_y − line.anchor_y| + 1e-6 < height_ref × 0.10`, where `line.anchor_y` is the y-centre of the first glyph placed on the line (fixed; never updated) and `height_ref` is the maximum `bbox.height` seen on the line so far (or the candidate glyph's height, whichever is larger). The anchor is fixed so the membership window cannot drift as glyphs accumulate.
-   - **X-monotonicity check.** The glyph's `bbox.x` is at most `1pt` behind the last-placed glyph's `bbox.x`. This prevents a left-margin glyph from a lower row from joining a higher row once it passes the earlier row's x-watermark, which the (y-desc, x-asc) feeder sort guarantees is in place.
-3. If no existing line accepts the glyph, a new line opens with that glyph as its anchor.
+1. Give every glyph its own writing direction, `glyph_baseline_dir`, taken from the first edge of its quad. That edge is the glyph's advance in page space, so it stays correct for rotated and skewed text where the axis-aligned bounding rect does not. A glyph with a zero advance has no edge to measure and falls back to the horizontal axis.
+2. Pre-sort all glyphs by perpendicular coordinate descending, then by along-baseline start ascending, both measured in that glyph's own direction. Deriving both keys from a single glyph keeps the comparator a total order even on a page that mixes writing directions. For horizontal text the keys are exactly `center_y` and `bbox.x`, so nothing about upright documents changed.
+3. Walk the sorted list. For each glyph, scan existing lines in order. A glyph joins a line if all three conditions hold:
+   - **Same writing axis.** The dot product of the two unit direction vectors exceeds `0.999`, which admits directions within about 2.6 degrees of each other. A glyph rotated away from the line, or running backwards along the same axis, starts a line of its own.
+   - **Perpendicular anchor check.** `|glyph_perp − line.anchor_perp| + 1e-6 < height_ref × 0.10`, where `anchor_perp` is the perpendicular coordinate of the first glyph placed on the line (fixed; never updated) and `height_ref` is the maximum `bbox.height` seen on the line so far, or the candidate glyph's height, whichever is larger. The anchor is fixed so the membership window cannot drift as glyphs accumulate.
+   - **Restart guard.** The glyph's along-baseline start is at most `1pt` behind the last-placed glyph's. This prevents a left-margin glyph from a lower row from joining a higher row once it passes the earlier row's watermark. It applies *only* to a glyph that is measurably off the line's anchor, more than `SAME_ROW_PERP_EPSILON = 1e-6` away. The guard reads the feeder order as if it were the along-baseline order, and that only holds between glyphs the feeder could actually order: on an off-axis line the projections mix x and y and every glyph agrees with the anchor to within floating-point residue, so the feeder order there is residue, not position. Applying the guard to those glyphs shredded angled lines into one cluster per glyph.
+4. If no existing line accepts the glyph, a new line opens with that glyph as its anchor and its direction.
 
-The 10% proportional tolerance accommodates intra-line y-jitter from mixed-size fonts on the same baseline (e.g. a 10pt + 8pt combination produces a y-centre delta of ≈ 0.56pt, well within the 0.80pt tolerance under a 10pt anchor) while keeping rows separated by more than one glyph-height-tenth distinct, including sub-1pt leading at small font sizes (a 6pt row 0.5pt below another splits cleanly because `0.5pt > 4.8pt × 0.10 = 0.48pt`).
+The 10% proportional tolerance accommodates intra-line jitter from mixed-size fonts on the same baseline (e.g. a 10pt + 8pt combination produces a centre delta of ≈ 0.56pt, well within the 0.80pt tolerance under a 10pt anchor) while keeping rows separated by more than one glyph-height-tenth distinct, including sub-1pt leading at small font sizes (a 6pt row 0.5pt below another splits cleanly because `0.5pt > 4.8pt × 0.10 = 0.48pt`).
 
 ### Building the display string
 
 After grouping:
 
-1. Sort each line's glyphs by `x` ascending (left-to-right reading order).
-2. Sort lines by their average `center_y` descending (top-to-bottom in standard PDF coordinates where Y increases upward).
-3. Walk consecutive glyphs within each line. If the horizontal gap between them exceeds `min(prev_height, curr_height) * 0.3`, insert a synthetic space character.
-4. Insert a newline character between consecutive lines.
+1. Sort each line's glyphs by along-baseline start ascending, measured in the line's own direction.
+2. Pick one common frame for the whole page with `dominant_line_direction`: bucket the line directions with the same `0.999` tolerance and take the bucket carrying the most glyphs *in total*. Weighing by total glyphs rather than by the longest single line matters because a rotated watermark or a vertical margin stamp is routinely longer than any one body line while being a small fraction of the page; letting it pick the frame ranks every body line by its centre x instead of its y, so the page reads in order of line width. A page with no glyphs, and any page written entirely upright, yields the page's own axes.
+3. Sort lines by their average perpendicular coordinate *in that frame*, descending. Measuring in one frame is what makes lines on different axes comparable at all: a line's own perpendicular coordinate is a y for upright text and a signed x for a quarter-turn run.
+4. Walk consecutive glyphs within each line. If the gap between the previous glyph's along-baseline end and this glyph's along-baseline start exceeds `min(prev_height, curr_height).max(1.0) × WORD_GAP_HEIGHT_RATIO`, insert a synthetic space character. `WORD_GAP_HEIGHT_RATIO` is `0.12`, measured against poppler on a real-document corpus: the usable plateau runs from 0.08 to 0.18, with words joining above 0.20.
+5. Insert a newline character between consecutive lines.
 
 ### Output
 
@@ -38,9 +41,11 @@ After grouping:
 - `display_chars: Vec<char>` — the visually ordered character sequence including synthetic spaces and newlines.
 - `display_to_glyph: Vec<Option<usize>>` — parallel index array mapping each display position to the originating glyph index (or `None` for synthetic characters).
 
+Both are stored on `ExtractedPageText`, along with `text` (the same characters as a `String`) and the item byte ranges resolved from them.
+
 ## 3. Search normalization (`build_search_index`)
 
-The normalized index is built from `display_chars` for case-insensitive, whitespace-normalized matching:
+The normalized index folds the page's stored `display_chars` into the form queries are matched against, for case-insensitive, whitespace-normalized matching. The display artefacts themselves are not rebuilt here:
 
 1. Collapse all runs of whitespace (spaces and newlines) to a single space character.
 2. Lowercase every character using `char::to_lowercase()`, which handles multi-character Unicode foldings (e.g., the German "ß" lowercases to "ss").
@@ -83,6 +88,10 @@ Two adjacent quads are merged if both:
 - `vertical_overlap ≥ min_height * 0.45` — they share enough vertical extent to be on the same line.
 - `horizontal_gap ≤ min_height * 0.8` — the gap between them is not too large.
 
+### Axis-aligned, unlike the clustering above
+
+Coalescing is the one stage that still assumes upright text. It reduces each glyph quad to its axis-aligned bounding rect before sorting and merging, so on a rotated line the merge conditions rarely hold and the match comes back as one quad per glyph. Every matched glyph is still covered, so redaction stays correct, but the highlight geometry is per-glyph rather than per-word, and on a diagonal line the per-glyph bounding rects over-cover the true rotated extent. See `13-limitations.md` for the measured numbers and the known total-order panic in the sort.
+
 ### No padding
 
 Merged rects are converted to quads as they are. `expand_match_rect` is deliberately an identity function: an earlier version inflated each quad by a fraction of its height so highlights covered ascenders and descenders, but the same geometry is what feeds redaction targets, and in densely-packed CJK text the inflation over-selected neighbouring glyphs. Padding for visual highlighting belongs to the UI layer, which can inflate the returned quads without affecting what the engine removes.
@@ -92,14 +101,20 @@ Merged rects are converted to quads as they are. `expand_match_rect` is delibera
 | Decision | Reason |
 |---|---|
 | Visual reordering before search | Content-stream order does not match reading order in multi-column or complex layouts. |
+| One display pass shared with extraction | Two passes over the same glyphs can drift apart. Building the arrays once at page assembly makes the string a caller reads and the string a query matches the same object. |
+| Clustering along each glyph's own baseline | The axis-aligned bounding rect of a rotated glyph carries no information about the line it belongs to. The quad's first edge is the advance direction, and it is correct at every angle. |
+| One common frame for cross-line ordering | Perpendicular coordinates measured in different frames are not comparable numbers, so a vertical stamp would splice itself into the reading flow at a position decided by an unrelated axis. |
 | Byte-indexed `normalized_to_display` | Rust's `str::find()` returns byte offsets, not char indices. Byte indexing makes the mapping direct and correct for all UTF-8 input. |
 | Synthetic spaces for gaps | PDF glyph sequences contain no explicit inter-word spaces; gaps must be inferred from geometry. |
 | Quad coalescing | Per-character highlight boxes produce hundreds of tiny rectangles for a single match and look incorrect in viewers. Coalesced quads produce clean word or line highlights. |
-| Empirical thresholds (0.3, 0.55, 0.35, 0.45, 0.8) | Tuned against real-world PDFs with varying font sizes, leading, and column layouts. Hard boundaries do not exist in the PDF specification. |
+| Empirical thresholds (0.12 word gap, 0.10 line tolerance, 0.999 axis agreement, 1pt restart slack, 0.45 and 0.8 merge) | Tuned against real-world PDFs with varying font sizes, leading, and column layouts, and in the word gap's case measured against an independent extractor. Hard boundaries do not exist in the PDF specification. |
 
 ## 8. What would break
 
 - **Per-character indexing instead of per-byte:** Any UTF-8 multi-byte character in the matched text causes all subsequent match positions to shift, highlighting wrong glyphs.
 - **No visual reordering:** Search finds text at the wrong positions in multi-column and mixed-direction layouts.
+- **Clustering on the axis-aligned bbox again:** Rotated and angled lines shatter into one cluster per glyph and stop matching entirely, with no error to signal it. A quarter-turn line also reverses.
+- **Applying the restart guard to same-row glyphs:** Every line at a non-axis angle is rejected glyph by glyph from its own cluster, for the same silent loss of searchability.
+- **Rebuilding the display arrays inside the search index:** Extraction and search can then disagree about what the page says, which is exactly the class of bug the single assembly pass removes.
 - **Too-aggressive line merging (raising thresholds):** Lines that are visually separate get merged; a query that spans the boundary of two paragraphs matches text that does not appear adjacent to the reader.
 - **No quad coalescing:** Each matched glyph produces an individual highlight rectangle, resulting in hundreds of overlapping boxes per word and incorrect visual output in PDF viewers.

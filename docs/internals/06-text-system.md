@@ -1,6 +1,6 @@
 # Text System and Text Extraction
 
-This document describes how this engine loads fonts, tracks text state, computes glyph geometry, and assembles the final `TextGlyph` and `TextItem` output. Read `05-graphics-state.md` first; this document assumes familiarity with the matrix model and coordinate spaces described there.
+This document describes how this engine loads fonts, tracks text state, computes glyph geometry, and assembles the final `Glyph` and `TextItem` output. Read `05-graphics-state.md` first; this document assumes familiarity with the matrix model and coordinate spaces described there.
 
 ---
 
@@ -127,7 +127,7 @@ advance = ((width_units / 1000.0) * font_size + char_spacing + word_spacing_if_s
 
 `width_units` is the value from the `Widths` array (in 1/1000 of a text unit). For composite fonts, widths come from the `DW`/`W` entries in the CIDFont dictionary.
 
-`word_spacing` is added only when the decoded character is the ASCII space (0x20).
+`word_spacing` is added only for the single-byte character code 32, per PDF 32000-1 §9.3.3. The rule keys on the *code*, not on the decoded character: a simple font whose `/Differences` array remaps code 32 to some other glyph still receives word spacing, and a composite glyph never does, because all three supported CMaps (`Identity-H`, `*-UCS2-H`, `*-UTF16-H`) are two-byte. Each `DecodedGlyph` carries this as an `applies_word_spacing` flag set at decode time, so the advance expression never has to inspect the decoded text.
 
 **2. Build the local rectangle.**
 
@@ -165,9 +165,10 @@ The text matrix accumulates horizontal advances. For `TJ` arrays with numeric ke
 
 Text render mode 3 (`Tr 3`) causes glyphs to be drawn with no fill and no stroke — they are invisible on the page. This mode is used extensively in OCR-scanned PDFs, where the original scanned image provides the visual appearance and the invisible text layer provides search and copy/paste capability.
 
-Invisible glyphs are assigned `visible: false` in the `TextGlyph` struct. They are:
+Invisible glyphs are assigned `visible: false` in the `Glyph` struct. They are:
 
-- **Included** in the full glyph array returned by the extraction pass.
+- **Included** in the full glyph array returned by the extraction pass, and in the `GlyphInfo` projection of it that `PdfDocument::page_glyphs` returns, where the same flag is exposed to callers.
+- **Excluded** from the visual-order pass, so they contribute no character to `text` and no `display_to_glyph` entry.
 - **Excluded** from visual display in the demo UI.
 - **Excluded** from search results shown to the user.
 - **Included** in redaction processing, because redacting a region of a scanned PDF requires neutralizing the invisible text layer as well as covering the image.
@@ -176,15 +177,36 @@ Failing to redact invisible text would leave searchable, selectable text under a
 
 ---
 
-## 5. Text items
+## 5. Page assembly: visual order and text items
+
+The interpreter emits two flat sequences per page: the glyphs, in the order the content stream drew them, and one pending item per text-showing operation. `ExtractedPageText::assemble` turns those into the page's final form, computing the visual-order artefacts exactly once so extraction and search cannot drift apart.
+
+### Visual ordering (`build_visual_display`)
+
+Content-stream order is not reading order. A two-column layout may interleave the columns; a layout engine that positions every word itself emits no space glyphs at all. Extraction therefore reconstructs reading order from geometry:
+
+1. **Cluster glyphs into lines.** Only visible glyphs participate. Each glyph derives its own writing direction from the first edge of its quad, which is the advance in page space, so the clustering works at any rotation. A glyph joins an existing cluster when it is written along the same axis (unit-vector dot product above 0.999, roughly 2.6 degrees), its perpendicular coordinate sits within `height_ref × 0.10` of the cluster's fixed first-glyph anchor, and, when it is measurably off that anchor, its along-baseline start has not fallen behind the most recently placed glyph's. That last restart guard is what separates two rows closer together than the tolerance; it is skipped for glyphs whose perpendicular coordinates agree to within `SAME_ROW_PERP_EPSILON = 1e-6`, because on an off-axis line the projections mix x and y and the feeder order is then decided by floating-point residue rather than by position.
+2. **Sort within each line** by along-baseline start, measured in the line's own direction.
+3. **Order the lines against each other in one common frame.** A line's own perpendicular coordinate means nothing outside its own writing direction: for upright text it is a y, for a quarter-turn run it is a signed x. The frame is `dominant_line_direction`, the direction carrying the most glyphs *in total* across the page, bucketed with the same 0.999 tolerance. Choosing by total weight rather than by the longest single line keeps a rotated watermark or a vertical margin stamp, routinely longer than any one body line, from ranking the whole page on its axis. A page with no glyphs, or one written entirely upright, yields the page's own axes, so cross-line ordering reduces to "topmost first" exactly as it did before rotation was handled.
+4. **Insert synthetic separators.** A newline goes between consecutive lines. Within a line, a gap between the previous glyph's along-baseline end and the next glyph's start inserts a space when it exceeds `min(previous_height, glyph_height).max(1.0) × WORD_GAP_HEIGHT_RATIO`.
+
+`WORD_GAP_HEIGHT_RATIO` is `0.12`. It is derived from glyph height, not from the font's space advance, and it was measured against poppler on a real-document corpus: the usable plateau runs from 0.08 to 0.18, and words begin joining above 0.20.
+
+The pass returns `display_chars` (the visually ordered characters, including the synthetic spaces and newlines) and `display_to_glyph` (one entry per display character, holding the originating glyph index, or `None` for a synthetic character). Both are stored on `ExtractedPageText`; `text` is `display_chars` collected into a `String`. The raw content-stream string is kept alongside it as `content_order_text` and is reachable through `extract_text_with_options` with `TextOrder::ContentStream`, for debugging producer quirks.
+
+### Text items
 
 A `TextItem` represents the output of a single text-showing operation (`Tj`, one element of a `TJ` array, `'`, or `"`). It contains:
 
 - **`text`**: the coalesced Unicode string for the entire operation.
-- **`bbox`**: the bounding box enclosing all glyphs in the operation, in normalized page space.
-- **`char_start` / `char_end`**: byte offsets into the page-level concatenated text string. These are used by the search index to map match offsets back to geometry.
+- **`bbox`** and **`quad`**: the geometry enclosing all glyphs in the operation, in normalized page space.
+- **`byte_start` / `byte_end`**: byte offsets into the visual-order page text.
 
-`TextItem` objects are the primary output of text extraction. The search system operates on the concatenated text of all items on a page, then uses `char_start`/`char_end` to retrieve the corresponding quads for highlighting and redaction.
+The offsets are resolved during assembly, not by the interpreter, because where a run's glyphs land visually is not knowable until every glyph on the page has been placed. Assembly inverts `display_to_glyph` into a glyph-to-display scatter, builds a prefix array of display byte offsets, and maps each item's half-open glyph range to the span between the first and last display position its glyphs occupy. Both arrays turn a lookup into an index, so resolving an item costs one pass over that item's own glyphs and two array reads, rather than a walk from the start of the page string.
+
+Visual ordering can move a run's glyphs apart, so the resulting range is the *smallest span containing* all of the item's characters, not necessarily a run of exactly those characters. In the common case, where the run's glyphs stayed adjacent, the slice equals `TextItem::text`; where a word break or another item's glyphs landed inside, it widens. Ranges are therefore allowed to overlap, and sorting items by `byte_start` recovers approximate, not exact, reading order.
+
+Items themselves are never reordered. They are emitted one per show operator as the interpreter walks the content stream, and assembly only fills in their byte ranges, so `PageText::items` stays in draw order while `PageText::text` is in reading order. Callers that want reading order should read `text`, or sort the items by `byte_start`.
 
 ---
 
@@ -240,4 +262,7 @@ All other operators are ignored. Unknown operators do not produce errors; conten
 | `Q` does not restore text state | Font state is corrupted across `q`/`Q` blocks. Glyphs after `Q` use whatever font was active inside the block, which may be wrong or absent. |
 | Wrong ascent/descent values | Glyph quads extend into adjacent text lines. Search queries match the wrong line; redaction covers text above or below the intended target. |
 | Invisible text (`Tr=3`) excluded from redaction | Searchable OCR text survives under a redaction rectangle. The redacted PDF appears clean visually but the text is extractable — a security defect. |
-| `char_start`/`char_end` computed as character offsets instead of byte offsets | Search index byte positions do not align with text item positions. Matches on non-ASCII text point to the wrong items; the wrong quads are highlighted and redacted. This was a real bug fixed in commit `fc85fcf`. |
+| `byte_start`/`byte_end` computed as character offsets instead of byte offsets | Search index byte positions do not align with text item positions. Matches on non-ASCII text point to the wrong items; the wrong quads are highlighted and redacted. This was a real bug fixed in commit `fc85fcf`. |
+| Item offsets resolved against the content-stream string instead of the visual one | `text.get(byte_start..byte_end)` silently returns the wrong substring, or `None`, on every page whose two orders differ. The two strings have different lengths as soon as a word break is inferred. |
+| Line clustering keyed on the axis-aligned bbox instead of the glyph's own baseline direction | Rotated and angled lines shatter into one cluster per glyph, and the text becomes unsearchable without any error. A quarter-turn line also comes back reversed. |
+| Cross-line ordering measured in each line's own frame | A vertical margin stamp is ranked against horizontal lines on an unrelated axis and splices itself into the middle of the reading flow. |

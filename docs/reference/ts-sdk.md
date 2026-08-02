@@ -38,7 +38,17 @@ Returns the normalized page-space size.
 
 ### `extractText(handle: PdfHandle, pageIndex: number): PageText`
 
-Returns extracted text and geometry for the requested page. Results are cached per-page on the document handle, so repeated `extractText` / `searchText` calls on the same page skip the content-stream walk.
+Returns extracted text and geometry for the requested page. `text` comes back in visual reading order: glyphs are clustered into lines along their own baseline, lines are ordered down the page, and word breaks are inferred from inter-glyph gaps. Results are cached per-page on the document handle, so repeated `extractText` / `searchText` calls on the same page skip the content-stream walk.
+
+The Rust facade also exposes a content-stream-order mode for debugging producer quirks (`extract_text_with_options`). The wasm boundary does not: `extractText` is always visual order.
+
+### `getPageGlyphs(handle: PdfHandle, pageIndex: number): Glyph[]`
+
+Returns per-glyph geometry for a page, in content-stream draw order. Derived from the same per-page cache as `extractText`, so calling both costs one page walk.
+
+Draw order is not the visual reading order `extractText` returns. It is the order the glyphs exist in, which is why it can carry every glyph including the invisible ones. For reading order, read `extractText(...).text`, or sort `extractText(...).items` by `byteStart`.
+
+This returns one object per glyph, so a dense page yields thousands of them. Treat it as opt-in: request it for the page a tool is actually working on rather than for every page of a document.
 
 ### `searchText(handle: PdfHandle, pageIndex: number, query: string): TextMatch[]`
 
@@ -131,6 +141,56 @@ type RedactionPlan = {
 ```
 
 Setting `sanitizeHiddenOcgs: true` lets redaction run on documents whose catalog declares Optional Content Groups that are off in the default configuration. The engine strips `BDC /OC /<name> ... EMC` content referenced by any hidden OCG from every page before redaction, then clears the catalog's hidden-layer state on save.
+
+### `PageText`
+
+```ts
+type PageText = {
+  pageIndex: number
+  text: string
+  items: TextItem[]
+}
+```
+
+`text` is in visual reading order. `items` are not: there is one item per text-showing operator, in the order the content stream draws them. Sort them by `byteStart` to walk them in approximate reading order.
+
+### `TextItem`
+
+```ts
+type TextItem = {
+  text: string
+  bbox: { x: number; y: number; width: number; height: number }
+  quad?: [Point, Point, Point, Point]
+  byteStart: number
+  byteEnd: number
+}
+```
+
+`byteStart` and `byteEnd` are offsets into the visual-order page text measured in **UTF-8 bytes**, not in JavaScript string units, so they are not directly usable with `String.prototype.slice` on text containing non-ASCII characters. Slice with a UTF-8 view of the text, or use the offsets purely as ordering keys.
+
+For an item whose glyphs stayed adjacent in visual order, the common case, the range covers exactly the item's own `text`. When visual ordering moved another item's glyphs, or an inferred word break, in between, the range widens to the smallest span holding all of the item's characters, so it spans a little more. Widened ranges can overlap each other, which is why sorting by `byteStart` gives approximate rather than exact reading order.
+
+### `Glyph`
+
+Returned by `getPageGlyphs`, never as part of `PageText`.
+
+```ts
+type Glyph = {
+  text: string
+  bbox: { x: number; y: number; width: number; height: number }
+  quad: [Point, Point, Point, Point]
+  visible: boolean
+  widthUnits: number
+}
+```
+
+- `text`: the glyph's decoded text, a single character in the supported subset.
+- `bbox`: axis-aligned bounds in normalized page space.
+- `quad`: the glyph's four corners, which unlike `bbox` keep rotation and skew.
+- `visible`: false when the glyph was drawn in text rendering mode 3 (invisible), as in the text layer of a scanned page. Invisible glyphs are reported because redaction still has to remove them, but they never appear in extracted text or in search results.
+- `widthUnits`: raw advance width in 1/1000 em font units, before the text matrix, font size, and horizontal scaling are applied.
+
+Unlike the other payloads the engine serializes, glyph geometry is already camelCase on the wire, so `widthUnits` crosses the wasm boundary under that name. `TextItem` is not: the engine emits `byte_start` / `byte_end` and the SDK normalizes them to `byteStart` / `byteEnd`, the same way it normalizes `page_index` to `pageIndex`.
 
 ### `TextMatch`
 

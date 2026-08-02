@@ -55,6 +55,10 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 - **bx-ex-compat.pdf** — BX/EX compatibility section enclosing an unrecognized operator
 - **dense-layout.pdf** — dense tabular layout (4 rows, 2pt apart) to guard visual-line grouping
 - **ultra-dense-layout.pdf** — pathological tabular layout (3 rows, 1pt apart) that regressed before the float-epsilon fix to line grouping
+- **angled-text.pdf** / **diagonal-text.pdf** — text tilted 0.35 degrees and rotated a full 45 degrees, both written with the five-decimal matrix mantissas a real producer emits. Guard the baseline-direction line clustering: keyed on anything constant only in exact arithmetic, these lines shatter into one cluster per glyph and stop matching entirely
+- **word-spacing-tw.pdf** — two lines under `20 Tw`, one simple and one composite, pinning that word spacing reaches the single-byte code 32 and nothing else
+- **positional-word-gaps.pdf** — word gaps expressed purely by `Td` positioning, with no space glyph anywhere in the content stream
+- **tj-kerned-words.pdf** — the same gaps expressed as `TJ` array adjustments, plus an intra-word kern that must not split
 
 ## Differential extraction harness
 
@@ -97,9 +101,18 @@ A few fixture pages cannot be graded against poppler, because poppler's own outp
 
 Gate D never skips. On an exempt page it drops its upper bound and still enforces its lower bound, because every measured divergence runs one way: poppler losing content can only make extraction look richer than the oracle, never poorer. Keeping the lower bound means losing the hidden optional-content block or the surrogate pair is still caught.
 
-### Fixture coverage gap
+### Producer-pattern fixtures
 
-The committed fixture corpus cannot currently detect the word-break defect: every fixture writes explicit space glyphs, so extraction that infers no word breaks at all still scores well on them. Only the local corpus exposes it. Fixtures reproducing the positional-gap producer pattern, where word gaps come from glyph positioning rather than space characters, are required before the fixture corpus can stand alone.
+The committed corpus used to be unable to detect the word-break defect at all: every fixture wrote explicit space glyphs, so extraction that inferred no word breaks still scored well on them, and only the local corpus exposed it. Two fixtures close that gap by reproducing the producer patterns that emit no space glyph:
+
+- **positional-word-gaps.pdf** places each word with its own `Td`. `Mario` occupies 72 to 108 and `Rossi` starts at 112, a 4pt gap that must break; the control line has `Pa` ending at 86.4 and `olo` starting at 86.9, a 0.5pt gap below the 1.152pt threshold that must stay one token. Each line is anchored with `Tm` rather than an absolute `Td` on purpose: a `Td` with a non-zero `ty` raises the content-order line-break flag, and that break would supply a token boundary the extractor never actually inferred, hiding the defect the fixture exists to reproduce.
+- **tj-kerned-words.pdf** expresses the same gap as a `TJ` adjustment, `-900` at 12pt, or 10.8pt of pen movement. Its control is a `-20` intra-word kern worth 0.24pt, which is what stops a fix from treating every `TJ` adjustment as a word break.
+
+### Gate status
+
+Since extraction moved to visual reading order, `python3 -m pytest tests/differential --corpus all` reports **364 passed, 11 skipped, 11 xfailed**. The spacing xfails are gone: every gate in `test_extract_spacing.py` is now a plain assertion, so a regression there fails rather than quietly returning to xfail. The 11 remaining xfails are gate E, one per page of `sanitized-4.pdf`, whose encoding-map hole is a separate defect from spacing. The 11 skips are exactly the `ORACLE_DIVERGENT` entries above minus the gate D ones, which never skip.
+
+The committed-fixture run (`just test-diff`) has no local corpus and therefore no xfails at all: **225 passed, 11 skipped**.
 
 ### Local corpus privacy
 

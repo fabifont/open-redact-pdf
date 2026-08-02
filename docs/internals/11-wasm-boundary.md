@@ -40,13 +40,15 @@ The WASM layer returns snake_case keys. The TS SDK normalizes these to camelCase
 | WASM key | TS SDK key |
 |---|---|
 | `page_index` | `pageIndex` |
-| `char_start` | `charStart` |
+| `byte_start` / `byte_end` | `byteStart` / `byteEnd` |
 | `text_glyphs_removed` | `textGlyphsRemoved` |
 | `overlay_labels_applied` | `overlayLabelsApplied` |
 | `overlay_labels_clipped[].target_index` | `overlayLabelsClipped[].targetIndex` |
 | `{ points: [...] }` quad shape | `[Point, Point, Point, Point]` |
 
 Report fields added after the first release are optional on the raw side and defaulted by the SDK (`?? 0`, `?? []`), so a report produced by an older wasm bundle still maps to a complete `ApplyReport`. Plan fields travel the other way without renaming: `RedactionPlan` and `RedactionTarget` already use `#[serde(rename)]` camelCase on the Rust side, so `pageIndex`, `overlayText`, and the per-target `label` cross the boundary as written.
+
+The casing is not uniform in the outbound direction either. `GlyphInfo`, returned by `getPageGlyphs`, carries `#[serde(rename_all = "camelCase")]` on the Rust side, so `widthUnits` arrives already camelCased and the SDK's raw glyph shape reads camelCase names. `TextItem` and `ApplyReport` do not, and are renamed by the SDK. The split is a wart worth resolving before 1.0; until then, the SDK's `Raw*` types are the authoritative statement of what each payload looks like on the wire.
 
 ## 6. Memory management
 

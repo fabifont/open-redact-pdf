@@ -162,8 +162,10 @@ export function extractText(handle: PdfHandle, pageIndex: number): PageText {
  *
  * Draw order is not the visual reading order {@link extractText} returns.
  * It is the order the glyphs exist in, which is why it can carry every
- * glyph including invisible ones; for reading order, walk
- * `extractText(...).items` instead.
+ * glyph including invisible ones. For reading order read
+ * `extractText(...).text`, which is already in it, or sort
+ * `extractText(...).items` by `byteStart`. The items are in draw order
+ * too; only their offsets carry the visual order.
  *
  * Payload note: this returns one object per glyph, so a dense page yields
  * thousands of them. Treat it as opt-in — request it for the page a tool

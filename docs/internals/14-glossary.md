@@ -58,7 +58,7 @@ A self-contained reusable content unit stored as a **stream** with its own opera
 A 16-bit integer paired with an **object number** to form an **object reference**. Increments when an object is deleted and reused; almost always 0 in modern PDFs.
 
 ### Glyph
-The visual representation of a character. In this engine, each glyph has a decoded Unicode character, a bounding quad in **normalized page space**, an advance width, and a visibility flag (`Tr=3` means invisible). Represented as **`Glyph`** in `crates/pdf_text`.
+The visual representation of a character. In this engine, each glyph has a decoded Unicode character, a bounding quad in **normalized page space**, an advance width, and a visibility flag (`Tr=3` means invisible). Represented as **`Glyph`** in `crates/pdf_text`, and exposed to callers as **`GlyphInfo`** through `PdfDocument::page_glyphs`.
 
 ### Glyph space
 The coordinate system internal to a font, typically in 1/1000 em units. A glyph's local rectangle is expressed in glyph space and is transformed to **text space** by the font size scaling, then to **user space** by the **text matrix**, then to **normalized page space** by the **CTM** and **page transform**.
@@ -161,10 +161,13 @@ The approximation used for glyph bounding box height when no font metric data is
 The sequence of operations performed by `apply_redactions` to produce a redacted PDF from a parsed document and a **normalized redaction plan**. Phases: global operations (metadata, attachments), then per-page processing (glyph removal, vector neutralization, image neutralization, annotation removal, overlay generation). See `09-redaction-pipeline.md`.
 
 ### Byte offset (vs. char offset)
-The engine stores `char_start`/`char_end` in the search index and `TextItem` as byte offsets into the UTF-8 concatenated page text, not character counts. This is necessary because Rust string indexing is byte-based. Using character offsets caused a real bug (commit `fc85fcf`) where matches on non-ASCII text pointed to the wrong glyphs.
+The engine stores `byte_start`/`byte_end` on `TextItem` as byte offsets into the UTF-8 visual-order page text, not as character counts, and the search index indexes its position map by UTF-8 byte of the normalized text for the same reason. This is necessary because Rust string indexing is byte-based. Using character offsets caused a real bug (commit `fc85fcf`) where matches on non-ASCII text pointed to the wrong glyphs.
 
 ### Conservative annotation removal
 The policy of removing annotations that lack a `/Rect` entry (except Link annotations) regardless of whether they intersect a redaction target. Applied because annotations without geometry may still carry sensitive metadata. See `09-redaction-pipeline.md §9` and `12-security-model.md §4`.
+
+### Content-stream order
+The order a page's operators appear in the content stream, and therefore the order glyphs are drawn and `TextItem`s are produced. For many producers it is neither reading order nor spaced into words: a layout engine that positions every word itself emits no space glyphs at all. Retained on `ExtractedPageText` as `content_order_text` and reachable through `ExtractOptions { order: TextOrder::ContentStream }`. Never a substitute for **visual reading order**.
 
 ### Cycle detection
 A guard applied in page tree traversal, `Prev` chain following, and reachable-reference collection to prevent infinite loops caused by malformed or adversarial PDFs with circular object references.
@@ -230,7 +233,7 @@ The caller-supplied JSON-serializable input that specifies targets, mode, fill c
 The mathematical convention chosen to match the PDF specification directly: points are represented as row vectors `[x, y, 1]` and transformed by right-multiplying by the matrix. Applied consistently in **`Matrix::transform_point`** and all matrix composition in the engine. See `05-graphics-state.md §3`.
 
 ### Search index
-A per-page data structure built from **`ExtractedPageText`** that supports case-insensitive, diacritic-normalizing substring search. It maintains a mapping from positions in the normalized query string back to glyph indices so that a match can be converted to a set of page-space quads. See `07-search-geometry.md`.
+A per-page view built over **`ExtractedPageText`** that supports case-insensitive, whitespace-normalizing substring search. Case folding is `char::to_lowercase`; diacritics are not folded, so "é" does not match "e". It borrows the page's stored display arrays rather than rebuilding them, and maintains a mapping from byte positions in the normalized text back to glyph indices so that a match can be converted to a set of page-space quads. See `07-search-geometry.md`.
 
 ### Strip mode
 A **redaction mode** in which targeted glyph bytes are physically removed from the content stream with no kern compensation and no overlay. Surrounding text shifts left to fill the gap. Use only when layout preservation is not required.
@@ -245,7 +248,10 @@ The collection of text-rendering parameters that persist across text objects: fo
 The process of replacing path-painting operators (`S`, `f`, `B`, etc.) with `n` (no-paint) when the path's bounding box intersects a redaction target. The engine simulates the CTM through the content stream to compute path positions in page space. See `09-redaction-pipeline.md §5`.
 
 ### Visual reading order
-The sort order applied to extracted glyphs so that they form a left-to-right, top-to-bottom sequence consistent with how a human would read the page. Used to assemble the concatenated page text string that the search index operates on. See `07-search-geometry.md`.
+The order extracted glyphs are assembled in so that they form the sequence a human would read: clustered into lines along each glyph's own baseline direction, ordered down the page in one common frame, with word breaks inferred from inter-glyph gaps. It is the default extraction order and the order the search index operates on, and it is computed once per page at assembly rather than separately by each consumer. Contrast **content-stream order**, the order the operators draw in, which `TextOrder::ContentStream` still exposes for debugging. See `06-text-system.md §5` and `07-search-geometry.md`.
+
+### Word-gap threshold
+The rule that inserts a synthetic space between two glyphs on the same visual line: the along-baseline gap between them must exceed `min(previous_height, glyph_height).max(1.0) × WORD_GAP_HEIGHT_RATIO`, with the ratio currently `0.12`. Derived from glyph height rather than from the font's space advance, because the producers this rule exists for emit no space glyph whose width could be measured. See `13-limitations.md`.
 
 ---
 
@@ -260,11 +266,17 @@ An RGB triple (`r: u8, g: u8, b: u8`) used for the fill color of the **overlay s
 ### `DocumentCatalog`
 A pair of `ObjectRef` values — the catalog object and the pages tree root — extracted during document parsing. Stored inside **`ParsedDocument`**. Defined in `crates/pdf_objects/src/document.rs`.
 
+### `ExtractOptions`
+The caller-facing knobs for a single extraction call. One field today, `order: TextOrder`, defaulting to `TextOrder::Visual`. Serialized in camelCase. Defined in `crates/pdf_text/src/text.rs`, re-exported from the facade crate.
+
 ### `ExtractedPageText`
-The output of one page's text extraction pass. Contains the concatenated Unicode page text, a `Vec<TextItem>`, and a `Vec<Glyph>`. Consumed by the search subsystem and by `collect_glyph_removals` in the redaction pipeline. Defined in `crates/pdf_text/src/text.rs`.
+The output of one page's text extraction pass. Contains `text` (the page in **visual reading order**), `content_order_text` (the same glyphs in **content-stream order**), a `Vec<TextItem>`, a `Vec<Glyph>`, and the two parallel display arrays the visual pass produced: `display_chars` and `display_to_glyph`. The engine only ever builds one through the private `assemble` constructor, which derives the display arrays, the text, and the item byte ranges in a single pass so they cannot drift apart. The fields are public for reading. Consumed by the search subsystem and by `collect_glyph_removals` in the redaction pipeline. Defined in `crates/pdf_text/src/text.rs`.
 
 ### `Glyph`
-A single decoded glyph with its Unicode character, bounding `Rect`, bounding `Quad` in normalized page space, `page_char_index`, `operation_index`, `GlyphLocation`, visibility flag (`visible`), and `width_units`. Defined in `crates/pdf_text/src/text.rs`.
+A single decoded glyph with its Unicode character, bounding `Rect`, bounding `Quad` in normalized page space, `operation_index`, `GlyphLocation`, visibility flag (`visible`), `width_units`, and `source_form` (set when the glyph came from inside a Form XObject, in which case the location fields index that Form's content stream and not the page's). Internal to the engine; the public projection of it is **`GlyphInfo`**. Defined in `crates/pdf_text/src/text.rs`.
+
+### `GlyphInfo`
+The public, stable projection of a **`Glyph`**, returned by `PdfDocument::page_glyphs` in content-stream draw order. Fields: `text`, `bbox`, `quad`, `visible`, `width_units`. It deliberately omits the content-stream coordinates (`operation_index`, `GlyphLocation`, `source_form`) that the redaction rewriter needs, because those are implementation detail that must stay free to change. Serialized in camelCase, so `width_units` crosses the wasm boundary as `widthUnits`. Defined in `crates/open_redact_pdf/src/api.rs`.
 
 ### `GlyphLocation`
 An enum describing where within the content stream a glyph's bytes are located: `Direct` (inside a `Tj` string operand) or `Array` (inside a `TJ` array element). Used by the redaction path to find and remove specific bytes. Defined in `crates/pdf_text/src/text.rs`.
@@ -354,7 +366,10 @@ An enum of caller-supplied target shapes: `Rect` (axis-aligned rectangle), `Quad
 The full text state tracked during content stream interpretation in `pdf_text`. Extends the minimal `TextState` with `font: Option<String>` and `text_render_mode: i64`. Saved and restored on each `q`/`Q`. See `06-text-system.md §2`.
 
 ### `TextItem`
-The output of a single text-showing operation. Fields: `text` (coalesced Unicode string), `bbox` (bounding rect in page space), `quad`, `char_start`, and `char_end` (byte offsets into the page-level text string). The search system maps match byte offsets back to `TextItem` ranges to retrieve quads. Defined in `crates/pdf_text/src/text.rs`.
+The output of a single text-showing operation. Fields: `text` (coalesced Unicode string), `bbox` (bounding rect in page space), `quad`, `byte_start`, and `byte_end` (byte offsets into the **visual reading order** page text, resolved at page assembly). Items stay in **content-stream order**; only their offsets carry the visual order, and because visual ordering can move a run's glyphs apart, a range is the smallest span containing the item's characters and may be wider than the item's own `text`. Defined in `crates/pdf_text/src/text.rs`.
+
+### `TextOrder`
+Which of the two orders an extraction call reports: `Visual` (the default, and what `extract_text` returns) or `ContentStream`. Selects `PageText::text` only; the items and their offsets are identical either way. Serialized in camelCase, so the wire values are `"visual"` and `"contentStream"`. Defined in `crates/pdf_text/src/text.rs`.
 
 ### `TextMatch`
 A search result. Fields: `text` (matched substring), `page_index`, and `quads` (a `Vec<Quad>` covering the matched glyphs in page space). Returned by `search_page_text`. Defined in `crates/pdf_text/src/text.rs`.

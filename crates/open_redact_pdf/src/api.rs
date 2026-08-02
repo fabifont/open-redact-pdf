@@ -197,8 +197,9 @@ impl PdfDocument {
     /// returns. Draw order is the order the glyphs exist in, so it can
     /// carry every glyph, including the invisible ones that visual
     /// ordering has no row for. Callers that want reading order should
-    /// walk [`PageText::items`] instead, which is ordered and carries the
-    /// byte offsets into the visual text.
+    /// read [`PageText::text`], which is already in it, or sort
+    /// [`PageText::items`] by [`TextItem::byte_start`]. The items are in
+    /// draw order too; only their offsets carry the visual order.
     ///
     /// Separate from `extract_text` on purpose: a dense page returns
     /// thousands of these, so paying for them should be a decision, not a

@@ -23,7 +23,9 @@ Methods:
 - `PdfDocument::open_with_certificate(bytes: &[u8], cert_der: &[u8], private_key_der: &[u8]) -> PdfResult<PdfDocument>`: opens an Adobe.PubSec-encrypted PDF with the recipient's DER-encoded X.509 certificate and PKCS#8 RSA private key. Returns `PdfError::InvalidPassword` when no recipient blob unwraps with the key, and `PdfError::Unsupported` for password-encrypted or unencrypted documents.
 - `PdfDocument::page_count(&self) -> usize`
 - `PdfDocument::page_size(&self, page_index: usize) -> PdfResult<PageSize>`
-- `PdfDocument::extract_text(&self, page_index: usize) -> PdfResult<PageText>` — results are cached per-page; repeated calls on the same page skip the content-stream walk
+- `PdfDocument::extract_text(&self, page_index: usize) -> PdfResult<PageText>`: returns the page text in visual reading order. Results are cached per-page; repeated calls on the same page skip the content-stream walk
+- `PdfDocument::extract_text_with_options(&self, page_index: usize, options: &ExtractOptions) -> PdfResult<PageText>`: the same extraction, with the assembly order chosen by the caller (see `ExtractOptions`)
+- `PdfDocument::page_glyphs(&self, page_index: usize) -> PdfResult<Vec<GlyphInfo>>`: per-glyph geometry for a page, in content-stream draw order. Derived from the same cached extraction, so calling it alongside `extract_text` costs one page walk
 - `PdfDocument::search_text(&self, page_index: usize, query: &str) -> PdfResult<Vec<TextMatch>>` — reuses the same per-page cache as `extract_text`
 - `PdfDocument::apply_redactions(&mut self, plan: RedactionPlan) -> PdfResult<ApplyReport>` — clears the per-page text cache before returning so later extractions reflect the rewritten content streams
 - `PdfDocument::save(&self) -> PdfResult<Vec<u8>>`
@@ -49,19 +51,91 @@ pub struct PageText {
 }
 ```
 
-`text` is a human-readable page string assembled from extracted text runs. `items` carry geometry for future authoring workflows such as selection-driven redaction.
+`text` is a human-readable page string assembled from the extracted glyphs. `extract_text` assembles it in visual reading order: glyphs are clustered into lines along their own baseline, lines are ordered down the page, and word breaks are inferred from inter-glyph gaps.
+
+`items` carry geometry for authoring workflows such as selection-driven redaction. There is one item per text-showing operator, in the order the content stream draws them, which is not reading order. Sort them by `byte_start` to walk them in approximate reading order.
+
+### `ExtractOptions`
+
+Re-exported from `pdf_text`. Serialized in camelCase.
+
+```rust
+pub struct ExtractOptions {
+    pub order: TextOrder,
+}
+```
+
+`Default` selects `TextOrder::Visual`, which is what `extract_text` uses.
+
+### `TextOrder`
+
+Re-exported from `pdf_text`. Serialized in camelCase, so the two wire values are `"visual"` and `"contentStream"`.
+
+```rust
+pub enum TextOrder {
+    Visual,        // default
+    ContentStream,
+}
+```
+
+- `Visual`: visual reading order. This is what a human reads and what search indexes.
+- `ContentStream`: the order the content stream draws in, which for many producers is neither reading order nor spaced into words. Kept reachable for debugging producer quirks.
+
+The option changes `PageText::text` only. `PageText::items` are identical in both modes, including their `byte_start` / `byte_end`, because an item's offsets record where its glyphs landed visually, which is a property of the page rather than of the string a given call returned. So under `Visual` the offsets slice the `text` in the same `PageText`; under `ContentStream` they do not, because they still index the visual string that call did not return. Callers that want both the content-stream string and sliceable offsets should call `extract_text` for the second.
 
 ### `TextItem`
 
 Re-exported from `pdf_text`.
 
-Important fields:
+```rust
+pub struct TextItem {
+    pub text: String,
+    pub bbox: Rect,
+    pub quad: Option<Quad>,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+```
 
-- `text`
-- `bbox`
-- `quad`
-- `char_start`
-- `char_end`
+`byte_start` and `byte_end` are byte offsets into the visual-order page text, never character counts and never offsets into the content-stream string. Both are char boundaries of that string, so slicing the visual text at that range always succeeds: after `extract_text`, `page.text.get(item.byte_start..item.byte_end)` is always `Some`.
+
+For an item whose glyphs stayed adjacent in visual order, the common case, that slice is exactly `TextItem::text`. When visual ordering moved another item's glyphs, or an inferred word break, in between, the range widens to the smallest span holding all of the item's characters, so the slice contains `text` rather than equalling it. Widened ranges can therefore overlap each other, which is why sorting by `byte_start` gives approximate rather than exact reading order.
+
+### `GlyphInfo`
+
+Returned by `PdfDocument::page_glyphs`. Serialized in camelCase, so `width_units` crosses the wasm boundary as `widthUnits`.
+
+```rust
+pub struct GlyphInfo {
+    pub text: String,
+    pub bbox: Rect,
+    pub quad: Quad,
+    pub visible: bool,
+    pub width_units: f64,
+}
+```
+
+- `text`: the glyph's decoded text, a single character in the supported subset, held as a `String` so the type survives future decoding that maps one glyph to several characters.
+- `bbox`: axis-aligned bounds in normalized page space.
+- `quad`: the glyph's four corners, which unlike `bbox` keep the rotation and skew of the text matrix.
+- `visible`: false when the glyph was drawn in text rendering mode 3 (invisible), as in the text layer of a scanned page. Invisible glyphs are reported because redaction still has to remove them, but they are excluded from extracted text and from search results.
+- `width_units`: raw advance width in 1/1000 em font units, before the text matrix, font size, and horizontal scaling are applied.
+
+Glyphs come back in content-stream draw order, not in the visual reading order `extract_text` returns. Draw order is the order the glyphs exist in, so it can carry every glyph including the invisible ones that visual ordering has no row for.
+
+This is a separate call from `extract_text` on purpose: a dense page yields one `GlyphInfo` per glyph, so paying for them is opt-in.
+
+### `Point`, `Quad`, `Rect`
+
+Re-exported from `pdf_graphics`. All coordinates are in normalized page space.
+
+```rust
+pub struct Point { pub x: f64, pub y: f64 }
+pub struct Quad { pub points: [Point; 4] }
+pub struct Rect { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+```
+
+`Rect`'s `x` / `y` are its bottom-left corner. They are re-exported so callers can name the geometry that `TextItem`, `GlyphInfo`, and `TextMatch` hand back without depending on `pdf_graphics` directly.
 
 ### `TextMatch`
 

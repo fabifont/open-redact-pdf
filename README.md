@@ -10,6 +10,8 @@ A browser-first PDF redaction engine built in Rust and compiled to WebAssembly. 
 
 - Redaction removes content from PDF structure — a visible rectangle alone is not a redaction
 - Per-target placeholder labels can be oriented and clipped inside a concrete redaction quad, sized with Helvetica glyph metrics
+- Text extraction and search work in visual reading order: word gaps expressed only by glyph positioning are recovered, and rotated or angled lines cluster along their own baseline at any angle
+- Per-glyph geometry is available on demand, with quads that keep rotation and skew and a flag for invisible OCR text
 - Unredacted text stays searchable and selectable where the supported subset allows
 - Unsupported features return an explicit error rather than silently corrupting output
 - Deterministic full-document rewrite on every save
