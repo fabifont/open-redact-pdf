@@ -320,27 +320,25 @@ pub fn search_page_text(page: &ExtractedPageText, query: &str) -> Vec<TextMatch>
     matches
 }
 
+/// Vertical slack, in points, within which two match rects count as the
+/// same row for ordering purposes.
+const MATCH_ROW_TOLERANCE: f64 = 1.5;
+
 fn coalesce_match_quads(quads: &[Quad]) -> Vec<Quad> {
     let mut rects = quads
         .iter()
         .map(|quad| quad.bounding_rect())
         .collect::<Vec<_>>();
-    rects.sort_by(|left, right| {
-        let y_delta = (left.y - right.y).abs();
-        if y_delta > 1.5 {
-            right
-                .y
-                .partial_cmp(&left.y)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            left.x
-                .partial_cmp(&right.x)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }
-    });
+    // Row membership is assigned as a key rather than decided inside the
+    // comparator. A comparator that switches between the y and x axes
+    // depending on a tolerance is not transitive, and the sort implementation
+    // rejects it at runtime. Bucketing first, then sorting on (row, x), is a
+    // total order by construction and groups upright text identically.
+    let mut ordered = assign_match_rows(&mut rects);
+    ordered.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.x.total_cmp(&right.1.x)));
 
     let mut merged = Vec::<Rect>::new();
-    for rect in rects {
+    for (_, rect) in ordered {
         let Some(previous) = merged.last_mut() else {
             merged.push(rect);
             continue;
@@ -366,6 +364,31 @@ fn coalesce_match_quads(quads: &[Quad]) -> Vec<Quad> {
         .map(expand_match_rect)
         .map(Rect::to_quad)
         .collect()
+}
+
+/// Buckets match rects into rows by walking them top to bottom and starting a
+/// new row whenever the top edge drops more than [`MATCH_ROW_TOLERANCE`] below
+/// the row's reference value. The reference is the first rect of the row, so a
+/// run of rects that each drift slightly still lands in one row while a real
+/// line break splits.
+fn assign_match_rows(rects: &mut [Rect]) -> Vec<(usize, Rect)> {
+    rects.sort_by(|left, right| right.y.total_cmp(&left.y));
+
+    let mut rows = Vec::with_capacity(rects.len());
+    let mut row_index = 0usize;
+    let mut row_reference: Option<f64> = None;
+    for rect in rects.iter().copied() {
+        match row_reference {
+            None => row_reference = Some(rect.y),
+            Some(reference) if reference - rect.y > MATCH_ROW_TOLERANCE => {
+                row_index += 1;
+                row_reference = Some(rect.y);
+            }
+            Some(_) => {}
+        }
+        rows.push((row_index, rect));
+    }
+    rows
 }
 
 fn should_merge_match_rects(left: Rect, right: Rect) -> bool {

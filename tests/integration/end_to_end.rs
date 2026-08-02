@@ -2002,6 +2002,41 @@ fn ultra_dense_rows_one_pt_apart_are_probed() {
 }
 
 #[test]
+fn multi_row_match_quads_coalesce_without_panicking() {
+    // Match quad coalescing used to sort with a comparator that compared by
+    // x for rects within 1.5pt of each other in y and by y otherwise. That
+    // rule is not transitive: on this fixture the rows sit 1pt apart, so a
+    // chain of rects can each be "same row" as its neighbour while the ends
+    // are two rows apart. The sort implementation detects the broken order
+    // and aborts the process, which took down every caller of search_text.
+    // Row membership is now a sort key, so the order is total by
+    // construction.
+    let document =
+        PdfDocument::open(&fixture("ultra-dense-layout.pdf")).expect("fixture should open");
+    let matches = document
+        .search_text(0, "Alpha 1000 Row Beta 2000 Row Gamma")
+        .expect("search should succeed");
+    assert!(
+        !matches.is_empty(),
+        "a query spanning three 1pt-apart rows should still match"
+    );
+    for found in &matches {
+        assert!(
+            !found.quads.is_empty(),
+            "each match should carry at least one quad"
+        );
+        for quad in &found.quads {
+            for point in quad.points {
+                assert!(
+                    point.x.is_finite() && point.y.is_finite(),
+                    "quad points must be finite, got {point:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn dense_layout_rows_are_not_merged_into_one_line() {
     // The fixture stacks four rows only 2pt apart in y at 6pt Helvetica,
     // the kind of layout that previously tripped up `line_height × 0.3`
