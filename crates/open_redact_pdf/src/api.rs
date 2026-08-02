@@ -8,7 +8,7 @@ use pdf_objects::{
 };
 use pdf_redact::{ApplyReport, apply_redactions};
 use pdf_targets::{NormalizedRedactionPlan, normalize_plan};
-use pdf_text::{ExtractedPageText, TextItem, analyze_page_text, search_page_text};
+use pdf_text::{ExtractedPageText, analyze_page_text, search_page_text};
 use pdf_writer::save_document;
 use serde::{Deserialize, Serialize};
 
@@ -282,4 +282,4 @@ pub use pdf_graphics::{Point, Quad, Rect};
 pub use pdf_objects::PdfError;
 pub use pdf_redact::OverlayLabelClip;
 pub use pdf_targets::{FillColor, RedactionMode, RedactionPlan, RedactionTarget};
-pub use pdf_text::{ExtractOptions, TextMatch, TextOrder};
+pub use pdf_text::{ExtractOptions, TextItem, TextMatch, TextOrder};
