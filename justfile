@@ -43,6 +43,18 @@ test-rust:
 test-js:
     pnpm -r test
 
+# ── Differential harness (dev only, needs python3 and poppler-utils) ──────────
+
+# Run the differential oracle harness against the committed fixture corpus
+test-diff *ARGS:
+    cargo build --release -p orp-devtool
+    python3 -m pytest tests/differential {{ARGS}}
+
+# Full local run including the gitignored real corpus
+test-diff-local:
+    cargo build --release -p orp-devtool
+    python3 -m pytest tests/differential --corpus all
+
 # ── Lint ──────────────────────────────────────────────────────────────────────
 
 # Lint everything (Rust + JS)

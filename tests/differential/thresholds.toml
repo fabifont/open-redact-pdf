@@ -1,0 +1,22 @@
+# Measured against poppler pdftotext.
+# See docs/guides/testing-and-fixtures.md for the gate table and what each
+# bound protects against.
+
+[gate_a]
+mean_ratio_min = 0.85
+mean_ratio_max = 1.15
+
+[gate_b]
+glued_rate_max = 0.05
+
+[gate_c]
+recall_min = 0.95
+jaccard_min = 0.85
+
+[gate_d]
+nonspace_ratio_min = 0.99
+nonspace_ratio_max = 1.01
+
+[gate_g]
+token_count_ratio_min = 0.90
+token_count_ratio_max = 1.10

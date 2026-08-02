@@ -56,6 +56,53 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 - **dense-layout.pdf** — dense tabular layout (4 rows, 2pt apart) to guard visual-line grouping
 - **ultra-dense-layout.pdf** — pathological tabular layout (3 rows, 1pt apart) that regressed before the float-epsilon fix to line grouping
 
+## Differential extraction harness
+
+A developer-only pytest suite under `tests/differential/` grades text extraction against independent PDF text extractors. It is not part of the shipped engine and is not run by `just test`, CI's Rust job, or the release verification job, all of which stay Python-free.
+
+The harness drives the `orp-devtool` JSON CLI one page at a time and compares the extracted text against an oracle using order-insensitive metrics. Sequence diffs are never used, because oracles reorder lines on dense pages.
+
+### Oracles
+
+- **poppler** (`pdftotext`) is the primary oracle. Install `poppler-utils`. Tests marked `poppler` skip when the binary is missing.
+- **PyMuPDF** is an optional secondary oracle. Tests marked `pymupdf` skip when the module is missing.
+
+Both are copyleft and neither is shipped. `pdftotext` is invoked as a subprocess with no linking, and PyMuPDF is imported only inside `tests/differential/oracles/`. See `tests/differential/README.md` for the full licensing note.
+
+### Running it
+
+```bash
+just test-diff        # committed fixture corpus
+just test-diff-local  # fixtures plus the gitignored local corpus
+```
+
+`just test-diff` forwards extra arguments, so `just test-diff -k gate_c -q` works. When invoking pytest directly, always name the `tests/differential` path so that pytest picks up that directory's `pyproject.toml` as its rootdir and registers the markers.
+
+### Gates
+
+| Gate | Metric | Threshold |
+|---|---|---|
+| A | mean token length, ORP over oracle | in `[0.85, 1.15]` |
+| B | rate of tokens longer than 15 characters | `<= 0.05` |
+| C | token recall and Jaccard against the oracle | recall `>= 0.95`, Jaccard `>= 0.85` |
+| D | non-space character count, ORP over oracle | in `[0.99, 1.01]` |
+| G | token count, ORP over oracle | in `[0.90, 1.10]` |
+| E | count of U+FFFD replacement characters | `== 0`, no oracle needed |
+
+Thresholds live in `tests/differential/thresholds.toml` and were measured, not guessed.
+
+Gate D is the character-loss canary and its band is two-sided on purpose: the ratio is unbounded above, so an extractor that emitted every glyph twice would score 2.0. Do not relax it to a lower bound only. Gate G exists because gates A through C all improve monotonically as a word-gap threshold drops, so without it a tuning pass could shatter real words and still look better.
+
+Gates A, C, D, and G skip on the small set of pages where poppler's own output drops content that is really there, listed with a reason each in `ORACLE_DIVERGENT` in `tests/differential/test_extract_spacing.py`. That covers optional-content visibility, which poppler applies and this engine deliberately does not, sub-point row merging, and one surrogate-pair decode. Gates B and E need no oracle and keep running on those pages.
+
+### Fixture coverage gap
+
+The committed fixture corpus cannot currently detect the word-break defect: every fixture writes explicit space glyphs, so extraction that infers no word breaks at all still scores well on them. Only the local corpus exposes it. Fixtures reproducing the positional-gap producer pattern, where word gaps come from glyph positioning rather than space characters, are required before the fixture corpus can stand alone.
+
+### Local corpus privacy
+
+The local corpus in the repository root is gitignored because those documents contain personal data. Never commit text extracted from them: not as fixtures, not in documentation, not as pasted pytest output. Numeric thresholds and ratios are fine.
+
 ## Fixture generation
 
 Fixtures are generated from:
