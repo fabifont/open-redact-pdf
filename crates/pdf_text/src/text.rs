@@ -307,28 +307,10 @@ pub fn search_page_text(page: &ExtractedPageText, query: &str) -> Vec<TextMatch>
     while let Some(position) = index.normalized_text[search_offset..].find(&normalized_query) {
         let normalized_start = search_offset + position;
         let normalized_end = normalized_start + normalized_query.len();
-        let display_start = *index
-            .normalized_to_display
-            .get(normalized_start)
-            .unwrap_or(&0);
-        let display_end = index
-            .normalized_to_display
-            .get(normalized_end.saturating_sub(1))
-            .copied()
-            .unwrap_or(display_start)
-            + 1;
-        let glyph_indices = (display_start..display_end)
-            .filter_map(|display_index| index.normalized_to_glyph(display_index))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let quads = coalesce_match_quads(page, &glyph_indices);
-        if !quads.is_empty() {
-            matches.push(TextMatch {
-                text: index.match_text(display_start, display_end),
-                page_index: page.page_index,
-                quads,
-            });
+        if let Some(found) =
+            match_from_normalized_range(&index, page, normalized_start, normalized_end)
+        {
+            matches.push(found);
         }
         search_offset = normalized_end;
         if search_offset >= index.normalized_text.len() {
@@ -336,6 +318,48 @@ pub fn search_page_text(page: &ExtractedPageText, query: &str) -> Vec<TextMatch>
         }
     }
     matches
+}
+
+/// Recovers the page-space match for a byte range of the index's
+/// normalized text.
+///
+/// The one place that turns normalized offsets back into geometry, shared
+/// by every way of producing those offsets. The recovery is span-based:
+/// it walks the *contiguous* display range the offsets land in, so a
+/// display character the index skipped but that sits strictly inside the
+/// span still contributes its glyph. That is what keeps a hyphenated
+/// match's dash inside the painted region.
+///
+/// Returns `None` when the span carries no drawable glyph at all, which is
+/// how a run of glyph-less display characters is dropped rather than
+/// reported as a match with no geometry.
+fn match_from_normalized_range(
+    index: &PageSearchIndex<'_>,
+    page: &ExtractedPageText,
+    start: usize,
+    end: usize,
+) -> Option<TextMatch> {
+    let display_start = *index.normalized_to_display.get(start).unwrap_or(&0);
+    let display_end = index
+        .normalized_to_display
+        .get(end.saturating_sub(1))
+        .copied()
+        .unwrap_or(display_start)
+        + 1;
+    let glyph_indices = (display_start..display_end)
+        .filter_map(|display_index| index.normalized_to_glyph(display_index))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let quads = coalesce_match_quads(page, &glyph_indices);
+    if quads.is_empty() {
+        return None;
+    }
+    Some(TextMatch {
+        text: index.match_text(display_start, display_end),
+        page_index: page.page_index,
+        quads,
+    })
 }
 
 /// Fraction of the smaller of the run's and the incoming glyph's
