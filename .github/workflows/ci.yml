@@ -47,6 +47,41 @@ jobs:
         with:
           name: wasm-vendor
           path: packages/ts-sdk/vendor/pdf-wasm/
+  # Advisory only. The differential harness grades extraction and search
+  # against poppler, whose version comes from the runner image and is not
+  # pinned, so an upstream pdftotext change could fail these gates through
+  # no fault of this engine. Blocking merges on a moving oracle is the wrong
+  # trade, and keeping it in its own job is what lets the rust job stay
+  # Python-free.
+  #
+  # continue-on-error means GitHub renders this job green whatever happens.
+  # Read the log; do not read the check mark. The gates that must never
+  # regress silently live in the Rust suite instead.
+  differential:
+    runs-on: ubuntu-latest
+    needs: rust
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install poppler and pytest
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+          python3 -m pip install --upgrade "pytest>=8"
+
+      # The two steps of the `just test-diff` recipe, inlined so CI needs no
+      # extra tool. Keep them in step with the justfile.
+      - name: Build the devtool
+        run: cargo build --release -p orp-devtool
+      - name: Differential harness (committed fixtures only)
+        run: python3 -m pytest tests/differential --corpus fixtures -q
+
   web:
     runs-on: ubuntu-latest
     needs: rust

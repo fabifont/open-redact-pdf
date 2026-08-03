@@ -66,7 +66,15 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 
 ## Differential extraction harness
 
-A developer-only pytest suite under `tests/differential/` grades text extraction against independent PDF text extractors. It is not part of the shipped engine and is not run by `just test`, CI's Rust job, or the release verification job, all of which stay Python-free.
+A developer-only pytest suite under `tests/differential/` grades text extraction and search against independent PDF text extractors. It is not part of the shipped engine and is not run by `just test`, CI's Rust job, or the release verification job, all of which stay Python-free.
+
+### How it runs in CI
+
+CI runs it in a job of its own, `differential`, after the Rust job, over the committed fixtures only, and marked `continue-on-error: true`. It is **advisory**, and the distinction is worth being blunt about: GitHub renders a `continue-on-error` job as a green check whatever the result, so the check mark carries no information. Read the log.
+
+It is advisory rather than blocking because its oracle moves independently of this repository. `pdftotext` comes from the runner image and its version is not pinned, so a poppler release that changes word segmentation would fail these gates without anything in this engine having changed. A gate that a third party can turn red is a gate that gets ignored or disabled, and either outcome is worse than an honest advisory. Anything that must never regress silently belongs in the Rust suite, which is blocking.
+
+The job installs `poppler-utils` and `pytest`, builds `orp-devtool` in release mode, and runs `pytest tests/differential --corpus fixtures -q`. Those are the two steps of the `just test-diff` recipe inlined, so that CI needs no extra tooling; keep the workflow and the justfile in step. The local corpus is never available on a runner, so the local-corpus pins skip there.
 
 The harness drives the `orp-devtool` JSON CLI one page at a time and compares the extracted text against an oracle using order-insensitive metrics. Sequence diffs are never used, because oracles reorder lines on dense pages.
 
@@ -160,7 +168,13 @@ Keep generated PDFs and the generator script aligned when the subset expands.
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
 pnpm --filter @fabifont/open-redact-pdf build
 pnpm --filter open-redact-pdf-demo-web build
 pnpm --filter open-redact-pdf-demo-web test
+just check-wasm-size
 ```
+
+`just check-wasm-size` rebuilds the wasm bundle and gzips it against the budget in `scripts/wasm-size-budget.json`. It is blocking in CI and in the demo deploy, so a change that grows the browser download past the budget fails there whether or not it was run locally. Raising the budget is a deliberate act: put the new measurement and the reason for the growth in the same commit.
+
+`just test-diff` is not on this list. It is advisory (see above), and it needs `python3` and `poppler-utils` that a contributor may not have. Run it anyway for any change to extraction or search.
