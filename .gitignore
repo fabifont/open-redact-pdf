@@ -28,5 +28,6 @@ docs/superpowers/
 # Differential harness: local venv, opt-in corpus copies, and Python caches.
 tests/differential/.venv/
 tests/differential/local-corpus/
+tests/differential/local-pins.json
 .pytest_cache/
 __pycache__/

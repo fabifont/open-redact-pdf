@@ -97,7 +97,11 @@ not widen a failure message to quote the query that missed; the reason the
 gate is allowed to grade those four documents at all is that nothing it
 derives from them survives the process.
 
-The one exception is the handful of pinned queries at the bottom of
-`test_search_parity.py`. Each is either the repository owner's own name or
-a public brand, they are reviewed as public strings, and the list is not to
-grow with anything read off those pages.
+The one committed exception is the repository owner's own name, pinned at
+the bottom of `test_search_parity.py` as the blessed literal. Every other
+pinned query is corpus-derived and therefore lives in the gitignored
+`local-pins.json` beside the tests, loaded at run time and skipped with an
+explicit reason when the file is absent. `local-pins.example.json`
+documents the schema with fabricated values. Do not move a query from the
+local file into the committed suite, whatever it says; a public brand name
+is still a fact about what those documents contain.

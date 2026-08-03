@@ -1,0 +1,19 @@
+{
+  "_comment": [
+    "Schema for the gitignored local-pins.json that lives beside this file.",
+    "Every query here is derived from a local corpus PDF and must therefore",
+    "never be committed; copy this example, rename it to local-pins.json,",
+    "and fill it with your own corpus phrases. 'findable' entries assert at",
+    "least one search match on the named page. 'cluster_split' entries are",
+    "the executable definition of done for the table-row clustering",
+    "follow-up: they xfail while the named file sits in",
+    "KNOWN_LINE_CLUSTER_GAP and become hard assertions once it is fixed.",
+    "The placeholder values below are fabricated and match no real file."
+  ],
+  "findable": [
+    { "name": "example.pdf", "page": 0, "query": "sample phrase" }
+  ],
+  "cluster_split": [
+    { "name": "example.pdf", "page": 1, "query": "adjacent cells" }
+  ]
+}
