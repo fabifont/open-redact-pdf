@@ -29,6 +29,7 @@ under `0.x.y`, every minor bump may include behavioural changes that callers sho
 
 - Add size tuned release profile and wasm bundle budget
 - **ci**: Run the differential harness as an advisory job
+- **ci**: Gate the wasm bundle size on the release build
 
 ## [0.8.0] — 2026-08-02
 
