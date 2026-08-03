@@ -1172,10 +1172,11 @@ fn remove_neutralized_xobjects(
 /// A Form stream gets no such promise. A Form is only re-serialized when
 /// it has to be rewritten, and that rewrite already refuses every
 /// intersecting Image XObject it meets rather than trust the nested
-/// resource handling. An inline image inside a Form is the same class of
-/// content one level down, so it stays out of the allowlist and the
-/// rewrite fails explicitly instead of round-tripping bytes on a path
-/// nothing pins.
+/// resource handling. An inline image inside a Form would round-trip
+/// through the same serializer the page path uses, but no test pins
+/// that combination and no geometry check guards it there, so it stays
+/// out of the Form allowlist: a coverage decision, not a mechanical
+/// necessity, and one a future task can lift by pinning the path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContentScope {
     Page,
@@ -1854,10 +1855,11 @@ fn neutralize_image_operations_with_ctm(
                 }
                 // An inline image's samples live in the content stream
                 // itself, so neither the copy-on-write mask path nor the
-                // invocation-level removal reaches them: dropping the
-                // `BI` operation would leave the bytes in the stream,
-                // and masking them would mean re-encoding a payload only
-                // the image's own dictionary can describe. Refuse.
+                // invocation-level removal reaches them. Dropping the
+                // captured operation would remove the image entirely,
+                // which over-destroys for a partial overlap, and masking
+                // in place would mean re-encoding a payload only the
+                // image's own dictionary can describe. Refuse instead.
                 DoEvent::InlineImage { intersects, .. } => {
                     if intersects {
                         return Err(PdfError::Unsupported(
