@@ -53,6 +53,9 @@ jobs:
       - name: Build WASM
         run: node scripts/build-wasm.mjs
 
+      - name: Check wasm bundle size
+        run: node scripts/check-wasm-size.mjs
+
       - name: Build TS SDK
         run: pnpm --filter @fabifont/open-redact-pdf build
 

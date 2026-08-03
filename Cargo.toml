@@ -41,6 +41,16 @@ sha2 = "0.10"
 spki = "0.7"
 x509-cert = { version = "0.2", features = ["builder"] }
 proptest = "1.7"
+# Only what regex search needs, because every feature here is downloaded by
+# every browser user: `std` for the compiled engines, `unicode-case` so
+# `(?i)` compiles rather than erroring, and `unicode-perl` so `\w`, `\d`,
+# `\s` and therefore `\b` read accented text the way the rest of the engine
+# does. The default feature set costs roughly twice as much gzip.
+regex = { version = "1", default-features = false, features = [
+    "std",
+    "unicode-case",
+    "unicode-perl",
+] }
 serde = { version = "1.0", features = ["derive"] }
 serde-wasm-bindgen = "0.6"
 serde_json = "1.0"

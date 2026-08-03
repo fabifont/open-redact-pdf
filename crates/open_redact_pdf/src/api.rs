@@ -8,7 +8,9 @@ use pdf_objects::{
 };
 use pdf_redact::{ApplyReport, apply_redactions};
 use pdf_targets::{NormalizedRedactionPlan, normalize_plan};
-use pdf_text::{ExtractedPageText, analyze_page_text, search_page_text_with_options};
+use pdf_text::{
+    ExtractedPageText, analyze_page_text, search_page_regex, search_page_text_with_options,
+};
 use pdf_writer::save_document;
 use serde::{Deserialize, Serialize};
 
@@ -247,6 +249,37 @@ impl PdfDocument {
     ) -> PdfResult<Vec<TextMatch>> {
         let extracted = self.cached_page_text(page_index)?;
         Ok(search_page_text_with_options(&extracted, query, options))
+    }
+
+    /// Searches page text with a regular expression and returns
+    /// page-space match geometry.
+    ///
+    /// Unlike [`PdfDocument::search_text`], which folds case on both
+    /// sides, the pattern runs against the page's text in its own case,
+    /// so `[A-Z]` matches the capitals the page draws and `(?i)` is how
+    /// case-insensitive matching is asked for.
+    ///
+    /// The haystack is one line: whitespace runs and line breaks are
+    /// already collapsed to single spaces, so `\s` only ever matches a
+    /// single space and a pattern mentioning a newline is rejected.
+    /// [`SearchOptions::word_boundary`] filters the matches the pattern
+    /// found, and is defined over [`char::is_alphanumeric`] rather than
+    /// the regex crate's `\b`, which counts `_` as a word character.
+    ///
+    /// See [`pdf_text::search_page_regex`] for the full behaviour.
+    ///
+    /// # Errors
+    ///
+    /// [`pdf_objects::PdfError::UnsupportedOption`] when the pattern fails to compile
+    /// or mentions a newline.
+    pub fn search_regex(
+        &self,
+        page_index: usize,
+        pattern: &str,
+        options: &SearchOptions,
+    ) -> PdfResult<Vec<TextMatch>> {
+        let extracted = self.cached_page_text(page_index)?;
+        search_page_regex(&extracted, pattern, options)
     }
 
     /// Applies a redaction plan in place to the opened document.

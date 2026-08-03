@@ -151,7 +151,10 @@ export type PageText = {
   items: TextItem[];
 };
 
-/** Caller-facing knobs for a single {@link searchText} call. */
+/**
+ * Caller-facing knobs for a single {@link searchText} or
+ * {@link searchRegex} call.
+ */
 export type SearchOptions = {
   /**
    * When `true`, a match is kept only where it is not glued to a
@@ -168,6 +171,10 @@ export type SearchOptions = {
    * The test runs on the same normalized text the match was found in, so a
    * line break, a hyphenation join, and a run of spaces all read as the
    * single space they normalize to.
+   *
+   * For {@link searchRegex} the edges tested are the matched text's own,
+   * and the test is defined over alphanumeric characters rather than the
+   * regex crate's `\b`, which counts `_` as a word character.
    *
    * @defaultValue `false`
    */

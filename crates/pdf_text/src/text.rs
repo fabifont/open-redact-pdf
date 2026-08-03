@@ -6,6 +6,7 @@ use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue, decode_stream,
     document::get_stream,
 };
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 /// Maximum Form XObject recursion depth. Prevents pathological or adversarial
@@ -337,7 +338,7 @@ pub fn search_page_text_with_options(
     if query.is_empty() {
         return Vec::new();
     }
-    let index = build_search_index(page);
+    let index = build_search_index(page, true);
     let normalized_query = normalize_search_text(query);
     if normalized_query.is_empty() {
         return Vec::new();
@@ -378,12 +379,124 @@ pub fn search_page_text_with_options(
     matches
 }
 
+/// Searches a page with a regular expression and returns page-space match
+/// geometry, the same shape a literal search returns.
+///
+/// The pattern runs against a **case-preserving** index: the page's own
+/// text with its line breaks and whitespace runs collapsed to single
+/// spaces, its hyphenation joins applied, and nothing folded. So `[A-Z]`
+/// matches the capitals the page actually draws, and `(?i)` means what it
+/// says. This is the one place the two searches differ: a literal query
+/// still matches case-insensitively.
+///
+/// What the haystack cannot contain:
+///
+/// - **No newlines.** Every line break collapses into a single `' '`
+///   before the pattern ever sees it. A pattern that mentions one is
+///   rejected with [`PdfError::UnsupportedOption`] rather than silently
+///   never matching, because a silent no-match on a redaction query is a
+///   sentence left on the page. `\s` therefore only ever matches one
+///   space, `\s+` only ever a run of one, and `.` (which excludes `\n`)
+///   is unrestricted here.
+/// - **No runs of whitespace.** Two spaces on the page are one space in
+///   the index, so ` {2,}` finds nothing.
+///
+/// `word_boundary` composes with the pattern: it filters the matches the
+/// pattern found, testing the matched text's own edges exactly as it does
+/// for a literal query. Note the deliberate divergence from the regex
+/// crate's own `\b`, which is defined over `\w` and therefore treats `_`
+/// as a word character: this option is defined over
+/// [`char::is_alphanumeric`], so `_secret_` *is* bounded under
+/// `word_boundary` and is *not* under `\b`. Pick one; combining them on
+/// underscored text will disagree.
+///
+/// Zero-width matches are dropped. A pattern like `a*` or a lone `\b`
+/// matches the empty string at every position, and an empty span has no
+/// glyph, so there is nothing to redact and nothing to draw.
+///
+/// # Errors
+///
+/// [`PdfError::UnsupportedOption`] when the pattern does not compile (the
+/// regex crate's own message is included, so an unsupported construct
+/// such as a backreference says so) or when it mentions a newline.
+pub fn search_page_regex(
+    page: &ExtractedPageText,
+    pattern: &str,
+    options: &SearchOptions,
+) -> PdfResult<Vec<TextMatch>> {
+    if mentions_newline(pattern) {
+        return Err(PdfError::UnsupportedOption(format!(
+            "search pattern {pattern:?} matches a newline, which page text never contains: \
+             every line break is collapsed to a single space before the pattern runs"
+        )));
+    }
+    let compiled = Regex::new(pattern).map_err(|error| {
+        PdfError::UnsupportedOption(format!("invalid search pattern {pattern:?}: {error}"))
+    })?;
+
+    let index = build_search_index(page, false);
+    let mut matches = Vec::new();
+    // `find_iter` owns the advancement, which is what keeps a zero-width
+    // pattern from spinning: a hand-rolled loop resuming at the match end
+    // would never move past an empty match.
+    for found in compiled.find_iter(&index.normalized_text) {
+        if found.start() == found.end() {
+            continue;
+        }
+        if options.word_boundary
+            && !sits_on_word_boundaries(
+                &index.normalized_text,
+                found.as_str(),
+                found.start(),
+                found.end(),
+            )
+        {
+            continue;
+        }
+        if let Some(recovered) =
+            match_from_normalized_range(&index, page, found.start(), found.end())
+        {
+            matches.push(recovered);
+        }
+    }
+    Ok(matches)
+}
+
+/// Whether a pattern asks for a newline, in either spelling a user is
+/// likely to reach for: a real newline typed into the pattern, or the
+/// `\n` escape.
+///
+/// The scan tracks escaping so a pattern matching a literal backslash
+/// followed by `n` (written `\\n`) is not mistaken for one: the first
+/// backslash consumes the second, and the `n` that follows is a plain
+/// character. Exotic spellings of the same codepoint (`\x0a`,
+/// `\u{000a}`, `\p{Zl}`) are not detected and simply never match, which
+/// is why the doc comment states the property rather than relying on
+/// this check alone.
+fn mentions_newline(pattern: &str) -> bool {
+    let mut characters = pattern.chars();
+    while let Some(character) = characters.next() {
+        if character == '\n' {
+            return true;
+        }
+        // Consume whatever the backslash escapes, so that the second half
+        // of a `\\` is not read as escaping the character after it.
+        if character == '\\' && characters.next() == Some('n') {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether the occurrence of `query` at `start..end` of `haystack` stands
 /// as a word rather than sitting inside one.
 ///
 /// Both arguments are already normalized, so the peek reads the same
-/// collapsed, lowercased text the match was found in. A side is tested
-/// only when the query's own edge character on that side is alphanumeric:
+/// collapsed text the match was found in. `query` is the text the
+/// occurrence spans: the normalized query for a literal search, the
+/// matched substring for a regex, which is the same thing seen from the
+/// two directions. A side is tested only when that text's own edge
+/// character on that side is alphanumeric:
 /// a query that already ends in punctuation carries its own separator and
 /// must not additionally demand one after it. Running off either end of
 /// the haystack accepts, because the start and the end of a page are word
@@ -687,7 +800,20 @@ fn build_join_mask(display_chars: &[char]) -> Vec<bool> {
 /// Folds the page's stored display characters into the normalized form
 /// queries are matched against. The display artefacts themselves are not
 /// rebuilt here: they were computed once when the page was assembled.
-fn build_search_index(page: &ExtractedPageText) -> PageSearchIndex<'_> {
+///
+/// `fold_case` chooses between the two indexes the two searches need, and
+/// it is the *only* difference between them: the join mask, the
+/// whitespace collapsing, the one-entry-per-UTF-8-byte alignment of
+/// `normalized_to_display`, and the display arrays behind it are built by
+/// the same code either way. Literal search folds, because it promises
+/// case-insensitive matching. Regex search does not, because a pattern
+/// spells its own case: on a folded haystack `[A-Z]` could never match
+/// anything, which is a silent wrong answer rather than an error.
+///
+/// Case folding can change a character's byte length (`İ` folds to two
+/// chars), so the folded and unfolded indexes do not share offsets. Never
+/// carry an offset from one into the other.
+fn build_search_index(page: &ExtractedPageText, fold_case: bool) -> PageSearchIndex<'_> {
     let joined = build_join_mask(&page.display_chars);
     let mut normalized_text = String::new();
     let mut normalized_to_display = Vec::new();
@@ -703,19 +829,31 @@ fn build_search_index(page: &ExtractedPageText) -> PageSearchIndex<'_> {
         }
         if character.is_whitespace() {
             if !previous_was_whitespace {
-                normalized_text.push(' ');
-                // One entry per UTF-8 byte so byte offsets from str::find() map correctly
-                for _ in 0..' '.len_utf8() {
-                    normalized_to_display.push(display_index);
-                }
+                push_normalized(
+                    ' ',
+                    display_index,
+                    &mut normalized_text,
+                    &mut normalized_to_display,
+                );
                 previous_was_whitespace = true;
             }
         } else {
-            for folded in character.to_lowercase() {
-                normalized_text.push(folded);
-                for _ in 0..folded.len_utf8() {
-                    normalized_to_display.push(display_index);
+            if fold_case {
+                for folded in character.to_lowercase() {
+                    push_normalized(
+                        folded,
+                        display_index,
+                        &mut normalized_text,
+                        &mut normalized_to_display,
+                    );
                 }
+            } else {
+                push_normalized(
+                    character,
+                    display_index,
+                    &mut normalized_text,
+                    &mut normalized_to_display,
+                );
             }
             previous_was_whitespace = false;
         }
@@ -726,6 +864,26 @@ fn build_search_index(page: &ExtractedPageText) -> PageSearchIndex<'_> {
         display_chars: &page.display_chars,
         display_to_glyph: &page.display_to_glyph,
         joined,
+    }
+}
+
+/// Appends one character to the normalized text and one map entry per
+/// UTF-8 byte of it.
+///
+/// The per-byte repetition is the invariant the whole recovery path rests
+/// on: every offset a match reports is a byte offset into
+/// `normalized_text`, so `normalized_to_display` has to be indexable by
+/// one. Emitting one entry per character instead would shift every
+/// mapping after the first multi-byte character on the page.
+fn push_normalized(
+    character: char,
+    display_index: usize,
+    normalized_text: &mut String,
+    normalized_to_display: &mut Vec<usize>,
+) {
+    normalized_text.push(character);
+    for _ in 0..character.len_utf8() {
+        normalized_to_display.push(display_index);
     }
 }
 
@@ -2916,10 +3074,10 @@ fn operand_string(operation: &Operation, index: usize) -> PdfResult<&pdf_objects
 mod tests {
     use super::{
         CompositeEncoding, CompositeFont, DecodedGlyph, ExtractOptions, ExtractedPageText, Glyph,
-        LoadedFont, SearchOptions, SimpleEncoding, SimpleEncodingBase, SimpleFont, TextMatch,
-        TextOrder, WORD_GAP_HEIGHT_RATIO, build_search_index, build_visual_lines,
+        LoadedFont, PdfError, SearchOptions, SimpleEncoding, SimpleEncodingBase, SimpleFont,
+        TextMatch, TextOrder, WORD_GAP_HEIGHT_RATIO, build_search_index, build_visual_lines,
         decode_composite_glyphs, decode_font_glyphs, glyph_along_extent, glyph_axis_coords,
-        glyph_baseline_dir, search_page_text, search_page_text_with_options,
+        glyph_baseline_dir, search_page_regex, search_page_text, search_page_text_with_options,
     };
     use pdf_graphics::{Matrix, Point, Quad, Rect};
     use std::collections::BTreeMap;
@@ -3996,11 +4154,174 @@ mod tests {
             .map(|(i, c)| make_glyph(c, i as f64 * 10.0, 100.0))
             .collect();
         let page = page_of("aé b", glyphs);
-        let index = build_search_index(&page);
+        for fold_case in [true, false] {
+            let index = build_search_index(&page, fold_case);
+            assert_eq!(
+                index.normalized_to_display.len(),
+                index.normalized_text.len(),
+                "normalized_to_display should have one entry per byte of normalized_text \
+                 (fold_case = {fold_case})"
+            );
+        }
+    }
+
+    /// Convenience wrapper: regex-search `page` with default options.
+    fn regex_matches(page: &ExtractedPageText, pattern: &str) -> Vec<TextMatch> {
+        search_page_regex(page, pattern, &SearchOptions::default()).expect("pattern should compile")
+    }
+
+    #[test]
+    fn the_two_indexes_differ_only_in_case() {
+        // Same join mask, same whitespace collapsing, same display map:
+        // the folded index is the unfolded one lowercased, and nothing
+        // else. `Over-` / `flow` exercises the hyphenation join, and the
+        // `É` is multi-byte on both sides so the map lengths would drift
+        // if either build lost the per-byte invariant.
+        let page = page_of_lines(&["Over-", "flow ÉTA"]);
+        let folded = build_search_index(&page, true);
+        let cased = build_search_index(&page, false);
+        assert_eq!(cased.normalized_text, "Overflow ÉTA");
+        assert_eq!(folded.normalized_text, "overflow éta");
+        assert_eq!(folded.joined, cased.joined);
         assert_eq!(
-            index.normalized_to_display.len(),
-            index.normalized_text.len(),
-            "normalized_to_display should have one entry per byte of normalized_text"
+            folded.normalized_to_display, cased.normalized_to_display,
+            "É and é are both two bytes, so the two maps stay in step here"
+        );
+    }
+
+    #[test]
+    fn regex_matches_uppercase_the_folded_index_would_hide() {
+        let page = page_of_lines(&["Secret Alpha", "Beta Gamma"]);
+        // The whole point of the case-preserving index: on the folded one
+        // this class could never match anything, silently.
+        assert_eq!(
+            regex_matches(&page, "[A-Z][a-z]+")
+                .iter()
+                .map(|found| found.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Secret", "Alpha", "Beta", "Gamma"],
+        );
+        // A literal search still folds, which is its documented contract.
+        assert_eq!(search_page_text(&page, "SECRET").len(), 1);
+        // And case-insensitive regex matching is available by asking for
+        // it, which is only meaningful because the haystack kept its case.
+        assert_eq!(regex_matches(&page, "(?i)secret").len(), 1);
+        assert_eq!(regex_matches(&page, "secret").len(), 0);
+    }
+
+    #[test]
+    fn regex_finds_a_structured_identifier_across_a_line_break() {
+        // An IBAN-shaped pattern, with the identifier split over two rows
+        // so the match has to run through the collapsed line break. The
+        // pattern spells that break as the single space the index
+        // guarantees, which is the whole reason `\s` needs no quantifier.
+        let page = page_of_lines(&["Iban IT60X05428", "11101000000123456 fine"]);
+        let found = regex_matches(&page, r"IT\d{2}[A-Z]\d{5} ?\d{10,}");
+        assert_eq!(
+            found.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            ["IT60X05428 11101000000123456"],
+            "the match spans the row break and reports the page's own text"
+        );
+        assert!(
+            found[0].quads.len() >= 2,
+            "a match spanning two rows paints at least one quad per row"
+        );
+    }
+
+    #[test]
+    fn regex_rejects_a_pattern_it_cannot_answer() {
+        let page = page_of_lines(&["alpha"]);
+        let options = SearchOptions::default();
+
+        // Unsupported construct: a lookaround. The regex crate's own
+        // message has to reach the caller so the reason is actionable.
+        let error = search_page_regex(&page, "(?=alpha)", &options).expect_err("should reject");
+        assert!(
+            matches!(&error, PdfError::UnsupportedOption(message) if message.contains("look-around")),
+            "unexpected error: {error}"
+        );
+        assert!(search_page_regex(&page, "[unclosed", &options).is_err());
+
+        // A newline can never appear in the index, so a pattern asking
+        // for one is an unanswerable question, not an empty result.
+        for pattern in [r"alpha\nbeta", "alpha\nbeta", r"[\n]", r"a{1,2}\n"] {
+            let error = search_page_regex(&page, pattern, &options)
+                .expect_err("a newline pattern must be rejected");
+            assert!(
+                matches!(&error, PdfError::UnsupportedOption(message) if message.contains("newline")),
+                "unexpected error for {pattern:?}: {error}"
+            );
+        }
+        // An escaped backslash followed by `n` is a literal backslash and
+        // a letter, not a newline, and must still compile.
+        assert!(search_page_regex(&page, r"\\n", &options).is_ok());
+    }
+
+    #[test]
+    fn regex_drops_zero_width_matches_without_spinning() {
+        let page = page_of_lines(&["ab cd"]);
+        // `a*` matches the empty string at every position. Every one of
+        // those spans no glyph, so there is nothing to redact; the only
+        // real match is the `a` itself.
+        assert_eq!(
+            regex_matches(&page, "a*")
+                .iter()
+                .map(|found| found.text.as_str())
+                .collect::<Vec<_>>(),
+            ["a"],
+        );
+        // A lone `\b` is zero-width everywhere and nowhere else, so it
+        // must return nothing rather than a match per word edge.
+        assert!(regex_matches(&page, r"\b").is_empty());
+        assert!(regex_matches(&page, "").is_empty());
+    }
+
+    #[test]
+    fn regex_composes_with_the_word_boundary_option() {
+        let page = page_of_lines(&["Beta Gamma"]);
+        let bounded = SearchOptions {
+            word_boundary: true,
+        };
+        assert_eq!(
+            regex_matches(&page, "eta").len(),
+            1,
+            "without the option the pattern is a substring search"
+        );
+        assert!(
+            search_page_regex(&page, "eta", &bounded)
+                .expect("pattern should compile")
+                .is_empty(),
+            "the boundary filter reads the matched text's own edges"
+        );
+        assert_eq!(
+            search_page_regex(&page, "[A-Z]\\w+", &bounded)
+                .expect("pattern should compile")
+                .iter()
+                .map(|found| found.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Beta", "Gamma"],
+        );
+    }
+
+    #[test]
+    fn regex_word_boundary_option_diverges_from_the_crates_own_boundary() {
+        // Pinned because a caller combining the two will hit it: `\b` is
+        // defined over `\w`, which includes `_`; this option is defined
+        // over char::is_alphanumeric, which does not.
+        let page = page_of_lines(&["x_secret_y"]);
+        let bounded = SearchOptions {
+            word_boundary: true,
+        };
+        assert_eq!(
+            search_page_regex(&page, "secret", &bounded)
+                .expect("pattern should compile")
+                .len(),
+            1,
+            "an underscore is a boundary for the option"
+        );
+        assert!(
+            regex_matches(&page, r"\bsecret\b").is_empty(),
+            "an underscore is a word character for the regex crate"
         );
     }
 
@@ -4132,7 +4453,7 @@ mod tests {
             ),
         ] {
             let page = page_of_lines(&lines);
-            let index = build_search_index(&page);
+            let index = build_search_index(&page, true);
             assert_eq!(index.normalized_text, normalized, "{what}");
             let matches = search_page_text(&page, query);
             assert_eq!(matches.len(), 1, "{what}: {matches:?}");
@@ -4147,7 +4468,10 @@ mod tests {
         // same dash inside a line separates two words on purpose, and
         // eliding it would invent an adjacency the page does not have.
         let page = page_of_lines(&["alpha - beta"]);
-        assert_eq!(build_search_index(&page).normalized_text, "alpha - beta");
+        assert_eq!(
+            build_search_index(&page, true).normalized_text,
+            "alpha - beta"
+        );
         assert!(
             search_page_text(&page, "alpha beta").is_empty(),
             "a mid-line dash must keep the two words apart"
@@ -4160,7 +4484,7 @@ mod tests {
         // the whole recovery path rests on, and a multi-byte character
         // next to a join is where an off-by-one would land.
         let page = page_of_lines(&["Caf\u{00E9} over-", "flo\u{00AD}w \u{00E8}"]);
-        let index = build_search_index(&page);
+        let index = build_search_index(&page, true);
         assert_eq!(
             index.normalized_text, "café overflow è",
             "the page should join into one word and keep its accents"

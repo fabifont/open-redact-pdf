@@ -128,6 +128,115 @@ fn word_boundary_search_keeps_whole_words_and_drops_substrings() {
 }
 
 #[test]
+fn regex_search_reads_the_page_in_its_own_case_and_drives_redaction() {
+    // simple-text.pdf reads "Secret Alpha" then "Beta Gamma". A folded
+    // haystack would make this class match nothing at all, silently,
+    // which on a redaction query means leaving the text on the page.
+    let document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    let defaults = SearchOptions::default();
+
+    let capitalised = document
+        .search_regex(0, r"[A-Z][a-z]+", &defaults)
+        .expect("pattern should compile");
+    assert_eq!(
+        capitalised
+            .iter()
+            .map(|found| found.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Secret", "Alpha", "Beta", "Gamma"],
+        "the pattern sees the capitals the page actually draws"
+    );
+
+    // Case folding is opt-in through the pattern, not baked into the
+    // haystack, so both spellings are reachable.
+    assert_eq!(
+        document
+            .search_regex(0, "(?i)secret", &defaults)
+            .expect("pattern should compile")
+            .len(),
+        1
+    );
+    assert!(
+        document
+            .search_regex(0, "secret", &defaults)
+            .expect("pattern should compile")
+            .is_empty(),
+        "a lowercase literal does not match a capitalised page word"
+    );
+
+    // A regex match carries the same geometry a literal match does, so it
+    // is a redaction target on the same terms.
+    let literal = document
+        .search_text(0, "Secret")
+        .expect("search should succeed");
+    let pattern = document
+        .search_regex(0, r"Sec\w+", &defaults)
+        .expect("pattern should compile");
+    assert_eq!(pattern.len(), 1);
+    assert_eq!(
+        pattern[0].quads, literal[0].quads,
+        "the two search paths recover the same page-space geometry"
+    );
+
+    // The boundary option composes with the pattern.
+    let bounded = SearchOptions {
+        word_boundary: true,
+    };
+    assert!(
+        document
+            .search_regex(0, "eta", &bounded)
+            .expect("pattern should compile")
+            .is_empty(),
+        "`eta` sits inside `Beta`, so a bounded regex search must reject it"
+    );
+}
+
+#[test]
+fn regex_search_refuses_a_question_the_page_text_cannot_answer() {
+    use pdf_objects::PdfError;
+
+    let document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    let defaults = SearchOptions::default();
+
+    // The index has no newlines: the page's line break between the two
+    // rows is already a single space. Answering "no matches" here would
+    // be a silent wrong answer.
+    let error = document
+        .search_regex(0, r"Alpha\nBeta", &defaults)
+        .expect_err("a newline pattern must be rejected");
+    assert!(
+        matches!(&error, PdfError::UnsupportedOption(message) if message.contains("newline")),
+        "unexpected error: {error}"
+    );
+    // Spelled as the single space it really is, the same query works.
+    assert_eq!(
+        document
+            .search_regex(0, r"Alpha\sBeta", &defaults)
+            .expect("pattern should compile")
+            .len(),
+        1,
+        "a line break reads as one space, so `\\s` spans the rows"
+    );
+
+    let error = document
+        .search_regex(0, "(?P<unclosed", &defaults)
+        .expect_err("an invalid pattern must be rejected");
+    assert!(
+        matches!(&error, PdfError::UnsupportedOption(_)),
+        "unexpected error: {error}"
+    );
+
+    // A pattern that matches the empty string everywhere yields nothing
+    // rather than spinning or reporting glyph-less matches.
+    assert!(
+        document
+            .search_regex(0, r"z*", &defaults)
+            .expect("pattern should compile")
+            .is_empty()
+    );
+}
+
+#[test]
 fn word_spacing_widens_only_the_single_byte_space_line() {
     // word-spacing-tw.pdf draws two lines under `20 Tw`, both three glyphs
     // wide at 600/1000 em and 12pt, so each line's glyphs advance

@@ -40,6 +40,8 @@ jobs:
         run: cargo test --workspace
       - name: Build wasm package
         run: node scripts/build-wasm.mjs
+      - name: Check wasm bundle size
+        run: node scripts/check-wasm-size.mjs
       - name: Upload wasm artifact
         uses: actions/upload-artifact@v4
         with:

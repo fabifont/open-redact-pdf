@@ -100,6 +100,34 @@ pub fn search_text(
     serde_wasm_bindgen::to_value(&matches).map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
+/// Searches a page with a regular expression, optionally under
+/// `SearchOptions`.
+///
+/// `options` is optional in the same way `searchText`'s is, and for the
+/// same reason. A pattern that does not compile, or that mentions a
+/// newline, throws: the engine refuses to answer "no matches" to a
+/// question it cannot ask.
+#[wasm_bindgen(js_name = searchRegex)]
+pub fn search_regex(
+    handle: &PdfHandle,
+    page_index: usize,
+    pattern: String,
+    options: JsValue,
+) -> Result<JsValue, JsValue> {
+    let options: SearchOptions = if options.is_undefined() || options.is_null() {
+        SearchOptions::default()
+    } else {
+        serde_wasm_bindgen::from_value(options)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?
+    };
+    let matches = handle
+        .document
+        .borrow()
+        .search_regex(page_index, &pattern, &options)
+        .map_err(to_js_error)?;
+    serde_wasm_bindgen::to_value(&matches).map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
 #[wasm_bindgen(js_name = applyRedactions)]
 pub fn apply_redactions(handle: &PdfHandle, plan: JsValue) -> Result<JsValue, JsValue> {
     let plan: RedactionPlan = serde_wasm_bindgen::from_value(plan)
