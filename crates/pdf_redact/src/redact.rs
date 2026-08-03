@@ -91,13 +91,14 @@ pub fn apply_redactions(
     // pages.
     let mut deferred_xobject_removals: Vec<(PdfDictionary, Vec<String>)> = Vec::new();
     let mut deferred_content_removals: Vec<ObjectRef> = Vec::new();
-    // Set of original Image XObject refs whose stream was copy-on-write
-    // replaced by a masked variant on at least one page. After all
-    // per-page work finishes we re-check whether any live reference
-    // (page or Form XObject Resources) still points at each original
-    // and drop the unreachable ones from `file.objects`. This prevents
-    // the writer from emitting the original (unmasked) pixels as a
-    // dangling indirect object.
+    // Everything a partial mask displaced on at least one page: the
+    // original Image XObject, the alpha streams it pointed at, and the
+    // resource dictionaries the rewire cloned past. After all per-page
+    // work finishes we re-check whether any live reference still reaches
+    // each of them and drop the unreachable ones from `file.objects`.
+    // This prevents the writer from emitting the original (unmasked)
+    // pixels as a dangling indirect object, whether they dangle on their
+    // own or behind a resource dictionary nothing reads any more.
     let mut cowed_image_originals: BTreeSet<ObjectRef> = BTreeSet::new();
 
     // Allocated lazily on the first page that actually needs to stamp an
@@ -582,10 +583,12 @@ struct MaskGroup<'a> {
     pixel_rects: &'a [crate::image_mask::ImagePixelRect],
     xobject_names: &'a BTreeSet<String>,
     /// Refs the later [`prune_unreferenced_images`] sweep should
-    /// consider: the base image and every alpha stream hanging off it.
-    /// Recorded even when the group fails, because the sweep only drops
-    /// what nothing references, and an alpha whose base was removed
-    /// entirely is an orphan that still carries the redacted shape.
+    /// consider: the base image, every alpha stream hanging off it, and
+    /// the resource dictionaries the rewire cloned past. The alpha refs
+    /// are recorded even when the group fails, because the sweep only
+    /// drops what nothing references, and an alpha whose base was
+    /// removed entirely is an orphan that still carries the redacted
+    /// shape.
     cowed_originals: &'a mut BTreeSet<ObjectRef>,
 }
 
@@ -830,7 +833,7 @@ fn apply_partial_masks_for_image(
     // Repoint every page-resource name that mapped to this original
     // image at the single COW copy.
     for name in xobject_names {
-        rewire_page_xobject(file, pages, page_index, name, new_ref)?;
+        rewire_page_xobject(file, pages, page_index, name, new_ref, cowed_originals)?;
     }
     cowed_originals.insert(original_ref);
     Ok(())
@@ -841,12 +844,23 @@ fn apply_partial_masks_for_image(
 /// resources stay pointing at the original image. Updates both the
 /// in-memory `PageInfo.resources` cache AND the page object in
 /// `file.objects` so the writer picks up the new reference.
+///
+/// Cloning leaves the dictionaries it replaced behind, and the writer
+/// emits every object the file holds whether or not anything still
+/// reaches it. A stale `/XObject` dictionary still names the ORIGINAL
+/// image, so leaving it in place both keeps the sweep from collecting
+/// that image and ships its unmasked pixels in the saved bytes. Every
+/// ref this call replaced therefore goes into `stale`, which is the same
+/// candidate set the images use: the sweep drops only what nothing
+/// references, so a dictionary another page genuinely shares survives
+/// and correctly keeps its image alive with it.
 fn rewire_page_xobject(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
     page_index: usize,
     name: &str,
     new_ref: ObjectRef,
+    stale: &mut BTreeSet<ObjectRef>,
 ) -> PdfResult<()> {
     let resources_value = pages[page_index]
         .resources
@@ -886,6 +900,7 @@ fn rewire_page_xobject(
         pages[page_index]
             .resources
             .insert("XObject".to_string(), PdfValue::Reference(new_xobjects_ref));
+        stale.insert(xobjects_ref);
     } else if let Some(PdfValue::Dictionary(dict)) = pages[page_index].resources.get_mut("XObject")
     {
         dict.insert(name.to_string(), PdfValue::Reference(new_ref));
@@ -897,6 +912,13 @@ fn rewire_page_xobject(
     let updated_resources = pages[page_index].resources.clone();
     match file.get_object_mut(page_ref)? {
         PdfObject::Value(PdfValue::Dictionary(page_dict)) => {
+            // The page's own `/Resources` may itself be indirect. Writing
+            // the updated copy inline strands that object too, and it
+            // still points at the `/XObject` dictionary replaced above,
+            // which would keep the whole stale chain reachable.
+            if let Some(PdfValue::Reference(resources_ref)) = page_dict.get("Resources") {
+                stale.insert(*resources_ref);
+            }
             page_dict.insert(
                 "Resources".to_string(),
                 PdfValue::Dictionary(updated_resources),

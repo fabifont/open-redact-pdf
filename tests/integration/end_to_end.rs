@@ -6460,3 +6460,183 @@ fn partial_image_undecodable_second_alpha_leaves_the_group_untouched() {
         "a half-applied group must leave no image stream at all"
     );
 }
+
+/// The gradient plus its checkerboard `/SMask`, reached through an
+/// INDIRECT `Resources /XObject` dictionary. Rewiring a name inside an
+/// indirect dictionary clones it, so this is the fixture that exercises
+/// the stale copy the clone leaves behind. `page_count` of 2 makes both
+/// pages share that one dictionary; `indirect_resources` puts each page's
+/// whole `/Resources` behind a reference too, which strands a second
+/// dictionary still pointing at the first.
+fn build_indirect_xobject_dict_pdf(page_count: usize, indirect_resources: bool) -> Vec<u8> {
+    let content = "q\n160 0 0 160 72 600 cm\n/Im1 Do\nQ\n";
+    let mut content_object = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+    content_object.extend_from_slice(content.as_bytes());
+    content_object.extend_from_slice(b"\nendstream");
+
+    let image_data = flate_fixture_bytes(&image_gradient_rgb(32, 32));
+    let mut image_object = format!(
+        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /SMask 6 0 R /Filter /FlateDecode /Length {} >>\nstream\n",
+        image_data.len()
+    )
+    .into_bytes();
+    image_object.extend_from_slice(&image_data);
+    image_object.extend_from_slice(b"\nendstream");
+
+    // 1 catalog, 2 pages, 3 page 0, 4 content 0, 5 image, 6 alpha, 7 the
+    // shared indirect /XObject dict, then the indirect /Resources dict
+    // when the fixture asks for one, then page 1 and its content.
+    let resources_dict = "<< /XObject 7 0 R >>";
+    let resources_entry = if indirect_resources {
+        "8 0 R"
+    } else {
+        resources_dict
+    };
+    let second_page = if indirect_resources { 9 } else { 8 };
+    let page = |number: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Resources {resources_entry} /Contents {} 0 R >>",
+            number + 1
+        )
+    };
+    let kids = if page_count == 2 {
+        format!("[3 0 R {second_page} 0 R]")
+    } else {
+        "[3 0 R]".to_string()
+    };
+
+    let mut bodies: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Pages /Count {page_count} /Kids {kids} >>").into_bytes(),
+        page(3).into_bytes(),
+        content_object.clone(),
+        image_object,
+        alpha_image_object(32, 32, &alpha_checkerboard(32, 32)),
+        b"<< /Im1 5 0 R >>".to_vec(),
+    ];
+    if indirect_resources {
+        bodies.push(resources_dict.as_bytes().to_vec());
+    }
+    if page_count == 2 {
+        bodies.push(page(second_page).into_bytes());
+        bodies.push(content_object);
+    }
+
+    let mut pdf: Vec<u8> = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+    let mut offsets: Vec<usize> = Vec::new();
+    for (index, body) in bodies.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let size = offsets.len() + 1;
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {size} /Root 1 0 R >>\n").as_bytes());
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+/// Assert none of `object_numbers` survives in the saved file. The writer
+/// emits every object it holds, reachable or not, so an object left
+/// behind by a rewrite is an object shipped to the reader.
+fn assert_objects_absent(saved: &[u8], object_numbers: &[u32]) {
+    let document = parse_pdf(saved).expect("saved PDF should reopen");
+    for number in object_numbers {
+        let object_ref = pdf_objects::ObjectRef {
+            object_number: *number,
+            generation: 0,
+        };
+        assert!(
+            !document.file.objects.contains_key(&object_ref),
+            "object {number} 0 must not survive in the saved file"
+        );
+    }
+}
+
+#[test]
+fn indirect_xobject_dict_rewire_drops_the_stale_dict_and_the_original() {
+    // Rewiring a name inside an indirect /XObject dict clones the dict.
+    // The clone the page no longer uses still names the ORIGINAL image,
+    // and through it the original alpha, so leaving it behind ships the
+    // unmasked pixels in the saved bytes.
+    let pdf = build_indirect_xobject_dict_pdf(1, false);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+
+    let saved = document.save().expect("save");
+    // 7 is the stale dict, 5 the image it named, 6 that image's alpha.
+    assert_objects_absent(&saved, &[5, 6, 7]);
+    assert_eq!(
+        saved_image_count(&saved),
+        2,
+        "only the masked base and its masked alpha may survive"
+    );
+}
+
+#[test]
+fn indirect_page_resources_rewire_drops_the_whole_stale_chain() {
+    // Same rewire with the page's /Resources indirect as well. The
+    // stranded /Resources object still points at the stale /XObject
+    // dict, which still points at the original image, so collecting only
+    // the innermost dictionary would leave the chain intact.
+    let pdf = build_indirect_xobject_dict_pdf(1, true);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+
+    let saved = document.save().expect("save");
+    // 8 is the stale /Resources dict, 7 the stale /XObject dict.
+    assert_objects_absent(&saved, &[5, 6, 7, 8]);
+    assert_eq!(saved_image_count(&saved), 2);
+}
+
+#[test]
+fn shared_indirect_xobject_dict_survives_for_the_page_that_was_not_redacted() {
+    // The other side of the same sweep: two pages share the indirect
+    // dict and only one is redacted, so the dict, the original image and
+    // its alpha all have to stay exactly as they were.
+    let pdf = build_indirect_xobject_dict_pdf(2, false);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "only page 0 is redacted");
+
+    let saved = document.save().expect("save");
+    let parsed = parse_pdf(&saved).expect("saved PDF should reopen");
+    let page1_image = page_image_stream_on_page(&parsed, 1, "Im1");
+    assert_eq!(
+        pdf_objects::decode_stream(page1_image).expect("decode page 1 image"),
+        image_gradient_rgb(32, 32),
+        "page 1 must still draw the untouched gradient"
+    );
+    let (_, _, _, untouched) = decode_alpha_samples_on_page(&saved, 1, "Im1", "SMask");
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            assert_eq!(
+                untouched[(y * 32 + x) as usize],
+                alpha_checkerboard_sample(x, y),
+                "page 1 alpha ({x},{y})"
+            );
+        }
+    }
+    // The original pair still serves page 1, and page 0 has its own.
+    assert_eq!(saved_image_count(&saved), 4);
+}
