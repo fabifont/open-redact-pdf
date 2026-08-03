@@ -217,6 +217,7 @@ Important fields:
 - `strip_metadata`
 - `strip_attachments`
 - `sanitize_hidden_ocgs` — opt in to stripping content gated by hidden Optional Content Groups; defaults to refusing such documents
+- `unsupported_image_fallback` — what to do when a target partially overlaps an image whose format the mask path cannot rewrite; `UnsupportedImageFallback::Error` (the default) refuses the apply before any page is modified, `UnsupportedImageFallback::Remove` drops each such image invocation and records a warning. Full-coverage removals never consult it, because covering an image entirely reads none of its samples.
 
 ### `RedactionTarget`
 
@@ -307,6 +308,7 @@ document.apply_redactions(RedactionPlan {
     strip_metadata: Some(true),
     strip_attachments: Some(true),
     sanitize_hidden_ocgs: None,
+    unsupported_image_fallback: None,
 })?;
 
 let output = document.save()?;

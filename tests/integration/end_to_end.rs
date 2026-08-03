@@ -3491,22 +3491,68 @@ fn build_partial_image_gray1_pdf(width: u32, height: u32) -> Vec<u8> {
     pdf
 }
 
+/// The partial-overlap plan the JBIG2 fixture tests share: a 40x40 rect
+/// over the 160x160 drawn image, so the overlap is partial and the codec
+/// decides the outcome.
+fn jbig2_partial_plan() -> RedactionPlan {
+    RedactionPlan {
+        targets: vec![RedactionTarget::Rect {
+            page_index: 0,
+            x: 90.0,
+            y: 620.0,
+            width: 40.0,
+            height: 40.0,
+            label: None,
+        }],
+        remove_intersecting_annotations: Some(false),
+        ..Default::default()
+    }
+}
+
 #[test]
-fn unsupported_image_partial_redaction_is_counted_and_warned() {
+fn unsupported_image_partial_redaction_errors_by_default() {
+    use pdf_objects::PdfError;
+    let pdf = build_partial_image_jbig2_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+    let before = document.save().expect("save before the rejected apply");
+
+    let error = document
+        .apply_redactions(jbig2_partial_plan())
+        .expect_err("an unmaskable codec must refuse the apply by default");
+    assert!(
+        matches!(error, PdfError::Unsupported(_)),
+        "expected Unsupported, got: {error:?}"
+    );
+    // The refusal has to name the blocker, not just the fact of it: a
+    // reader who sees this needs to know which page, which image and
+    // which codec cost them the apply.
+    assert!(
+        error.to_string().contains("JBIG2Decode"),
+        "expected the error to name the codec, got: {error}"
+    );
+    assert!(
+        error.to_string().contains("page 0: image /Im1"),
+        "expected the error to name the page and the image, got: {error}"
+    );
+
+    // The whole point of the pre-flight: a rejected plan leaves the
+    // document exactly as it was, not half redacted.
+    let after = document.save().expect("save after the rejected apply");
+    assert_eq!(
+        before, after,
+        "a rejected plan must leave the document byte-identical"
+    );
+}
+
+#[test]
+fn unsupported_image_partial_redaction_removes_when_opted_in() {
+    use open_redact_pdf::UnsupportedImageFallback;
     let pdf = build_partial_image_jbig2_pdf(32, 32);
     let mut document = PdfDocument::open(&pdf).expect("fixture should open");
     let report = document
         .apply_redactions(RedactionPlan {
-            targets: vec![RedactionTarget::Rect {
-                page_index: 0,
-                x: 90.0,
-                y: 620.0,
-                width: 40.0,
-                height: 40.0,
-                label: None,
-            }],
-            remove_intersecting_annotations: Some(false),
-            ..Default::default()
+            unsupported_image_fallback: Some(UnsupportedImageFallback::Remove),
+            ..jbig2_partial_plan()
         })
         .expect("apply should succeed");
     // The 40x40 rect covers only part of the 160x160 drawn image, the
@@ -3515,21 +3561,89 @@ fn unsupported_image_partial_redaction_is_counted_and_warned() {
     assert_eq!(report.image_draws_removed_unsupported, 1);
     assert_eq!(report.image_draws_removed, 0);
     assert_eq!(report.image_draws_masked, 0);
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|w| w.contains("removed entirely instead of partially masked")),
-        "expected an unsupported fallback warning, got: {:?}",
-        report.warnings
-    );
-    // The warning has to name the blocker, not just the fallback: a
-    // reader who sees this needs to know which codec cost them the
-    // pixels.
+    // Match the codec suffix rather than the shared prefix: the prefix
+    // cannot tell a codec fallback apart from a geometry one.
     assert!(
         report.warnings.iter().any(|w| w.contains("JBIG2Decode")),
         "expected the warning to name the codec, got: {:?}",
         report.warnings
+    );
+}
+
+#[test]
+fn full_cover_unsupported_image_still_removes_by_default() {
+    // Full coverage never reads a sample, so it is codec-blind: an image
+    // the mask path cannot rewrite is still removed whole, with no
+    // opt-in and no error.
+    let pdf = build_partial_image_jbig2_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+    let report = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 60.0,
+                y: 590.0,
+                width: 200.0,
+                height: 180.0,
+                label: None,
+            }],
+            remove_intersecting_annotations: Some(false),
+            ..Default::default()
+        })
+        .expect("a full-cover removal must not depend on the codec");
+    assert_eq!(report.image_draws_removed, 1);
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+    assert_eq!(report.image_draws_masked, 0);
+}
+
+#[test]
+fn unsupported_image_on_a_later_page_leaves_earlier_pages_untouched() {
+    use pdf_objects::PdfError;
+    // Page 0's image masks cleanly, page 1's codec does not. The apply
+    // mutates in place and walks pages in order, so only a pre-flight
+    // keeps page 0's rewrite from shipping under a plan that was
+    // refused.
+    let pdf = build_two_page_maskable_then_jbig2_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+    let before = document.save().expect("save before the rejected apply");
+
+    let plan = RedactionPlan {
+        targets: vec![
+            RedactionTarget::Rect {
+                page_index: 0,
+                x: 90.0,
+                y: 620.0,
+                width: 40.0,
+                height: 40.0,
+                label: None,
+            },
+            RedactionTarget::Rect {
+                page_index: 1,
+                x: 90.0,
+                y: 620.0,
+                width: 40.0,
+                height: 40.0,
+                label: None,
+            },
+        ],
+        remove_intersecting_annotations: Some(false),
+        ..Default::default()
+    };
+    let error = document
+        .apply_redactions(plan)
+        .expect_err("an unmaskable codec on page 1 must refuse the whole apply");
+    assert!(
+        matches!(error, PdfError::Unsupported(_)),
+        "expected Unsupported, got: {error:?}"
+    );
+    let after = document.save().expect("save after the rejected apply");
+    assert_eq!(
+        before, after,
+        "page 0 must not carry a mask from a plan that was refused"
+    );
+    assert!(
+        error.to_string().contains("page 1: image /Im1"),
+        "expected the error to name the offending page, got: {error}"
     );
 }
 
@@ -5176,6 +5290,85 @@ fn build_partial_image_jbig2_pdf(width: u32, height: u32) -> Vec<u8> {
     )
 }
 
+/// Two pages, each drawing its own image at the same placement: page 0
+/// carries a maskable Flate RGB image, page 1 a `/JBIG2Decode` one. The
+/// apply walks pages in ascending order, so without a pre-flight page 0
+/// is masked and written before page 1's codec refuses, and the caller
+/// is handed a half-redacted document.
+fn build_two_page_maskable_then_jbig2_pdf() -> Vec<u8> {
+    let content = "q\n160 0 0 160 72 600 cm\n/Im1 Do\nQ\n";
+    let maskable = flate_fixture_bytes(&image_gradient_rgb(32, 32));
+
+    let mut pdf: Vec<u8> = Vec::new();
+    let mut offsets: Vec<usize> = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+
+    let object = |pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, number: usize, body: &[u8]| {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{number} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    };
+    let mut content_object = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+    content_object.extend_from_slice(content.as_bytes());
+    content_object.extend_from_slice(b"\nendstream");
+
+    object(
+        &mut pdf,
+        &mut offsets,
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+    );
+    object(
+        &mut pdf,
+        &mut offsets,
+        2,
+        b"<< /Type /Pages /Count 2 /Kids [3 0 R 6 0 R] >>",
+    );
+    object(
+        &mut pdf,
+        &mut offsets,
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    object(&mut pdf, &mut offsets, 4, &content_object);
+    let mut maskable_object = format!(
+        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+        maskable.len()
+    )
+    .into_bytes();
+    maskable_object.extend_from_slice(&maskable);
+    maskable_object.extend_from_slice(b"\nendstream");
+    object(&mut pdf, &mut offsets, 5, &maskable_object);
+    object(
+        &mut pdf,
+        &mut offsets,
+        6,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /XObject << /Im1 8 0 R >> >> /Contents 7 0 R >>",
+    );
+    object(&mut pdf, &mut offsets, 7, &content_object);
+    let mut jbig2_object = b"<< /Type /XObject /Subtype /Image /Width 32 /Height 32 \
+         /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /Length 8 >>\nstream\n"
+        .to_vec();
+    jbig2_object.extend_from_slice(&[0u8; 8]);
+    jbig2_object.extend_from_slice(b"\nendstream");
+    object(&mut pdf, &mut offsets, 8, &jbig2_object);
+
+    let size = offsets.len() + 1;
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {size} /Root 1 0 R >>\n").as_bytes());
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
 /// Page-space rect covering image pixels x in 3..10 and y in 5..11 of a
 /// 32x32 image drawn 160pt wide at (72, 600), so 5pt per pixel. Inset
 /// half a point on every side so float noise cannot push the floor/ceil
@@ -6154,7 +6347,41 @@ fn partial_image_colorkey_mask_is_dropped() {
 }
 
 #[test]
+fn undecodable_smask_errors_by_default() {
+    use pdf_objects::PdfError;
+    // The pre-flight reads the alpha spec too, so an image whose base is
+    // maskable but whose /SMask is not still refuses the apply, and
+    // refuses it before anything moves.
+    let pdf = build_partial_image_smask_jpx_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+    let before = document.save().expect("save before the rejected apply");
+
+    let error = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect_err("an unreadable alpha must refuse the apply by default");
+    assert!(
+        matches!(error, PdfError::Unsupported(_)),
+        "expected Unsupported, got: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("alpha") && error.to_string().contains("JPXDecode"),
+        "the error must name the alpha and the codec, got: {error}"
+    );
+    assert!(
+        error.to_string().contains("page 0: image /Im1"),
+        "expected the error to name the page and the image, got: {error}"
+    );
+
+    let after = document.save().expect("save after the rejected apply");
+    assert_eq!(
+        before, after,
+        "a rejected plan must leave the document byte-identical"
+    );
+}
+
+#[test]
 fn partial_image_undecodable_smask_falls_back() {
+    use open_redact_pdf::UnsupportedImageFallback;
     // Masking the base while leaving the alpha untouched is the leak
     // this path closes, so an alpha the engine cannot decode has to take
     // the whole image group down with it.
@@ -6162,7 +6389,10 @@ fn partial_image_undecodable_smask_falls_back() {
     let mut document = PdfDocument::open(&pdf).expect("fixture should open");
 
     let report = document
-        .apply_redactions(upper_right_quarter_plan())
+        .apply_redactions(RedactionPlan {
+            unsupported_image_fallback: Some(UnsupportedImageFallback::Remove),
+            ..upper_right_quarter_plan()
+        })
         .expect("apply should succeed");
     assert_eq!(report.image_draws_removed_unsupported, 1);
     assert_eq!(report.image_draws_masked, 0, "nothing may be masked");
@@ -6430,6 +6660,7 @@ fn partial_image_masks_both_alpha_channels_at_once() {
 
 #[test]
 fn partial_image_undecodable_second_alpha_leaves_the_group_untouched() {
+    use open_redact_pdf::UnsupportedImageFallback;
     // The soft mask masks cleanly; the stencil behind it wears a codec
     // nothing reads. Every fallible step runs before the first insertion,
     // so the group falls back with NOTHING of it in the saved bytes: not
@@ -6439,7 +6670,10 @@ fn partial_image_undecodable_second_alpha_leaves_the_group_untouched() {
     let mut document = PdfDocument::open(&pdf).expect("fixture should open");
 
     let report = document
-        .apply_redactions(upper_right_quarter_plan())
+        .apply_redactions(RedactionPlan {
+            unsupported_image_fallback: Some(UnsupportedImageFallback::Remove),
+            ..upper_right_quarter_plan()
+        })
         .expect("apply should succeed");
     assert_eq!(report.image_draws_removed_unsupported, 1);
     assert_eq!(report.image_draws_masked, 0, "nothing may be masked");

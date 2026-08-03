@@ -8,7 +8,9 @@ use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfString, PdfValue, decode_stream, flate_encode, serialize_value,
 };
-use pdf_targets::{NormalizedPageTarget, NormalizedRedactionPlan, RedactionMode};
+use pdf_targets::{
+    NormalizedPageTarget, NormalizedRedactionPlan, RedactionMode, UnsupportedImageFallback,
+};
 use pdf_text::{Glyph, GlyphLocation, analyze_page_text};
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +74,16 @@ pub fn apply_redactions(
 
     let mut report = ApplyReport::default();
     let page_targets = group_targets(plan);
+
+    // Under the default policy an image the mask path cannot rewrite
+    // fails the apply, and `apply_redactions` mutates in place: by the
+    // time the mask loop reaches such an image, earlier pages, earlier
+    // groups, the Form rewrites and the metadata strip have all already
+    // run. Asking the read-only question first is what keeps a refusal
+    // from handing the caller a half-redacted document.
+    if plan.unsupported_image_fallback == UnsupportedImageFallback::Error {
+        preflight_image_support(file, pages, &page_targets)?;
+    }
 
     if plan.sanitize_hidden_ocgs {
         sanitize_hidden_optional_content(file, pages, &mut report.warnings)?;
@@ -261,21 +273,31 @@ pub fn apply_redactions(
                         kind: DisplacedKind::Image,
                     });
                 }
-                Err(PdfError::Unsupported(reason)) => {
-                    for name in names {
-                        fallback_image_to_drop(&mut operations, name);
-                        partial_mask_fallback_names.push(name.clone());
+                Err(PdfError::Unsupported(reason)) => match plan.unsupported_image_fallback {
+                    // Dropping an image the caller never asked to lose is
+                    // a decision, not a detail, so the default refuses.
+                    // The pre-flight has already answered this question
+                    // for every dict-level blocker; what reaches here is
+                    // the residue only a decode can see.
+                    UnsupportedImageFallback::Error => {
+                        return Err(PdfError::Unsupported(reason));
                     }
-                    let group_count = pixel_rects.len();
-                    report.image_draws_masked =
-                        report.image_draws_masked.saturating_sub(group_count);
-                    report.image_draws_removed_unsupported += group_count;
-                    let name_list = names.iter().cloned().collect::<Vec<_>>().join(", ");
-                    report.warnings.push(format!(
-                        "page {page_index}: image(s) {name_list} removed entirely instead of \
-                         partially masked: {reason}"
-                    ));
-                }
+                    UnsupportedImageFallback::Remove => {
+                        for name in names {
+                            fallback_image_to_drop(&mut operations, name);
+                            partial_mask_fallback_names.push(name.clone());
+                        }
+                        let group_count = pixel_rects.len();
+                        report.image_draws_masked =
+                            report.image_draws_masked.saturating_sub(group_count);
+                        report.image_draws_removed_unsupported += group_count;
+                        let name_list = names.iter().cloned().collect::<Vec<_>>().join(", ");
+                        report.warnings.push(format!(
+                            "page {page_index}: image(s) {name_list} removed entirely instead of \
+                             partially masked: {reason}"
+                        ));
+                    }
+                },
                 Err(other) => return Err(other),
             }
         }
@@ -755,21 +777,15 @@ fn rescale_span(start: u32, length: u32, from: u32, to: u32) -> (u32, u32) {
     (lo, hi.max(lo + 1) - lo)
 }
 
-/// Copy-on-write body for the alpha image at `alpha_ref`: decode it,
-/// paint `pixel_rects` (given on the base image's grid, rescaled onto
-/// the alpha's own grid) with `fill`, and hand back the rewritten
-/// stream.
-///
-/// Nothing is inserted and nothing is rewired here, so an alpha the
-/// engine cannot decode fails while the document is still untouched and
-/// the caller can fall back cleanly.
-fn mask_alpha_stream(
+/// Resolve the alpha stream at `alpha_ref` and take every support
+/// decision its rewrite depends on that dictionaries alone can answer.
+/// Nothing is decoded and nothing is written, so this is the piece the
+/// pre-flight can run ahead of the apply, and sharing it is what keeps
+/// the two from disagreeing about which alphas are maskable.
+fn resolve_supported_alpha(
     file: &PdfFile,
     alpha_ref: ObjectRef,
-    base_dims: (u32, u32),
-    pixel_rects: &[crate::image_mask::ImagePixelRect],
-    fill: Color,
-) -> PdfResult<PdfStream> {
+) -> PdfResult<(PdfStream, crate::image_spec::ImageSpec)> {
     let stream = match file.get_object(alpha_ref)? {
         PdfObject::Stream(stream) => stream.clone(),
         _ => {
@@ -789,6 +805,61 @@ fn mask_alpha_stream(
             "alpha stream carries an alpha channel of its own".to_string(),
         ));
     }
+    crate::image_spec::check_mask_support(&spec)?;
+    Ok((stream, spec))
+}
+
+/// The stencil stream an image's `/Mask` names, if it names one. A
+/// colour-key array is not one: it is dropped from the masked copy
+/// rather than rewritten, so it reads as absent here. Anything else is a
+/// `/Mask` the spec does not describe.
+fn stencil_mask_ref(mask: &Option<PdfValue>) -> PdfResult<Option<ObjectRef>> {
+    match mask {
+        None | Some(PdfValue::Array(_)) => Ok(None),
+        Some(PdfValue::Reference(stencil_ref)) => Ok(Some(*stencil_ref)),
+        Some(other) => Err(PdfError::Corrupt(format!(
+            "Image /Mask is neither a stencil reference nor a colour-key array: {other:?}"
+        ))),
+    }
+}
+
+/// Every support decision the partial-mask path takes from dictionaries
+/// alone: the base image's own spec, plus the spec of each alpha stream
+/// hanging off it, in the order the rewrite would meet them. Nothing is
+/// decoded, so the pre-flight can ask this question of a page before a
+/// single byte of the document has moved.
+fn check_partial_mask_support(
+    file: &PdfFile,
+    resources: &PdfDictionary,
+    dict: &PdfDictionary,
+) -> PdfResult<()> {
+    let spec = crate::image_spec::resolve_image_spec(file, resources, dict)?;
+    crate::image_spec::check_mask_support(&spec)?;
+    if let Some(smask_ref) = spec.smask {
+        resolve_supported_alpha(file, smask_ref).map_err(unsupported_alpha)?;
+    }
+    if let Some(stencil_ref) = stencil_mask_ref(&spec.mask)? {
+        resolve_supported_alpha(file, stencil_ref).map_err(unsupported_alpha)?;
+    }
+    Ok(())
+}
+
+/// Copy-on-write body for the alpha image at `alpha_ref`: decode it,
+/// paint `pixel_rects` (given on the base image's grid, rescaled onto
+/// the alpha's own grid) with `fill`, and hand back the rewritten
+/// stream.
+///
+/// Nothing is inserted and nothing is rewired here, so an alpha the
+/// engine cannot decode fails while the document is still untouched and
+/// the caller can fall back cleanly.
+fn mask_alpha_stream(
+    file: &PdfFile,
+    alpha_ref: ObjectRef,
+    base_dims: (u32, u32),
+    pixel_rects: &[crate::image_mask::ImagePixelRect],
+    fill: Color,
+) -> PdfResult<PdfStream> {
+    let (stream, spec) = resolve_supported_alpha(file, alpha_ref)?;
     let rects: Vec<crate::image_mask::ImagePixelRect> = pixel_rects
         .iter()
         .map(|rect| rescale_rect(*rect, base_dims, (spec.width, spec.height)))
@@ -891,18 +962,13 @@ fn apply_partial_masks_for_image(
     // [0 1]`, so a black fill makes the base's masked block visible over
     // the region and destroys the shape the stencil carried. The decode
     // inversion handles a `/Decode [1 0]` stencil.
-    let stencil_cow = match &spec.mask {
-        None | Some(PdfValue::Array(_)) => None,
-        Some(PdfValue::Reference(stencil_ref)) => Some((
-            *stencil_ref,
-            mask_alpha_stream(file, *stencil_ref, base_dims, pixel_rects, Color::BLACK)
+    let stencil_cow = match stencil_mask_ref(&spec.mask)? {
+        None => None,
+        Some(stencil_ref) => Some((
+            stencil_ref,
+            mask_alpha_stream(file, stencil_ref, base_dims, pixel_rects, Color::BLACK)
                 .map_err(unsupported_alpha)?,
         )),
-        Some(other) => {
-            return Err(PdfError::Corrupt(format!(
-                "Image /Mask is neither a stencil reference nor a colour-key array: {other:?}"
-            )));
-        }
     };
     let drop_color_key = matches!(spec.mask, Some(PdfValue::Array(_)));
 
@@ -1710,9 +1776,115 @@ fn neutralize_image_operations_with_ctm(
 ) -> PdfResult<NeutralizationOutcome> {
     let _ = fill_color; // mask colour is consumed when the partial mask is applied
     let mut outcome = NeutralizationOutcome::default();
+    // Recorded during the walk, applied after it: the walk reads the
+    // operations it reports on, so it cannot hand them out mutably.
+    let mut dropped_ops: Vec<usize> = Vec::new();
+    walk_image_invocations(
+        operations,
+        targets,
+        page_transform,
+        xobjects,
+        base_ctm,
+        &mut |event| {
+            match event {
+                DoEvent::Image {
+                    op_index,
+                    name,
+                    object_ref,
+                    overlap,
+                    ..
+                } => match overlap {
+                    ImageOverlap::Full => {
+                        outcome.neutralized_names.push(name.to_string());
+                        dropped_ops.push(op_index);
+                        outcome.removed_count += 1;
+                    }
+                    ImageOverlap::Unsupported => {
+                        outcome.neutralized_names.push(name.to_string());
+                        outcome.unsupported_names.push(name.to_string());
+                        dropped_ops.push(op_index);
+                        outcome.removed_unsupported_count += 1;
+                    }
+                    ImageOverlap::Partial(pixel_rect) => {
+                        outcome.partial_masks.push(PendingImageMask {
+                            xobject_name: name.to_string(),
+                            original_ref: object_ref,
+                            pixel_rect,
+                        });
+                        outcome.masked_count += 1;
+                    }
+                },
+                // Forms whose content was rewritten by the pre-pass have
+                // already been redacted in place, so their Do still points
+                // (through the page's updated Resources) at the per-page
+                // copy and must be left alone here.
+                DoEvent::Form { name, intersects } => {
+                    if intersects && !redacted_form_names.contains(name) {
+                        return Err(PdfError::Unsupported(
+                            "Form XObjects intersecting a redaction target are not supported"
+                                .to_string(),
+                        ));
+                    }
+                }
+                DoEvent::Unknown { name } => return Err(unknown_xobject(name)),
+            }
+            Ok(())
+        },
+    )?;
+    for op_index in dropped_ops {
+        let operation = &mut operations[op_index];
+        operation.operator = "n".to_string();
+        operation.operands.clear();
+    }
+    Ok(outcome)
+}
+
+/// One resolved `Do` invocation reported by [`walk_image_invocations`].
+enum DoEvent<'a> {
+    Image {
+        op_index: usize,
+        name: &'a str,
+        object_ref: ObjectRef,
+        dict: &'a PdfDictionary,
+        overlap: ImageOverlap,
+    },
+    Form {
+        name: &'a str,
+        intersects: bool,
+    },
+    Unknown {
+        name: &'a str,
+    },
+}
+
+/// The error a `Do` naming an XObject the resources do not carry earns,
+/// wherever it is met.
+fn unknown_xobject(name: &str) -> PdfError {
+    PdfError::Unsupported(format!("Do operator references unknown XObject /{name}"))
+}
+
+/// Walk `operations` tracking `q` / `Q` / `cm`, resolving every `Do`
+/// against `xobjects` and computing target overlap for the images that
+/// intersect a target. Shared by the mutating neutralizer and the
+/// read-only pre-flight, so the two cannot disagree about which
+/// invocations are in play or how much of each one a target covers.
+///
+/// Only an image whose placed quad intersects a target produces an
+/// `Image` event: an image nothing targets is not the walk's business.
+/// Every Form and every unresolved name is reported as it is met and
+/// judged by the visitor, which is where the two callers legitimately
+/// differ.
+fn walk_image_invocations<'a>(
+    operations: &'a [Operation],
+    targets: &[&NormalizedPageTarget],
+    page_transform: Matrix,
+    xobjects: &'a BTreeMap<String, XObjectKind>,
+    base_ctm: Matrix,
+    visit: &mut dyn FnMut(DoEvent<'a>) -> PdfResult<()>,
+) -> PdfResult<()> {
     let mut ctm = base_ctm;
     let mut ctm_stack = Vec::new();
-    for operation in operations.iter_mut() {
+    for (op_index, operation) in operations.iter().enumerate() {
         match operation.operator.as_str() {
             "q" => ctm_stack.push(ctm),
             "Q" => ctm = ctm_stack.pop().unwrap_or(Matrix::identity()),
@@ -1737,63 +1909,94 @@ fn neutralize_image_operations_with_ctm(
                             // No overlap — leave the Do intact.
                             continue;
                         }
-                        // Determine whether overlap is partial or full
-                        // by mapping the union of intersecting target
-                        // quads back into image-space coordinates.
-                        match compute_image_pixel_rect(dict, total_transform, targets) {
-                            ImageOverlap::Full => {
-                                outcome.neutralized_names.push(name.to_string());
-                                operation.operator = "n".to_string();
-                                operation.operands.clear();
-                                outcome.removed_count += 1;
-                            }
-                            ImageOverlap::Unsupported => {
-                                outcome.neutralized_names.push(name.to_string());
-                                outcome.unsupported_names.push(name.to_string());
-                                operation.operator = "n".to_string();
-                                operation.operands.clear();
-                                outcome.removed_unsupported_count += 1;
-                            }
-                            ImageOverlap::Partial(pixel_rect) => {
-                                outcome.partial_masks.push(PendingImageMask {
-                                    xobject_name: name.to_string(),
-                                    original_ref: *object_ref,
-                                    pixel_rect,
-                                });
-                                outcome.masked_count += 1;
-                            }
-                        }
+                        // Whether the overlap is partial or full is
+                        // decided by mapping the union of intersecting
+                        // target quads back into image-space coordinates.
+                        visit(DoEvent::Image {
+                            op_index,
+                            name,
+                            object_ref: *object_ref,
+                            dict,
+                            overlap: compute_image_pixel_rect(dict, total_transform, targets),
+                        })?;
                     }
                     Some(XObjectKind::Form { bbox, matrix }) => {
-                        // Forms whose content was rewritten by the pre-pass
-                        // have already been redacted in place, so their Do
-                        // still points (through the page's updated Resources)
-                        // at the per-page copy and must be left alone here.
-                        if redacted_form_names.contains(name) {
-                            // already handled upstream
-                        } else {
-                            let quad = bbox
-                                .to_quad()
-                                .transform(matrix.multiply(ctm).multiply(page_transform));
-                            if targets.iter().any(|target| target.intersects_quad(&quad)) {
-                                return Err(PdfError::Unsupported(
-                                    "Form XObjects intersecting a redaction target are not supported"
-                                        .to_string(),
-                                ));
-                            }
-                        }
+                        let quad = bbox
+                            .to_quad()
+                            .transform(matrix.multiply(ctm).multiply(page_transform));
+                        visit(DoEvent::Form {
+                            name,
+                            intersects: targets.iter().any(|target| target.intersects_quad(&quad)),
+                        })?;
                     }
-                    None => {
-                        return Err(PdfError::Unsupported(format!(
-                            "Do operator references unknown XObject /{name}"
-                        )));
-                    }
+                    None => visit(DoEvent::Unknown { name })?,
                 }
             }
             _ => {}
         }
     }
-    Ok(outcome)
+    Ok(())
+}
+
+/// Read-only pass over every targeted page, run before any mutation when
+/// the plan's fallback policy is [`UnsupportedImageFallback::Error`].
+/// Fails on the first partially overlapped image whose format — its own
+/// or that of an alpha channel hanging off it — the mask path cannot
+/// rewrite, so a rejected plan leaves the document exactly as it was
+/// instead of half redacted.
+///
+/// Every question asked here is answered from dictionaries alone, which
+/// is what lets it run ahead of the apply at all. A blocker only a decode
+/// can reveal (a corrupt JPEG, a 16-bit one) still surfaces mid-apply,
+/// and so do images intersecting targets inside Form XObjects, which are
+/// refused where they are met.
+///
+/// Geometry failures are NOT errors here: an overlap whose pixel rect
+/// cannot be computed stays on the removal path whatever the policy says,
+/// because there is no image format to opt into or out of.
+fn preflight_image_support(
+    file: &PdfFile,
+    pages: &[PageInfo],
+    page_targets: &BTreeMap<usize, Vec<&NormalizedPageTarget>>,
+) -> PdfResult<()> {
+    for (page_index, targets) in page_targets {
+        let page = pages
+            .get(*page_index)
+            .ok_or(PdfError::InvalidPageIndex(*page_index))?;
+        let parsed = parse_page_contents(file, page)?;
+        let xobjects = load_xobjects(file, &page.resources)?;
+        walk_image_invocations(
+            &parsed.operations,
+            targets,
+            page.page_box.normalized_transform(),
+            &xobjects,
+            Matrix::identity(),
+            &mut |event| match event {
+                DoEvent::Image {
+                    name,
+                    dict,
+                    overlap: ImageOverlap::Partial(_),
+                    ..
+                } => {
+                    check_partial_mask_support(file, &page.resources, dict).map_err(|err| match err
+                    {
+                        PdfError::Unsupported(reason) => PdfError::Unsupported(format!(
+                            "page {page_index}: image /{name}: {reason}"
+                        )),
+                        other => other,
+                    })
+                }
+                // An unknown XObject fails the neutralizer mid-loop
+                // anyway, so failing here only makes the refusal
+                // transactional.
+                DoEvent::Unknown { name } => Err(unknown_xobject(name)),
+                // A full cover reads no samples, so it is codec-blind. An
+                // intersecting Form is redacted on its own path later.
+                DoEvent::Image { .. } | DoEvent::Form { .. } => Ok(()),
+            },
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

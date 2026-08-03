@@ -16,6 +16,21 @@ pub enum RedactionMode {
     Erase,
 }
 
+/// What happens when a redaction target partially overlaps an image
+/// whose format the mask path cannot rewrite.
+///
+/// - `Error` — refuse the whole apply with `Unsupported`, leaving the
+///   document untouched. **(default)**
+/// - `Remove` — drop each such image invocation entirely and record a
+///   warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnsupportedImageFallback {
+    #[default]
+    Error,
+    Remove,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FillColor {
     pub r: u8,
@@ -137,6 +152,12 @@ pub struct RedactionPlan {
     /// documents (`None` / `Some(false)`).
     #[serde(rename = "sanitizeHiddenOcgs")]
     pub sanitize_hidden_ocgs: Option<bool>,
+    /// What to do when a target partially overlaps an image whose format
+    /// the mask path cannot rewrite. Defaults to
+    /// [`UnsupportedImageFallback::Error`], which refuses the apply
+    /// before anything in the document moves.
+    #[serde(rename = "unsupportedImageFallback")]
+    pub unsupported_image_fallback: Option<UnsupportedImageFallback>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +193,7 @@ pub struct NormalizedRedactionPlan {
     pub strip_metadata: bool,
     pub strip_attachments: bool,
     pub sanitize_hidden_ocgs: bool,
+    pub unsupported_image_fallback: UnsupportedImageFallback,
 }
 
 pub fn normalize_plan(
@@ -281,6 +303,7 @@ pub fn normalize_plan(
         strip_metadata: plan.strip_metadata.unwrap_or(false),
         strip_attachments: plan.strip_attachments.unwrap_or(false),
         sanitize_hidden_ocgs: plan.sanitize_hidden_ocgs.unwrap_or(false),
+        unsupported_image_fallback: plan.unsupported_image_fallback.unwrap_or_default(),
     })
 }
 
@@ -390,6 +413,31 @@ mod tests {
                     width: 100.0,
                     height: 100.0,
                 }]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unsupported_image_fallback_parses_and_defaults() {
+        use super::UnsupportedImageFallback;
+        let json = r#"{"targets": [], "unsupportedImageFallback": "remove"}"#;
+        let plan: RedactionPlan = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            plan.unsupported_image_fallback,
+            Some(UnsupportedImageFallback::Remove)
+        );
+        let json = r#"{"targets": []}"#;
+        let plan: RedactionPlan = serde_json::from_str(json).unwrap();
+        assert_eq!(plan.unsupported_image_fallback, None);
+        let normalized = normalize_plan(plan, &[]).unwrap();
+        assert_eq!(
+            normalized.unsupported_image_fallback,
+            UnsupportedImageFallback::Error
+        );
+        assert!(
+            serde_json::from_str::<RedactionPlan>(
+                r#"{"targets": [], "unsupportedImageFallback": "explode"}"#
             )
             .is_err()
         );

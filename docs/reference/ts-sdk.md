@@ -155,10 +155,13 @@ type RedactionPlan = {
   stripMetadata?: boolean
   stripAttachments?: boolean
   sanitizeHiddenOcgs?: boolean
+  unsupportedImageFallback?: "error" | "remove"
 }
 ```
 
 Setting `sanitizeHiddenOcgs: true` lets redaction run on documents whose catalog declares Optional Content Groups that are off in the default configuration. The engine strips `BDC /OC /<name> ... EMC` content referenced by any hidden OCG from every page before redaction, then clears the catalog's hidden-layer state on save.
+
+`unsupportedImageFallback` decides what happens when a target partially overlaps an image whose format the mask path cannot rewrite. `"error"` (the default) refuses the apply with an `Unsupported` error and leaves the document untouched: the check runs before any page is modified. `"remove"` drops each such image invocation entirely, counting it in `imageDrawsRemovedUnsupported` and recording a warning that names the image and the blocker. Full-coverage removals never depend on this option, because covering an image entirely reads none of its samples.
 
 ### `PageText`
 

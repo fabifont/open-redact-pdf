@@ -61,6 +61,7 @@ let report = document.apply_redactions(RedactionPlan {
     strip_metadata: Some(true),
     strip_attachments: Some(true),
     sanitize_hidden_ocgs: None,
+    unsupported_image_fallback: None,
 })?;
 
 let sanitized = document.save()?;

@@ -357,5 +357,7 @@ impl PdfDocument {
 pub use pdf_graphics::{Point, Quad, Rect};
 pub use pdf_objects::PdfError;
 pub use pdf_redact::OverlayLabelClip;
-pub use pdf_targets::{FillColor, RedactionMode, RedactionPlan, RedactionTarget};
+pub use pdf_targets::{
+    FillColor, RedactionMode, RedactionPlan, RedactionTarget, UnsupportedImageFallback,
+};
 pub use pdf_text::{ExtractOptions, SearchOptions, TextItem, TextMatch, TextOrder};

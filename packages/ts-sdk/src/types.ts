@@ -83,6 +83,13 @@ export type RedactionPlan = {
    * cleared on save.
    */
   sanitizeHiddenOcgs?: boolean;
+  /**
+   * What happens when a target partially overlaps an image whose format
+   * the mask path cannot rewrite. `"error"` (the default) refuses the
+   * apply and leaves the document untouched; `"remove"` drops each such
+   * image invocation entirely and records a warning.
+   */
+  unsupportedImageFallback?: "error" | "remove";
 };
 
 /** Concrete fill color type derived from the plan shape. */
