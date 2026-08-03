@@ -19,9 +19,13 @@ pub enum RedactionMode {
 /// What happens when a redaction target partially overlaps an image
 /// whose format the mask path cannot rewrite.
 ///
-/// - `Error` — refuse the whole apply with `Unsupported`, leaving the
-///   document untouched. **(default)**
-/// - `Remove` — drop each such image invocation entirely and record a
+/// - `Error`: refuse the whole apply with `Unsupported`. A read-only
+///   pre-flight catches every condition visible in the image
+///   dictionaries (filter, colour space, bit depth, decode array,
+///   alpha) before any byte moves; failures only a full decode can
+///   reveal, such as a corrupt JPEG stream, can still surface after
+///   earlier pages were rewritten. **(default)**
+/// - `Remove`: drop each such image invocation entirely and record a
 ///   warning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -155,7 +159,8 @@ pub struct RedactionPlan {
     /// What to do when a target partially overlaps an image whose format
     /// the mask path cannot rewrite. Defaults to
     /// [`UnsupportedImageFallback::Error`], which refuses the apply
-    /// before anything in the document moves.
+    /// up front for every condition the dict-level pre-flight can see;
+    /// see the enum documentation for the conditions it cannot.
     #[serde(rename = "unsupportedImageFallback")]
     pub unsupported_image_fallback: Option<UnsupportedImageFallback>,
 }

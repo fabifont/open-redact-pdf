@@ -1964,9 +1964,10 @@ fn walk_image_invocations<'a>(
 /// - [`analyze_page_text`], for a font or encoding extraction cannot
 ///   read.
 ///
-/// The last two are not about images at all and are left where they are:
-/// pre-flighting them means running extraction twice, which is a cost
-/// this pass deliberately does not pay.
+/// The last two are not about images at all and are left where they are.
+/// The operator check could reuse the contents this pass already parses
+/// and is left out only to keep the pass image-scoped; the font check
+/// would genuinely mean running text extraction a second time.
 ///
 /// Geometry failures are NOT errors here: an overlap whose pixel rect
 /// cannot be computed stays on the removal path whatever the policy says,
