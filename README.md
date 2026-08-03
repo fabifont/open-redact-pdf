@@ -13,7 +13,7 @@ A browser-first PDF redaction engine built in Rust and compiled to WebAssembly. 
 - Text extraction and search work in visual reading order: word gaps expressed only by glyph positioning are recovered, and rotated or angled lines cluster along their own baseline at any angle
 - Search covers literal queries, regular expressions, and whole-word matching, and reads a word back together across a line break that hyphenated it
 - Per-glyph geometry is available on demand, with quads that keep rotation and skew and a flag for invisible OCR text
-- Scanned pages redact pixel-wise: a target covering part of an image rewrites that part of the raster inside a copy-on-write copy, across raw, Flate, LZW, RunLength, ASCII85, ASCIIHex, CCITT G3/G4 and JPEG rasters, at 1 to 8 bits per component, in the device, `CalGray`/`CalRGB`, `ICCBased` and `Indexed` colour spaces, honouring `/Decode`
+- Scanned pages redact pixel-wise: a target covering part of an image rewrites that part of the raster inside a copy-on-write copy, across raw, Flate, LZW, RunLength, ASCII85 and ASCIIHex rasters at 1, 2, 4 or 8 bits per component, CCITT G3/G4 at 1 bit per component in a gray device space, and JPEG at 8 bits per component as the sole filter, in the device, `CalGray`/`CalRGB`, `ICCBased` and `Indexed` colour spaces, honouring `/Decode`
 - An image's `/SMask` alpha and stencil `/Mask` are rewritten over the same region, so a signature composited as a flat colour plus a shape-carrying alpha is actually redacted rather than left legible
 - An image the masker cannot read is a decision, not a default: `unsupportedImageFallback` refuses the apply up front unless the caller opts into dropping the image
 - Unredacted text stays searchable and selectable where the supported subset allows

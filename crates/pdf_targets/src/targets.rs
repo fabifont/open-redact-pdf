@@ -20,11 +20,13 @@ pub enum RedactionMode {
 /// whose format the mask path cannot rewrite.
 ///
 /// - `Error`: refuse the whole apply with `Unsupported`. A read-only
-///   pre-flight catches every condition visible in the image
+///   pre-flight catches the conditions visible in the image
 ///   dictionaries (filter, colour space, bit depth, decode array,
-///   alpha) before any byte moves; failures only a full decode can
-///   reveal, such as a corrupt JPEG stream, can still surface after
-///   earlier pages were rewritten. **(default)**
+///   filter parameters, alpha) before any byte moves; failures only a
+///   full decode can reveal, such as a corrupt JPEG stream or a fax
+///   stream whose parameters contradict the image's own dimensions,
+///   can still surface after earlier pages were rewritten.
+///   **(default)**
 /// - `Remove`: drop each such image invocation entirely and record a
 ///   warning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -86,10 +86,13 @@ export type RedactionPlan = {
   /**
    * What happens when a target partially overlaps an image whose format
    * the mask path cannot rewrite. `"error"` (the default) refuses the
-   * apply: every blocker readable from the image dictionaries is caught
-   * before any page is modified, so a plan rejected for one of those
-   * leaves the document untouched. A JPEG that only fails once decoded,
-   * and other malformed-content errors, are still reported mid-apply.
+   * apply: the blockers readable from the image dictionaries (filter
+   * chain, colour space, bit depth, `/Decode`, the `/DecodeParms`
+   * shape, and the same checks on an alpha) are caught before any page
+   * is modified, so a plan rejected for one of those leaves the
+   * document untouched. A JPEG that only fails once decoded, a fax
+   * stream whose parameters contradict the image's own dimensions, and
+   * other malformed-content errors, are still reported mid-apply.
    * `"remove"` drops each such image invocation entirely and records a
    * warning.
    */

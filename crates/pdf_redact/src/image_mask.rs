@@ -15,16 +15,23 @@
 //! Supported formats:
 //! - Raw (no `/Filter`) raster and any chain of the text-safe filters
 //!   `FlateDecode`, `LZWDecode`, `RunLengthDecode`, `ASCII85Decode` and
-//!   `ASCIIHexDecode`, with optional TIFF / PNG predictor, at 1, 2, 4 or
-//!   8 bits per component, in `/DeviceGray`, `/DeviceRGB`,
-//!   `/DeviceCMYK`, `/CalGray`, `/CalRGB`, an `/ICCBased` profile whose
-//!   equivalent is one of those, or an `/Indexed` palette over one of
-//!   those. Sub-byte depths are masked at their native depth, so
-//!   `/BitsPerComponent` and `/ColorSpace` survive the rewrite; only the
-//!   masked stream changes, and it is always re-encoded as
-//!   predictor-free `FlateDecode`.
-//! - `DCTDecode` (JPEG) at 8 bits per component, decoded via
-//!   `jpeg-decoder` and re-emitted via `jpeg-encoder` at quality 85.
+//!   `ASCIIHexDecode`, at 1, 2, 4 or 8 bits per component, in
+//!   `/DeviceGray`, `/DeviceRGB`, `/DeviceCMYK`, `/CalGray`, `/CalRGB`,
+//!   an `/ICCBased` profile whose equivalent is one of those, or an
+//!   `/Indexed` palette over one of those. A PNG predictor runs at any
+//!   of those depths, a TIFF predictor only at 8. Sub-byte depths are
+//!   masked at their native depth, so `/BitsPerComponent` and
+//!   `/ColorSpace` survive the rewrite; only the masked stream changes,
+//!   and it is always re-encoded as predictor-free `FlateDecode`.
+//! - `CCITTFaxDecode` (Group 4, Group 3 1D, Group 3 2D) terminating such
+//!   a chain, at 1 bit per component in a gray device space, which is
+//!   the only thing the codec can produce. It decodes to the same packed
+//!   rows the raster path already writes, and the mask re-encodes to
+//!   plain `FlateDecode`, so the fax codec does not survive the rewrite.
+//! - `DCTDecode` (JPEG) at 8 bits per component, and only as the whole
+//!   filter chain, because this path reads the raw stream bytes rather
+//!   than decoding through the chain. Decoded via `jpeg-decoder` and
+//!   re-emitted via `jpeg-encoder` at quality 85.
 //!
 //! Samples are written through the image's `/Decode` map on the packed
 //! path, so an inverted image masks to the colour the plan asked for
@@ -41,8 +48,10 @@
 //! exactly, which is a full palette that already held the colour.
 //!
 //! Anything else (16 bits per component, a sub-byte `DCTDecode` image,
-//! `JBIG2Decode`, `JPXDecode`, `CCITTFaxDecode`, `Lab`, `Separation`,
-//! `DeviceN`, etc.) returns `Unsupported`.
+//! a `DCTDecode` image wrapped in another filter, a fax stream whose
+//! dictionary claims anything but 1 bit of gray, `JBIG2Decode`,
+//! `JPXDecode`, `Lab`, `Separation`, `DeviceN`, etc.) returns
+//! `Unsupported`.
 
 use jpeg_decoder::{Decoder as JpegDecoder, PixelFormat};
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
