@@ -41,6 +41,7 @@ highest-value regressions in the suite.
 
 import re
 import tomllib
+import json
 from collections import Counter
 from pathlib import Path
 
@@ -113,9 +114,12 @@ ORACLE_DIVERGENT_F = {
 # any task here: nothing in this plan turns it green, and pretending
 # otherwise would make some other task look like it failed.
 #
-# Buddy.pdf's own pair rate is 180/180 = 1.0000, so the conditional xfail on
-# the multi-word gate never fires; the registry is what the synthetic phrase
-# pin at the bottom of this file hangs on.
+# Buddy.pdf's own pair rate is 180/180 = 1.0000, so this registry does not
+# feed the multi-word gate at all: membership here must never relax a gate
+# for a file whose measured rate does not need relaxing (it would silently
+# also disable the per-page miss cap). The registry exists solely as the
+# switch for the cluster-split pin at the bottom of this file, which is
+# where the table-row gap has its executable definition of done.
 KNOWN_LINE_CLUSTER_GAP = {"Buddy.pdf"}
 
 # Files where the pair gate is out of band, with the measured value and the
@@ -146,8 +150,9 @@ KNOWN_LINE_CLUSTER_GAP = {"Buddy.pdf"}
 # from Buddy.pdf's merged table rows.
 #
 # This is NOT the hyphenation gap the research synthesis predicted here. The
-# line-end dash elision landed and works: the synthetic phrase pin below is
-# green because of it. It cannot move this number, because pair queries are
+# line-end dash elision landed and works: the line-end dash entry among the
+# local pins (see local-pins.json) is green because of it. It cannot move
+# this number, because pair queries are
 # built from words inside a single poppler line and a line-end dash by
 # definition sits between two lines. The synthesis reached the hyphen
 # diagnosis from a classifier that only asked whether the space-stripped
@@ -193,7 +198,10 @@ def _downsample(queries):
     limit = GATE_F["max_queries_per_page"]
     if len(unique) <= limit:
         return unique
-    return unique[:: max(1, len(unique) // limit)][:limit]
+    # Ceiling division: floor gives stride 1 whenever limit < len < 2*limit,
+    # which turns the promised even stride into a plain prefix of the page.
+    stride = -(-len(unique) // limit)
+    return unique[::stride][:limit]
 
 
 def single_word_bank(pdf, page):
@@ -348,12 +356,17 @@ def test_gate_f_multi_word_parity(devtool_bin, pdf_file):
     collapses, and counting misses per page catches that without turning
     into a second, stricter copy of the ratio.
 
-    A registered file (KNOWN_PAIR_SEGMENTATION_GAP or KNOWN_LINE_CLUSTER_GAP)
-    xfails on the document ratio before the per-page cap runs, so the cap
-    protects only files without a registry entry. ING page 2 already sits at
-    five misses against the cap of four, so grading it would flip the xfail
-    to a hard failure the moment that page were reached; the registry floor,
-    not the cap, is what bounds a regression on a registered file.
+    A file registered in KNOWN_PAIR_SEGMENTATION_GAP xfails on the document
+    ratio before the per-page cap runs, so the cap protects only files
+    without that registry entry. ING page 2 already sits at five misses
+    against the cap of four, so grading it would flip the xfail to a hard
+    failure the moment that page were reached; the registry floor, not the
+    cap, is what bounds a regression on a registered file.
+
+    KNOWN_LINE_CLUSTER_GAP deliberately does NOT relax this gate: its one
+    member measures 1.0000 here, so an entry could only ever license a
+    regression (and would silently disable the per-page cap with it). The
+    table-row gap is pinned by the cluster-split pin below instead.
     """
     minimum = GATE_F["multi_word_hit_rate_min"]
     size, missed = _grade(devtool_bin, pdf_file, GATE_F_MULTI, multi_word_bank)
@@ -362,18 +375,13 @@ def test_gate_f_multi_word_parity(devtool_bin, pdf_file):
     # Registered files keep a floor. A registry records a measured value; on
     # its own it would also license every value below that one, so a
     # regression on a registered file would XFAIL exactly like the known gap.
-    registered = pdf_file.name in KNOWN_PAIR_SEGMENTATION_GAP or (
-        pdf_file.name in KNOWN_LINE_CLUSTER_GAP
-    )
-    if registered:
+    if pdf_file.name in KNOWN_PAIR_SEGMENTATION_GAP:
         floor = GATE_F["registered_hit_rate_floor"]
         assert rate >= floor, _report(devtool_bin, pdf_file, GATE_F_MULTI, size, missed)
-    if rate < minimum and pdf_file.name in KNOWN_PAIR_SEGMENTATION_GAP:
-        # Conditional, so the day the disagreement is resolved this flips to
-        # a real pass rather than to an XPASS.
-        pytest.xfail(f"{pdf_file.name} splits raised glyphs poppler keeps on the line")
-    if rate < minimum and pdf_file.name in KNOWN_LINE_CLUSTER_GAP:
-        pytest.xfail(f"{pdf_file.name} merges table rows into one visual line")
+        if rate < minimum:
+            # Conditional, so the day the disagreement is resolved this
+            # flips to a real pass rather than to an XPASS.
+            pytest.xfail(f"{pdf_file.name} splits raised glyphs poppler keeps on the line")
 
     assert rate >= minimum, _report(devtool_bin, pdf_file, GATE_F_MULTI, size, missed)
     worst_page, worst = Counter(page for page, _ in missed).most_common(1)[0] if missed else (0, 0)
@@ -385,13 +393,34 @@ def test_gate_f_multi_word_parity(devtool_bin, pdf_file):
 
 
 # ---------------------------------------------------------------------------
-# Public pins.
+# Pins.
 #
-# Every literal below is either the repository owner's own name or a public
-# brand, so none of it is personal data derived from the local corpus. Do
-# not add a query taken from those documents; the runtime bank above exists
+# The only query literals committed below are the repository owner's own
+# name, the one blessed literal. Every query that is derived from a local
+# corpus document, even a public brand name or generic English words, lives
+# in the gitignored local-pins.json beside this file (schema documented in
+# local-pins.example.json and README.md) and is loaded at run time, so no
+# corpus-derived text is ever written into the repository. Do not add a
+# committed query taken from those documents; the runtime bank above exists
 # precisely so that no such query ever needs to be written down.
 # ---------------------------------------------------------------------------
+
+LOCAL_PINS_PATH = Path(__file__).parent / "local-pins.json"
+
+
+def _local_pins(section):
+    """Pin rows from the gitignored local-pins file, or a skip placeholder.
+
+    Returning a skip param instead of an empty list keeps the test visible
+    in every run: a machine without the pins file sees an explicit skip, not
+    a silently missing test id.
+    """
+    if LOCAL_PINS_PATH.exists():
+        rows = json.loads(LOCAL_PINS_PATH.read_text()).get(section, [])
+        if rows:
+            return [(row["name"], row["page"], row["query"]) for row in rows]
+    reason = f"no {section!r} entries in {LOCAL_PINS_PATH.name}"
+    return [pytest.param("", 0, "", marks=pytest.mark.skip(reason=reason))]
 
 
 def _local_pdf(name):
@@ -421,39 +450,34 @@ def test_pin_exact_match_count(devtool_bin, name, page, query, expected):
 
 
 @pytest.mark.local_corpus
-@pytest.mark.parametrize(
-    ("name", "page", "query"),
-    [
-        # A two-word phrase inside a table cell.
-        ("Buddy.pdf", 2, "synthetic phrase"),
-        # A two-word phrase whose halves come from different fonts.
-        ("marzo.pdf", 0, "synthetic phrase"),
-        # A phrase split across a line by a space-separated line-end dash.
-        # Green because the search index elides that dash.
-        ("ING.pdf", 4, "synthetic phrase"),
-    ],
-)
+@pytest.mark.parametrize(("name", "page", "query"), _local_pins("findable"))
 def test_pin_phrase_is_findable(devtool_bin, name, page, query):
+    """Phrases that must stay findable, loaded from the local pins file.
+
+    The local file documents per entry why it is pinned (a table cell, a
+    mixed-font phrase, a line-end dash elision); the committed suite only
+    asserts that every entry finds at least one match.
+    """
     pdf = _local_pdf(name)
     matches = devtool.search(devtool_bin, pdf, page, query)
     assert len(matches) >= 1
 
 
 @pytest.mark.local_corpus
-def test_pin_phrase_split_by_table_row_clustering(devtool_bin):
-    """A public brand the engine cannot find because two table rows merge.
+@pytest.mark.parametrize(("name", "page", "query"), _local_pins("cluster_split"))
+def test_pin_phrase_split_by_table_row_clustering(devtool_bin, name, page, query):
+    """A phrase the engine cannot find because two table rows merge.
 
     Poppler reads the two words adjacent; the engine's normalized text puts
-    them 26 characters apart with an amount and two dates spliced between,
-    because the two table rows are clustered into one visual line and then
-    sorted along the row axis.
+    them apart with other cells spliced between, because the two table rows
+    are clustered into one visual line and then sorted along the row axis.
 
     Kept as a pin rather than deleted so the follow-up has an executable
     definition of done, and conditional so that fixing table-row clustering
     turns it into a real pass instead of an XPASS.
     """
-    pdf = _local_pdf("Buddy.pdf")
-    matches = devtool.search(devtool_bin, pdf, 1, "synthetic phrase")
+    pdf = _local_pdf(name)
+    matches = devtool.search(devtool_bin, pdf, page, query)
     if not matches and pdf.name in KNOWN_LINE_CLUSTER_GAP:
         pytest.xfail("two table rows merge into one visual line, tracked as a separate follow-up")
     assert len(matches) >= 1

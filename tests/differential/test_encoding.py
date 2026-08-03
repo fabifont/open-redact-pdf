@@ -6,9 +6,12 @@ import pytest
 
 # Files with a known encoding-map hole, kept as a named registry next to the
 # ones in test_extract_spacing.py so the clearing sweep finds every list.
-# Empty since the CFF built-in encoding of Type1C fonts became readable: the
-# registry stays so a future hole has somewhere to be recorded, and so an
-# entry that stops holding fails loudly (xfail is strict).
+# Empty since the CFF built-in encoding of Type1C fonts became readable. The
+# registry stays so a future hole has somewhere to be recorded. Note the
+# limits of the mechanism: the xfail below is imperative and conditional,
+# so an entry whose file starts decoding cleanly simply passes; nothing
+# fails on a stale entry. Pruning stale entries is the clearing sweep's
+# job, not the gate's.
 KNOWN_ENCODING_HOLE: set[str] = set()
 
 # Fixtures whose bytes have no decodable source *by construction*, where
