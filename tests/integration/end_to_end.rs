@@ -8205,3 +8205,185 @@ fn an_indirect_widths_entry_still_gives_its_code_the_right_advance() {
         "the match quad spans both full-em glyphs, got {rect:?}"
     );
 }
+
+/// The samples of the fixture's inline image. Deliberately a fixed,
+/// unmistakable pattern: the assertions look for these twelve bytes in a
+/// saved page's decoded content stream, so they have to be bytes no
+/// re-encoding of the surrounding operators would produce by accident.
+const INLINE_IMAGE_PIXELS: [u8; 12] = [
+    0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE, 0xF0, 0x0D, 0xFE, 0xED,
+];
+
+/// One page carrying `SECRET` near the top and, well below it, a 2x2 RGB
+/// inline image drawn into the square (100,100)-(150,150). An inline
+/// image keeps its samples inside the content stream rather than in an
+/// XObject, so a page re-serialized from its parsed operations either
+/// carries the whole `BI ... ID ... EI` run through verbatim or destroys
+/// the image.
+fn build_inline_image_pdf() -> Vec<u8> {
+    let mut content: Vec<u8> = Vec::new();
+    content.extend_from_slice(b"BT\n/F1 24 Tf\n72 700 Td\n(SECRET) Tj\nET\n");
+    content.extend_from_slice(b"q\n50 0 0 50 100 100 cm\n");
+    content.extend_from_slice(b"BI /W 2 /H 2 /CS /RGB /BPC 8 ID ");
+    content.extend_from_slice(&INLINE_IMAGE_PIXELS);
+    content.extend_from_slice(b" EI\nQ\n");
+
+    let mut content_object: Vec<u8> = Vec::new();
+    content_object
+        .extend_from_slice(format!("<< /Length {} >>\nstream\n", content.len()).as_bytes());
+    content_object.extend_from_slice(&content);
+    content_object.extend_from_slice(b"\nendstream");
+
+    assemble_numbered_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        content_object,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    ])
+}
+
+/// Every content stream of `page_index` in `saved`, decoded and
+/// concatenated. The writer compresses page content on save, so the raw
+/// object bytes say nothing about which operators survived.
+fn saved_page_content_bytes(saved: &[u8], page_index: usize) -> Vec<u8> {
+    use pdf_objects::{PdfObject, decode_stream};
+    let document = parse_pdf(saved).expect("saved PDF should reopen");
+    let page = &document.pages[page_index];
+    let mut bytes = Vec::new();
+    for content_ref in &page.content_refs {
+        let stream = match document
+            .file
+            .get_object(*content_ref)
+            .expect("content object should resolve")
+        {
+            PdfObject::Stream(stream) => stream.clone(),
+            _ => panic!("page Contents should be a stream"),
+        };
+        bytes.extend_from_slice(&decode_stream(&stream).expect("content should decode"));
+    }
+    bytes
+}
+
+/// A rect over the fixture's `SECRET`, far above the inline image.
+fn inline_image_text_plan() -> RedactionPlan {
+    strip_plan(vec![RedactionTarget::Rect {
+        page_index: 0,
+        x: 60.0,
+        y: 690.0,
+        width: 200.0,
+        height: 40.0,
+        label: None,
+    }])
+}
+
+/// A rect covering the fixture's inline image.
+fn inline_image_cover_plan() -> RedactionPlan {
+    strip_plan(vec![RedactionTarget::Rect {
+        page_index: 0,
+        x: 90.0,
+        y: 90.0,
+        width: 80.0,
+        height: 80.0,
+        label: None,
+    }])
+}
+
+#[test]
+fn inline_image_survives_redaction_elsewhere() {
+    let pdf = build_inline_image_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+    let report = document
+        .apply_redactions(inline_image_text_plan())
+        .expect("a target that misses the inline image must not fail the apply");
+    assert!(
+        report.text_glyphs_removed > 0,
+        "the target should have removed the SECRET glyphs"
+    );
+
+    let saved = document.save().expect("save after the apply");
+    let content = saved_page_content_bytes(&saved, 0);
+    // The page was re-serialized from its parsed operations. If the
+    // parser dropped the inline image, this is where it disappears.
+    assert!(
+        content.windows(2).any(|window| window == b"BI"),
+        "the saved page must still begin an inline image"
+    );
+    assert!(
+        content
+            .windows(INLINE_IMAGE_PIXELS.len())
+            .any(|window| window == INLINE_IMAGE_PIXELS),
+        "the saved page must still carry the inline image samples verbatim"
+    );
+
+    let reopened = PdfDocument::open(&saved).expect("saved PDF should reopen");
+    let extracted = reopened.extract_text(0).expect("extraction should succeed");
+    assert!(
+        !extracted.text.contains("SECRET"),
+        "the redacted text must be gone, got: {:?}",
+        extracted.text
+    );
+}
+
+#[test]
+fn inline_image_under_target_is_refused() {
+    use pdf_objects::PdfError;
+    let pdf = build_inline_image_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+    let before = document.save().expect("save before the rejected apply");
+
+    let error = document
+        .apply_redactions(inline_image_cover_plan())
+        .expect_err("an inline image under a target must refuse the apply");
+    assert!(
+        matches!(error, PdfError::Unsupported(_)),
+        "expected Unsupported, got: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("inline image"),
+        "the refusal must name the blocker, got: {error}"
+    );
+
+    // Under the default policy the pre-flight refuses before anything is
+    // mutated, so a rejected plan leaves the document untouched rather
+    // than half redacted.
+    let after = document.save().expect("save after the rejected apply");
+    assert_eq!(
+        before, after,
+        "a rejected plan must leave the document byte-identical"
+    );
+
+    // An intersecting inline image is not a codec fallback: there is no
+    // policy under which it becomes a removal. Opting into `Remove` for
+    // unsupported images buys nothing here, the neutralizer refuses the
+    // same inline image itself.
+    use open_redact_pdf::UnsupportedImageFallback;
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+    let error = document
+        .apply_redactions(RedactionPlan {
+            unsupported_image_fallback: Some(UnsupportedImageFallback::Remove),
+            ..inline_image_cover_plan()
+        })
+        .expect_err("Remove must not turn an inline image into a removable one");
+    assert!(
+        matches!(error, PdfError::Unsupported(_)) && error.to_string().contains("inline image"),
+        "expected the same inline-image refusal under Remove, got: {error:?}"
+    );
+}
+
+#[test]
+fn extraction_ignores_inline_images() {
+    let pdf = build_inline_image_pdf();
+    let document = PdfDocument::open(&pdf).expect("fixture should open");
+    let extracted = document
+        .extract_text(0)
+        .expect("an inline image must not break extraction");
+    assert!(
+        extracted.text.contains("SECRET"),
+        "extraction should read the page text, got: {:?}",
+        extracted.text
+    );
+}

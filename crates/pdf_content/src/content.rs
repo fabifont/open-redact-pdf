@@ -141,11 +141,26 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
             operands.push(value);
             continue;
         }
+        // `try_parse_operand` skipped whitespace before returning `None`,
+        // so this is where the operator token itself starts. An inline
+        // image needs that offset: its payload is captured from the `B`
+        // of `BI` onwards.
+        let operator_start = parser.position;
         let operator = parser.parse_operator()?;
         if operator == "BI" {
-            // Inline image: skip past ID <binary data> EI
-            parser.skip_inline_image()?;
+            // An inline image carries its samples inside the content
+            // stream, and those bytes are not a PDF value: they are
+            // whatever the image's filter and colour space say they are.
+            // Capture the whole `BI ... ID ... EI` run as one opaque
+            // operand so a page re-serialized from these operations
+            // still paints it. Anything left on the operand stack in
+            // front of it is dropped, as before.
+            let raw = parser.capture_inline_image(operator_start)?;
             operands.clear();
+            operations.push(Operation {
+                operator,
+                operands: vec![PdfValue::String(PdfString(raw.to_vec()))],
+            });
             continue;
         }
         operations.push(Operation {
@@ -430,9 +445,14 @@ impl<'a> ContentParser<'a> {
         Ok(PdfValue::Dictionary(dictionary))
     }
 
-    /// Skip past an inline image: after `BI` has been read as an operator,
-    /// consume the key/value pairs, `ID`, binary data, and `EI`.
-    fn skip_inline_image(&mut self) -> PdfResult<()> {
+    /// Consume an inline image: after `BI` has been read as an operator,
+    /// walk the key/value pairs, `ID`, the binary data, and `EI`, then
+    /// hand back the complete run starting at `start` (the offset of the
+    /// `B` in `BI`) through the `I` of `EI` inclusive. The caller keeps
+    /// those bytes verbatim; re-encoding them is not possible, because
+    /// only the image's own dictionary says how to read them.
+    fn capture_inline_image(&mut self, start: usize) -> PdfResult<&'a [u8]> {
+        let bytes = self.bytes;
         // Read key/value pairs until we hit the ID operator
         loop {
             self.skip_ws_and_comments();
@@ -477,7 +497,7 @@ impl<'a> ContentParser<'a> {
             // EOF after EI is fine
             {
                 self.position += 2; // skip "EI"
-                return Ok(());
+                return Ok(&bytes[start..self.position]);
             }
             self.position += 1;
         }
@@ -518,21 +538,43 @@ mod tests {
     }
 
     #[test]
-    fn skips_inline_image_data() {
+    fn inline_image_data_does_not_disturb_surrounding_operations() {
         let stream =
             b"BT\n(Hello) Tj\nET\nBI\n/W 1 /H 1 /CS /G /BPC 8\nID \xFF\nEI\nBT\n(World) Tj\nET\n";
-        let parsed = parse_content_stream(stream).expect("should skip inline image");
+        let parsed = parse_content_stream(stream).expect("should parse inline image");
         let operators: Vec<&str> = parsed
             .operations
             .iter()
             .map(|op| op.operator.as_str())
             .collect();
         assert!(operators.contains(&"Tj"));
-        // BI should not appear as an operation (it was consumed by skip_inline_image)
-        assert!(!operators.contains(&"BI"));
+        // The inline image is captured whole rather than dropped, so a
+        // re-serialized page can still paint it.
+        assert_eq!(operators.iter().filter(|&&op| op == "BI").count(), 1);
         // Both text-showing operations should survive
         let tj_count = operators.iter().filter(|&&op| op == "Tj").count();
         assert_eq!(tj_count, 2, "both Tj operators should be present");
+    }
+
+    #[test]
+    fn inline_image_round_trips_as_an_opaque_operation() {
+        let content =
+            b"q 10 0 0 10 100 700 cm\nBI /W 2 /H 2 /CS /G /BPC 8 ID \x00\x40\x80\xff EI\nQ\n";
+        let stream = parse_content_stream(content).unwrap();
+        let bi: Vec<_> = stream
+            .operations
+            .iter()
+            .filter(|op| op.operator == "BI")
+            .collect();
+        assert_eq!(bi.len(), 1);
+        match &bi[0].operands[..] {
+            [PdfValue::String(raw)] => {
+                assert!(raw.0.starts_with(b"BI"));
+                assert!(raw.0.ends_with(b"EI"));
+                assert!(raw.0.windows(4).any(|w| w == b"\x00\x40\x80\xff"));
+            }
+            other => panic!("expected one raw operand, got {other:?}"),
+        }
     }
 
     #[test]

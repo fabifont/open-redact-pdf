@@ -133,7 +133,7 @@ pub fn apply_redactions(
         let page_transform = page.page_box.normalized_transform();
         let extracted = analyze_page_text(file, page_index, &page)?;
         let parsed = parse_page_contents(file, &page)?;
-        ensure_supported_operators(&parsed.operations)?;
+        ensure_supported_operators(&parsed.operations, ContentScope::Page)?;
         let xobjects = load_xobjects(file, &page.resources)?;
 
         // Partition glyphs by their origin: page content stream vs. Form
@@ -1161,7 +1161,28 @@ fn remove_neutralized_xobjects(
     Ok(())
 }
 
-fn ensure_supported_operators(operations: &[Operation]) -> PdfResult<()> {
+/// Which content stream [`ensure_supported_operators`] is judging. The
+/// two differ over exactly one operator, `BI`.
+///
+/// A page stream round-trips an inline image: the parser captures the
+/// whole `BI ... ID ... EI` run verbatim, [`serialize_operations`] emits
+/// those bytes back unchanged, and an inline image under a target is
+/// refused by name during the image walk.
+///
+/// A Form stream gets no such promise. A Form is only re-serialized when
+/// it has to be rewritten, and that rewrite already refuses every
+/// intersecting Image XObject it meets rather than trust the nested
+/// resource handling. An inline image inside a Form is the same class of
+/// content one level down, so it stays out of the allowlist and the
+/// rewrite fails explicitly instead of round-tripping bytes on a path
+/// nothing pins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentScope {
+    Page,
+    Form,
+}
+
+fn ensure_supported_operators(operations: &[Operation], scope: ContentScope) -> PdfResult<()> {
     // PDF § 7.8.2 lets a BX/EX compatibility section enclose operators that
     // a conforming reader may ignore. Within such a section we still require
     // every operator we recognize to be one we can redact safely, but any
@@ -1199,7 +1220,7 @@ fn ensure_supported_operators(operations: &[Operation]) -> PdfResult<()> {
             | "Do"
             // Marked content (safe passthrough)
             | "BMC" | "BDC" | "EMC" | "MP" | "DP"
-        );
+        ) || (op == "BI" && scope == ContentScope::Page);
         if !supported && compat_depth == 0 {
             return Err(PdfError::Unsupported(format!(
                 "operator {} is not supported on redacted pages",
@@ -1831,6 +1852,20 @@ fn neutralize_image_operations_with_ctm(
                         ));
                     }
                 }
+                // An inline image's samples live in the content stream
+                // itself, so neither the copy-on-write mask path nor the
+                // invocation-level removal reaches them: dropping the
+                // `BI` operation would leave the bytes in the stream,
+                // and masking them would mean re-encoding a payload only
+                // the image's own dictionary can describe. Refuse.
+                DoEvent::InlineImage { intersects, .. } => {
+                    if intersects {
+                        return Err(PdfError::Unsupported(
+                            "inline images intersecting a redaction target are not supported"
+                                .to_string(),
+                        ));
+                    }
+                }
                 DoEvent::Unknown { name } => return Err(unknown_xobject(name)),
             }
             Ok(())
@@ -1855,6 +1890,14 @@ enum DoEvent<'a> {
     },
     Form {
         name: &'a str,
+        intersects: bool,
+    },
+    /// An inline image, which paints the unit square under the CTM just
+    /// as an Image XObject does but keeps its samples inside the content
+    /// stream. It answers to no resource name, so it is reported by the
+    /// index of the operation carrying its captured bytes.
+    InlineImage {
+        op_index: usize,
         intersects: bool,
     },
     Unknown {
@@ -1937,6 +1980,23 @@ fn walk_image_invocations<'a>(
                     None => visit(DoEvent::Unknown { name })?,
                 }
             }
+            // An inline image paints the unit square under the CTM, the
+            // same geometry an Image XObject gets, so the intersection
+            // test is the same one.
+            "BI" => {
+                let quad = Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                }
+                .to_quad()
+                .transform(ctm.multiply(page_transform));
+                visit(DoEvent::InlineImage {
+                    op_index,
+                    intersects: targets.iter().any(|target| target.intersects_quad(&quad)),
+                })?;
+            }
             _ => {}
         }
     }
@@ -1972,6 +2032,13 @@ fn walk_image_invocations<'a>(
 /// Geometry failures are NOT errors here: an overlap whose pixel rect
 /// cannot be computed stays on the removal path whatever the policy says,
 /// because there is no image format to opt into or out of.
+///
+/// An inline image intersecting a target is refused here for the same
+/// transactional reason, but note it is not a codec fallback: this pass
+/// only runs under [`UnsupportedImageFallback::Error`], and under
+/// `Remove` the neutralizer still refuses the same inline image
+/// mid-loop. There is no policy under which an intersecting inline image
+/// is anything but an error.
 fn preflight_image_support(
     file: &PdfFile,
     pages: &[PageInfo],
@@ -2006,8 +2073,18 @@ fn preflight_image_support(
                 }
                 // An unknown XObject fails the neutralizer mid-loop
                 // anyway, so failing here only makes the refusal
-                // transactional.
+                // transactional. Same for an intersecting inline image,
+                // named by operation index because it answers to no
+                // resource name.
                 DoEvent::Unknown { name } => Err(unknown_xobject(name)),
+                DoEvent::InlineImage {
+                    op_index,
+                    intersects: true,
+                } => Err(PdfError::Unsupported(format!(
+                    "page {page_index}: inline image at operation {op_index}: inline images \
+                     intersecting a redaction target are not supported"
+                ))),
+                DoEvent::InlineImage { .. } => Ok(()),
                 // A full cover reads no samples, so it is codec-blind. An
                 // intersecting Form is redacted on its own path later.
                 DoEvent::Image { .. } | DoEvent::Form { .. } => Ok(()),
@@ -2536,16 +2613,28 @@ fn register_overlay_font_on_page(
 }
 
 fn serialize_operations(operations: &[Operation]) -> Vec<u8> {
-    let mut output = String::new();
+    let mut output: Vec<u8> = Vec::new();
     for operation in operations {
-        for operand in &operation.operands {
-            output.push_str(&serialize_value(operand));
-            output.push(' ');
+        // An inline image is carried verbatim. `parse_content_stream`
+        // captures the whole `BI ... ID ... EI` run as a single opaque
+        // operand precisely because its payload is not a PDF string:
+        // handing it to `serialize_value` would emit it as a string
+        // literal and destroy the image.
+        if operation.operator == "BI" {
+            if let [PdfValue::String(raw)] = &operation.operands[..] {
+                output.extend_from_slice(&raw.0);
+                output.push(b'\n');
+                continue;
+            }
         }
-        output.push_str(&operation.operator);
-        output.push('\n');
+        for operand in &operation.operands {
+            output.extend_from_slice(serialize_value(operand).as_bytes());
+            output.push(b' ');
+        }
+        output.extend_from_slice(operation.operator.as_bytes());
+        output.push(b'\n');
     }
-    output.into_bytes()
+    output
 }
 
 #[derive(Debug, Clone)]
@@ -2724,7 +2813,7 @@ fn redact_form_xobject(
 
     let decoded = pdf_objects::decode_stream(&original)?;
     let parsed = pdf_content::parse_content_stream(&decoded)?;
-    ensure_supported_operators(&parsed.operations)?;
+    ensure_supported_operators(&parsed.operations, ContentScope::Form)?;
 
     // Walk the Form's content to find nested Do of Form XObjects whose
     // bounding quad in page space intersects any target. For each, recurse
@@ -3475,14 +3564,14 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
-        ImageOverlap, MAX_FORM_REDACTION_DEPTH, OverlayParams, compute_image_pixel_rect,
-        ensure_supported_operators, label_frame, overlay_stream_bytes, redact_form_xobject,
-        rescale_rect,
+        ContentScope, ImageOverlap, MAX_FORM_REDACTION_DEPTH, OverlayParams,
+        compute_image_pixel_rect, ensure_supported_operators, label_frame, overlay_stream_bytes,
+        redact_form_xobject, rescale_rect,
     };
     use crate::image_mask::ImagePixelRect;
     use pdf_content::Operation;
     use pdf_graphics::{Color, Matrix, Point, Quad, Rect};
-    use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfValue, XrefForm};
+    use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfString, PdfValue, XrefForm};
     use pdf_targets::{NormalizedPageTarget, RedactionMode};
 
     fn target(quads: Vec<Quad>) -> NormalizedPageTarget {
@@ -3708,7 +3797,8 @@ mod tests {
             },
         ];
 
-        ensure_supported_operators(&operations).expect("operators should be supported");
+        ensure_supported_operators(&operations, ContentScope::Page)
+            .expect("operators should be supported");
     }
 
     #[test]
@@ -3720,7 +3810,7 @@ mod tests {
             operator: "sh".to_string(),
             operands: vec![],
         }];
-        assert!(ensure_supported_operators(&outside).is_err());
+        assert!(ensure_supported_operators(&outside, ContentScope::Page).is_err());
 
         // Inside a BX/EX compatibility section the same operator is allowed
         // through, matching the PDF § 7.8.2 rule that conforming readers
@@ -3739,7 +3829,7 @@ mod tests {
                 operands: vec![],
             },
         ];
-        ensure_supported_operators(&inside)
+        ensure_supported_operators(&inside, ContentScope::Page)
             .expect("unknown operator inside BX/EX should be accepted");
 
         // Once the BX/EX section closes, the same unknown operator is again
@@ -3758,7 +3848,25 @@ mod tests {
                 operands: vec![],
             },
         ];
-        assert!(ensure_supported_operators(&after).is_err());
+        assert!(ensure_supported_operators(&after, ContentScope::Page).is_err());
+    }
+
+    #[test]
+    fn inline_images_are_supported_on_pages_but_not_inside_forms() {
+        let operations = vec![Operation {
+            operator: "BI".to_string(),
+            operands: vec![PdfValue::String(PdfString(b"BI /W 1 ID \xff EI".to_vec()))],
+        }];
+        // A page re-serializes the captured run verbatim, so the image
+        // survives a redaction that does not touch it.
+        ensure_supported_operators(&operations, ContentScope::Page)
+            .expect("a page round-trips an inline image");
+        // A Form rewrite has no such pinned path, so it refuses rather
+        // than emit bytes nothing checks.
+        assert!(
+            ensure_supported_operators(&operations, ContentScope::Form).is_err(),
+            "a Form that has to be rewritten must refuse an inline image"
+        );
     }
 
     #[test]
