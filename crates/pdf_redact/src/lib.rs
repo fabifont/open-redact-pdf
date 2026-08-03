@@ -1,4 +1,5 @@
 mod image_mask;
+mod image_spec;
 mod overlay_label;
 mod overlay_metrics;
 pub mod redact;

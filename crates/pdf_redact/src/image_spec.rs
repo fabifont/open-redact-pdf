@@ -1,0 +1,696 @@
+//! File-aware Image XObject description.
+//!
+//! An image dictionary alone does not say what its samples mean:
+//! `/ColorSpace` can be a device name, a name that only makes sense
+//! against the page's `/Resources /ColorSpace` dictionary, an indirect
+//! reference, or an array whose meaning lives in another object
+//! (`[/ICCBased 13 0 R]`, `[/Indexed /DeviceRGB 255 14 0 R]`). This
+//! module resolves all of that against the [`PdfFile`] once, so the
+//! rewriting paths in `image_mask.rs` stay file-blind and every support
+//! decision is taken from a single resolved [`ImageSpec`].
+//!
+//! [`check_mask_support`] is the one gate that decides whether the
+//! partial-mask path can handle an image. It never decodes anything, so
+//! it can also answer the question ahead of time.
+
+use pdf_objects::{
+    ObjectRef, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue, decode_stream,
+};
+
+/// Deepest `/ColorSpace` indirection chain we follow. Legal files never
+/// come close; a deeper chain is either a cycle or an abuse, and is
+/// reported as an unresolved colour space rather than followed.
+const MAX_COLOR_SPACE_DEPTH: u8 = 4;
+
+/// The device rule a fill colour is converted through before it is
+/// written into an image's samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceFamily {
+    Gray,
+    Rgb,
+    Cmyk,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ImageColorSpace {
+    DeviceGray,
+    DeviceRgb,
+    DeviceCmyk,
+    CalGray,
+    CalRgb,
+    /// ICC profile stream resolved to the device space it renders
+    /// through: /Alternate when present, else /N 1, 3 or 4.
+    IccBased {
+        equivalent: Box<ImageColorSpace>,
+    },
+    /// Samples are palette indices. `base_value` keeps the original
+    /// base-space PdfValue so a grown palette can be written back.
+    Indexed {
+        base: Box<ImageColorSpace>,
+        base_value: Box<PdfValue>,
+        hival: u8,
+        lookup: Vec<u8>,
+    },
+    /// Resolved but outside the mask path (Lab, Separation, DeviceN,
+    /// Pattern, unresolvable names). The string is the report label.
+    Other(String),
+}
+
+impl ImageColorSpace {
+    /// Samples per pixel: 1 for gray/indexed, 3 for RGB, 4 for CMYK.
+    /// None for Other.
+    pub(crate) fn components(&self) -> Option<u8> {
+        match self {
+            ImageColorSpace::DeviceGray | ImageColorSpace::CalGray => Some(1),
+            ImageColorSpace::DeviceRgb | ImageColorSpace::CalRgb => Some(3),
+            ImageColorSpace::DeviceCmyk => Some(4),
+            ImageColorSpace::IccBased { equivalent } => equivalent.components(),
+            ImageColorSpace::Indexed { .. } => Some(1),
+            ImageColorSpace::Other(_) => None,
+        }
+    }
+
+    /// The device rule the fill colour is converted through. None for
+    /// Indexed (handled in index space) and Other.
+    pub(crate) fn device_family(&self) -> Option<DeviceFamily> {
+        match self {
+            ImageColorSpace::DeviceGray | ImageColorSpace::CalGray => Some(DeviceFamily::Gray),
+            ImageColorSpace::DeviceRgb | ImageColorSpace::CalRgb => Some(DeviceFamily::Rgb),
+            ImageColorSpace::DeviceCmyk => Some(DeviceFamily::Cmyk),
+            ImageColorSpace::IccBased { equivalent } => equivalent.device_family(),
+            ImageColorSpace::Indexed { .. } | ImageColorSpace::Other(_) => None,
+        }
+    }
+}
+
+/// Everything the mask paths need to know about one Image XObject,
+/// resolved against the file it lives in.
+#[derive(Debug, Clone)]
+pub(crate) struct ImageSpec {
+    pub width: u32,
+    pub height: u32,
+    pub bpc: u8,
+    pub color_space: ImageColorSpace,
+    // Resolved here so the codec paths never re-read the dictionary;
+    // the sample-space rules that consume them land in later work.
+    #[allow(dead_code)]
+    pub decode: Option<Vec<f64>>,
+    pub filters: Vec<String>,
+    #[allow(dead_code)]
+    pub smask: Option<ObjectRef>,
+    #[allow(dead_code)]
+    pub mask: Option<PdfValue>,
+    pub image_mask: bool,
+}
+
+/// Which decode-and-re-encode path a supported spec routes to.
+pub(crate) enum MaskPath {
+    Packed,
+    Jpeg,
+}
+
+pub(crate) fn resolve_image_spec(
+    file: &PdfFile,
+    resources: &PdfDictionary,
+    dict: &PdfDictionary,
+) -> PdfResult<ImageSpec> {
+    if dict.get("Subtype").and_then(PdfValue::as_name) != Some("Image") {
+        return Err(PdfError::Unsupported(
+            "image-mask path requires /Subtype /Image".to_string(),
+        ));
+    }
+
+    let image_mask = dict
+        .get("ImageMask")
+        .map(|value| file.resolve(value))
+        .transpose()?
+        .and_then(PdfValue::as_bool)
+        .unwrap_or(false);
+
+    let width = resolved_integer(file, dict.get("Width"))?
+        .ok_or_else(|| PdfError::Corrupt("Image XObject is missing /Width".to_string()))?;
+    let height = resolved_integer(file, dict.get("Height"))?
+        .ok_or_else(|| PdfError::Corrupt("Image XObject is missing /Height".to_string()))?;
+    if width <= 0 || height <= 0 {
+        return Err(PdfError::Corrupt(
+            "Image XObject /Width or /Height is zero".to_string(),
+        ));
+    }
+
+    // A stencil mask carries no colour space entry and is 1 bit per
+    // sample by definition, so neither is read from the dictionary.
+    let (bpc, color_space) = if image_mask {
+        (1u8, ImageColorSpace::DeviceGray)
+    } else {
+        let bpc = resolved_integer(file, dict.get("BitsPerComponent"))?.unwrap_or(8);
+        if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
+            return Err(PdfError::Corrupt(format!(
+                "Image XObject /BitsPerComponent {bpc} is not a legal value"
+            )));
+        }
+        let color_space = match dict.get("ColorSpace") {
+            Some(value) => resolve_color_space(file, resources, value, 0)?,
+            None => ImageColorSpace::Other("missing /ColorSpace".to_string()),
+        };
+        (bpc as u8, color_space)
+    };
+
+    let decode = match dict
+        .get("Decode")
+        .map(|value| file.resolve(value))
+        .transpose()?
+    {
+        None | Some(PdfValue::Null) => None,
+        Some(PdfValue::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let number = file.resolve(item)?.as_number().ok_or_else(|| {
+                    PdfError::Corrupt("Image /Decode entry is not a number".to_string())
+                })?;
+                values.push(number);
+            }
+            Some(values)
+        }
+        Some(_) => {
+            return Err(PdfError::Corrupt(
+                "Image /Decode is not an array".to_string(),
+            ));
+        }
+    };
+
+    let smask = match dict.get("SMask") {
+        None | Some(PdfValue::Null) => None,
+        Some(PdfValue::Reference(reference)) => Some(*reference),
+        Some(_) => {
+            return Err(PdfError::Corrupt(
+                "Image /SMask is not an indirect reference".to_string(),
+            ));
+        }
+    };
+
+    // /Mask is either a stencil-mask stream reference or a colour-key
+    // array. Keep the reference as-is for the former, but flatten one
+    // level of indirection so a colour-key array written as an indirect
+    // object reads the same as a direct one.
+    let mask = match dict.get("Mask") {
+        None | Some(PdfValue::Null) => None,
+        Some(value @ PdfValue::Reference(_)) => match file.resolve(value) {
+            Ok(PdfValue::Array(items)) => Some(PdfValue::Array(items.clone())),
+            _ => Some(value.clone()),
+        },
+        Some(value) => Some(value.clone()),
+    };
+
+    Ok(ImageSpec {
+        width: width as u32,
+        height: height as u32,
+        bpc,
+        color_space,
+        decode,
+        filters: collect_filter_names(dict)?,
+        smask,
+        mask,
+        image_mask,
+    })
+}
+
+/// Dict-only support check, never decodes. Single gate shared by the
+/// mask path and any pre-flight pass, so the two cannot drift. Checks in
+/// blocker-first order: /ImageMask, filter chain, colour space, bit
+/// depth.
+pub(crate) fn check_mask_support(spec: &ImageSpec) -> PdfResult<()> {
+    if spec.image_mask {
+        return Err(PdfError::Unsupported(
+            "stencil masks (/ImageMask true) cannot be partially masked".to_string(),
+        ));
+    }
+    if classify_mask_path(spec).is_none() {
+        return Err(PdfError::Unsupported(format!(
+            "Image XObject filter chain {:?} is not supported",
+            spec.filters
+        )));
+    }
+    match &spec.color_space {
+        ImageColorSpace::DeviceGray | ImageColorSpace::DeviceRgb | ImageColorSpace::DeviceCmyk => {}
+        other => {
+            return Err(PdfError::Unsupported(format!(
+                "Image XObject colour space {} is not supported",
+                color_space_label(other)
+            )));
+        }
+    }
+    if spec.bpc != 8 {
+        return Err(PdfError::Unsupported(format!(
+            "Image XObject /BitsPerComponent {} is not supported (only 8)",
+            spec.bpc
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn classify_mask_path(spec: &ImageSpec) -> Option<MaskPath> {
+    match spec
+        .filters
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] | ["FlateDecode"] => Some(MaskPath::Packed),
+        ["DCTDecode"] => Some(MaskPath::Jpeg),
+        _ => None,
+    }
+}
+
+fn color_space_label(cs: &ImageColorSpace) -> String {
+    match cs {
+        ImageColorSpace::DeviceGray => "/DeviceGray".to_string(),
+        ImageColorSpace::DeviceRgb => "/DeviceRGB".to_string(),
+        ImageColorSpace::DeviceCmyk => "/DeviceCMYK".to_string(),
+        ImageColorSpace::CalGray => "[/CalGray]".to_string(),
+        ImageColorSpace::CalRgb => "[/CalRGB]".to_string(),
+        ImageColorSpace::IccBased { equivalent } => {
+            format!("[/ICCBased {}]", color_space_label(equivalent))
+        }
+        ImageColorSpace::Indexed { base, hival, .. } => {
+            format!("[/Indexed {} {hival}]", color_space_label(base))
+        }
+        ImageColorSpace::Other(reason) => format!("({reason})"),
+    }
+}
+
+fn resolve_color_space(
+    file: &PdfFile,
+    resources: &PdfDictionary,
+    value: &PdfValue,
+    depth: u8,
+) -> PdfResult<ImageColorSpace> {
+    if depth > MAX_COLOR_SPACE_DEPTH {
+        return Ok(ImageColorSpace::Other(
+            "colour space indirection is nested too deeply".to_string(),
+        ));
+    }
+    match value {
+        PdfValue::Name(name) => resolve_color_space_name(file, resources, name, depth),
+        PdfValue::Reference(_) => {
+            let resolved = file.resolve(value)?;
+            resolve_color_space(file, resources, resolved, depth + 1)
+        }
+        PdfValue::Array(items) => resolve_color_space_array(file, resources, items, depth),
+        _ => Err(PdfError::Corrupt(
+            "image /ColorSpace has unexpected type".to_string(),
+        )),
+    }
+}
+
+fn resolve_color_space_name(
+    file: &PdfFile,
+    resources: &PdfDictionary,
+    name: &str,
+    depth: u8,
+) -> PdfResult<ImageColorSpace> {
+    match name {
+        "DeviceGray" | "G" => return Ok(ImageColorSpace::DeviceGray),
+        "DeviceRGB" | "RGB" => return Ok(ImageColorSpace::DeviceRgb),
+        "DeviceCMYK" | "CMYK" => return Ok(ImageColorSpace::DeviceCmyk),
+        "Pattern" => {
+            return Err(PdfError::Corrupt(
+                "Pattern is not a legal image colour space".to_string(),
+            ));
+        }
+        _ => {}
+    }
+    // Anything else names an entry in the page's colour space resources.
+    let Some(resource_value) = resources.get("ColorSpace") else {
+        return Ok(ImageColorSpace::Other(format!(
+            "named colour space /{name} not found in page resources"
+        )));
+    };
+    let color_spaces = file.resolve_dict(resource_value)?;
+    match color_spaces.get(name) {
+        Some(entry) => resolve_color_space(file, resources, entry, depth + 1),
+        None => Ok(ImageColorSpace::Other(format!(
+            "named colour space /{name} not found in page resources"
+        ))),
+    }
+}
+
+fn resolve_color_space_array(
+    file: &PdfFile,
+    resources: &PdfDictionary,
+    items: &[PdfValue],
+    depth: u8,
+) -> PdfResult<ImageColorSpace> {
+    let family = items.first().and_then(PdfValue::as_name).ok_or_else(|| {
+        PdfError::Corrupt("image /ColorSpace array has no family name".to_string())
+    })?;
+    match family {
+        "ICCBased" => resolve_iccbased(file, resources, items, depth),
+        "Indexed" | "I" => resolve_indexed(file, resources, items, depth),
+        "CalGray" => Ok(ImageColorSpace::CalGray),
+        "CalRGB" => Ok(ImageColorSpace::CalRgb),
+        "DeviceGray" | "G" => Ok(ImageColorSpace::DeviceGray),
+        "DeviceRGB" | "RGB" => Ok(ImageColorSpace::DeviceRgb),
+        "DeviceCMYK" | "CMYK" => Ok(ImageColorSpace::DeviceCmyk),
+        other => Ok(ImageColorSpace::Other(format!("[/{other} ...]"))),
+    }
+}
+
+fn resolve_iccbased(
+    file: &PdfFile,
+    resources: &PdfDictionary,
+    items: &[PdfValue],
+    depth: u8,
+) -> PdfResult<ImageColorSpace> {
+    let Some(PdfValue::Reference(profile_ref)) = items.get(1) else {
+        return Err(PdfError::Corrupt(
+            "[/ICCBased ...] requires an indirect profile stream".to_string(),
+        ));
+    };
+    // The profile is a stream, so PdfFile::resolve would reject it; it
+    // has to be fetched as an object.
+    let PdfObject::Stream(profile) = file.get_object(*profile_ref)? else {
+        return Err(PdfError::Corrupt(
+            "[/ICCBased ...] profile object is not a stream".to_string(),
+        ));
+    };
+    let equivalent = match profile.dict.get("Alternate") {
+        Some(alternate) => resolve_color_space(file, resources, alternate, depth + 1)?,
+        None => match resolved_integer(file, profile.dict.get("N"))? {
+            Some(1) => ImageColorSpace::DeviceGray,
+            Some(3) => ImageColorSpace::DeviceRgb,
+            Some(4) => ImageColorSpace::DeviceCmyk,
+            Some(other) => return Ok(ImageColorSpace::Other(format!("[/ICCBased /N {other}]"))),
+            None => {
+                return Ok(ImageColorSpace::Other(
+                    "[/ICCBased ...] without /Alternate or /N".to_string(),
+                ));
+            }
+        },
+    };
+    if equivalent.device_family().is_none() {
+        return Ok(ImageColorSpace::Other(format!(
+            "[/ICCBased {}]",
+            color_space_label(&equivalent)
+        )));
+    }
+    Ok(ImageColorSpace::IccBased {
+        equivalent: Box::new(equivalent),
+    })
+}
+
+fn resolve_indexed(
+    file: &PdfFile,
+    resources: &PdfDictionary,
+    items: &[PdfValue],
+    depth: u8,
+) -> PdfResult<ImageColorSpace> {
+    if items.len() < 4 {
+        return Err(PdfError::Corrupt(
+            "[/Indexed ...] needs a base space, a hival and a lookup".to_string(),
+        ));
+    }
+    let base = resolve_color_space(file, resources, &items[1], depth + 1)?;
+    let Some(base_components) = base.components().filter(|_| base.device_family().is_some()) else {
+        return Ok(ImageColorSpace::Other(format!(
+            "[/Indexed {} ...]",
+            color_space_label(&base)
+        )));
+    };
+    let hival = resolved_integer(file, Some(&items[2]))?
+        .filter(|value| (0..=255).contains(value))
+        .ok_or_else(|| PdfError::Corrupt("[/Indexed ...] /hival is not in 0..=255".to_string()))?
+        as u8;
+    let lookup = resolve_indexed_lookup(file, &items[3])?;
+    let expected = (usize::from(hival) + 1) * usize::from(base_components);
+    if lookup.len() < expected {
+        return Err(PdfError::Corrupt(format!(
+            "[/Indexed ...] lookup table has {} bytes, expected at least {expected}",
+            lookup.len()
+        )));
+    }
+    Ok(ImageColorSpace::Indexed {
+        base: Box::new(base),
+        base_value: Box::new(items[1].clone()),
+        hival,
+        lookup,
+    })
+}
+
+fn resolve_indexed_lookup(file: &PdfFile, value: &PdfValue) -> PdfResult<Vec<u8>> {
+    match value {
+        PdfValue::String(bytes) => Ok(bytes.0.clone()),
+        // The palette may itself be a compressed stream.
+        PdfValue::Reference(reference) => match file.get_object(*reference)? {
+            PdfObject::Value(PdfValue::String(bytes)) => Ok(bytes.0.clone()),
+            PdfObject::Stream(stream) => decode_stream(stream),
+            _ => Err(PdfError::Corrupt(
+                "[/Indexed ...] lookup object is neither a string nor a stream".to_string(),
+            )),
+        },
+        _ => Err(PdfError::Corrupt(
+            "[/Indexed ...] lookup is neither a string nor a stream".to_string(),
+        )),
+    }
+}
+
+fn collect_filter_names(dict: &PdfDictionary) -> PdfResult<Vec<String>> {
+    match dict.get("Filter") {
+        None | Some(PdfValue::Null) => Ok(Vec::new()),
+        Some(PdfValue::Name(name)) => Ok(vec![name.clone()]),
+        Some(PdfValue::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value.as_name().map(str::to_string).ok_or_else(|| {
+                    PdfError::Corrupt("Image /Filter array entry is not a name".to_string())
+                })
+            })
+            .collect(),
+        Some(_) => Err(PdfError::Corrupt(
+            "Image /Filter has unexpected type".to_string(),
+        )),
+    }
+}
+
+fn resolved_integer(file: &PdfFile, value: Option<&PdfValue>) -> PdfResult<Option<i64>> {
+    match value {
+        None | Some(PdfValue::Null) => Ok(None),
+        Some(value) => Ok(file.resolve(value)?.as_integer()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pdf_objects::{ObjectRef, PdfObject, PdfStream, XrefForm};
+    use std::collections::BTreeMap;
+
+    fn empty_file() -> PdfFile {
+        PdfFile {
+            version: "1.7".to_string(),
+            objects: BTreeMap::new(),
+            trailer: PdfDictionary::default(),
+            max_object_number: 0,
+            xref_form: XrefForm::Classic,
+        }
+    }
+
+    fn image_dict(cs: PdfValue, bpc: i64) -> PdfDictionary {
+        let mut dict = PdfDictionary::default();
+        dict.insert("Subtype".to_string(), PdfValue::Name("Image".to_string()));
+        dict.insert("Width".to_string(), PdfValue::Integer(4));
+        dict.insert("Height".to_string(), PdfValue::Integer(4));
+        dict.insert("BitsPerComponent".to_string(), PdfValue::Integer(bpc));
+        dict.insert("ColorSpace".to_string(), cs);
+        dict
+    }
+
+    #[test]
+    fn resolves_direct_device_names() {
+        let file = empty_file();
+        let resources = PdfDictionary::default();
+        let dict = image_dict(PdfValue::Name("DeviceRGB".to_string()), 8);
+        let spec = resolve_image_spec(&file, &resources, &dict).unwrap();
+        assert_eq!(spec.color_space, ImageColorSpace::DeviceRgb);
+        assert_eq!(spec.color_space.components(), Some(3));
+        assert!(check_mask_support(&spec).is_ok());
+    }
+
+    #[test]
+    fn resolves_named_colour_space_through_resources() {
+        let file = empty_file();
+        let mut cs_dict = PdfDictionary::default();
+        cs_dict.insert("CS0".to_string(), PdfValue::Name("DeviceRGB".to_string()));
+        let mut resources = PdfDictionary::default();
+        resources.insert("ColorSpace".to_string(), PdfValue::Dictionary(cs_dict));
+        let dict = image_dict(PdfValue::Name("CS0".to_string()), 8);
+        let spec = resolve_image_spec(&file, &resources, &dict).unwrap();
+        assert_eq!(spec.color_space, ImageColorSpace::DeviceRgb);
+        assert!(check_mask_support(&spec).is_ok());
+    }
+
+    #[test]
+    fn resolves_iccbased_profile_stream_and_still_rejects_it() {
+        let mut file = empty_file();
+        let profile_ref = ObjectRef {
+            object_number: 5,
+            generation: 0,
+        };
+        let mut profile_dict = PdfDictionary::default();
+        profile_dict.insert("N".to_string(), PdfValue::Integer(3));
+        file.objects.insert(
+            profile_ref,
+            PdfObject::Stream(PdfStream {
+                dict: profile_dict,
+                data: Vec::new(),
+            }),
+        );
+        file.max_object_number = 5;
+        let cs = PdfValue::Array(vec![
+            PdfValue::Name("ICCBased".to_string()),
+            PdfValue::Reference(profile_ref),
+        ]);
+        let dict = image_dict(cs, 8);
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        assert_eq!(
+            spec.color_space,
+            ImageColorSpace::IccBased {
+                equivalent: Box::new(ImageColorSpace::DeviceRgb)
+            }
+        );
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(err.to_string().contains("ICCBased"), "{err}");
+    }
+
+    #[test]
+    fn resolves_indexed_with_string_lookup_and_still_rejects_it() {
+        let file = empty_file();
+        let cs = PdfValue::Array(vec![
+            PdfValue::Name("Indexed".to_string()),
+            PdfValue::Name("DeviceRGB".to_string()),
+            PdfValue::Integer(1),
+            PdfValue::String(pdf_objects::PdfString(vec![0, 0, 0, 255, 255, 255])),
+        ]);
+        let dict = image_dict(cs, 8);
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        match &spec.color_space {
+            ImageColorSpace::Indexed {
+                base,
+                hival,
+                lookup,
+                ..
+            } => {
+                assert_eq!(**base, ImageColorSpace::DeviceRgb);
+                assert_eq!(*hival, 1);
+                assert_eq!(lookup.len(), 6);
+            }
+            other => panic!("expected Indexed, got {other:?}"),
+        }
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(err.to_string().contains("Indexed"), "{err}");
+    }
+
+    #[test]
+    fn blocker_order_names_the_filter_before_the_bit_depth() {
+        // A 1 bpc JBIG2 image must report the codec, not the bit depth.
+        let file = empty_file();
+        let mut dict = image_dict(PdfValue::Name("DeviceGray".to_string()), 1);
+        dict.insert(
+            "Filter".to_string(),
+            PdfValue::Name("JBIG2Decode".to_string()),
+        );
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(err.to_string().contains("JBIG2Decode"), "{err}");
+        assert!(!err.to_string().contains("BitsPerComponent"), "{err}");
+    }
+
+    #[test]
+    fn stencil_mask_is_reported_as_a_stencil_mask() {
+        let file = empty_file();
+        let mut dict = PdfDictionary::default();
+        dict.insert("Subtype".to_string(), PdfValue::Name("Image".to_string()));
+        dict.insert("Width".to_string(), PdfValue::Integer(4));
+        dict.insert("Height".to_string(), PdfValue::Integer(4));
+        dict.insert("ImageMask".to_string(), PdfValue::Bool(true));
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        assert!(spec.image_mask);
+        assert_eq!(spec.bpc, 1);
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(err.to_string().contains("stencil masks"), "{err}");
+    }
+
+    #[test]
+    fn missing_colour_space_is_reported_honestly() {
+        let file = empty_file();
+        let mut dict = PdfDictionary::default();
+        dict.insert("Subtype".to_string(), PdfValue::Name("Image".to_string()));
+        dict.insert("Width".to_string(), PdfValue::Integer(4));
+        dict.insert("Height".to_string(), PdfValue::Integer(4));
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        assert_eq!(
+            spec.color_space,
+            ImageColorSpace::Other("missing /ColorSpace".to_string())
+        );
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(err.to_string().contains("missing /ColorSpace"), "{err}");
+    }
+
+    #[test]
+    fn unresolvable_named_colour_space_falls_back_instead_of_aborting() {
+        let file = empty_file();
+        let dict = image_dict(PdfValue::Name("CS7".to_string()), 8);
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        assert_eq!(
+            spec.color_space,
+            ImageColorSpace::Other(
+                "named colour space /CS7 not found in page resources".to_string()
+            )
+        );
+        assert!(matches!(
+            check_mask_support(&spec),
+            Err(PdfError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn indexed_lookup_shorter_than_the_palette_is_corrupt() {
+        let file = empty_file();
+        let cs = PdfValue::Array(vec![
+            PdfValue::Name("Indexed".to_string()),
+            PdfValue::Name("DeviceRGB".to_string()),
+            PdfValue::Integer(2),
+            PdfValue::String(pdf_objects::PdfString(vec![0, 0, 0, 255, 255, 255])),
+        ]);
+        let dict = image_dict(cs, 8);
+        assert!(matches!(
+            resolve_image_spec(&file, &PdfDictionary::default(), &dict),
+            Err(PdfError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn reads_decode_smask_and_filters() {
+        let file = empty_file();
+        let smask_ref = ObjectRef {
+            object_number: 9,
+            generation: 0,
+        };
+        let mut dict = image_dict(PdfValue::Name("DeviceGray".to_string()), 8);
+        dict.insert(
+            "Decode".to_string(),
+            PdfValue::Array(vec![PdfValue::Integer(1), PdfValue::Integer(0)]),
+        );
+        dict.insert("SMask".to_string(), PdfValue::Reference(smask_ref));
+        dict.insert(
+            "Filter".to_string(),
+            PdfValue::Array(vec![PdfValue::Name("FlateDecode".to_string())]),
+        );
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        assert_eq!(spec.decode, Some(vec![1.0, 0.0]));
+        assert_eq!(spec.smask, Some(smask_ref));
+        assert_eq!(spec.filters, vec!["FlateDecode".to_string()]);
+        // /Decode is not consulted by the support gate yet.
+        assert!(check_mask_support(&spec).is_ok());
+    }
+}

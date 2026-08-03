@@ -7,6 +7,11 @@
 //! whole-invocation neutralization for any image whose format we cannot
 //! safely decode and re-encode (returns [`PdfError::Unsupported`]).
 //!
+//! This module is file-blind: colour space resolution and the support
+//! decision live in `image_spec.rs`, which hands over a resolved
+//! [`ImageSpec`]. Every entry point here takes that spec and never
+//! re-reads the image dictionary to decide what its samples mean.
+//!
 //! Supported formats:
 //! - Raw (no `/Filter`) and `FlateDecode` raster with optional TIFF /
 //!   PNG predictor, at 8 bits per component, in `/DeviceGray`,
@@ -24,6 +29,8 @@ use pdf_graphics::Color;
 use pdf_objects::{
     PdfDictionary, PdfError, PdfResult, PdfStream, PdfValue, decode_stream, flate_encode,
 };
+
+use crate::image_spec::{ImageSpec, MaskPath, check_mask_support, classify_mask_path};
 
 /// Pixel-space rectangle. `(x, y)` is the top-left corner; `w` and `h`
 /// are the inclusive width and height in pixels. Always clipped to the
@@ -53,10 +60,11 @@ pub(crate) struct MaskedImage {
 #[allow(dead_code)]
 pub(crate) fn mask_image_region(
     stream: &PdfStream,
+    spec: &ImageSpec,
     pixel_rect: ImagePixelRect,
     fill_color: Color,
 ) -> PdfResult<MaskedImage> {
-    mask_image_region_multi(stream, std::slice::from_ref(&pixel_rect), fill_color)
+    mask_image_region_multi(stream, spec, std::slice::from_ref(&pixel_rect), fill_color)
 }
 
 /// Mask multiple rectangular pixel regions inside the same image with
@@ -67,6 +75,7 @@ pub(crate) fn mask_image_region(
 /// covered by a single COW copy.
 pub(crate) fn mask_image_region_multi(
     stream: &PdfStream,
+    spec: &ImageSpec,
     pixel_rects: &[ImagePixelRect],
     fill_color: Color,
 ) -> PdfResult<MaskedImage> {
@@ -75,132 +84,32 @@ pub(crate) fn mask_image_region_multi(
             "mask_image_region_multi requires at least one pixel rect".to_string(),
         ));
     }
-    let format = detect_format(&stream.dict)?;
-    match format {
-        ImageFormat::RawOrFlate {
-            components,
-            width,
-            height,
-        } => mask_raw_or_flate(stream, components, width, height, pixel_rects, fill_color),
-        ImageFormat::Jpeg { width, height } => {
-            mask_jpeg(stream, width, height, pixel_rects, fill_color)
-        }
-    }
-}
-
-#[derive(Debug)]
-enum ImageFormat {
-    RawOrFlate {
-        components: u8, // 1, 3, or 4
-        width: u32,
-        height: u32,
-    },
-    Jpeg {
-        width: u32,
-        height: u32,
-    },
-}
-
-fn detect_format(dict: &PdfDictionary) -> PdfResult<ImageFormat> {
-    if dict.get("Subtype").and_then(PdfValue::as_name) != Some("Image") {
-        return Err(PdfError::Unsupported(
-            "image-mask path requires /Subtype /Image".to_string(),
-        ));
-    }
-    let bpc = dict
-        .get("BitsPerComponent")
-        .and_then(PdfValue::as_integer)
-        .unwrap_or(8);
-    if bpc != 8 {
-        return Err(PdfError::Unsupported(format!(
-            "Image XObject /BitsPerComponent {bpc} is not supported (only 8)"
-        )));
-    }
-    let width = dict
-        .get("Width")
-        .and_then(PdfValue::as_integer)
-        .ok_or_else(|| PdfError::Corrupt("Image XObject is missing /Width".to_string()))?
-        as u32;
-    let height = dict
-        .get("Height")
-        .and_then(PdfValue::as_integer)
-        .ok_or_else(|| PdfError::Corrupt("Image XObject is missing /Height".to_string()))?
-        as u32;
-    if width == 0 || height == 0 {
-        return Err(PdfError::Corrupt(
-            "Image XObject /Width or /Height is zero".to_string(),
-        ));
-    }
-    let components = match dict.get("ColorSpace").and_then(PdfValue::as_name) {
-        Some("DeviceGray") => 1u8,
-        Some("DeviceRGB") => 3u8,
-        Some("DeviceCMYK") => 4u8,
-        Some(other) => {
-            return Err(PdfError::Unsupported(format!(
-                "Image XObject /ColorSpace /{other} is not supported (only DeviceGray, DeviceRGB, DeviceCMYK)"
-            )));
-        }
-        None => {
-            // /ImageMask images and untyped colour spaces are not supported.
-            return Err(PdfError::Unsupported(
-                "Image XObject is missing /ColorSpace (only DeviceGray/RGB/CMYK supported)"
-                    .to_string(),
-            ));
-        }
-    };
-
-    let filters = collect_filter_names(dict)?;
-    match filters.as_slice() {
-        [] => Ok(ImageFormat::RawOrFlate {
-            components,
-            width,
-            height,
-        }),
-        ["FlateDecode"] => Ok(ImageFormat::RawOrFlate {
-            components,
-            width,
-            height,
-        }),
-        ["DCTDecode"] => {
-            if components != 1 && components != 3 && components != 4 {
-                return Err(PdfError::Unsupported(format!(
-                    "DCTDecode image with {components} components is not supported"
-                )));
-            }
-            Ok(ImageFormat::Jpeg { width, height })
-        }
-        other => Err(PdfError::Unsupported(format!(
-            "Image XObject filter chain {other:?} is not supported (only [], [FlateDecode], [DCTDecode])"
+    check_mask_support(spec)?;
+    match classify_mask_path(spec) {
+        Some(MaskPath::Packed) => mask_raw_or_flate(stream, spec, pixel_rects, fill_color),
+        Some(MaskPath::Jpeg) => mask_jpeg(stream, spec, pixel_rects, fill_color),
+        // Unreachable: check_mask_support rejects every chain that does
+        // not classify. Kept as an error so a future gate change cannot
+        // turn into a panic.
+        None => Err(PdfError::Unsupported(format!(
+            "Image XObject filter chain {:?} is not supported",
+            spec.filters
         ))),
-    }
-}
-
-fn collect_filter_names(dict: &PdfDictionary) -> PdfResult<Vec<&str>> {
-    match dict.get("Filter") {
-        None => Ok(Vec::new()),
-        Some(PdfValue::Name(name)) => Ok(vec![name.as_str()]),
-        Some(PdfValue::Array(values)) => values
-            .iter()
-            .map(|v| {
-                v.as_name().ok_or_else(|| {
-                    PdfError::Corrupt("Image /Filter array entry is not a name".to_string())
-                })
-            })
-            .collect(),
-        Some(_) => Err(PdfError::Corrupt(
-            "Image /Filter has unexpected type".to_string(),
-        )),
     }
 }
 
 fn mask_raw_or_flate(
     stream: &PdfStream,
-    components: u8,
-    width: u32,
-    height: u32,
+    spec: &ImageSpec,
     pixel_rects: &[ImagePixelRect],
     fill_color: Color,
 ) -> PdfResult<MaskedImage> {
+    let components = spec
+        .color_space
+        .components()
+        .expect("check_mask_support accepts only device colour spaces");
+    let width = spec.width;
+    let height = spec.height;
     let mut pixels = decode_stream(stream)?;
     let expected_len = (width as usize)
         .checked_mul(height as usize)
@@ -235,11 +144,12 @@ fn mask_raw_or_flate(
 
 fn mask_jpeg(
     stream: &PdfStream,
-    declared_width: u32,
-    declared_height: u32,
+    spec: &ImageSpec,
     pixel_rects: &[ImagePixelRect],
     fill_color: Color,
 ) -> PdfResult<MaskedImage> {
+    let declared_width = spec.width;
+    let declared_height = spec.height;
     let mut decoder = JpegDecoder::new(stream.data.as_slice());
     let mut pixels = decoder
         .decode()

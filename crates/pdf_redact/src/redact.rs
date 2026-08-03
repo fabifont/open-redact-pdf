@@ -577,7 +577,12 @@ fn apply_partial_masks_for_image(
             )));
         }
     };
-    let masked = crate::image_mask::mask_image_region_multi(&stream, pixel_rects, fill_color)?;
+    // Cloned because the spec is resolved against `file` while `pages`
+    // is still borrowed mutably for the rewiring below.
+    let resources = pages[page_index].resources.clone();
+    let spec = crate::image_spec::resolve_image_spec(file, &resources, &stream.dict)?;
+    let masked =
+        crate::image_mask::mask_image_region_multi(&stream, &spec, pixel_rects, fill_color)?;
     let new_stream = PdfStream {
         dict: masked.new_dict,
         data: masked.new_data,
