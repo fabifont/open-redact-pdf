@@ -147,7 +147,7 @@ Important fields:
 - `page_index`
 - `quads`
 
-Search results are returned as merged visual match regions rather than raw content-stream character order.
+Search results are returned as merged visual match regions rather than raw content-stream character order. One quad per run of matched glyphs on a visual line, tight in that line's own writing direction, so a match on a rotated or diagonal line comes back as a rotated quad rather than an axis-aligned box around it. A run splits where the along-baseline gap is wide enough to be a column gap, and quads are ordered top-to-bottom then along the baseline.
 
 ### `RedactionMode`
 

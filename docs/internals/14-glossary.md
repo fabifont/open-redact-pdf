@@ -372,7 +372,7 @@ The output of a single text-showing operation. Fields: `text` (coalesced Unicode
 Which of the two orders an extraction call reports: `Visual` (the default, and what `extract_text` returns) or `ContentStream`. Selects `PageText::text` only; the items and their offsets are identical either way. Serialized in camelCase, so the wire values are `"visual"` and `"contentStream"`. Defined in `crates/pdf_text/src/text.rs`.
 
 ### `TextMatch`
-A search result. Fields: `text` (matched substring), `page_index`, and `quads` (a `Vec<Quad>` covering the matched glyphs in page space). Returned by `search_page_text`. Defined in `crates/pdf_text/src/text.rs`.
+A search result. Fields: `text` (matched substring), `page_index`, and `quads` (a `Vec<Quad>` covering the matched glyphs in page space). One quad per run of matched glyphs on a visual line, tight in that line's own writing direction and so rotated when the line is, with a run split where the along-baseline gap is wide enough to be a column gap. Quads are emitted in reading order: display-line order across lines, along-baseline order within one. Returned by `search_page_text`. Defined in `crates/pdf_text/src/text.rs`.
 
 ### `XrefEntry`
 A parsed entry from the **xref table**: `offset: usize`, `generation: u16`, `in_use: bool`. Defined in `crates/pdf_objects/src/types.rs`.

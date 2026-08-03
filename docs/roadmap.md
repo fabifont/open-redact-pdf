@@ -33,13 +33,14 @@ title: Roadmap
 - Deterministic full-save rewrite with FlateDecode-compressed content streams
 - WASM bindings and a browser demo
 - Demo UI with zoom controls, collapsible pages, search-driven redaction, Form-rewrite count in the report, and in-app error reporting
+- Direction-aware match coalescing: matched glyphs are grouped by the visual line they joined and each run becomes one tight quad in that line's own frame, so a quarter-turn line highlights as a single rotated box instead of one box per glyph and a diagonal line covers 64.8 x 14.4 pt along its baseline instead of a 56.0 x 56.0 pt box across its diagonal. Runs still split on a wide along-baseline gap, and upright output is byte-identical
 - `cargo-release` workspace configuration (`release.toml`) bumps every crate's version, rewrites the inter-crate `path + version` pins and both `package.json` files, tags and pushes — all in a single command; `scripts/check-release-version.mjs` retains its defence-in-depth verification of the same invariants in CI
 
 ## Next priorities
 
 The original MVP roadmap is complete. Future improvements that would broaden coverage beyond the MVP scope:
 
-- Direction-aware match coalescing. Line clustering follows each glyph's baseline, but match quads are still merged in axis-aligned rects, and that fails in opposite directions at different angles. On a quarter turn nothing merges: the match comes back as one quad per glyph, which tile the line exactly, so coverage is right and only the highlight shape suffers. On a diagonal the axis-aligned boxes overlap so heavily that everything merges into one box spanning the line's full diagonal extent, measured at 56.0 x 56.0 pt against a true rotated extent of 64.8 x 14.4 pt on `diagonal-text.pdf`, a factor of 3.36. That second regime over-removes, because the box covers glyphs the query never matched.
+- Separating-axis quad intersection. Match quads now follow the matched line's own direction, but target-to-glyph intersection still compares axis-aligned bounding boxes, so a rotated target selects every glyph under its bounding box: redacting the `Secret` match on `diagonal-text.pdf` takes eight glyphs where six were matched. A separating-axis test would cut it to six and reduces to AABB overlap for axis-aligned inputs, leaving upright documents untouched. The union-bounds term in `intersects_rect`, which drives vector-path and annotation removal, is a second and separable over-inclusion channel.
 - Vertical writing-mode CMaps (`-V` variants) and registry-keyed predefined CMaps (e.g. `90ms-RKSJ-H`) for Type0 fonts that don't decode directly to Unicode.
 - ECDH key-agreement recipients (`KeyAgreeRecipientInfo`) under `/Filter /Adobe.PubSec`, and `/SubFilter /adbe.pkcs7.s3` (V=1 RC4-40, deprecated).
 - Partial image rewriting for `Indexed`, `ICCBased`, `JBIG2Decode`, `JPXDecode`, and `CCITTFaxDecode` formats and for `BitsPerComponent` other than 8 (these currently fall back to whole-invocation drop).

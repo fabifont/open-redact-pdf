@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pdf_content::{Operation, ParsedPageContent, parse_content_stream, parse_page_contents};
-use pdf_graphics::{Matrix, Quad, Rect};
+use pdf_graphics::{Matrix, Point, Quad, Rect};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue, decode_stream,
     document::get_stream,
@@ -135,19 +135,11 @@ pub struct ExtractedPageText {
     /// The narrow index type keeps the entry at eight bytes; a page would
     /// need four billion lines to overflow it, which needs more glyphs than
     /// a 32-bit address space can hold.
-    // Only the unit tests read this so far; the expectation is scoped to
-    // the non-test build so that it goes stale, and fails the build, the
-    // moment the match-geometry pass starts consuming it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by match geometry"))]
     pub(crate) glyph_lines: Vec<Option<u32>>,
     /// Writing direction of each visual line, parallel to the line index
     /// stored in `glyph_lines`. A line's own baseline direction, not the
     /// page's dominant one, so a quarter-turn run reports the axis it
     /// actually advances along.
-    // Scoped to the non-test build for the same reason as `glyph_lines`
-    // above: only the unit tests read it so far, and the expectation is
-    // meant to go stale once the match-geometry pass consumes it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by match geometry"))]
     pub(crate) line_dirs: Vec<(f64, f64)>,
 }
 
@@ -324,13 +316,7 @@ pub fn search_page_text(page: &ExtractedPageText, query: &str) -> Vec<TextMatch>
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let quads = coalesce_match_quads(
-            &glyph_indices
-                .iter()
-                .filter_map(|glyph_index| page.glyphs.get(*glyph_index))
-                .map(|glyph| glyph.quad)
-                .collect::<Vec<_>>(),
-        );
+        let quads = coalesce_match_quads(page, &glyph_indices);
         if !quads.is_empty() {
             matches.push(TextMatch {
                 text: index
@@ -353,89 +339,148 @@ pub fn search_page_text(page: &ExtractedPageText, query: &str) -> Vec<TextMatch>
     matches
 }
 
-/// Vertical slack, in points, within which two match rects count as the
-/// same row for ordering purposes.
-const MATCH_ROW_TOLERANCE: f64 = 1.5;
+/// Fraction of the smaller of the run's and the incoming glyph's
+/// perpendicular extent that an along-baseline gap must exceed to break a
+/// match into two quads. Wide enough to absorb inter-word spacing, narrow
+/// enough that a tab-sized column gap is not painted over.
+const MATCH_GAP_HEIGHT_RATIO: f64 = 0.8;
 
-fn coalesce_match_quads(quads: &[Quad]) -> Vec<Quad> {
-    let mut rects = quads
-        .iter()
-        .map(|quad| quad.bounding_rect())
-        .collect::<Vec<_>>();
-    // Row membership is assigned as a key rather than decided inside the
-    // comparator. A comparator that switches between the y and x axes
-    // depending on a tolerance is not transitive, and the sort implementation
-    // rejects it at runtime. Bucketing first, then sorting on (row, x), is a
-    // total order by construction and groups upright text identically.
-    let mut ordered = assign_match_rows(&mut rects);
-    ordered.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.x.total_cmp(&right.1.x)));
+/// The matched glyphs of one line, accumulated in that line's own frame:
+/// the extent along the baseline and the extent perpendicular to it.
+struct MatchRun {
+    along_start: f64,
+    along_end: f64,
+    perp_start: f64,
+    perp_end: f64,
+}
 
-    let mut merged = Vec::<Rect>::new();
-    for (_, rect) in ordered {
-        let Some(previous) = merged.last_mut() else {
-            merged.push(rect);
+impl MatchRun {
+    fn new(along: (f64, f64), perp: (f64, f64)) -> Self {
+        Self {
+            along_start: along.0,
+            along_end: along.1,
+            perp_start: perp.0,
+            perp_end: perp.1,
+        }
+    }
+
+    fn extend(&mut self, along: (f64, f64), perp: (f64, f64)) {
+        self.along_start = self.along_start.min(along.0);
+        self.along_end = self.along_end.max(along.1);
+        self.perp_start = self.perp_start.min(perp.0);
+        self.perp_end = self.perp_end.max(perp.1);
+    }
+
+    /// Whether a glyph starting at `along.0` continues this run or begins
+    /// a new one. Both heights are the line-perpendicular extent, never
+    /// the axis-aligned bbox height, so the threshold means the same
+    /// thing on a rotated line as on an upright one; for an upright line
+    /// the two are the same number.
+    fn continues(&self, along: (f64, f64), perp: (f64, f64)) -> bool {
+        let height = (self.perp_end - self.perp_start)
+            .min(perp.1 - perp.0)
+            .max(1.0);
+        along.0 - self.along_end <= height * MATCH_GAP_HEIGHT_RATIO
+    }
+
+    /// The run's four corners, back in page space, walked so the first
+    /// edge runs along the writing direction. `(along, perp)` maps to
+    /// `(along * dx - perp * dy, along * dy + perp * dx)`, the inverse of
+    /// the projection that produced the extents. The result is always a
+    /// positively-wound parallelogram, because the cross product of its
+    /// first two edges is `(along_end - along_start) * (perp_end -
+    /// perp_start)`, so a consumer that needs a parallelogram, such as
+    /// label placement, can never be handed a degenerate one. For
+    /// `dir = (1.0, 0.0)` it reduces to [`Rect::to_quad`] on the run's
+    /// bounding rect.
+    fn to_quad(&self, dir: (f64, f64)) -> Quad {
+        let corner = |along: f64, perp: f64| Point {
+            x: along * dir.0 - perp * dir.1,
+            y: along * dir.1 + perp * dir.0,
+        };
+        Quad {
+            points: [
+                corner(self.along_start, self.perp_start),
+                corner(self.along_end, self.perp_start),
+                corner(self.along_end, self.perp_end),
+                corner(self.along_start, self.perp_end),
+            ],
+        }
+    }
+}
+
+/// Turns the glyphs a query matched into the quads that highlight it.
+///
+/// The glyphs are grouped by the visual line they joined during assembly,
+/// which is the same grouping that decided the reading order the match was
+/// found in, and each line's run is measured in that line's own writing
+/// direction. A quarter-turn line therefore returns one rotated box rather
+/// than one box per glyph, and a diagonal line returns a box along its
+/// baseline rather than one spanning its diagonal.
+///
+/// Quads are returned as they are, with no padding. An earlier version
+/// inflated each one by a fraction of its height so highlights covered
+/// ascenders and descenders, but the same geometry feeds redaction
+/// targets, and in densely-packed CJK text the inflation over-selected
+/// neighbouring glyphs. Padding for visual highlighting belongs to the UI
+/// layer, which can inflate the returned quads without changing what the
+/// engine removes.
+fn coalesce_match_quads(page: &ExtractedPageText, glyph_indices: &[usize]) -> Vec<Quad> {
+    let mut by_line: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    // Every glyph a match can name joined a line: the display arrays only
+    // ever hold glyphs the visual pass placed, and those are exactly the
+    // glyphs the line grouper clustered. A glyph without one would still
+    // be covered, by its own untouched quad, rather than dropped from the
+    // match.
+    let mut unlined = Vec::new();
+    for glyph_index in glyph_indices.iter().copied() {
+        let Some(glyph) = page.glyphs.get(glyph_index) else {
             continue;
         };
-        if should_merge_match_rects(*previous, rect) {
-            let next_x = previous.x.min(rect.x);
-            let next_y = previous.y.min(rect.y);
-            let next_max_x = previous.max_x().max(rect.max_x());
-            let next_max_y = previous.max_y().max(rect.max_y());
-            *previous = Rect {
-                x: next_x,
-                y: next_y,
-                width: next_max_x - next_x,
-                height: next_max_y - next_y,
-            };
-        } else {
-            merged.push(rect);
+        match page.glyph_lines.get(glyph_index).copied().flatten() {
+            Some(line_index) => by_line.entry(line_index).or_default().push(glyph_index),
+            None => unlined.push(glyph.quad),
         }
     }
 
-    merged
-        .into_iter()
-        .map(expand_match_rect)
-        .map(Rect::to_quad)
-        .collect()
-}
+    // Lines come out in display order, which is the order the match's own
+    // text reads in, and each line's glyphs are re-sorted along their
+    // baseline because `glyph_indices` arrives in content-stream draw
+    // order.
+    let mut quads = Vec::new();
+    for (line_index, mut members) in by_line {
+        let dir = page
+            .line_dirs
+            .get(line_index as usize)
+            .copied()
+            .unwrap_or((1.0, 0.0));
+        members.sort_by(|left, right| {
+            glyph_along_extent(&page.glyphs[*left], dir)
+                .0
+                .total_cmp(&glyph_along_extent(&page.glyphs[*right], dir).0)
+        });
 
-/// Buckets match rects into rows by walking them top to bottom and starting a
-/// new row whenever the top edge drops more than [`MATCH_ROW_TOLERANCE`] below
-/// the row's reference value. The reference is the first rect of the row, so a
-/// run of rects that each drift slightly still lands in one row while a real
-/// line break splits.
-fn assign_match_rows(rects: &mut [Rect]) -> Vec<(usize, Rect)> {
-    rects.sort_by(|left, right| right.y.total_cmp(&left.y));
-
-    let mut rows = Vec::with_capacity(rects.len());
-    let mut row_index = 0usize;
-    let mut row_reference: Option<f64> = None;
-    for rect in rects.iter().copied() {
-        match row_reference {
-            None => row_reference = Some(rect.y),
-            Some(reference) if reference - rect.y > MATCH_ROW_TOLERANCE => {
-                row_index += 1;
-                row_reference = Some(rect.y);
+        let mut run: Option<MatchRun> = None;
+        for glyph_index in members {
+            let glyph = &page.glyphs[glyph_index];
+            let along = glyph_along_extent(glyph, dir);
+            let perp = glyph_perp_extent(glyph, dir);
+            match run.as_mut() {
+                Some(current) if current.continues(along, perp) => current.extend(along, perp),
+                Some(current) => {
+                    quads.push(current.to_quad(dir));
+                    run = Some(MatchRun::new(along, perp));
+                }
+                None => run = Some(MatchRun::new(along, perp)),
             }
-            Some(_) => {}
         }
-        rows.push((row_index, rect));
+        if let Some(current) = run {
+            quads.push(current.to_quad(dir));
+        }
     }
-    rows
-}
 
-fn should_merge_match_rects(left: Rect, right: Rect) -> bool {
-    let vertical_overlap = left.max_y().min(right.max_y()) - left.y.max(right.y);
-    let minimum_height = left.height.min(right.height).max(1.0);
-    let horizontal_gap = right.x - left.max_x();
-    vertical_overlap >= minimum_height * 0.45 && horizontal_gap <= minimum_height * 0.8
-}
-
-fn expand_match_rect(rect: Rect) -> Rect {
-    // Return the rect as-is without padding. Padding for visual highlighting
-    // should be applied at the UI layer. Using padded geometry for redaction
-    // causes over-selection in densely-packed CJK text.
-    rect
+    quads.extend(unlined);
+    quads
 }
 
 /// Folds the page's stored display characters into the normalized form
@@ -797,6 +842,23 @@ fn glyph_along_extent(glyph: &Glyph, dir: (f64, f64)) -> (f64, f64) {
         let along = point.x * dir.0 + point.y * dir.1;
         start = start.min(along);
         end = end.max(along);
+    }
+    (start, end)
+}
+
+/// The glyph's extent perpendicular to `dir`, as (start, end), signed the
+/// same way as [`glyph_axis_coords`]'s second component so the two can be
+/// mixed in one frame. Taken from the quad rather than the bounding rect,
+/// so a rotated glyph reports the height it actually has across its own
+/// line instead of the inflated axis-aligned one. For `dir = (1.0, 0.0)`
+/// this returns exactly (bbox.y, bbox.max_y()).
+fn glyph_perp_extent(glyph: &Glyph, dir: (f64, f64)) -> (f64, f64) {
+    let mut start = f64::INFINITY;
+    let mut end = f64::NEG_INFINITY;
+    for point in glyph.quad.points {
+        let perp = -point.x * dir.1 + point.y * dir.0;
+        start = start.min(perp);
+        end = end.max(perp);
     }
     (start, end)
 }
@@ -2614,9 +2676,9 @@ mod tests {
     use super::{
         CompositeEncoding, CompositeFont, DecodedGlyph, ExtractOptions, ExtractedPageText, Glyph,
         LoadedFont, SimpleEncoding, SimpleEncodingBase, SimpleFont, TextOrder,
-        WORD_GAP_HEIGHT_RATIO, build_search_index, build_visual_lines, coalesce_match_quads,
-        decode_composite_glyphs, decode_font_glyphs, glyph_along_extent, glyph_axis_coords,
-        glyph_baseline_dir, search_page_text,
+        WORD_GAP_HEIGHT_RATIO, build_search_index, build_visual_lines, decode_composite_glyphs,
+        decode_font_glyphs, glyph_along_extent, glyph_axis_coords, glyph_baseline_dir,
+        search_page_text,
     };
     use pdf_graphics::{Matrix, Point, Quad, Rect};
     use std::collections::BTreeMap;
@@ -3563,41 +3625,99 @@ mod tests {
 
     #[test]
     fn coalesces_adjacent_glyph_quads_into_match_regions() {
-        let quads = vec![
-            Quad {
-                points: [
-                    Point { x: 10.0, y: 20.0 },
-                    Point { x: 14.0, y: 20.0 },
-                    Point { x: 14.0, y: 30.0 },
-                    Point { x: 10.0, y: 30.0 },
-                ],
-            },
-            Quad {
-                points: [
-                    Point { x: 14.3, y: 20.0 },
-                    Point { x: 18.5, y: 20.0 },
-                    Point { x: 18.5, y: 30.0 },
-                    Point { x: 14.3, y: 30.0 },
-                ],
-            },
-            Quad {
-                points: [
-                    Point { x: 50.0, y: 5.0 },
-                    Point { x: 54.0, y: 5.0 },
-                    Point { x: 54.0, y: 15.0 },
-                    Point { x: 50.0, y: 15.0 },
-                ],
-            },
+        // Three 9.5 x 12.0 glyphs on one baseline: A and B touch, C sits
+        // 30.7pt past B. The word-gap rule (0.12 of the height, 1.44pt)
+        // puts a space before C, and the merge rule (0.8 of it, 9.6pt)
+        // splits the run there, so the match covers "AB" and "C" with the
+        // gap between them left alone.
+        let glyphs = vec![
+            make_glyph('A', 10.0, 20.0),
+            make_glyph('B', 19.8, 20.0),
+            make_glyph('C', 60.0, 20.0),
         ];
+        let page = page_of("ABC", glyphs);
+        assert_eq!(page.text, "AB C");
 
-        let merged = coalesce_match_quads(&quads);
-        assert_eq!(merged.len(), 2);
-        let first = merged[0].bounding_rect();
+        let matches = search_page_text(&page, "AB C");
+        assert_eq!(matches.len(), 1, "expected one match, got {matches:?}");
+        let quads = &matches[0].quads;
+        assert_eq!(quads.len(), 2, "the wide gap must split the run");
+        let first = quads[0].bounding_rect();
         assert_eq!(
             first.x, 10.0,
-            "without padding, rect should start at exact glyph boundary"
+            "without padding, the quad should start at the exact glyph boundary"
         );
-        assert_eq!(first.max_x(), 18.5, "first two glyphs should be merged");
+        assert_eq!(first.max_x(), 29.3, "the touching glyphs should be merged");
+        assert_eq!(quads[1].bounding_rect().x, 60.0);
+    }
+
+    #[test]
+    fn a_rotated_line_coalesces_into_one_quad_in_its_own_frame() {
+        // Three quarter-turn glyphs stacked up a fixed column. Their
+        // axis-aligned boxes only touch edge to edge, so a coalescer
+        // working in page axes leaves one quad per glyph; measuring the
+        // extents along the line's own direction gives a single box, with
+        // the first corner pair running along the advance.
+        let glyphs = vec![
+            make_rotated_glyph('A', 100.0, 200.0),
+            make_rotated_glyph('B', 100.0, 209.5),
+            make_rotated_glyph('C', 100.0, 219.0),
+        ];
+        let page = page_of("ABC", glyphs);
+        assert_eq!(page.text, "ABC");
+
+        let matches = search_page_text(&page, "ABC");
+        assert_eq!(matches.len(), 1, "expected one match, got {matches:?}");
+        assert_eq!(
+            matches[0].quads.len(),
+            1,
+            "a rotated line is one run, got {:?}",
+            matches[0].quads
+        );
+        let points = matches[0].quads[0].points;
+        let expected = [
+            (112.0, 200.0),
+            (112.0, 228.5),
+            (100.0, 228.5),
+            (100.0, 200.0),
+        ];
+        for (index, (x, y)) in expected.into_iter().enumerate() {
+            assert!(
+                (points[index].x - x).abs() < 1e-9 && (points[index].y - y).abs() < 1e-9,
+                "corner {index} should be ({x}, {y}), got {:?}",
+                points[index]
+            );
+        }
+        // The quad is tight: 12.0 across the column by 28.5 up it, not the
+        // square its own bounding box would suggest for a longer run.
+        let bounds = matches[0].quads[0].bounding_rect();
+        assert_eq!((bounds.width, bounds.height), (12.0, 28.5));
+    }
+
+    #[test]
+    fn a_rotated_line_still_splits_on_a_wide_along_baseline_gap() {
+        // Same column, but the third glyph is pushed 20pt further up:
+        // past the 0.8 * 12.0 merge tolerance measured along the line,
+        // not across the page. Splitting has to follow the same axis the
+        // coalescing does.
+        let glyphs = vec![
+            make_rotated_glyph('A', 100.0, 200.0),
+            make_rotated_glyph('B', 100.0, 209.5),
+            make_rotated_glyph('C', 100.0, 239.0),
+        ];
+        let page = page_of("ABC", glyphs);
+        assert_eq!(page.text, "AB C");
+
+        let matches = search_page_text(&page, "AB C");
+        assert_eq!(matches.len(), 1, "expected one match, got {matches:?}");
+        assert_eq!(
+            matches[0].quads.len(),
+            2,
+            "the along-baseline gap must split the run, got {:?}",
+            matches[0].quads
+        );
+        assert_eq!(matches[0].quads[0].bounding_rect().max_y(), 219.0);
+        assert_eq!(matches[0].quads[1].bounding_rect().y, 239.0);
     }
 
     #[test]

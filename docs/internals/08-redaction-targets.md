@@ -71,9 +71,14 @@ Normalization is the only place where input validation occurs. All downstream pi
 - `intersects_rect(rect)` — compares the axis-aligned bounding box of the target's quads against the provided rect. O(1).
 - `intersects_quad(quad)` — compares the bounding box of the target's quads against the bounding box of the provided quad. O(1).
 
-Both are AABB approximations. For axis-aligned text (the overwhelmingly common case), the approximation is exact. For rotated text, the bounding box is a conservative over-approximation: it may flag content as intersecting when the actual quads do not overlap. The consequence is a false-positive redaction in a rare case, which is the safe direction for a security tool.
+Both are AABB approximations. For axis-aligned text (the overwhelmingly common case), the approximation is exact. For rotated text, the bounding box is a conservative over-approximation: it may flag content as intersecting when the actual quads do not overlap. The consequence is a false-positive redaction, which is the safe direction for a security tool, but it is no longer a rare case by construction.
 
-Precise polygon intersection (e.g. SAT or Sutherland-Hodgman) would be more accurate for rotated quads but would complicate the implementation without meaningful benefit for the current supported text subset.
+**Rotated targets are now routine.** Match coalescing measures each run in its own line's frame (`07-search-geometry.md §6`), so `search_text` hands back genuinely rotated quads whenever the matched line is rotated, and a caller wiring search straight into a plan feeds them to these two methods. The quad got tighter; the intersection did not. `Quad::intersects_quad` compares bounding rects, and a tight 45-degree quad has the same bounding rect as the axis-aligned box it replaced, so redacting the `"Secret"` match on `diagonal-text.pdf` in strip mode removes the same eight glyphs it always did: the six matched, plus the `l` and the space that fall inside the diagonal's bounding box.
+
+Precise polygon intersection (a separating-axis test) is therefore future work rather than a rejected idea. It would cut that removal to the six matched glyphs, and it reduces to AABB overlap for axis-aligned inputs, so upright documents would be unaffected. Two things have to be decided with it, not after it:
+
+- `intersects_rect` also ORs in `self.bounds`, the union bounding box of the whole quad group. That term drives vector-path and annotation removal, so a diagonal or multi-row group still removes every path and annotation under its union box no matter how tight the individual quads are. Dropping it is a separable behaviour change with its own blast radius.
+- Image masking clips each target quad to its bounding rect before inverse-mapping into image space, so a rotated match over an image masks the bounding box either way.
 
 ## 5. The three redaction modes
 

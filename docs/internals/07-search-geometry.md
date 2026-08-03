@@ -67,41 +67,44 @@ Given a query string, the match pipeline is:
 2. Call `str::find()` on the normalized text to get a byte-offset range `[start, end)`.
 3. Map `start` and `end` through `normalized_to_display` to get display character positions.
 4. Map display positions through `display_to_glyph` to get glyph indices (skipping `None` entries for synthetic characters).
-5. Retrieve the page-space quad from each matched glyph.
-6. Pass the quad set to `coalesce_match_quads`.
+5. Collect the matched glyph indices.
+6. Pass the page and those indices to `coalesce_match_quads`.
 
 ## 6. Quad coalescing
 
-Individual per-glyph quads are merged into a smaller set of visually coherent highlight rectangles.
+Per-glyph quads are merged into a smaller set of visually coherent highlight quads. The merge happens in each line's own frame, so the result follows the text at every angle rather than only when the text is upright.
 
-### Sort order
+### Grouping and sort order
 
-Quads are sorted before merging:
+The coalescer takes the match's glyph *indices*, not their quads, so it can read the visual line each glyph joined during page assembly (`glyph_lines`) and that line's writing direction (`line_dirs`). This is the same grouping that produced the reading order the match was found in, so the highlight and the text agree by construction rather than by a second, independently-tuned rule.
 
-- Different visual lines: by descending `rect.y`, the rect's bottom edge (top-to-bottom).
-- Same visual line (bottom edges within 1.5 pt): by ascending `rect.x` (left-to-right).
-
-The 1.5 pt figure is used as a comparator branch rather than as a bucketing key, which is what makes the comparator intransitive. See `13-limitations.md`.
+- **Across lines:** groups are emitted in display-line order, which is the order the match's own text reads in.
+- **Within a line:** members are re-sorted by the start of their extent along that line's writing direction. Glyph indices arrive in content-stream draw order, which is not reading order.
 
 ### Merge condition
 
-Two adjacent quads are merged if both:
+Within a line, a glyph continues the current run unless the along-baseline gap between the run's end and the glyph's start exceeds `min(run_height, glyph_height) * 0.8`. Both heights are the extent *perpendicular to the line*, projected from the glyph quads, never the axis-aligned bbox height, so the threshold means the same thing on a rotated line as on an upright one; for an upright line the two are the same number.
 
-- `vertical_overlap ≥ min_height * 0.45` — they share enough vertical extent to be on the same line.
-- `horizontal_gap ≤ min_height * 0.8` — the gap between them is not too large.
+The old rule also required `vertical_overlap ≥ min_height * 0.45` to decide two quads shared a line. Line membership now answers that question directly, so the overlap clause is gone. The gap clause is not: without it, a match spanning a tab-sized column gap comes back as one solid quad painted over the whitespace.
 
-### Axis-aligned, unlike the clustering above
+### Building the quad
 
-Coalescing is the one stage that still assumes upright text. It reduces each glyph quad to its axis-aligned bounding rect before sorting and merging, and the two conditions above are then measured on boxes that no longer describe the line. The failure has two regimes, in opposite directions:
+Each run's extents are collected in the line's frame (`along = x·dx + y·dy`, `perp = -x·dy + y·dx`) and mapped back to page space with `(along·dx − perp·dy, along·dy + perp·dx)`, walked so the first edge runs along the writing direction. Two properties follow:
 
-- **Quarter turns.** The line runs perpendicular to the axis the merge conditions test, so `horizontal_gap` between vertically stacked glyphs is negative but `vertical_overlap` is zero, and nothing merges. `search_text(0, "Secret")` on `rotated-text.pdf` returns six quads, one per glyph. They tile the line exactly, with no gap, so coverage is correct and only the highlight shape suffers.
-- **Diagonals.** Here the bounding boxes of neighbouring glyphs overlap heavily, so the conditions *over*-hold and everything merges into a single axis-aligned box spanning the line's full diagonal extent. `search_text(0, "Secret")` on `diagonal-text.pdf` returns one quad of 56.0 × 56.0 pt against a true rotated extent of 64.8 × 14.4 pt, a factor of 3.36. That direction matters more than the first: the box covers glyphs the query never matched, so a redaction driven straight from these quads removes more than the caller asked for.
+- **The result is always a positively-wound parallelogram**, because the cross product of its first two edges is `(along_end − along_start) · (perp_end − perp_start) > 0`. A consumer that needs a parallelogram, such as label placement in `pdf_redact`, can never be handed a degenerate one.
+- **Upright text is unchanged.** For `dir = (1, 0)` the projection is the identity and the output is exactly what the axis-aligned coalescer produced. A full-corpus sweep, every fixture × every 1-, 2-, and 3-word substring of its extracted text, 309 queries, found 279 byte-identical. All 30 that changed belong to `rotated-text.pdf`, `diagonal-text.pdf`, `angled-text.pdf`, `dense-layout.pdf`, `sub-pt-dense-layout.pdf`, and `ultra-dense-layout.pdf`. No match count and no match text changed anywhere.
 
-See `13-limitations.md` for the same numbers alongside the known total-order panic in the sort.
+### The hard cases, measured
+
+- **Quarter turns.** `search_text(0, "Secret")` on `rotated-text.pdf` returns **one** quad, `[(202.16, 286.4), (202.16, 351.2), (187.76, 351.2), (187.76, 286.4)]`, running up the page, instead of six stacked per-glyph boxes. `"Rotated Secret"` is likewise one quad, y 200.0 to y 351.2.
+- **Diagonals.** The same query on `diagonal-text.pdf` returns one quad along the baseline, `[(170.2584, 267.2037), (216.0792, 313.0245), (205.8968, 323.2068), (160.0761, 277.3861)]`: 64.8 × 14.4 pt and 933.13 pt², against the 56.0 × 56.0 pt box (3136.35 pt²) the axis-aligned coalescer produced. That is the 3.36× over-coverage, gone from the highlight and from the painted fill.
+- **Cross-row matches.** A query spanning three rows 1 pt apart on `ultra-dense-layout.pdf` returns one quad per row instead of one box over all three, and each row's quad starts where that row's *matched* text starts, x 91.2 for the first row rather than x 72.0 where an unmatched prefix sits.
+
+**This does not change what a redaction removes.** `Quad::intersects_quad` compares bounding rects (`08-redaction-targets.md §4`), and the tight diagonal quad's bounding rect *is* the old 56.0 × 56.0 box, so strip mode still takes the same eight glyphs on `diagonal-text.pdf`. What improves is the highlight, the painted fill, and label placement: a labelled rotated match now gets the line's own 64.8 × 14.4 frame instead of a 14.4 × 10.8 per-glyph box, and is no longer reported clipped.
 
 ### No padding
 
-Merged rects are converted to quads as they are. `expand_match_rect` is deliberately an identity function: an earlier version inflated each quad by a fraction of its height so highlights covered ascenders and descenders, but the same geometry is what feeds redaction targets, and in densely-packed CJK text the inflation over-selected neighbouring glyphs. Padding for visual highlighting belongs to the UI layer, which can inflate the returned quads without affecting what the engine removes.
+Quads are returned as they are. The coalescer deliberately applies no padding: an earlier version inflated each quad by a fraction of its height so highlights covered ascenders and descenders, but the same geometry is what feeds redaction targets, and in densely-packed CJK text the inflation over-selected neighbouring glyphs. Padding for visual highlighting belongs to the UI layer, which can inflate the returned quads without affecting what the engine removes.
 
 ## 7. Why it was coded this way
 
@@ -114,7 +117,8 @@ Merged rects are converted to quads as they are. `expand_match_rect` is delibera
 | Byte-indexed `normalized_to_display` | Rust's `str::find()` returns byte offsets, not char indices. Byte indexing makes the mapping direct and correct for all UTF-8 input. |
 | Synthetic spaces for gaps | PDF glyph sequences contain no explicit inter-word spaces; gaps must be inferred from geometry. |
 | Quad coalescing | Per-character highlight boxes produce hundreds of tiny rectangles for a single match and look incorrect in viewers. Coalesced quads produce clean word or line highlights. |
-| Empirical thresholds (0.12 word gap, 0.10 line tolerance, 0.999 axis agreement, 1pt restart slack, 0.45 and 0.8 merge) | Tuned against real-world PDFs with varying font sizes, leading, and column layouts, and in the word gap's case measured against an independent extractor. Hard boundaries do not exist in the PDF specification. |
+| Coalescing in the line's own frame, from line membership | The axis-aligned bounding rect of a rotated glyph describes neither the line nor the run. Reusing the grouping that produced the reading order, rather than re-deriving one from the quads, is also what keeps the highlight and the matched text from drifting apart. |
+| Empirical thresholds (0.12 word gap, 0.10 line tolerance, 0.999 axis agreement, 1pt restart slack, 0.8 merge gap) | Tuned against real-world PDFs with varying font sizes, leading, and column layouts, and in the word gap's case measured against an independent extractor. Hard boundaries do not exist in the PDF specification. |
 
 ## 8. What would break
 
@@ -125,3 +129,5 @@ Merged rects are converted to quads as they are. `expand_match_rect` is delibera
 - **Rebuilding the display arrays inside the search index:** Extraction and search can then disagree about what the page says, which is exactly the class of bug the single assembly pass removes.
 - **Too-aggressive line merging (raising thresholds):** Lines that are visually separate get merged; a query that spans the boundary of two paragraphs matches text that does not appear adjacent to the reader.
 - **No quad coalescing:** Each matched glyph produces an individual highlight rectangle, resulting in hundreds of overlapping boxes per word and incorrect visual output in PDF viewers.
+- **Coalescing in page axes again:** A quarter-turn line returns one box per glyph and a diagonal line returns one box spanning its full diagonal, 3.36× the area it should cover on `diagonal-text.pdf`.
+- **Dropping the along-baseline gap split:** A match spanning a tab-sized column gap returns one solid quad painted over the whitespace, and a redaction driven from it removes text the query never matched.

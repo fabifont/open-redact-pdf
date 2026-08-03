@@ -202,6 +202,8 @@ type TextMatch = {
 }
 ```
 
+One quad per run of matched glyphs on a visual line, tight in that line's own writing direction, so a match on a rotated or diagonal line is a rotated quad and not an axis-aligned box around it. The four points are always a parallelogram walked with the first edge along the writing direction, which is what lets them be passed straight to a `quadGroup` target and stamped with a label in the line's orientation. Quads are ordered top-to-bottom, then along the baseline.
+
 ### `ApplyReport`
 
 ```ts

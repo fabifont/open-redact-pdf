@@ -10,6 +10,54 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(root.join(name)).expect("fixture should exist")
 }
 
+/// Asserts a match quad's four corners in order, to a hundredth of a point.
+/// Corner *order* is part of the contract: the first edge runs along the
+/// line's writing direction, which is what lets a label be stamped in the
+/// line's own orientation.
+fn assert_quad_corners(quad: pdf_graphics::Quad, expected: [(f64, f64); 4], what: &str) {
+    for (index, (x, y)) in expected.into_iter().enumerate() {
+        let point = quad.points[index];
+        assert!(
+            (point.x - x).abs() < 0.01 && (point.y - y).abs() < 0.01,
+            "{what}: corner {index} should be ({x}, {y}), got ({}, {})",
+            point.x,
+            point.y
+        );
+    }
+}
+
+/// A plan that removes the targeted glyphs and paints nothing, so a test
+/// can read the removal a geometry change drives without a fill or a
+/// label in the way.
+fn strip_plan(targets: Vec<RedactionTarget>) -> RedactionPlan {
+    use open_redact_pdf::RedactionMode;
+    RedactionPlan {
+        targets,
+        mode: Some(RedactionMode::Strip),
+        fill_color: None,
+        overlay_text: None,
+        remove_intersecting_annotations: Some(false),
+        strip_metadata: Some(false),
+        strip_attachments: Some(false),
+        sanitize_hidden_ocgs: None,
+    }
+}
+
+/// Shoelace area of a match quad. A rotated quad and its axis-aligned
+/// bounding box can share every extent while differing several-fold in
+/// area, so area is what separates "follows the line" from "spans the
+/// line's diagonal".
+fn quad_area(quad: pdf_graphics::Quad) -> f64 {
+    let points = quad.points;
+    let mut sum = 0.0;
+    for index in 0..4 {
+        let current = points[index];
+        let next = points[(index + 1) % 4];
+        sum += current.x * next.y - next.x * current.y;
+    }
+    sum.abs() / 2.0
+}
+
 #[test]
 fn extracts_text_from_simple_fixture() {
     let document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
@@ -81,29 +129,229 @@ fn rotated_page_text_is_searchable_in_reading_order() {
         matches[0].text, "Rotated Secret",
         "the rotated line must come back in reading order"
     );
-    // Match coalescing (`coalesce_match_quads`) still works on
-    // axis-aligned rects: it merges left-to-right and requires vertical
-    // overlap, so the stacked per-glyph boxes of a vertical line never
-    // join and the match reports one quad per glyph. Every glyph is
-    // covered, so redaction stays correct, but the highlight is not yet
-    // a single box. Tightening the coalescer along the baseline is
-    // separate work from line clustering.
+    // Match coalescing groups the matched glyphs by the visual line they
+    // joined and builds one quad per run in that line's own frame, so the
+    // stacked per-glyph boxes of a quarter-turn line collapse into a
+    // single rotated box instead of fourteen. The corners are emitted
+    // along the writing direction first: the line advances up the page,
+    // so corner 0 to corner 1 runs from y 200.0 to y 351.2 at the
+    // column's right edge.
     assert_eq!(
         matches[0].quads.len(),
-        "Rotated Secret".chars().count(),
-        "axis-aligned coalescing leaves one quad per glyph on a vertical line"
+        1,
+        "a quarter-turn line must coalesce into one quad, got {:?}",
+        matches[0].quads
+    );
+    assert_quad_corners(
+        matches[0].quads[0],
+        [
+            (202.16, 200.0),
+            (202.16, 351.2),
+            (187.76, 351.2),
+            (187.76, 200.0),
+        ],
+        "rotated \"Rotated Secret\"",
     );
 
     for query in ["Rot", "ted", "Secret"] {
+        let partial = document
+            .search_text(0, query)
+            .expect("search should succeed");
         assert_eq!(
-            document
-                .search_text(0, query)
-                .expect("search should succeed")
-                .len(),
+            partial.len(),
             1,
             "query {query} should match once on the rotated page"
         );
+        assert_eq!(
+            partial[0].quads.len(),
+            1,
+            "query {query} should coalesce into one quad, got {:?}",
+            partial[0].quads
+        );
     }
+
+    // The tail of the line, pinned separately: a partial match must sit
+    // where its own glyphs are, not inherit the whole line's extent.
+    let secret = document
+        .search_text(0, "Secret")
+        .expect("search should succeed");
+    assert_quad_corners(
+        secret[0].quads[0],
+        [
+            (202.16, 286.4),
+            (202.16, 351.2),
+            (187.76, 351.2),
+            (187.76, 286.4),
+        ],
+        "rotated \"Secret\"",
+    );
+}
+
+#[test]
+fn diagonal_match_quads_follow_the_line_instead_of_its_diagonal() {
+    // diagonal-text.pdf runs at 45 degrees. Coalescing in axis-aligned
+    // rects used to merge the whole run into one box spanning the line's
+    // full diagonal extent, 56.0 x 56.0 pt for a run whose true extent
+    // along its own baseline is 64.8 x 14.4 pt. The direction-aware
+    // coalescer measures both extents in the line's frame, so the quad is
+    // a tight rotated box and its area drops by the documented 3.36x.
+    let document = PdfDocument::open(&fixture("diagonal-text.pdf")).expect("fixture should open");
+    let matches = document
+        .search_text(0, "Secret")
+        .expect("search should succeed");
+    assert_eq!(matches.len(), 1, "expected one match, got {matches:?}");
+    assert_eq!(
+        matches[0].quads.len(),
+        1,
+        "a single diagonal line stays a single quad, got {:?}",
+        matches[0].quads
+    );
+    let quad = matches[0].quads[0];
+    assert_quad_corners(
+        quad,
+        [
+            (170.2584, 267.2037),
+            (216.0792, 313.0245),
+            (205.8968, 323.2068),
+            (160.0761, 277.3861),
+        ],
+        "diagonal \"Secret\"",
+    );
+    let area = quad_area(quad);
+    assert!(
+        (area - 933.13).abs() < 1.0,
+        "tight diagonal quad should cover ~933.13 pt^2, not the 3136.35 pt^2 of its own bounding box; got {area}"
+    );
+
+    // The quad is tighter; the *removal* it drives is not, and this test
+    // says so deliberately. `Quad::intersects_quad` compares bounding
+    // rects only, and the tight quad's bounding rect is exactly the
+    // 56.0 x 56.0 box the old coalescer produced, so strip mode still
+    // takes the two glyphs ("l" and the space) that sit inside the
+    // diagonal's bounding box without being part of the match. Narrowing
+    // that needs a separating-axis test in pdf_graphics, which is
+    // separate work; this assertion exists so the number cannot drift
+    // unnoticed in either direction.
+    let bounds = quad.bounding_rect();
+    assert!(
+        (bounds.width - 56.0031).abs() < 0.01 && (bounds.height - 56.0031).abs() < 0.01,
+        "the tight quad's bounding box is unchanged, got {bounds:?}"
+    );
+    let mut document = PdfDocument::open(&fixture("diagonal-text.pdf")).expect("fixture opens");
+    let report = document
+        .apply_redactions(strip_plan(vec![RedactionTarget::QuadGroup {
+            page_index: 0,
+            quads: vec![quad.points],
+            label: None,
+        }]))
+        .expect("strip redaction should succeed");
+    assert_eq!(
+        report.text_glyphs_removed, 8,
+        "AABB intersection still selects the six matched glyphs plus the two under the bounding box"
+    );
+    let saved = document.save().expect("save should succeed");
+    let reopened = PdfDocument::open(&saved).expect("saved pdf should reopen");
+    assert_eq!(
+        reopened
+            .extract_text(0)
+            .expect("extraction should succeed")
+            .text,
+        "Diagona"
+    );
+}
+
+#[test]
+fn horizontal_match_quads_are_unchanged_by_direction_aware_coalescing() {
+    // The whole point of measuring extents in the line's own frame is
+    // that for an upright line the frame is the page's, so the output has
+    // to be the same numbers the axis-aligned coalescer produced. These
+    // two quads are copied from the pre-change engine.
+    let document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    let matches = document
+        .search_text(0, "Alpha Beta")
+        .expect("search should succeed");
+    assert_eq!(matches.len(), 1, "expected one match, got {matches:?}");
+    assert_eq!(
+        matches[0].quads.len(),
+        2,
+        "one quad per row, got {:?}",
+        matches[0].quads
+    );
+    assert_quad_corners(
+        matches[0].quads[0],
+        [
+            (172.8, 697.12),
+            (244.8, 697.12),
+            (244.8, 716.32),
+            (172.8, 716.32),
+        ],
+        "simple-text row 1",
+    );
+    assert_quad_corners(
+        matches[0].quads[1],
+        [
+            (72.0, 665.12),
+            (129.6, 665.12),
+            (129.6, 684.32),
+            (72.0, 684.32),
+        ],
+        "simple-text row 2",
+    );
+}
+
+#[test]
+fn wide_gaps_inside_one_line_split_the_match_instead_of_being_painted_over() {
+    // Line membership decides which glyphs share a quad, but not how many
+    // quads that line gets: a run still breaks where the along-baseline
+    // gap exceeds four fifths of the run's height, so a match spanning a
+    // tab-sized gap does not come back as one solid box painted over the
+    // whitespace. Dropping that split is invisible to every other test in
+    // this file, which is why this one exists.
+    let document = PdfDocument::open(&fixture("tj-kerned-words.pdf")).expect("fixture should open");
+    let matches = document
+        .search_text(0, "Mario Rossi")
+        .expect("search should succeed");
+    assert_eq!(matches.len(), 1, "expected one match, got {matches:?}");
+    assert_eq!(
+        matches[0].quads.len(),
+        2,
+        "the 10.8pt inter-word gap must split the run, got {:?}",
+        matches[0].quads
+    );
+    let first = matches[0].quads[0].bounding_rect();
+    let second = matches[0].quads[1].bounding_rect();
+    assert!(
+        (first.max_x() - 108.0).abs() < 0.01 && (second.x - 118.8).abs() < 0.01,
+        "the gap between the words must survive, got {first:?} then {second:?}"
+    );
+
+    // The other side of the same threshold. tc-spread-items.pdf spreads
+    // one operator's glyphs with `12 Tc` until another operator's glyph
+    // lands between them, so "PR T" carries a 4.0pt gap before "T": wide
+    // enough for a word break (0.12 of the height) but well inside the
+    // merge tolerance (0.8 of it), so it stays one quad exactly as it did
+    // before. The two fixtures pin the threshold from both sides.
+    let spread = PdfDocument::open(&fixture("tc-spread-items.pdf")).expect("fixture should open");
+    let spread_matches = spread
+        .search_text(0, "PR T")
+        .expect("search should succeed");
+    assert_eq!(spread_matches.len(), 1);
+    assert_eq!(
+        spread_matches[0].quads.len(),
+        1,
+        "a sub-tolerance gap must not split, got {:?}",
+        spread_matches[0].quads
+    );
+    assert_quad_corners(
+        spread_matches[0].quads[0],
+        [
+            (72.0, 618.56),
+            (110.4, 618.56),
+            (110.4, 628.16),
+            (72.0, 628.16),
+        ],
+        "tc-spread-items \"PR T\"",
+    );
 }
 
 #[test]
@@ -1377,6 +1625,47 @@ fn label_too_tall_for_a_short_target_is_reported_clipped() {
 }
 
 #[test]
+fn a_rotated_search_match_gives_its_label_the_whole_line_to_fit_in() {
+    // Labels are stamped in the orientation of one concrete target quad,
+    // so what the coalescer hands back decides what a label has to fit
+    // into. Fourteen per-glyph boxes gave the label a 14.4 x 10.8 frame
+    // and it was reported clipped; the single rotated quad gives it the
+    // line's own 64.8 x 14.4 frame, running up the page, and it fits.
+    let mut document =
+        PdfDocument::open(&fixture("rotated-text.pdf")).expect("fixture should open");
+    let matches = document
+        .search_text(0, "Secret")
+        .expect("search should succeed");
+    assert_eq!(matches.len(), 1);
+    let report = document
+        .apply_redactions(label_plan(vec![RedactionTarget::QuadGroup {
+            page_index: 0,
+            quads: matches[0]
+                .quads
+                .iter()
+                .map(|quad| quad.points)
+                .collect::<Vec<_>>(),
+            label: Some("[NOME_1]".to_string()),
+        }]))
+        .expect("apply should succeed");
+    assert_eq!(report.overlay_labels_applied, 1);
+    assert_eq!(
+        report.overlay_labels_clipped,
+        vec![],
+        "the coalesced rotated quad must be big enough for its label"
+    );
+
+    let saved = document.save().expect("save should succeed");
+    let reopened = PdfDocument::open(&saved).expect("saved pdf should reopen");
+    let text = reopened
+        .extract_text(0)
+        .expect("extraction should succeed")
+        .text;
+    assert!(text.contains("[NOME_1]"), "got: {text}");
+    assert!(!text.contains("Secret"), "got: {text}");
+}
+
+#[test]
 fn label_is_wrapped_in_a_clip_matching_its_concrete_quad() {
     // The counters and the extracted text are both blind to the clip
     // block, so pin the emitted structure: every label must be painted
@@ -2151,23 +2440,49 @@ fn multi_row_match_quads_coalesce_without_panicking() {
     let matches = document
         .search_text(0, "Alpha 1000 Row Beta 2000 Row Gamma")
         .expect("search should succeed");
-    assert!(
-        !matches.is_empty(),
-        "a query spanning three 1pt-apart rows should still match"
+    assert_eq!(
+        matches.len(),
+        1,
+        "a query spanning three 1pt-apart rows should still match once, got {matches:?}"
     );
-    for found in &matches {
-        assert!(
-            !found.quads.is_empty(),
-            "each match should carry at least one quad"
-        );
-        for quad in &found.quads {
-            for point in quad.points {
-                assert!(
-                    point.x.is_finite() && point.y.is_finite(),
-                    "quad points must be finite, got {point:?}"
-                );
-            }
+    for quad in &matches[0].quads {
+        for point in quad.points {
+            assert!(
+                point.x.is_finite() && point.y.is_finite(),
+                "quad points must be finite, got {point:?}"
+            );
         }
+    }
+
+    // Grouping by visual line is also what stops a cross-row match from
+    // coming back as one box spanning every row it touches. The three
+    // rows are emitted top to bottom, and each row's quad starts where
+    // that row's *matched* text starts: row 1 at x 91.2, where "Alpha"
+    // begins, not at x 72.0 where the unmatched "Row " prefix sits.
+    assert_eq!(
+        matches[0].quads.len(),
+        3,
+        "one quad per row, got {:?}",
+        matches[0].quads
+    );
+    for (index, (min_x, min_y, max_x, max_y)) in [
+        (91.2, 699.04, 139.2, 705.44),
+        (72.0, 698.04, 134.4, 704.44),
+        (72.0, 697.04, 115.2, 703.44),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_quad_corners(
+            matches[0].quads[index],
+            [
+                (min_x, min_y),
+                (max_x, min_y),
+                (max_x, max_y),
+                (min_x, max_y),
+            ],
+            &format!("ultra-dense row {index}"),
+        );
     }
 }
 
