@@ -342,6 +342,13 @@ def test_gate_f_multi_word_parity(devtool_bin, pdf_file):
     locality backstop: a long document's ratio can absorb one page that
     collapses, and counting misses per page catches that without turning
     into a second, stricter copy of the ratio.
+
+    A registered file (KNOWN_PAIR_SEGMENTATION_GAP or KNOWN_LINE_CLUSTER_GAP)
+    xfails on the document ratio before the per-page cap runs, so the cap
+    protects only files without a registry entry. ING page 2 already sits at
+    five misses against the cap of four, so grading it would flip the xfail
+    to a hard failure the moment that page were reached; the registry floor,
+    not the cap, is what bounds a regression on a registered file.
     """
     minimum = GATE_F["multi_word_hit_rate_min"]
     size, missed = _grade(devtool_bin, pdf_file, GATE_F_MULTI, multi_word_bank)
