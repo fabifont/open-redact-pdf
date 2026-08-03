@@ -92,7 +92,7 @@ The old rule also required `vertical_overlap ≥ min_height * 0.45` to decide tw
 Each run's extents are collected in the line's frame (`along = x·dx + y·dy`, `perp = -x·dy + y·dx`) and mapped back to page space with `(along·dx − perp·dy, along·dy + perp·dx)`, walked so the first edge runs along the writing direction. Two properties follow:
 
 - **The result is always a positively-wound parallelogram**, because the cross product of its first two edges is `(along_end − along_start) · (perp_end − perp_start) > 0`. A consumer that needs a parallelogram, such as label placement in `pdf_redact`, can never be handed a degenerate one.
-- **Upright text is unchanged.** For `dir = (1, 0)` the projection is the identity and the output is exactly what the axis-aligned coalescer produced. A full-corpus sweep, every fixture × every 1-, 2-, and 3-word substring of its extracted text, 309 queries, found 279 byte-identical. All 30 that changed belong to `rotated-text.pdf`, `diagonal-text.pdf`, `angled-text.pdf`, `dense-layout.pdf`, `sub-pt-dense-layout.pdf`, and `ultra-dense-layout.pdf`. No match count and no match text changed anywhere.
+- **Horizontal, normally-spaced text is bit-identical.** For `dir = (1, 0)` the projection is the identity and the merge threshold reduces term for term to the axis-aligned one: the run's perpendicular span is the merged rect's height, and the along-baseline gap is `right.x - left.max_x()`. A full-corpus sweep, every fixture × every 1-, 2-, and 3-word substring of its extracted text, 309 queries, found 279 byte-identical. Of the 30 that changed, 9 are `rotated-text.pdf`, `diagonal-text.pdf`, and `angled-text.pdf`. The other 21 are on `dense-layout.pdf`, `sub-pt-dense-layout.pdf`, and `ultra-dense-layout.pdf`, which are upright: they changed not because of the frame but because run grouping moved from a 1.5 pt bucket on `rect.y` to visual-line membership, so a match spanning rows 1 or 2 pt apart now returns one quad per row instead of one box over all of them. No match count and no match text changed anywhere.
 
 ### The hard cases, measured
 
@@ -100,7 +100,14 @@ Each run's extents are collected in the line's frame (`along = x·dx + y·dy`, `
 - **Diagonals.** The same query on `diagonal-text.pdf` returns one quad along the baseline, `[(170.2584, 267.2037), (216.0792, 313.0245), (205.8968, 323.2068), (160.0761, 277.3861)]`: 64.8 × 14.4 pt and 933.13 pt², against the 56.0 × 56.0 pt box (3136.35 pt²) the axis-aligned coalescer produced. That is the 3.36× over-coverage, gone from the highlight and from the painted fill.
 - **Cross-row matches.** A query spanning three rows 1 pt apart on `ultra-dense-layout.pdf` returns one quad per row instead of one box over all three, and each row's quad starts where that row's *matched* text starts, x 91.2 for the first row rather than x 72.0 where an unmatched prefix sits.
 
-**This does not change what a redaction removes.** `Quad::intersects_quad` compares bounding rects (`08-redaction-targets.md §4`), and the tight diagonal quad's bounding rect *is* the old 56.0 × 56.0 box, so strip mode still takes the same eight glyphs on `diagonal-text.pdf`. What improves is the highlight, the painted fill, and label placement: a labelled rotated match now gets the line's own 64.8 × 14.4 frame instead of a 14.4 × 10.8 per-glyph box, and is no longer reported clipped.
+### What this changes about removal
+
+`Quad::intersects_quad` compares bounding rects (`08-redaction-targets.md §4`), so what a redaction driven from these quads removes turns on how many quads the match came back as:
+
+- **A match on one line is unchanged.** Its single tight quad has the same bounding rect the axis-aligned coalescer produced, so the same glyphs intersect it. The tight diagonal quad's bounding rect *is* the old 56.0 × 56.0 box, and strip mode still takes the same eight glyphs on `diagonal-text.pdf`: the six matched, plus the `l` and the space that fall inside the diagonal's bounding box.
+- **A match spanning rows removes strictly less.** One quad per row means smaller bounding rects than one box over every row. Feeding all 309 corpus matches back as strip-mode `quadGroup` plans, 14 change their glyph-removal count and every one goes **down**: `dense-layout.pdf` `"3333 Account"` 56 → 37, `sub-pt-dense-layout.pdf` `"111 Row B"` 27 → 24, `ultra-dense-layout.pdf` `"Alpha 1000 Row"` 41 → 38. Coverage was checked on every plan in the sweep: no matched text survives in any output. (21 of the 309 are the OCG fixtures, which reject a plan without `sanitizeHiddenOcgs` identically on both sides and are excluded from the comparison.)
+
+Narrowing the single-line rotated case needs a separating-axis test, which is separate work. The rest of the win is presentational: the painted fill follows the line, and a labelled rotated match now gets the line's own 64.8 × 14.4 frame instead of a 14.4 × 10.8 per-glyph box, so it is no longer reported clipped.
 
 ### No padding
 

@@ -431,7 +431,9 @@ fn coalesce_match_quads(page: &ExtractedPageText, glyph_indices: &[usize]) -> Ve
     // ever hold glyphs the visual pass placed, and those are exactly the
     // glyphs the line grouper clustered. A glyph without one would still
     // be covered, by its own untouched quad, rather than dropped from the
-    // match.
+    // match. Those quads are appended after every line-grouped one, so if
+    // this branch ever became reachable they would sit out of reading
+    // order at the end of the match.
     let mut unlined = Vec::new();
     for glyph_index in glyph_indices.iter().copied() {
         let Some(glyph) = page.glyphs.get(glyph_index) else {
