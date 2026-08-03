@@ -202,6 +202,8 @@ fn mask_jpeg(
     // dictionary disagrees with the stream.
     let sample_spec = ImageSpec {
         bpc: 8,
+        // Only 1, 3 and 4 reach here: the pixel format match above maps
+        // exactly those and returns early for L16.
         color_space: match components {
             1 => ImageColorSpace::DeviceGray,
             3 => ImageColorSpace::DeviceRgb,
@@ -257,16 +259,28 @@ fn packed_row_stride(width: u32, components: u8, bpc: u8) -> usize {
     usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX)
 }
 
-/// Write `bit_count` bits of `value`, MSB first, at `bit_offset`. Bits
-/// past the end of `buf` are dropped rather than panicking.
-fn write_bits(buf: &mut [u8], bit_offset: usize, bit_count: u8, value: u16) {
+/// Write `bit_count` bits of `value`, MSB first, starting `bit_in_row`
+/// bits after byte `row_start`. Bits that land outside `buf`, including
+/// offsets no `usize` can address, are dropped rather than panicking or
+/// wrapping onto an unrelated byte.
+fn write_bits(buf: &mut [u8], row_start: usize, bit_in_row: u64, bit_count: u8, value: u16) {
     for i in 0..bit_count {
         let bit = (value >> (bit_count - 1 - i)) & 1;
-        let pos = bit_offset + i as usize;
-        let (byte, shift) = (pos / 8, 7 - (pos % 8));
+        // bit_in_row is bounded by one row of samples and i by 16, so
+        // this sum cannot overflow u64.
+        let pos = bit_in_row + u64::from(i);
+        // A byte index past usize is past the buffer by definition; on
+        // 32-bit targets that is the only way this conversion fails.
+        let Ok(byte_in_row) = usize::try_from(pos / 8) else {
+            return;
+        };
+        let Some(byte) = row_start.checked_add(byte_in_row) else {
+            return;
+        };
         if byte >= buf.len() {
             return;
         }
+        let shift = 7 - (pos % 8) as u32;
         if bit == 1 {
             buf[byte] |= 1 << shift;
         } else {
@@ -279,6 +293,15 @@ fn write_bits(buf: &mut [u8], bit_offset: usize, bit_count: u8, value: u16) {
 /// space, each < 2^bpc) into every pixel of `rect`. Rows are MSB-first
 /// packed and padded to a byte boundary, so 8 bpc is the degenerate case
 /// where every sample lands on its own byte.
+///
+/// The row bound comes from `pixels.len()`, not from a height argument:
+/// callers must hand over a buffer truncated to exactly
+/// `packed_row_stride(width, components, bpc) * height`, so a rect taller
+/// than the image cannot run past the last row.
+///
+/// Offsets are byte-relative to the start of each row and the in-row bit
+/// position is carried in u64, so no intermediate can wrap on a 32-bit
+/// target and silently mask the wrong pixels.
 fn paint_mask_rect_packed(
     pixels: &mut [u8],
     width: u32,
@@ -288,24 +311,32 @@ fn paint_mask_rect_packed(
     samples: &[u16],
 ) {
     let stride = packed_row_stride(width, components, bpc);
-    let bits_per_pixel = components as usize * bpc as usize;
-    let x_end = rect.x.saturating_add(rect.w).min(width) as usize;
-    let y_end = rect.y.saturating_add(rect.h) as usize;
-    for y in (rect.y as usize)..y_end {
+    if stride == 0 {
+        return;
+    }
+    let bits_per_pixel = u64::from(components) * u64::from(bpc);
+    let x_end = rect.x.saturating_add(rect.w).min(width);
+    let y_end = rect.y.saturating_add(rect.h);
+    for y in rect.y..y_end {
         // Stop at the first row the buffer does not fully contain; a
-        // short buffer never turns into a partially written row.
-        let row_fits = y
-            .checked_add(1)
+        // short buffer never turns into a partially written row. The
+        // surviving row_end also proves row_start <= pixels.len().
+        let row_end = match usize::try_from(y)
+            .ok()
+            .and_then(|y| y.checked_add(1))
             .and_then(|rows| rows.checked_mul(stride))
-            .is_some_and(|row_end| row_end <= pixels.len());
-        if !row_fits {
-            break;
-        }
-        for x in (rect.x as usize)..x_end {
-            let mut bit_off = y * stride * 8 + x * bits_per_pixel;
+        {
+            Some(row_end) if row_end <= pixels.len() => row_end,
+            _ => break,
+        };
+        let row_start = row_end - stride;
+        for x in rect.x..x_end {
+            // x < width, so this stays below width * components * bpc
+            // and cannot overflow u64.
+            let mut bit_in_row = u64::from(x) * bits_per_pixel;
             for &sample in samples.iter().take(components as usize) {
-                write_bits(pixels, bit_off, bpc, sample);
-                bit_off += bpc as usize;
+                write_bits(pixels, row_start, bit_in_row, bpc, sample);
+                bit_in_row += u64::from(bpc);
             }
         }
     }
@@ -371,7 +402,6 @@ fn scale_sample(value: u8, bpc: u8) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image_spec::ImageColorSpace;
 
     fn spec_for_test(cs: ImageColorSpace, bpc: u8) -> ImageSpec {
         ImageSpec {
@@ -443,6 +473,66 @@ mod tests {
             pixels,
             vec![0x00, 0x0A, 0xBC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
         );
+        // Row 1 restarts on its own byte boundary at bit 40, not at bit
+        // 36 where continuous packing would put it. Pixel (0, 1) has to
+        // land in bytes 5 and 6, leaving row 0's padding nibble alone.
+        paint_mask_rect_packed(
+            &mut pixels,
+            3,
+            3,
+            4,
+            ImagePixelRect {
+                x: 0,
+                y: 1,
+                w: 1,
+                h: 1,
+            },
+            &[0xA, 0xB, 0xC],
+        );
+        assert_eq!(
+            pixels,
+            vec![0x00, 0x0A, 0xBC, 0x00, 0x00, 0xAB, 0xC0, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn write_bits_drops_offsets_it_cannot_address() {
+        // The bit offset is carried in u64 precisely so a buffer larger
+        // than usize::MAX / 8 cannot wrap a write onto an unrelated byte
+        // on a 32-bit target. Allocating such a buffer in a test is not
+        // practical, so the guard is exercised directly: an offset one
+        // byte past the end, and one no usize can address, must both
+        // leave the buffer untouched.
+        let mut buf = vec![0xffu8; 4];
+        write_bits(&mut buf, 0, 32, 1, 0);
+        write_bits(&mut buf, 4, 0, 1, 0);
+        write_bits(&mut buf, 2, u64::MAX - 7, 8, 0);
+        assert_eq!(buf, vec![0xff; 4]);
+        // The last in-range bit still writes, so the guards are not
+        // simply refusing everything.
+        write_bits(&mut buf, 0, 31, 1, 0);
+        assert_eq!(buf, vec![0xff, 0xff, 0xff, 0b1111_1110]);
+    }
+
+    #[test]
+    fn packed_writer_skips_rows_the_buffer_does_not_hold() {
+        // A rect that starts past the last row of a short buffer writes
+        // nothing at all instead of folding back onto row 0.
+        let mut pixels = vec![0xffu8; 4]; // 4x2 at 1 bpc padded to stride 1
+        paint_mask_rect_packed(
+            &mut pixels,
+            4,
+            1,
+            1,
+            ImagePixelRect {
+                x: 0,
+                y: 4_000_000_000,
+                w: 4,
+                h: 4,
+            },
+            &[0],
+        );
+        assert_eq!(pixels, vec![0xff; 4]);
     }
 
     #[test]
