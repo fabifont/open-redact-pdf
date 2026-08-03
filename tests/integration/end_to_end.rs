@@ -4003,6 +4003,435 @@ fn full_cover_image_drops_to_n() {
     );
 }
 
+// ---------------------------------------------------------------------
+// Text-safe raster codecs.
+//
+// LZW, RunLength, ASCIIHex and ASCII85 all decode to the same packed
+// samples FlateDecode does, so an image wearing one of them is masked in
+// place and re-encoded as plain Flate instead of being dropped whole.
+// The fixtures below reuse the gradient and the placement of
+// build_partial_image_flate_pdf so the pixel oracle carries over.
+// ---------------------------------------------------------------------
+
+/// Minimal PDF-flavour LZW encoder for fixtures: 8 bit input, clear
+/// code 256, EOD 257, code width 9 to 12 bits, early change (width
+/// grows one code before the table forces it, matching the default
+/// /EarlyChange 1).
+fn lzw_encode(data: &[u8]) -> Vec<u8> {
+    use std::collections::HashMap;
+    const CLEAR: u16 = 256;
+    const EOD: u16 = 257;
+    let mut out: Vec<u8> = Vec::new();
+    let mut bit_buf: u32 = 0;
+    let mut bit_count: u32 = 0;
+    let mut code_width: u32 = 9;
+    let emit =
+        |code: u16, width: u32, out: &mut Vec<u8>, bit_buf: &mut u32, bit_count: &mut u32| {
+            *bit_buf = (*bit_buf << width) | u32::from(code);
+            *bit_count += width;
+            while *bit_count >= 8 {
+                out.push((*bit_buf >> (*bit_count - 8)) as u8);
+                *bit_count -= 8;
+            }
+        };
+    let mut table: HashMap<Vec<u8>, u16> = HashMap::new();
+    let mut next_code: u16 = 258;
+    emit(CLEAR, code_width, &mut out, &mut bit_buf, &mut bit_count);
+    let mut current: Vec<u8> = Vec::new();
+    for &byte in data {
+        let mut candidate = current.clone();
+        candidate.push(byte);
+        let known = candidate.len() == 1 || table.contains_key(&candidate);
+        if known {
+            current = candidate;
+            continue;
+        }
+        let code = if current.len() == 1 {
+            u16::from(current[0])
+        } else {
+            table[&current]
+        };
+        emit(code, code_width, &mut out, &mut bit_buf, &mut bit_count);
+        table.insert(candidate, next_code);
+        next_code += 1;
+        if next_code == 511 || next_code == 1023 || next_code == 2047 {
+            code_width += 1;
+        }
+        if next_code == 4095 {
+            emit(CLEAR, code_width, &mut out, &mut bit_buf, &mut bit_count);
+            table.clear();
+            next_code = 258;
+            code_width = 9;
+        }
+        current = vec![byte];
+    }
+    if !current.is_empty() {
+        let code = if current.len() == 1 {
+            u16::from(current[0])
+        } else {
+            table[&current]
+        };
+        emit(code, code_width, &mut out, &mut bit_buf, &mut bit_count);
+    }
+    emit(EOD, code_width, &mut out, &mut bit_buf, &mut bit_count);
+    if bit_count > 0 {
+        out.push((bit_buf << (8 - bit_count)) as u8);
+    }
+    out
+}
+
+/// RunLength encoder: plain literal runs of at most 128 bytes, then the
+/// 0x80 end marker. Valid, if uncompressed, RunLengthDecode output.
+fn run_length_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in data.chunks(128) {
+        out.push((chunk.len() - 1) as u8);
+        out.extend_from_slice(chunk);
+    }
+    out.push(128);
+    out
+}
+
+fn ascii_hex_encode(data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = data
+        .iter()
+        .flat_map(|b| format!("{b:02X}").into_bytes())
+        .collect();
+    out.push(b'>');
+    out
+}
+
+/// The gradient of build_partial_image_flate_pdf: each pixel's R, G, B
+/// is its (x * 8, y * 8, x ^ y) value.
+fn image_gradient_rgb(width: u32, height: u32) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            raw.push((x * 8) as u8);
+            raw.push((y * 8) as u8);
+            raw.push((x as u8) ^ (y as u8));
+        }
+    }
+    raw
+}
+
+fn image_gradient_gray(width: u32, height: u32) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            raw.push((y * 16 + x) as u8);
+        }
+    }
+    raw
+}
+
+/// Assemble the shared partial-image fixture around one already encoded
+/// image stream: same page, same 160pt placement CTM and same text as
+/// build_partial_image_flate_pdf, with the colour space, bit depth and
+/// filter entries of the image dictionary supplied by the caller.
+fn build_partial_image_pdf(width: u32, height: u32, image_entries: &str, data: &[u8]) -> Vec<u8> {
+    let content =
+        "q\n160 0 0 160 72 600 cm\n/Im1 Do\nQ\nBT\n/F1 14 Tf\n72 760 Td\n(Above image) Tj\nET\n";
+
+    let mut pdf: Vec<u8> = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+    let catalog_offset = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let pages_offset = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n");
+    let page_offset = pdf.len();
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+    );
+    let content_offset = pdf.len();
+    pdf.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes());
+    pdf.extend_from_slice(content.as_bytes());
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    let font_offset = pdf.len();
+    pdf.extend_from_slice(
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+    let image_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} \
+         {image_entries} /Length {} >>\nstream\n",
+            data.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(data);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 7\n");
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in [
+        catalog_offset,
+        pages_offset,
+        page_offset,
+        content_offset,
+        font_offset,
+        image_offset,
+    ] {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(b"trailer\n<< /Size 7 /Root 1 0 R >>\n");
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+fn build_partial_image_lzw_pdf(width: u32, height: u32) -> Vec<u8> {
+    let encoded = lzw_encode(&image_gradient_rgb(width, height));
+    build_partial_image_pdf(
+        width,
+        height,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /LZWDecode",
+        &encoded,
+    )
+}
+
+fn build_partial_image_lzw_predictor_pdf(width: u32, height: u32) -> Vec<u8> {
+    // PNG predictor 12 announces per-row filter bytes; type 0 (None)
+    // leaves the row bytes alone, which is a legal stream under it.
+    let raw = image_gradient_rgb(width, height);
+    let mut predicted: Vec<u8> = Vec::with_capacity(raw.len() + height as usize);
+    for row in raw.chunks((width * 3) as usize) {
+        predicted.push(0);
+        predicted.extend_from_slice(row);
+    }
+    let encoded = lzw_encode(&predicted);
+    build_partial_image_pdf(
+        width,
+        height,
+        &format!(
+            "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /LZWDecode \
+             /DecodeParms << /Predictor 12 /Colors 3 /Columns {width} >>"
+        ),
+        &encoded,
+    )
+}
+
+fn build_partial_image_runlength_gray_pdf(width: u32, height: u32) -> Vec<u8> {
+    let encoded = run_length_encode(&image_gradient_gray(width, height));
+    build_partial_image_pdf(
+        width,
+        height,
+        "/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /RunLengthDecode",
+        &encoded,
+    )
+}
+
+fn build_partial_image_ahx_flate_pdf(width: u32, height: u32) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write as _;
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&image_gradient_rgb(width, height))
+        .unwrap();
+    let compressed = encoder.finish().unwrap();
+    let encoded = ascii_hex_encode(&compressed);
+    build_partial_image_pdf(
+        width,
+        height,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/ASCIIHexDecode /FlateDecode]",
+        &encoded,
+    )
+}
+
+/// The target geometry every codec test shares: the upper-right 80x80 pt
+/// of the 160x160 pt placement, which is the top-right quarter of the
+/// image in pixel space.
+fn upper_right_quarter_plan() -> RedactionPlan {
+    RedactionPlan {
+        targets: vec![RedactionTarget::Rect {
+            page_index: 0,
+            x: 152.0,
+            y: 680.0,
+            width: 80.0,
+            height: 80.0,
+            label: None,
+        }],
+        remove_intersecting_annotations: Some(false),
+        strip_metadata: Some(false),
+        strip_attachments: Some(false),
+        ..Default::default()
+    }
+}
+
+/// Assert the saved image was re-encoded as predictor-free Flate: the
+/// mask path rewrites the samples, so whatever codec the source wore is
+/// gone and any /DecodeParms describing it would now misread them.
+fn assert_saved_image_is_plain_flate(saved: &[u8]) {
+    let parsed = parse_pdf(saved).expect("saved PDF should reopen");
+    let dict = &page_image_stream(&parsed).dict;
+    assert_eq!(
+        dict.get("Filter").and_then(|value| value.as_name()),
+        Some("FlateDecode"),
+        "masked image should be re-encoded as plain Flate, got {:?}",
+        dict.get("Filter")
+    );
+    assert!(
+        dict.get("DecodeParms").is_none(),
+        "predictor parameters must not survive the re-encode, got {:?}",
+        dict.get("DecodeParms")
+    );
+}
+
+/// Assert the top-right quarter of the RGB gradient is black and every
+/// other pixel still carries its original gradient value.
+fn assert_rgb_gradient_masked_top_right(pixels: &[u8]) {
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let off = ((y * 32 + x) * 3) as usize;
+            let inside = (16..32).contains(&x) && (0..16).contains(&y);
+            if inside {
+                assert_eq!(pixels[off], 0, "pixel ({x},{y}) R should be 0");
+                assert_eq!(pixels[off + 1], 0, "pixel ({x},{y}) G should be 0");
+                assert_eq!(pixels[off + 2], 0, "pixel ({x},{y}) B should be 0");
+            } else {
+                let expected_r = (x * 8) as u8;
+                let expected_g = (y * 8) as u8;
+                let expected_b = (x as u8) ^ (y as u8);
+                assert_eq!(pixels[off], expected_r, "unmasked pixel ({x},{y}) R drift");
+                assert_eq!(pixels[off + 1], expected_g);
+                assert_eq!(pixels[off + 2], expected_b);
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_image_lzw_masks_pixels() {
+    let pdf = build_partial_image_lzw_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    let (width, height, pixels) = decode_flate_image(&saved);
+    assert_eq!(width, 32);
+    assert_eq!(height, 32);
+    assert_eq!(pixels.len(), 32 * 32 * 3);
+    assert_rgb_gradient_masked_top_right(&pixels);
+    assert_saved_image_is_plain_flate(&saved);
+}
+
+#[test]
+fn full_cover_lzw_image_drops_to_n() {
+    let pdf = build_partial_image_lzw_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    // Cover the entire image (and then some).
+    let report = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 50.0,
+                y: 580.0,
+                width: 200.0,
+                height: 200.0,
+                label: None,
+            }],
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: Some(false),
+            strip_attachments: Some(false),
+            ..Default::default()
+        })
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 0);
+    assert_eq!(
+        report.image_draws_removed, 1,
+        "image should be fully dropped"
+    );
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+}
+
+#[test]
+fn partial_image_lzw_predictor_masks_pixels() {
+    let pdf = build_partial_image_lzw_predictor_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    let (width, height, pixels) = decode_flate_image(&saved);
+    assert_eq!(width, 32);
+    assert_eq!(height, 32);
+    assert_eq!(pixels.len(), 32 * 32 * 3);
+    assert_rgb_gradient_masked_top_right(&pixels);
+    assert_saved_image_is_plain_flate(&saved);
+}
+
+#[test]
+fn partial_image_runlength_gray_masks_pixels() {
+    let pdf = build_partial_image_runlength_gray_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    let (width, height, pixels) = decode_flate_image(&saved);
+    assert_eq!(width, 32);
+    assert_eq!(height, 32);
+    assert_eq!(pixels.len(), 32 * 32);
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let off = (y * 32 + x) as usize;
+            let inside = (16..32).contains(&x) && (0..16).contains(&y);
+            if inside {
+                assert_eq!(pixels[off], 0, "pixel ({x},{y}) should be 0");
+            } else {
+                assert_eq!(
+                    pixels[off],
+                    (y * 16 + x) as u8,
+                    "unmasked pixel ({x},{y}) drift"
+                );
+            }
+        }
+    }
+    assert_saved_image_is_plain_flate(&saved);
+}
+
+#[test]
+fn partial_image_chained_ahx_flate_masks_pixels() {
+    let pdf = build_partial_image_ahx_flate_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    let (width, height, pixels) = decode_flate_image(&saved);
+    assert_eq!(width, 32);
+    assert_eq!(height, 32);
+    assert_eq!(pixels.len(), 32 * 32 * 3);
+    assert_rgb_gradient_masked_top_right(&pixels);
+    assert_saved_image_is_plain_flate(&saved);
+}
+
 #[test]
 fn partial_image_drops_original_ref_when_unreferenced() {
     // Regression for the leak path: after a partial mask the original

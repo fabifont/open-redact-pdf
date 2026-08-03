@@ -13,9 +13,11 @@
 //! re-reads the image dictionary to decide what its samples mean.
 //!
 //! Supported formats:
-//! - Raw (no `/Filter`) and `FlateDecode` raster with optional TIFF /
-//!   PNG predictor, at 8 bits per component, in `/DeviceGray`,
-//!   `/DeviceRGB`, or `/DeviceCMYK`.
+//! - Raw (no `/Filter`) raster and any chain of the text-safe filters
+//!   `FlateDecode`, `LZWDecode`, `RunLengthDecode`, `ASCII85Decode` and
+//!   `ASCIIHexDecode`, with optional TIFF / PNG predictor, at 8 bits per
+//!   component, in `/DeviceGray`, `/DeviceRGB`, or `/DeviceCMYK`. The
+//!   masked stream is always re-encoded as predictor-free `FlateDecode`.
 //! - `DCTDecode` (JPEG) at 8 bits per component, decoded via
 //!   `jpeg-decoder` and re-emitted via `jpeg-encoder` at quality 85.
 //!

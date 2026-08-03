@@ -291,18 +291,39 @@ fn check_decode_support(spec: &ImageSpec) -> PdfResult<()> {
     Ok(())
 }
 
+/// Filters whose output is the packed sample bytes the mask path reads,
+/// with the inline-image abbreviations PDF 32000-1 Table 94 allows. Each
+/// one is decoded by `decode_stream`, predictors included, and the mask
+/// path re-encodes to plain Flate afterwards, so any chain built from
+/// them is safe. `JBIG2Decode` and `JPXDecode` stay out: nothing here
+/// decodes them.
+const PACKED_SAFE_FILTERS: &[&str] = &[
+    "FlateDecode",
+    "Fl",
+    "LZWDecode",
+    "LZW",
+    "RunLengthDecode",
+    "RL",
+    "ASCII85Decode",
+    "A85",
+    "ASCIIHexDecode",
+    "AHx",
+];
+
 pub(crate) fn classify_mask_path(spec: &ImageSpec) -> Option<MaskPath> {
-    match spec
-        .filters
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        [] | ["FlateDecode"] => Some(MaskPath::Packed),
-        ["DCTDecode"] => Some(MaskPath::Jpeg),
-        _ => None,
+    // DCTDecode has to be the whole chain: `mask_jpeg` reads the raw
+    // stream bytes, so a wrapper like [/ASCII85Decode /DCTDecode] would
+    // feed the JPEG decoder ASCII text.
+    if spec.filters.iter().any(|filter| filter == "DCTDecode") {
+        return match spec.filters.len() {
+            1 => Some(MaskPath::Jpeg),
+            _ => None,
+        };
     }
+    spec.filters
+        .iter()
+        .all(|filter| PACKED_SAFE_FILTERS.contains(&filter.as_str()))
+        .then_some(MaskPath::Packed)
 }
 
 fn color_space_label(cs: &ImageColorSpace) -> String {
@@ -654,6 +675,47 @@ mod tests {
         let err = check_mask_support(&spec).unwrap_err();
         assert!(err.to_string().contains("JBIG2Decode"), "{err}");
         assert!(!err.to_string().contains("BitsPerComponent"), "{err}");
+    }
+
+    #[test]
+    fn classifies_text_safe_filter_chains_and_rejects_the_rest() {
+        let file = empty_file();
+        let chains: &[(&[&str], Option<&str>)] = &[
+            (&[], Some("packed")),
+            (&["FlateDecode"], Some("packed")),
+            (&["LZWDecode"], Some("packed")),
+            (&["RL"], Some("packed")),
+            (&["ASCIIHexDecode", "FlateDecode"], Some("packed")),
+            (&["A85", "LZW"], Some("packed")),
+            (&["DCTDecode"], Some("jpeg")),
+            // Wrapped JPEG: mask_jpeg reads the raw bytes, so the
+            // wrapper would hand the decoder ASCII.
+            (&["ASCII85Decode", "DCTDecode"], None),
+            (&["DCTDecode", "FlateDecode"], None),
+            (&["JBIG2Decode"], None),
+            (&["JPXDecode"], None),
+            (&["FlateDecode", "JPXDecode"], None),
+            (&["Crypt"], None),
+        ];
+        for (chain, expected) in chains {
+            let mut dict = image_dict(PdfValue::Name("DeviceRGB".to_string()), 8);
+            dict.insert(
+                "Filter".to_string(),
+                PdfValue::Array(
+                    chain
+                        .iter()
+                        .map(|name| PdfValue::Name((*name).to_string()))
+                        .collect(),
+                ),
+            );
+            let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+            let label = match classify_mask_path(&spec) {
+                Some(MaskPath::Packed) => Some("packed"),
+                Some(MaskPath::Jpeg) => Some("jpeg"),
+                None => None,
+            };
+            assert_eq!(label, *expected, "chain {chain:?}");
+        }
     }
 
     #[test]
