@@ -216,10 +216,13 @@ pub fn apply_redactions(
                 file,
                 pages,
                 page_index,
-                *original_ref,
-                pixel_rects,
-                names,
+                MaskGroup {
+                    original_ref: *original_ref,
+                    pixel_rects,
+                    xobject_names: names,
+                },
                 plan.fill_color,
+                &mut report.warnings,
             ) {
                 Ok(()) => {
                     cowed_image_originals.insert(*original_ref);
@@ -551,6 +554,14 @@ fn collect_reachable_refs(
     }
 }
 
+/// One image stream and everything a single page asks of it: the pixel
+/// rectangles to mask and the resource names that reach it.
+struct MaskGroup<'a> {
+    original_ref: ObjectRef,
+    pixel_rects: &'a [crate::image_mask::ImagePixelRect],
+    xobject_names: &'a BTreeSet<String>,
+}
+
 /// Removes the underlying stream objects for neutralized XObjects.
 /// Apply a group of partial-mask requests that all target the same
 /// underlying image stream. Decodes the original once, paints every
@@ -559,15 +570,24 @@ fn collect_reachable_refs(
 /// Returns [`PdfError::Unsupported`] when the image's format is
 /// outside the supported subset; the caller falls back to
 /// whole-invocation drop for every name in the group.
+///
+/// A mask that could not write the fill colour exactly (an Indexed image
+/// whose palette was already full) still succeeds, but says so through
+/// `warnings`: the covered pixels are gone either way, and the shade
+/// they were replaced with is the caller's to know.
 fn apply_partial_masks_for_image(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
     page_index: usize,
-    original_ref: ObjectRef,
-    pixel_rects: &[crate::image_mask::ImagePixelRect],
-    xobject_names: &BTreeSet<String>,
+    group: MaskGroup<'_>,
     fill_color: Color,
+    warnings: &mut Vec<String>,
 ) -> PdfResult<()> {
+    let MaskGroup {
+        original_ref,
+        pixel_rects,
+        xobject_names,
+    } = group;
     let stream = match file.get_object(original_ref)? {
         PdfObject::Stream(stream) => stream.clone(),
         _ => {
@@ -583,6 +603,10 @@ fn apply_partial_masks_for_image(
     let spec = crate::image_spec::resolve_image_spec(file, &resources, &stream.dict)?;
     let masked =
         crate::image_mask::mask_image_region_multi(&stream, &spec, pixel_rects, fill_color)?;
+    if let Some(note) = &masked.palette_note {
+        let name_list = xobject_names.iter().cloned().collect::<Vec<_>>().join(", ");
+        warnings.push(format!("page {page_index}: image(s) {name_list}: {note}"));
+    }
     let new_stream = PdfStream {
         dict: masked.new_dict,
         data: masked.new_data,

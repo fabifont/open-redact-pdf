@@ -4147,6 +4147,20 @@ fn image_gradient_gray(width: u32, height: u32) -> Vec<u8> {
 /// build_partial_image_flate_pdf, with the colour space, bit depth and
 /// filter entries of the image dictionary supplied by the caller.
 fn build_partial_image_pdf(width: u32, height: u32, image_entries: &str, data: &[u8]) -> Vec<u8> {
+    build_partial_image_pdf_with_objects(width, height, image_entries, data, &[])
+}
+
+/// [`build_partial_image_pdf`] plus trailing indirect objects, numbered
+/// from 7 upward, so an image dictionary can point at something the
+/// fixture also has to carry (an ICC profile stream, a palette object).
+/// Each entry is the object body between `N 0 obj` and `endobj`.
+fn build_partial_image_pdf_with_objects(
+    width: u32,
+    height: u32,
+    image_entries: &str,
+    data: &[u8],
+    extra_objects: &[Vec<u8>],
+) -> Vec<u8> {
     let content =
         "q\n160 0 0 160 72 600 cm\n/Im1 Do\nQ\nBT\n/F1 14 Tf\n72 760 Td\n(Above image) Tj\nET\n";
 
@@ -4181,20 +4195,29 @@ fn build_partial_image_pdf(width: u32, height: u32, image_entries: &str, data: &
     pdf.extend_from_slice(data);
     pdf.extend_from_slice(b"\nendstream\nendobj\n");
 
-    let xref_offset = pdf.len();
-    pdf.extend_from_slice(b"xref\n0 7\n");
-    pdf.extend_from_slice(b"0000000000 65535 f \n");
-    for offset in [
+    let mut offsets = vec![
         catalog_offset,
         pages_offset,
         page_offset,
         content_offset,
         font_offset,
         image_offset,
-    ] {
+    ];
+    for (index, body) in extra_objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 7).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+
+    let size = offsets.len() + 1;
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
         pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
     }
-    pdf.extend_from_slice(b"trailer\n<< /Size 7 /Root 1 0 R >>\n");
+    pdf.extend_from_slice(format!("trailer\n<< /Size {size} /Root 1 0 R >>\n").as_bytes());
     pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
     pdf
 }
@@ -5255,4 +5278,269 @@ fn partial_image_rgb4_masks_pixels() {
         }
     }
     assert_saved_image_is_plain_flate(&saved);
+}
+
+// ---------------------------------------------------------------------
+// Colour spaces beyond the device names: Indexed, ICCBased, Cal*.
+//
+// Indexed images are masked in index space. The fill colour is appended
+// to the palette when the bit depth leaves an unused code point, so
+// /BitsPerComponent never changes and the surviving pixels keep their
+// original indices; when the palette is full the nearest existing entry
+// is used instead and the report says so. ICCBased and Cal* fold onto
+// the device rule they render through, which the mask path already
+// writes, so their dictionaries survive untouched.
+// ---------------------------------------------------------------------
+
+/// Three entries: red, green, blue. Room for a fourth at 2 bpc.
+const INDEXED_PALETTE_RGB: [[u8; 3]; 3] = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+
+/// Four entries at 2 bpc: red, green, dark gray, white. Every code point
+/// is taken, so a fill can only pick an existing entry. Dark gray is the
+/// nearest to black.
+const INDEXED_PALETTE_RGB_FULL: [[u8; 3]; 4] =
+    [[255, 0, 0], [0, 255, 0], [16, 16, 16], [255, 255, 255]];
+
+fn palette_bytes(entries: &[[u8; 3]]) -> Vec<u8> {
+    entries.iter().flat_map(|entry| entry.to_vec()).collect()
+}
+
+fn palette_hex(entries: &[[u8; 3]]) -> String {
+    let mut hex = String::from("<");
+    for byte in palette_bytes(entries) {
+        hex.push_str(&format!("{byte:02X}"));
+    }
+    hex.push('>');
+    hex
+}
+
+/// Index of pixel (x, y) in a palette of `entries` entries. Runs along
+/// both axes so a mask that slips a row or a column shows up in the
+/// samples that were supposed to survive.
+fn indexed_pixel(x: u32, y: u32, entries: u32) -> u16 {
+    ((x + y) % entries) as u16
+}
+
+fn indexed_samples(width: u32, height: u32, entries: u32) -> Vec<u16> {
+    let mut samples = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            samples.push(indexed_pixel(x, y, entries));
+        }
+    }
+    samples
+}
+
+fn build_indexed_pdf(width: u32, height: u32, entries: &[[u8; 3]]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write as _;
+
+    let raw = pack_image_samples(
+        &indexed_samples(width, height, entries.len() as u32),
+        width,
+        height,
+        1,
+        2,
+    );
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&raw).unwrap();
+    let compressed = encoder.finish().unwrap();
+    build_partial_image_pdf(
+        width,
+        height,
+        &format!(
+            "/ColorSpace [/Indexed /DeviceRGB {} {}] /BitsPerComponent 2 /Filter /FlateDecode",
+            entries.len() - 1,
+            palette_hex(entries)
+        ),
+        &compressed,
+    )
+}
+
+/// 2 bpc Indexed with a three-entry palette: one code point is still
+/// free, so the fill colour can be appended.
+fn build_partial_image_indexed_pdf(width: u32, height: u32) -> Vec<u8> {
+    build_indexed_pdf(width, height, &INDEXED_PALETTE_RGB)
+}
+
+/// 2 bpc Indexed with all four code points taken.
+fn build_partial_image_indexed_full_pdf(width: u32, height: u32) -> Vec<u8> {
+    build_indexed_pdf(width, height, &INDEXED_PALETTE_RGB_FULL)
+}
+
+/// The RGB gradient fixture wearing an [/ICCBased 7 0 R] colour space.
+/// The profile bytes are never read: /N 3 is what says the samples are
+/// RGB, and the mask path only needs the device rule underneath.
+fn build_partial_image_iccbased_pdf(width: u32, height: u32) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write as _;
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&image_gradient_rgb(width, height))
+        .unwrap();
+    let compressed = encoder.finish().unwrap();
+    let profile = vec![0u8; 256];
+    let mut profile_object = format!("<< /N 3 /Length {} >>\nstream\n", profile.len()).into_bytes();
+    profile_object.extend_from_slice(&profile);
+    profile_object.extend_from_slice(b"\nendstream");
+    build_partial_image_pdf_with_objects(
+        width,
+        height,
+        "/ColorSpace [/ICCBased 7 0 R] /BitsPerComponent 8 /Filter /FlateDecode",
+        &compressed,
+        &[profile_object],
+    )
+}
+
+/// Read the saved image's `[/Indexed /DeviceRGB hival lookup]` colour
+/// space and its packed index samples. Returns (bpc, hival, lookup,
+/// samples).
+fn decode_indexed_image(saved: &[u8], name: &str) -> (u8, u8, Vec<u8>, Vec<u16>) {
+    use pdf_objects::PdfValue;
+    let document = parse_pdf(saved).expect("saved PDF should reopen");
+    let stream = page_image_stream_named(&document, name);
+    let integer = |key: &str| stream.dict.get(key).and_then(|value| value.as_integer());
+    let width = integer("Width").expect("image /Width") as u32;
+    let height = integer("Height").expect("image /Height") as u32;
+    let bpc = integer("BitsPerComponent").unwrap_or(8) as u8;
+    let items = match stream.dict.get("ColorSpace") {
+        Some(PdfValue::Array(items)) => items.clone(),
+        other => panic!("expected an [/Indexed ...] colour space, got {other:?}"),
+    };
+    assert_eq!(items.len(), 4, "[/Indexed base hival lookup]");
+    assert_eq!(items[0].as_name(), Some("Indexed"));
+    assert_eq!(items[1].as_name(), Some("DeviceRGB"), "base space survives");
+    let hival = items[2].as_integer().expect("/Indexed hival") as u8;
+    let lookup = match &items[3] {
+        PdfValue::String(bytes) => bytes.0.clone(),
+        other => panic!("expected a palette string, got {other:?}"),
+    };
+    let data = pdf_objects::decode_stream(stream).expect("decode image");
+    let samples = unpack_image_samples(&data, width, height, 1, bpc);
+    (bpc, hival, lookup, samples)
+}
+
+/// Resolve every pixel of a saved Indexed image through its palette and
+/// assert the top-right quarter renders `masked` while every other pixel
+/// still resolves to the entry the fixture gave it.
+fn assert_indexed_masked_top_right(
+    lookup: &[u8],
+    samples: &[u16],
+    original: &[[u8; 3]],
+    masked: [u8; 3],
+) {
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let index = samples[(y * 32 + x) as usize] as usize;
+            let entry = lookup
+                .get(index * 3..index * 3 + 3)
+                .unwrap_or_else(|| panic!("index {index} at ({x},{y}) is outside the palette"));
+            let inside = (16..32).contains(&x) && (0..16).contains(&y);
+            let expected = if inside {
+                masked
+            } else {
+                original[indexed_pixel(x, y, original.len() as u32) as usize]
+            };
+            assert_eq!(entry, expected, "pixel ({x},{y}) resolved colour");
+        }
+    }
+}
+
+#[test]
+fn partial_image_indexed_appends_palette_entry() {
+    let pdf = build_partial_image_indexed_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("nearest palette entry")),
+        "an exact fill entry was appended, nothing was approximated: {:?}",
+        report.warnings
+    );
+
+    let saved = document.save().expect("save");
+    let (bpc, hival, lookup, samples) = decode_indexed_image(&saved, "Im1");
+    // Masking stays in index space at native depth.
+    assert_eq!(bpc, 2, "/BitsPerComponent must survive the rewrite");
+    assert_eq!(hival, 3, "the fill colour grew the palette by one entry");
+    assert_eq!(lookup.len(), 4 * 3, "four RGB entries");
+    assert_indexed_masked_top_right(&lookup, &samples, &INDEXED_PALETTE_RGB, [0, 0, 0]);
+    assert_saved_image_is_plain_flate(&saved);
+}
+
+#[test]
+fn partial_image_indexed_full_palette_uses_nearest() {
+    let pdf = build_partial_image_indexed_full_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("nearest palette entry")),
+        "an approximated fill must be reported: {:?}",
+        report.warnings
+    );
+
+    let saved = document.save().expect("save");
+    let (bpc, hival, lookup, samples) = decode_indexed_image(&saved, "Im1");
+    assert_eq!(bpc, 2, "/BitsPerComponent must survive the rewrite");
+    assert_eq!(hival, 3, "a full palette cannot grow");
+    assert_eq!(lookup.len(), 4 * 3, "still four RGB entries");
+    // Dark gray is the nearest entry to the black fill.
+    assert_indexed_masked_top_right(&lookup, &samples, &INDEXED_PALETTE_RGB_FULL, [16, 16, 16]);
+    assert_saved_image_is_plain_flate(&saved);
+}
+
+#[test]
+fn partial_image_iccbased_masks_pixels() {
+    use pdf_objects::PdfValue;
+    let pdf = build_partial_image_iccbased_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    let (width, height, pixels) = decode_flate_image(&saved);
+    assert_eq!((width, height), (32, 32));
+    assert_eq!(pixels.len(), 32 * 32 * 3);
+    assert_rgb_gradient_masked_top_right(&pixels);
+    assert_saved_image_is_plain_flate(&saved);
+
+    // The profile is untouched: the samples are still ICC RGB, and the
+    // masked block is a flat fill written through the same device rule.
+    let parsed = parse_pdf(&saved).expect("saved PDF should reopen");
+    match page_image_stream(&parsed).dict.get("ColorSpace") {
+        Some(PdfValue::Array(items)) => {
+            assert_eq!(items[0].as_name(), Some("ICCBased"));
+            assert!(
+                matches!(items[1], PdfValue::Reference(_)),
+                "profile reference should survive, got {:?}",
+                items[1]
+            );
+        }
+        other => panic!("expected the [/ICCBased ...] colour space, got {other:?}"),
+    }
 }

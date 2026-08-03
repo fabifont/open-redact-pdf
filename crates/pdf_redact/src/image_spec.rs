@@ -237,7 +237,29 @@ pub(crate) fn check_mask_support(spec: &ImageSpec) -> PdfResult<()> {
         )));
     }
     match &spec.color_space {
-        ImageColorSpace::DeviceGray | ImageColorSpace::DeviceRgb | ImageColorSpace::DeviceCmyk => {}
+        // Cal* and ICCBased fold onto the device rule they render
+        // through. The masked block is a flat fill, so the /Gamma,
+        // /WhitePoint or profile shift only changes the exact shade it
+        // renders as, never which pixels it covers.
+        ImageColorSpace::DeviceGray
+        | ImageColorSpace::DeviceRgb
+        | ImageColorSpace::DeviceCmyk
+        | ImageColorSpace::CalGray
+        | ImageColorSpace::CalRgb => {}
+        ImageColorSpace::IccBased { equivalent } if equivalent.device_family().is_some() => {}
+        ImageColorSpace::Indexed { base, .. } if base.device_family().is_some() => {
+            // Indexed is masked in index space, which the DCTDecode path
+            // cannot carry: it re-encodes through the decoder's own
+            // component space. classify_mask_path is filter-only, so a
+            // legal file never lands here; the arm keeps a future gate
+            // change from writing palette indices into JPEG samples.
+            if matches!(classify_mask_path(spec), Some(MaskPath::Jpeg)) {
+                return Err(PdfError::Unsupported(
+                    "Image XObject [/Indexed ...] on the DCTDecode path is not supported"
+                        .to_string(),
+                ));
+            }
+        }
         other => {
             return Err(PdfError::Unsupported(format!(
                 "Image XObject colour space {} is not supported",
@@ -285,8 +307,19 @@ fn check_decode_support(spec: &ImageSpec) -> PdfResult<()> {
             "Image XObject /Decode on a DCTDecode image is not supported".to_string(),
         ));
     }
-    // Reached only after the colour space check above, which admits
-    // device spaces alone, so the component count is always known.
+    if matches!(spec.color_space, ImageColorSpace::Indexed { .. }) {
+        // Over an Indexed space the map runs on the index, not on a
+        // colour: it decides which palette entry a stored sample picks.
+        // Inverting that is rare enough to be easy to get silently
+        // wrong, and getting it wrong paints some other palette colour
+        // where the plan asked for the fill.
+        return Err(PdfError::Unsupported(
+            "Image XObject /Decode on an [/Indexed ...] image is not supported".to_string(),
+        ));
+    }
+    // Reached only after the colour space check above, which admits no
+    // space without a device family beyond Indexed, handled just above,
+    // so the component count is always known.
     let components = usize::from(spec.color_space.components().unwrap_or(0));
     let expected = 2 * components;
     if decode.len() != expected {
@@ -618,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_iccbased_profile_stream_and_still_rejects_it() {
+    fn resolves_iccbased_profile_stream_and_accepts_it() {
         let mut file = empty_file();
         let profile_ref = ObjectRef {
             object_number: 5,
@@ -646,12 +679,32 @@ mod tests {
                 equivalent: Box::new(ImageColorSpace::DeviceRgb)
             }
         );
-        let err = check_mask_support(&spec).unwrap_err();
-        assert!(err.to_string().contains("ICCBased"), "{err}");
+        // The profile only shifts how the surviving pixels render; the
+        // masked block is a flat fill, so the device rule underneath is
+        // enough to express it.
+        assert!(check_mask_support(&spec).is_ok());
     }
 
     #[test]
-    fn resolves_indexed_with_string_lookup_and_still_rejects_it() {
+    fn cal_spaces_are_accepted_through_their_device_rule() {
+        let file = empty_file();
+        for (family, expected) in [
+            ("CalGray", ImageColorSpace::CalGray),
+            ("CalRGB", ImageColorSpace::CalRgb),
+        ] {
+            let cs = PdfValue::Array(vec![
+                PdfValue::Name(family.to_string()),
+                PdfValue::Dictionary(PdfDictionary::default()),
+            ]);
+            let dict = image_dict(cs, 8);
+            let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+            assert_eq!(spec.color_space, expected, "[/{family} ...]");
+            assert!(check_mask_support(&spec).is_ok(), "[/{family} ...]");
+        }
+    }
+
+    #[test]
+    fn resolves_indexed_with_string_lookup_and_accepts_it() {
         let file = empty_file();
         let cs = PdfValue::Array(vec![
             PdfValue::Name("Indexed".to_string()),
@@ -674,8 +727,57 @@ mod tests {
             }
             other => panic!("expected Indexed, got {other:?}"),
         }
+        assert!(check_mask_support(&spec).is_ok());
+    }
+
+    #[test]
+    fn indexed_with_a_decode_array_is_rejected() {
+        // A /Decode over index space remaps which palette entry a stored
+        // sample selects. Inverting that is easy to get subtly wrong, and
+        // getting it wrong paints a palette colour that is not the fill,
+        // so the image falls back instead.
+        let file = empty_file();
+        let cs = PdfValue::Array(vec![
+            PdfValue::Name("Indexed".to_string()),
+            PdfValue::Name("DeviceRGB".to_string()),
+            PdfValue::Integer(1),
+            PdfValue::String(pdf_objects::PdfString(vec![0, 0, 0, 255, 255, 255])),
+        ]);
+        let mut dict = image_dict(cs, 8);
+        dict.insert(
+            "Decode".to_string(),
+            PdfValue::Array(vec![PdfValue::Integer(1), PdfValue::Integer(0)]),
+        );
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
         let err = check_mask_support(&spec).unwrap_err();
+        assert!(matches!(err, PdfError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("/Decode"), "{err}");
         assert!(err.to_string().contains("Indexed"), "{err}");
+    }
+
+    #[test]
+    fn indexed_on_the_jpeg_path_is_rejected() {
+        // Unreachable through a legal file (DCTDecode carries its own
+        // component space), but the gate runs the filter and colour space
+        // checks independently, so the combination is refused rather than
+        // masked in a space the re-encoder cannot write.
+        let file = empty_file();
+        let cs = PdfValue::Array(vec![
+            PdfValue::Name("Indexed".to_string()),
+            PdfValue::Name("DeviceRGB".to_string()),
+            PdfValue::Integer(1),
+            PdfValue::String(pdf_objects::PdfString(vec![0, 0, 0, 255, 255, 255])),
+        ]);
+        let mut dict = image_dict(cs, 8);
+        dict.insert(
+            "Filter".to_string(),
+            PdfValue::Name("DCTDecode".to_string()),
+        );
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(matches!(err, PdfError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("Indexed"), "{err}");
+        assert!(err.to_string().contains("DCTDecode"), "{err}");
     }
 
     #[test]

@@ -16,8 +16,10 @@
 //! - Raw (no `/Filter`) raster and any chain of the text-safe filters
 //!   `FlateDecode`, `LZWDecode`, `RunLengthDecode`, `ASCII85Decode` and
 //!   `ASCIIHexDecode`, with optional TIFF / PNG predictor, at 1, 2, 4 or
-//!   8 bits per component, in `/DeviceGray`, `/DeviceRGB`, or
-//!   `/DeviceCMYK`. Sub-byte depths are masked at their native depth, so
+//!   8 bits per component, in `/DeviceGray`, `/DeviceRGB`,
+//!   `/DeviceCMYK`, `/CalGray`, `/CalRGB`, an `/ICCBased` profile whose
+//!   equivalent is one of those, or an `/Indexed` palette over one of
+//!   those. Sub-byte depths are masked at their native depth, so
 //!   `/BitsPerComponent` and `/ColorSpace` survive the rewrite; only the
 //!   masked stream changes, and it is always re-encoded as
 //!   predictor-free `FlateDecode`.
@@ -27,17 +29,24 @@
 //! Samples are written through the image's `/Decode` map on the packed
 //! path, so an inverted image masks to the colour the plan asked for
 //! rather than its complement. A decode array that cannot be inverted,
-//! and any decode array at all on the JPEG path, is `Unsupported`.
+//! and any decode array at all on the JPEG path or over an `/Indexed`
+//! space, is `Unsupported`.
 //!
-//! Anything else (`/Indexed`, `/ICCBased`, 16 bits per component, a
-//! sub-byte `DCTDecode` image, `JBIG2Decode`, `JPXDecode`,
-//! `CCITTFaxDecode`, etc.) returns `Unsupported`.
+//! `/Indexed` images are masked in index space: the fill colour joins
+//! the palette when the bit depth leaves a free code point (the only
+//! case where `/ColorSpace` is rewritten, and then only on the
+//! copy-on-write dictionary), and otherwise the nearest existing entry
+//! is written and reported through [`MaskedImage::palette_note`].
+//!
+//! Anything else (16 bits per component, a sub-byte `DCTDecode` image,
+//! `JBIG2Decode`, `JPXDecode`, `CCITTFaxDecode`, `Lab`, `Separation`,
+//! `DeviceN`, etc.) returns `Unsupported`.
 
 use jpeg_decoder::{Decoder as JpegDecoder, PixelFormat};
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
 use pdf_graphics::Color;
 use pdf_objects::{
-    PdfDictionary, PdfError, PdfResult, PdfStream, PdfValue, decode_stream, flate_encode,
+    PdfDictionary, PdfError, PdfResult, PdfStream, PdfString, PdfValue, decode_stream, flate_encode,
 };
 
 use crate::image_spec::{
@@ -62,6 +71,11 @@ pub(crate) struct ImagePixelRect {
 pub(crate) struct MaskedImage {
     pub new_dict: PdfDictionary,
     pub new_data: Vec<u8>,
+    /// Set when the fill colour could not be written exactly: an Indexed
+    /// image whose palette was already full is masked with its nearest
+    /// entry, which is a reportable outcome, not a silent substitution.
+    /// `None` on every other path, the JPEG one included.
+    pub palette_note: Option<String>,
 }
 
 /// Mask the rectangular pixel region inside the image with the given
@@ -119,7 +133,7 @@ fn mask_raw_or_flate(
     let components = spec
         .color_space
         .components()
-        .expect("check_mask_support accepts only device colour spaces");
+        .expect("check_mask_support accepts no colour space without a component count");
     let width = spec.width;
     let height = spec.height;
     let mut pixels = decode_stream(stream)?;
@@ -135,7 +149,12 @@ fn mask_raw_or_flate(
         )));
     }
     pixels.truncate(expected_len);
-    let samples = fill_samples(spec, fill_color)?;
+    let fill = fill_samples(spec, fill_color)?;
+    let samples: Vec<u16> = match &fill {
+        FillSamples::Direct(samples) => samples.clone(),
+        // Indexed images carry one sample per pixel: the palette index.
+        FillSamples::Indexed { index, .. } => vec![*index],
+    };
     for pixel_rect in pixel_rects {
         paint_mask_rect_packed(
             &mut pixels,
@@ -157,9 +176,49 @@ fn mask_raw_or_flate(
     // /BitsPerComponent (PNG/TIFF predictor knobs).
     new_dict.remove("DecodeParms");
     new_dict.remove("Length"); // recomputed by the writer
+    let palette_note = write_back_palette(&mut new_dict, &spec.color_space, fill);
     Ok(MaskedImage {
         new_dict,
         new_data: encoded,
+        palette_note,
+    })
+}
+
+/// Carry an Indexed fill's palette decision into the copy-on-write
+/// dictionary. A grown palette replaces `/ColorSpace` with the inline
+/// `[/Indexed base hival lookup]` form, which deliberately flattens a
+/// previously named or indirect colour space onto this copy alone: the
+/// original object is untouched, so every other page that references it
+/// keeps the palette it had. Returns the note the caller reports when
+/// the palette was full and the fill had to be approximated.
+fn write_back_palette(
+    new_dict: &mut PdfDictionary,
+    color_space: &ImageColorSpace,
+    fill: FillSamples,
+) -> Option<String> {
+    let FillSamples::Indexed {
+        grown_lookup,
+        hival,
+        approximated,
+        ..
+    } = fill
+    else {
+        return None;
+    };
+    if let (Some(grown), ImageColorSpace::Indexed { base_value, .. }) = (grown_lookup, color_space)
+    {
+        new_dict.insert(
+            "ColorSpace".to_string(),
+            PdfValue::Array(vec![
+                PdfValue::Name("Indexed".to_string()),
+                (**base_value).clone(),
+                PdfValue::Integer(i64::from(hival)),
+                PdfValue::String(PdfString(grown)),
+            ]),
+        );
+    }
+    approximated.then(|| {
+        "fill colour approximated by the nearest palette entry (palette is full)".to_string()
     })
 }
 
@@ -221,7 +280,18 @@ fn mask_jpeg(
         },
         ..spec.clone()
     };
-    let samples = fill_samples(&sample_spec, fill_color)?;
+    let samples = match fill_samples(&sample_spec, fill_color)? {
+        FillSamples::Direct(samples) => samples,
+        // sample_spec names a device space above and check_mask_support
+        // refuses Indexed on this path, so an index fill here would mean
+        // the two had drifted apart. Refuse rather than write a palette
+        // index into JPEG components.
+        FillSamples::Indexed { .. } => {
+            return Err(PdfError::Corrupt(
+                "DCTDecode mask path computed an indexed fill sample".to_string(),
+            ));
+        }
+    };
     for pixel_rect in pixel_rects {
         paint_mask_rect_packed(&mut pixels, width, components, 8, *pixel_rect, &samples);
     }
@@ -245,6 +315,7 @@ fn mask_jpeg(
     Ok(MaskedImage {
         new_dict,
         new_data: encoded,
+        palette_note: None,
     })
 }
 
@@ -352,27 +423,73 @@ fn paint_mask_rect_packed(
     }
 }
 
+/// What to write into the masked pixels, in whatever space the image's
+/// samples live in.
+pub(crate) enum FillSamples {
+    /// One stored sample per component.
+    Direct(Vec<u16>),
+    /// Indexed: the index sample to write, plus a grown palette and new
+    /// hival when the append strategy fired (the caller writes them
+    /// back into the COW dict), and whether the nearest-entry
+    /// approximation was used instead.
+    Indexed {
+        index: u16,
+        grown_lookup: Option<Vec<u8>>,
+        hival: u8,
+        approximated: bool,
+    },
+}
+
 /// Map the plan fill colour into the image's sample space via the
 /// resolved colour space and its `/Decode` map. Errors on colour spaces
-/// without a device family, which cannot happen for specs that passed
-/// [`check_mask_support`].
+/// without a device family (or an Indexed base without one), which
+/// cannot happen for specs that passed [`check_mask_support`].
 ///
 /// A stored sample is not a colour: a viewer runs it through `/Decode`
 /// before it means anything. So the wanted colour value is turned into a
 /// fraction of the component's range and then pushed back through the
 /// inverse of that map, which is the identity only for the default
 /// `[0 1]` per component.
-pub(crate) fn fill_samples(spec: &ImageSpec, fill_color: Color) -> PdfResult<Vec<u16>> {
+pub(crate) fn fill_samples(spec: &ImageSpec, fill_color: Color) -> PdfResult<FillSamples> {
+    if let ImageColorSpace::Indexed {
+        base,
+        hival,
+        lookup,
+        ..
+    } = &spec.color_space
+    {
+        return indexed_fill_samples(spec.bpc, base, *hival, lookup, fill_color);
+    }
     let family = spec.color_space.device_family().ok_or_else(|| {
         PdfError::Unsupported(format!(
             "fill colour cannot be expressed in image colour space {:?}",
             spec.color_space
         ))
     })?;
+    Ok(FillSamples::Direct(
+        device_fill_bytes(family, fill_color)
+            .into_iter()
+            .enumerate()
+            .map(|(component, value)| {
+                store_sample(
+                    value,
+                    decode_range(spec.decode.as_deref(), component),
+                    spec.bpc,
+                )
+            })
+            .collect(),
+    ))
+}
+
+/// The fill colour as 8-bit samples of one device family, before any
+/// `/Decode` map or bit-depth rescale. Shared by the device spaces and
+/// by the base space of an Indexed palette, whose entries are 8-bit
+/// base-space bytes whatever the image's own bit depth is.
+fn device_fill_bytes(family: DeviceFamily, fill_color: Color) -> Vec<u8> {
     let r = fill_color.r;
     let g = fill_color.g;
     let b = fill_color.b;
-    let bytes: Vec<u8> = match family {
+    match family {
         DeviceFamily::Gray => {
             // ITU-R BT.601 luminance.
             let y =
@@ -398,18 +515,83 @@ pub(crate) fn fill_samples(spec: &ImageSpec, fill_color: Color) -> PdfResult<Vec
                 (k.clamp(0.0, 1.0) * 255.0).round() as u8,
             ]
         }
-    };
-    Ok(bytes
-        .into_iter()
-        .enumerate()
-        .map(|(component, value)| {
-            store_sample(
-                value,
-                decode_range(spec.decode.as_deref(), component),
-                spec.bpc,
-            )
-        })
-        .collect())
+    }
+}
+
+/// The index to write into an Indexed image's masked pixels.
+///
+/// Masking stays in index space: converting the image to its base space
+/// would inflate a 4 bpc palette image sixfold and force a rewrite of
+/// `/BitsPerComponent` on every masked image. So the fill colour has to
+/// become an index. When the bit depth leaves an unused code point the
+/// exact colour is appended to the palette; when every code point is
+/// taken the nearest entry is used and the caller reports the
+/// approximation rather than passing it off as the requested fill.
+fn indexed_fill_samples(
+    bpc: u8,
+    base: &ImageColorSpace,
+    hival: u8,
+    lookup: &[u8],
+    fill_color: Color,
+) -> PdfResult<FillSamples> {
+    let family = base.device_family().ok_or_else(|| {
+        PdfError::Unsupported(format!(
+            "fill colour cannot be expressed in indexed base colour space {base:?}"
+        ))
+    })?;
+    let fill_base = device_fill_bytes(family, fill_color);
+    let components = fill_base.len();
+    let entries = usize::from(hival) + 1;
+    // Every value a sample of this depth can hold is a code point, so
+    // the palette has room whenever the top one is still unused.
+    let capacity = 1usize << bpc;
+    if entries < capacity {
+        // The resolver only checks the lookup is long enough, so trim
+        // any trailing slack: the appended entry has to land exactly at
+        // index hival + 1.
+        let mut grown = lookup.to_vec();
+        grown.truncate(entries * components);
+        grown.extend_from_slice(&fill_base);
+        return Ok(FillSamples::Indexed {
+            // entries < capacity <= 256 bounds hival at 254 here, so
+            // neither the index nor the new hival can overflow.
+            index: u16::from(hival) + 1,
+            grown_lookup: Some(grown),
+            hival: hival + 1,
+            approximated: false,
+        });
+    }
+    let mut best_index = 0u16;
+    let mut best_distance = u64::MAX;
+    // An entry past the last code point the bit depth can address is
+    // not a candidate: writing its index would store the low bpc bits
+    // and paint some other entry's colour. Malformed files that declare
+    // more entries than the depth allows lose the unreachable tail here
+    // rather than in the sample writer.
+    for index in 0..entries.min(capacity) {
+        let start = index * components;
+        let Some(entry) = lookup.get(start..start + components) else {
+            break;
+        };
+        let distance: u64 = entry
+            .iter()
+            .zip(&fill_base)
+            .map(|(entry, fill)| {
+                let delta = i64::from(*entry) - i64::from(*fill);
+                (delta * delta) as u64
+            })
+            .sum();
+        if distance < best_distance {
+            best_distance = distance;
+            best_index = index as u16;
+        }
+    }
+    Ok(FillSamples::Indexed {
+        index: best_index,
+        grown_lookup: None,
+        hival,
+        approximated: true,
+    })
 }
 
 /// The `/Decode` interval for one component: the pair the array names,
@@ -453,6 +635,28 @@ mod tests {
             smask: None,
             mask: None,
             image_mask: false,
+        }
+    }
+
+    fn indexed_spec_for_test(bpc: u8, hival: u8, lookup: Vec<u8>) -> ImageSpec {
+        spec_for_test(
+            ImageColorSpace::Indexed {
+                base: Box::new(ImageColorSpace::DeviceRgb),
+                base_value: Box::new(PdfValue::Name("DeviceRGB".to_string())),
+                hival,
+                lookup,
+            },
+            bpc,
+        )
+    }
+
+    /// The device samples of a fill, for the colour spaces that have
+    /// them. An index fill here would mean the spec and the caller
+    /// disagreed about what the samples mean.
+    fn direct(fill: FillSamples) -> Vec<u16> {
+        match fill {
+            FillSamples::Direct(samples) => samples,
+            FillSamples::Indexed { .. } => panic!("expected a direct device fill"),
         }
     }
 
@@ -629,25 +833,144 @@ mod tests {
         // DeviceGray at 8 bpc, black fill: sample 0. Same at 1 bpc: 0.
         // White fill at 4 bpc: 15.
         let gray8 = spec_for_test(ImageColorSpace::DeviceGray, 8);
-        assert_eq!(fill_samples(&gray8, Color::BLACK).unwrap(), vec![0]);
+        assert_eq!(direct(fill_samples(&gray8, Color::BLACK).unwrap()), vec![0]);
         let gray4 = spec_for_test(ImageColorSpace::DeviceGray, 4);
         assert_eq!(
-            fill_samples(
-                &gray4,
-                Color {
-                    r: 255,
-                    g: 255,
-                    b: 255
-                }
-            )
-            .unwrap(),
+            direct(
+                fill_samples(
+                    &gray4,
+                    Color {
+                        r: 255,
+                        g: 255,
+                        b: 255
+                    }
+                )
+                .unwrap()
+            ),
             vec![15]
         );
         let cmyk8 = spec_for_test(ImageColorSpace::DeviceCmyk, 8);
         assert_eq!(
-            fill_samples(&cmyk8, Color::BLACK).unwrap(),
+            direct(fill_samples(&cmyk8, Color::BLACK).unwrap()),
             vec![0, 0, 0, 255]
         );
+    }
+
+    #[test]
+    fn fill_samples_routes_cal_and_icc_spaces_through_their_device_rule() {
+        // CalGray is the gray rule, CalRGB and an RGB ICC profile the RGB
+        // one: the fill block is flat, so the colorimetric shift cannot
+        // change which pixels it covers.
+        let cal_gray = spec_for_test(ImageColorSpace::CalGray, 8);
+        assert_eq!(
+            direct(fill_samples(&cal_gray, Color::BLACK).unwrap()),
+            vec![0]
+        );
+        let cal_rgb = spec_for_test(ImageColorSpace::CalRgb, 8);
+        assert_eq!(
+            direct(
+                fill_samples(
+                    &cal_rgb,
+                    Color {
+                        r: 10,
+                        g: 20,
+                        b: 30
+                    }
+                )
+                .unwrap()
+            ),
+            vec![10, 20, 30]
+        );
+        let icc_cmyk = spec_for_test(
+            ImageColorSpace::IccBased {
+                equivalent: Box::new(ImageColorSpace::DeviceCmyk),
+            },
+            8,
+        );
+        assert_eq!(
+            direct(fill_samples(&icc_cmyk, Color::BLACK).unwrap()),
+            vec![0, 0, 0, 255]
+        );
+    }
+
+    #[test]
+    fn indexed_fill_appends_when_palette_has_room() {
+        // 2 bpc, hival 2 (three entries), room for one more.
+        let spec = indexed_spec_for_test(2, 2, vec![255, 0, 0, 0, 255, 0, 255, 255, 255]);
+        match fill_samples(&spec, Color::BLACK).unwrap() {
+            FillSamples::Indexed {
+                index,
+                grown_lookup,
+                hival,
+                approximated,
+            } => {
+                assert_eq!(index, 3);
+                assert_eq!(hival, 3);
+                assert_eq!(
+                    grown_lookup.unwrap(),
+                    vec![255, 0, 0, 0, 255, 0, 255, 255, 255, 0, 0, 0]
+                );
+                assert!(!approximated);
+            }
+            FillSamples::Direct(_) => panic!("expected Indexed, got Direct"),
+        }
+    }
+
+    #[test]
+    fn indexed_fill_nearest_entry_when_palette_is_full() {
+        // 2 bpc, hival 3 (full). Entries: red, green, dark gray, white.
+        // Nearest to black is dark gray at index 2.
+        let spec =
+            indexed_spec_for_test(2, 3, vec![255, 0, 0, 0, 255, 0, 16, 16, 16, 255, 255, 255]);
+        match fill_samples(&spec, Color::BLACK).unwrap() {
+            FillSamples::Indexed {
+                index,
+                grown_lookup,
+                approximated,
+                ..
+            } => {
+                assert_eq!(index, 2);
+                assert!(grown_lookup.is_none());
+                assert!(approximated);
+            }
+            FillSamples::Direct(_) => panic!("expected Indexed, got Direct"),
+        }
+    }
+
+    #[test]
+    fn indexed_fill_at_8bpc_appends_until_the_palette_is_full() {
+        // 8 bpc leaves room up to hival 254; at 255 every code point is
+        // spoken for and the nearest entry has to do.
+        let mut lookup = vec![0u8; 255 * 3];
+        lookup[3 * 254] = 4;
+        lookup[3 * 254 + 1] = 4;
+        lookup[3 * 254 + 2] = 4;
+        let spec = indexed_spec_for_test(8, 254, lookup.clone());
+        match fill_samples(&spec, Color::BLACK).unwrap() {
+            FillSamples::Indexed { index, hival, .. } => {
+                assert_eq!(index, 255);
+                assert_eq!(hival, 255);
+            }
+            FillSamples::Direct(_) => panic!("expected Indexed"),
+        }
+        // One entry more and the append would need index 256, which no
+        // 8 bpc sample can hold.
+        lookup.extend_from_slice(&[8, 8, 8]);
+        let spec = indexed_spec_for_test(8, 255, lookup);
+        match fill_samples(&spec, Color::BLACK).unwrap() {
+            FillSamples::Indexed {
+                index,
+                hival,
+                approximated,
+                ..
+            } => {
+                // Entry 0 is (0, 0, 0), an exact match for the fill.
+                assert_eq!(index, 0);
+                assert_eq!(hival, 255);
+                assert!(approximated);
+            }
+            FillSamples::Direct(_) => panic!("expected Indexed"),
+        }
     }
 
     #[test]
@@ -656,18 +979,23 @@ mod tests {
         // the stored sample must be 255.
         let mut spec = spec_for_test(ImageColorSpace::DeviceGray, 8);
         spec.decode = Some(vec![1.0, 0.0]);
-        assert_eq!(fill_samples(&spec, Color::BLACK).unwrap(), vec![255]);
+        assert_eq!(
+            direct(fill_samples(&spec, Color::BLACK).unwrap()),
+            vec![255]
+        );
         // And white fill stores 0.
         assert_eq!(
-            fill_samples(
-                &spec,
-                Color {
-                    r: 255,
-                    g: 255,
-                    b: 255
-                }
-            )
-            .unwrap(),
+            direct(
+                fill_samples(
+                    &spec,
+                    Color {
+                        r: 255,
+                        g: 255,
+                        b: 255
+                    }
+                )
+                .unwrap()
+            ),
             vec![0]
         );
     }
@@ -678,17 +1006,19 @@ mod tests {
         // mid-gray fill of value 0.5 stores 255 (the range's top).
         let mut spec = spec_for_test(ImageColorSpace::DeviceGray, 8);
         spec.decode = Some(vec![0.0, 0.5]);
-        assert_eq!(fill_samples(&spec, Color::BLACK).unwrap(), vec![0]);
+        assert_eq!(direct(fill_samples(&spec, Color::BLACK).unwrap()), vec![0]);
         assert_eq!(
-            fill_samples(
-                &spec,
-                Color {
-                    r: 128,
-                    g: 128,
-                    b: 128
-                }
-            )
-            .unwrap(),
+            direct(
+                fill_samples(
+                    &spec,
+                    Color {
+                        r: 128,
+                        g: 128,
+                        b: 128
+                    }
+                )
+                .unwrap()
+            ),
             vec![255]
         );
     }
@@ -699,7 +1029,10 @@ mod tests {
         // for red and blue and 255 for green.
         let mut spec = spec_for_test(ImageColorSpace::DeviceRgb, 8);
         spec.decode = Some(vec![0.0, 1.0, 1.0, 0.0, 0.0, 1.0]);
-        assert_eq!(fill_samples(&spec, Color::BLACK).unwrap(), vec![0, 255, 0]);
+        assert_eq!(
+            direct(fill_samples(&spec, Color::BLACK).unwrap()),
+            vec![0, 255, 0]
+        );
     }
 
     #[test]
@@ -707,6 +1040,6 @@ mod tests {
         // /Decode [1 0] at 4 bpc: black stores the top of the range, 15.
         let mut spec = spec_for_test(ImageColorSpace::DeviceGray, 4);
         spec.decode = Some(vec![1.0, 0.0]);
-        assert_eq!(fill_samples(&spec, Color::BLACK).unwrap(), vec![15]);
+        assert_eq!(direct(fill_samples(&spec, Color::BLACK).unwrap()), vec![15]);
     }
 }
