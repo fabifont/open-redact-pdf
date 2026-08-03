@@ -3896,6 +3896,72 @@ fn partial_image_flate_masks_pixels() {
 }
 
 #[test]
+fn sliver_overlap_masks_one_pixel_instead_of_removing() {
+    // The image of build_partial_image_flate_pdf covers page-space
+    // (72, 600)..(232, 760) with 32x32 pixels, so one pixel is 5pt. This
+    // target sits below the image and grazes its bottom edge by 1e-9pt:
+    // an overlap two ten-billionths of a pixel tall, which collapses to
+    // a zero-height span in unit space. Dropping the whole scan over a
+    // touch that small is hostile, and masking nothing would be a silent
+    // non-redaction, so the span is clamped up to a single pixel row.
+    let pdf = build_partial_image_flate_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 60.0,
+                y: 540.0,
+                width: 190.0,
+                height: 60.000000001,
+                label: None,
+            }],
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: Some(false),
+            strip_attachments: Some(false),
+            ..Default::default()
+        })
+        .expect("a sliver overlap should mask, not fail");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(
+        report.image_draws_removed_unsupported, 0,
+        "a sub-pixel graze must not destroy the whole image"
+    );
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+
+    let saved = document.save().expect("save");
+    let (width, height, pixels) = decode_flate_image(&saved);
+    assert_eq!(width, 32);
+    assert_eq!(height, 32);
+    assert_eq!(pixels.len(), 32 * 32 * 3);
+
+    // v=0 is the bottom of the image, which is row 31 in image space.
+    // Exactly that row, across the full requested width, is filled.
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let off = ((y * 32 + x) * 3) as usize;
+            if y == 31 {
+                assert_eq!(
+                    &pixels[off..off + 3],
+                    &[0, 0, 0],
+                    "pixel ({x},{y}) should be masked"
+                );
+            } else {
+                let expected_r = (x * 8) as u8;
+                let expected_g = (y * 8) as u8;
+                let expected_b = (x as u8) ^ (y as u8);
+                assert_eq!(
+                    &pixels[off..off + 3],
+                    &[expected_r, expected_g, expected_b],
+                    "pixel ({x},{y}) outside the clamped row drifted"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn named_colorspace_image_partial_redaction_is_masked() {
     // /ColorSpace /CS0 resolves through the page resources to /DeviceRGB,
     // so the image is masked in place instead of being dropped whole.

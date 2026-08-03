@@ -2022,7 +2022,9 @@ enum ImageOverlap {
     Full,
     Partial(crate::image_mask::ImagePixelRect),
     /// Geometry can't be computed (degenerate CTM, unreadable dict).
-    /// Caller falls back to whole-invocation neutralization.
+    /// Caller falls back to whole-invocation neutralization. An overlap
+    /// too small to fill a pixel is not one of these: it is widened to a
+    /// single pixel and masked.
     Unsupported,
 }
 
@@ -2094,15 +2096,31 @@ fn compute_image_pixel_rect(
     let u_hi = u_max.clamp(0.0, 1.0);
     let v_lo = v_min.clamp(0.0, 1.0);
     let v_hi = v_max.clamp(0.0, 1.0);
-    if u_hi <= u_lo + 1e-9 || v_hi <= v_lo + 1e-9 {
-        return ImageOverlap::Unsupported;
-    }
 
-    // Full cover: target AABB contains the entire unit square.
+    // Full cover: target AABB contains the entire unit square. Asked
+    // before the span is widened below, so a cover is still recognised
+    // as one and reads no samples.
     let full_cover = u_lo <= 1e-6 && u_hi >= 1.0 - 1e-6 && v_lo <= 1e-6 && v_hi >= 1.0 - 1e-6;
     if full_cover {
         return ImageOverlap::Full;
     }
+
+    // A target that intersected the image quad but collapses to a
+    // zero-width or zero-height span in unit space still masks a minimal
+    // region rather than costing the image its samples. Over-redacting
+    // by under a pixel is safe; dropping a whole scan because a target
+    // grazed its edge is not, and masking nothing would be a silent
+    // non-redaction.
+    let u_hi = if u_hi <= u_lo + 1e-9 {
+        (u_lo + 1e-9).min(1.0)
+    } else {
+        u_hi
+    };
+    let v_hi = if v_hi <= v_lo + 1e-9 {
+        (v_lo + 1e-9).min(1.0)
+    } else {
+        v_hi
+    };
 
     // PDF Y-up → image Y-down: top of image = v=1, bottom = v=0.
     let x_min = (u_lo * width as f64).floor().clamp(0.0, width as f64) as u32;
@@ -2114,9 +2132,14 @@ fn compute_image_pixel_rect(
         .ceil()
         .clamp(0.0, height as f64) as u32;
 
-    if x_max <= x_min || y_max <= y_min {
-        return ImageOverlap::Unsupported;
-    }
+    // The same floor is applied to the integer span: a rect that rounds
+    // to nothing, including one pinned against the far edge, still
+    // covers one pixel. `width` and `height` are both non-zero here, so
+    // every bound stays inside the sample buffer.
+    let x_min = x_min.min(width - 1);
+    let x_max = x_max.max(x_min + 1).min(width);
+    let y_min = y_min.min(height - 1);
+    let y_max = y_max.max(y_min + 1).min(height);
 
     ImageOverlap::Partial(crate::image_mask::ImagePixelRect {
         x: x_min,
