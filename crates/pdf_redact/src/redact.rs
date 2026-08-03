@@ -2042,8 +2042,15 @@ fn compute_image_pixel_rect(
     if width <= 0 || height <= 0 {
         return ImageOverlap::Unsupported;
     }
-    let width = width as u32;
-    let height = height as u32;
+    // The pixel grid is indexed in `u32` and `/Width` is an unbounded
+    // `i64` from the parser, so the conversion is checked rather than
+    // cast: a positive multiple of 2^32 would truncate to zero, and the
+    // one-pixel floor below would then underflow on it. A dimension this
+    // pass cannot represent is geometry it cannot compute, which is the
+    // same answer the missing and non-positive cases get.
+    let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+        return ImageOverlap::Unsupported;
+    };
 
     let Some(inverse) = total_transform.inverse() else {
         return ImageOverlap::Unsupported;
@@ -2088,7 +2095,10 @@ fn compute_image_pixel_rect(
         }
     }
 
-    if !u_min.is_finite() || !u_max.is_finite() {
+    // Both axes are checked: a mapping that overflows one of them and
+    // not the other is still geometry nobody computed, and the widening
+    // below would otherwise turn an unset or NaN span into a mask.
+    if !u_min.is_finite() || !u_max.is_finite() || !v_min.is_finite() || !v_max.is_finite() {
         return ImageOverlap::Unsupported;
     }
 
@@ -2134,8 +2144,9 @@ fn compute_image_pixel_rect(
 
     // The same floor is applied to the integer span: a rect that rounds
     // to nothing, including one pinned against the far edge, still
-    // covers one pixel. `width` and `height` are both non-zero here, so
-    // every bound stays inside the sample buffer.
+    // covers one pixel. The checked conversion above is what makes
+    // `width` and `height` at least 1 here, so the subtraction cannot
+    // underflow and every bound stays inside the sample buffer.
     let x_min = x_min.min(width - 1);
     let x_max = x_max.max(x_min + 1).min(width);
     let y_min = y_min.min(height - 1);
@@ -3464,13 +3475,14 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
-        MAX_FORM_REDACTION_DEPTH, OverlayParams, ensure_supported_operators, label_frame,
-        overlay_stream_bytes, redact_form_xobject, rescale_rect,
+        ImageOverlap, MAX_FORM_REDACTION_DEPTH, OverlayParams, compute_image_pixel_rect,
+        ensure_supported_operators, label_frame, overlay_stream_bytes, redact_form_xobject,
+        rescale_rect,
     };
     use crate::image_mask::ImagePixelRect;
     use pdf_content::Operation;
     use pdf_graphics::{Color, Matrix, Point, Quad, Rect};
-    use pdf_objects::{ObjectRef, PdfFile, XrefForm};
+    use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfValue, XrefForm};
     use pdf_targets::{NormalizedPageTarget, RedactionMode};
 
     fn target(quads: Vec<Quad>) -> NormalizedPageTarget {
@@ -3484,6 +3496,186 @@ mod tests {
             bounds,
             label: Some("[SECRET]".to_string()),
             plan_index: 0,
+        }
+    }
+
+    /// The placement of the shared partial-image fixture: a 32x32 image
+    /// over page-space (72, 600)..(232, 760), so one pixel is 5pt.
+    fn image_placement() -> Matrix {
+        Matrix {
+            a: 160.0,
+            b: 0.0,
+            c: 0.0,
+            d: 160.0,
+            e: 72.0,
+            f: 600.0,
+        }
+    }
+
+    fn image_dimensions(width: i64, height: i64) -> PdfDictionary {
+        let mut dict = PdfDictionary::default();
+        dict.insert("Subtype".to_string(), PdfValue::Name("Image".to_string()));
+        dict.insert("Width".to_string(), PdfValue::Integer(width));
+        dict.insert("Height".to_string(), PdfValue::Integer(height));
+        dict
+    }
+
+    #[test]
+    fn image_dimensions_outside_the_pixel_grid_are_unsupported() {
+        // `/Width` reaches this pass as an unbounded i64. A positive
+        // multiple of 2^32 truncates to zero under an `as u32` cast, and
+        // the one-pixel floor would then underflow on it. A dimension the
+        // pixel grid cannot hold takes the geometry fallback instead.
+        let hit = target(vec![
+            Rect {
+                x: 152.0,
+                y: 680.0,
+                width: 80.0,
+                height: 80.0,
+            }
+            .to_quad(),
+        ]);
+        let targets = [&hit];
+
+        assert!(
+            matches!(
+                compute_image_pixel_rect(&image_dimensions(32, 32), image_placement(), &targets),
+                ImageOverlap::Partial(_)
+            ),
+            "the same placement is an ordinary partial overlap at a representable size"
+        );
+
+        for (width, height) in [(4_294_967_296, 32), (32, 4_294_967_296), (1 << 33, 1 << 33)] {
+            let dict = image_dimensions(width, height);
+            assert!(
+                matches!(
+                    compute_image_pixel_rect(&dict, image_placement(), &targets),
+                    ImageOverlap::Unsupported
+                ),
+                "{width}x{height} must not reach the pixel grid"
+            );
+        }
+    }
+
+    #[test]
+    fn a_graze_on_any_edge_masks_exactly_one_pixel() {
+        // 1e-9pt of overlap on each edge of the placed quad: two
+        // ten-billionths of a pixel, which collapses to a zero-width or
+        // zero-height span in unit space. Each one masks the single
+        // pixel line it touched instead of costing the image its
+        // samples, and none of them runs off the far edge of the grid.
+        let graze = 1e-9;
+        let cases = [
+            // (target rect, expected pixel rect), image y=0 is the top.
+            (
+                Rect {
+                    x: 60.0,
+                    y: 540.0,
+                    width: 190.0,
+                    height: 60.0 + graze,
+                },
+                ImagePixelRect {
+                    x: 0,
+                    y: 31,
+                    w: 32,
+                    h: 1,
+                },
+            ),
+            (
+                Rect {
+                    x: 60.0,
+                    y: 760.0 - graze,
+                    width: 190.0,
+                    height: 60.0,
+                },
+                ImagePixelRect {
+                    x: 0,
+                    y: 0,
+                    w: 32,
+                    h: 1,
+                },
+            ),
+            (
+                Rect {
+                    x: 60.0,
+                    y: 560.0,
+                    width: 12.0 + graze,
+                    height: 240.0,
+                },
+                ImagePixelRect {
+                    x: 0,
+                    y: 0,
+                    w: 1,
+                    h: 32,
+                },
+            ),
+            (
+                Rect {
+                    x: 232.0 - graze,
+                    y: 560.0,
+                    width: 20.0,
+                    height: 240.0,
+                },
+                ImagePixelRect {
+                    x: 31,
+                    y: 0,
+                    w: 1,
+                    h: 32,
+                },
+            ),
+        ];
+
+        for (rect, expected) in cases {
+            let hit = target(vec![rect.to_quad()]);
+            let dict = image_dimensions(32, 32);
+            match compute_image_pixel_rect(&dict, image_placement(), &[&hit]) {
+                ImageOverlap::Partial(actual) => assert_eq!(
+                    (actual.x, actual.y, actual.w, actual.h),
+                    (expected.x, expected.y, expected.w, expected.h),
+                    "graze {rect:?}"
+                ),
+                other => panic!("graze {rect:?} should mask one pixel, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_overlap_off_the_edge_of_a_rotated_quad_masks_the_nearest_line() {
+        // The image is placed at 45 degrees, so its page-space bounding
+        // box is much larger than the quad it bounds. A target in the
+        // corner of that box sits outside the quad itself: every corner
+        // maps below v = 0, and clamping collapses the span to exactly
+        // zero rather than merely a sliver. The nearest image content is
+        // the v = 0 edge, which is the bottom row of the samples.
+        let scale = 160.0 / std::f64::consts::SQRT_2;
+        let rotated = Matrix {
+            a: scale,
+            b: scale,
+            c: -scale,
+            d: scale,
+            e: 100.0,
+            f: 400.0,
+        };
+        let hit = target(vec![
+            Rect {
+                x: 200.0,
+                y: 400.0,
+                width: 13.0,
+                height: 10.0,
+            }
+            .to_quad(),
+        ]);
+
+        match compute_image_pixel_rect(&image_dimensions(32, 32), rotated, &[&hit]) {
+            ImageOverlap::Partial(rect) => {
+                assert_eq!(rect.h, 1, "a collapsed span masks one pixel line");
+                assert_eq!(rect.y, 31, "v = 0 is the bottom row of the image");
+                assert!(
+                    rect.w >= 1 && rect.x + rect.w <= 32,
+                    "the column range stays inside the grid: {rect:?}"
+                );
+            }
+            other => panic!("a rotated corner overlap should mask, got {other:?}"),
         }
     }
 
