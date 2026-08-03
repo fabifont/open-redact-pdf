@@ -1676,7 +1676,7 @@ fn enter_form_xobject(
     if depth + 1 > MAX_FORM_XOBJECT_DEPTH {
         return Ok(());
     }
-    let Some(xobject_ref) = lookup_xobject_ref(outer_resources, name) else {
+    let Some(xobject_ref) = lookup_xobject_ref(file, outer_resources, name) else {
         return Ok(());
     };
     if !xobject_stack.insert(xobject_ref) {
@@ -1686,14 +1686,13 @@ fn enter_form_xobject(
 
     let result = (|| -> PdfResult<()> {
         let stream = get_stream(file, xobject_ref)?;
-        if stream.dict.get("Subtype").and_then(PdfValue::as_name) != Some("Form") {
+        if resolved_entry(file, &stream.dict, "Subtype").and_then(PdfValue::as_name) != Some("Form")
+        {
             // Image XObjects (or unknown subtypes) carry no text — skip silently.
             return Ok(());
         }
 
-        let form_matrix = stream
-            .dict
-            .get("Matrix")
+        let form_matrix = resolved_entry(file, &stream.dict, "Matrix")
             .and_then(PdfValue::as_array)
             .map(matrix_from_pdf_values)
             .transpose()?
@@ -1761,15 +1760,30 @@ fn enter_form_xobject(
     result
 }
 
-fn lookup_xobject_ref(resources: &PdfDictionary, name: &str) -> Option<ObjectRef> {
-    let xobjects = match resources.get("XObject")? {
-        PdfValue::Dictionary(dict) => dict,
-        _ => return None,
-    };
+fn lookup_xobject_ref(file: &PdfFile, resources: &PdfDictionary, name: &str) -> Option<ObjectRef> {
+    let xobjects = file.resolve_dict(resources.get("XObject")?).ok()?;
+    // The entry itself is always a reference: an XObject is a stream, and
+    // a stream is only ever an indirect object (PDF 32000-1 § 7.3.8).
     match xobjects.get(name)? {
         PdfValue::Reference(object_ref) => Some(*object_ref),
         _ => None,
     }
+}
+
+/// A dictionary entry, resolved through the file when it is an indirect
+/// reference.
+///
+/// Every entry read this way is legal as a direct object or as a
+/// reference, and the reader only ever wants the object behind it. A
+/// reference that cannot be resolved to a value (missing object, or a
+/// stream where a value was due) reads as absent, which is exactly the
+/// answer these call sites already gave an indirect entry.
+fn resolved_entry<'a>(
+    file: &'a PdfFile,
+    dict: &'a PdfDictionary,
+    key: &str,
+) -> Option<&'a PdfValue> {
+    file.resolve(dict.get(key)?).ok()
 }
 
 fn matrix_from_pdf_values(values: &[PdfValue]) -> PdfResult<Matrix> {
@@ -1957,18 +1971,15 @@ fn load_single_font(
     file: &PdfFile,
     font_dict: &pdf_objects::PdfDictionary,
 ) -> PdfResult<LoadedFont> {
-    let subtype = font_dict
-        .get("Subtype")
+    let subtype = resolved_entry(file, font_dict, "Subtype")
         .and_then(PdfValue::as_name)
         .unwrap_or("");
     match subtype {
         "Type1" | "TrueType" => {
-            let first_char = font_dict
-                .get("FirstChar")
+            let first_char = resolved_entry(file, font_dict, "FirstChar")
                 .and_then(PdfValue::as_integer)
                 .unwrap_or(0) as u16;
-            let widths = font_dict
-                .get("Widths")
+            let widths = resolved_entry(file, font_dict, "Widths")
                 .and_then(PdfValue::as_array)
                 .map(|widths| {
                     widths
@@ -2017,13 +2028,19 @@ fn load_fonts(
                 let Ok(gs_dict) = file.resolve_dict(gs_value) else {
                     continue;
                 };
-                let Some(font_array) = gs_dict.get("Font").and_then(PdfValue::as_array) else {
+                let Some(font_array) =
+                    resolved_entry(file, gs_dict, "Font").and_then(PdfValue::as_array)
+                else {
                     continue;
                 };
                 if font_array.len() < 2 {
                     continue;
                 }
-                let font_size = font_array[1].as_number().unwrap_or(12.0);
+                let font_size = file
+                    .resolve(&font_array[1])
+                    .ok()
+                    .and_then(PdfValue::as_number)
+                    .unwrap_or(12.0);
                 let Ok(font_dict) = file.resolve_dict(&font_array[0]) else {
                     continue;
                 };
@@ -2640,39 +2657,41 @@ fn mac_roman_byte_to_char(byte: u8) -> Option<char> {
 }
 
 fn parse_simple_encoding(file: &PdfFile, font_dict: &pdf_objects::PdfDictionary) -> SimpleEncoding {
-    match font_dict.get("Encoding") {
+    // `/Encoding` is a name or a dictionary (9.6.6.1), and either spelling
+    // may sit behind a reference, so resolve before deciding which one it
+    // is. A reference that lands anywhere else is an encoding the reader
+    // cannot read: what it would have said is unknown, so keep the default
+    // rather than substituting the font program's opinion.
+    let encoding_value = match font_dict.get("Encoding") {
+        Some(value @ PdfValue::Reference(_)) => match file.resolve(value) {
+            Ok(resolved @ (PdfValue::Name(_) | PdfValue::Dictionary(_))) => Some(resolved),
+            _ => return SimpleEncoding::default(),
+        },
+        other => other,
+    };
+    match encoding_value {
         Some(PdfValue::Name(name)) => SimpleEncoding {
             base: simple_encoding_base_from_name(name),
             differences: BTreeMap::new(),
             builtin: BTreeMap::new(),
         },
-        Some(value @ PdfValue::Reference(_)) | Some(value @ PdfValue::Dictionary(_)) => {
-            match file.resolve_dict(value) {
-                Ok(dict) => {
-                    let named_base = dict
-                        .get("BaseEncoding")
-                        .and_then(PdfValue::as_name)
-                        .map(simple_encoding_base_from_name);
-                    let differences = dict
-                        .get("Differences")
-                        .and_then(PdfValue::as_array)
-                        .map(parse_differences_array)
-                        .unwrap_or_default();
-                    let mut encoding = SimpleEncoding {
-                        base: named_base.unwrap_or_default(),
-                        differences,
-                        builtin: BTreeMap::new(),
-                    };
-                    if named_base.is_none() {
-                        apply_builtin_encoding(file, font_dict, &mut encoding);
-                    }
-                    encoding
-                }
-                // The dictionary named an encoding that cannot be read. What
-                // it would have said is unknown, so keep today's behaviour
-                // rather than substituting the font program's opinion.
-                Err(_) => SimpleEncoding::default(),
+        Some(PdfValue::Dictionary(dict)) => {
+            let named_base = resolved_entry(file, dict, "BaseEncoding")
+                .and_then(PdfValue::as_name)
+                .map(simple_encoding_base_from_name);
+            let differences = resolved_entry(file, dict, "Differences")
+                .and_then(PdfValue::as_array)
+                .map(parse_differences_array)
+                .unwrap_or_default();
+            let mut encoding = SimpleEncoding {
+                base: named_base.unwrap_or_default(),
+                differences,
+                builtin: BTreeMap::new(),
+            };
+            if named_base.is_none() {
+                apply_builtin_encoding(file, font_dict, &mut encoding);
             }
+            encoding
         }
         _ => {
             let mut encoding = SimpleEncoding::default();
@@ -2717,7 +2736,7 @@ fn type1c_font_program(file: &PdfFile, font_dict: &pdf_objects::PdfDictionary) -
         return None;
     };
     let stream = get_stream(file, *reference).ok()?;
-    if stream.dict.get("Subtype").and_then(PdfValue::as_name) != Some("Type1C") {
+    if resolved_entry(file, &stream.dict, "Subtype").and_then(PdfValue::as_name) != Some("Type1C") {
         return None;
     }
     decode_stream(stream).ok()
@@ -2841,20 +2860,17 @@ fn load_composite_font(
     file: &PdfFile,
     font_dict: &pdf_objects::PdfDictionary,
 ) -> PdfResult<CompositeFont> {
-    let encoding_name = font_dict
-        .get("Encoding")
+    let encoding_name = resolved_entry(file, font_dict, "Encoding")
         .and_then(PdfValue::as_name)
         .unwrap_or("Identity-H");
     let encoding = composite_encoding_from_name(encoding_name)?;
 
-    let descendant = font_dict
-        .get("DescendantFonts")
+    let descendant = resolved_entry(file, font_dict, "DescendantFonts")
         .and_then(PdfValue::as_array)
         .and_then(|fonts| fonts.first())
         .ok_or_else(|| PdfError::Corrupt("Type0 font is missing DescendantFonts".to_string()))?;
     let descendant_dict = file.resolve_dict(descendant)?;
-    let descendant_subtype = descendant_dict
-        .get("Subtype")
+    let descendant_subtype = resolved_entry(file, descendant_dict, "Subtype")
         .and_then(PdfValue::as_name)
         .unwrap_or("");
     if !matches!(descendant_subtype, "CIDFontType0" | "CIDFontType2") {
@@ -2863,13 +2879,16 @@ fn load_composite_font(
         )));
     }
 
-    let default_width = descendant_dict
-        .get("DW")
+    let default_width = resolved_entry(file, descendant_dict, "DW")
         .and_then(PdfValue::as_number)
         .unwrap_or(1000.0);
+    // `/W` keeps the explicit-failure path it already had: a present entry
+    // the reader cannot turn into a width array is an error, not silently
+    // uniform default widths, and a reference that does not resolve is
+    // exactly such an entry.
     let widths = descendant_dict
         .get("W")
-        .map(parse_cid_widths)
+        .map(|value| parse_cid_widths(file.resolve(value)?))
         .transpose()?
         .unwrap_or_default();
     reject_unsupported_widths(encoding, &widths)?;
@@ -3291,9 +3310,59 @@ mod tests {
         TextMatch, TextOrder, WORD_GAP_HEIGHT_RATIO, build_search_index, build_visual_lines,
         decode_composite_glyphs, decode_font_glyphs, glyph_along_extent, glyph_axis_coords,
         glyph_baseline_dir, search_page_regex, search_page_text, search_page_text_with_options,
+        type1c_font_program,
     };
     use pdf_graphics::{Matrix, Point, Quad, Rect};
+    use pdf_objects::{ObjectRef, PdfFile, PdfObject, PdfStream, PdfValue, XrefForm};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn an_indirect_font_program_subtype_still_identifies_a_type1c_program() {
+        // A `/FontFile3` program is only read when it declares `/Subtype
+        // /Type1C`, and that entry may be a reference like any other entry
+        // in a stream dictionary. Reading a reference as no name at all
+        // leaves the program's built-in encoding unread, and every code
+        // only that table assigns then extracts as U+FFFD: text that is on
+        // the page under a character no query can match.
+        //
+        // The program bytes are not parsed here. What is under test is
+        // whether the reader gets as far as handing them over.
+        let mut objects = BTreeMap::new();
+        objects.insert(
+            ObjectRef::new(1, 0),
+            PdfObject::Stream(PdfStream {
+                dict: BTreeMap::from([(
+                    "Subtype".to_string(),
+                    PdfValue::Reference(ObjectRef::new(2, 0)),
+                )]),
+                data: b"cff-program".to_vec(),
+            }),
+        );
+        objects.insert(
+            ObjectRef::new(2, 0),
+            PdfObject::Value(PdfValue::Name("Type1C".to_string())),
+        );
+        let file = PdfFile {
+            version: "1.7".to_string(),
+            objects,
+            trailer: BTreeMap::new(),
+            max_object_number: 2,
+            xref_form: XrefForm::Classic,
+        };
+        let font_dict = BTreeMap::from([(
+            "FontDescriptor".to_string(),
+            PdfValue::Dictionary(BTreeMap::from([(
+                "FontFile3".to_string(),
+                PdfValue::Reference(ObjectRef::new(1, 0)),
+            )])),
+        )]);
+
+        assert_eq!(
+            type1c_font_program(&file, &font_dict).as_deref(),
+            Some(&b"cff-program"[..]),
+            "an indirect /Subtype must still identify a Type1C program"
+        );
+    }
 
     #[test]
     fn extract_options_round_trip_through_their_wire_names() {

@@ -7294,16 +7294,13 @@ fn indirect_form_resources_do_not_strand_the_inner_original() {
         .apply_redactions(form_target_strip_plan())
         .expect("redaction should succeed");
     assert_eq!(report.form_xobjects_rewritten, 1);
-    // Only the outer Form's 11 glyphs are removed here, against 23 in the
-    // direct-resources sibling above: text extraction reaches a nested
-    // Form only through a DIRECT /XObject map, so the inner Form's glyphs
-    // are never attributed and the inner COPY keeps its own text. That is
-    // a separate pre-existing defect (pdf_text lookup_xobject_ref),
-    // recorded in the task report, and it is why this test does not
-    // assert the inner needle is absent from the saved bytes. What it
-    // does assert is the property it exists for: the ORIGINAL inner Form
-    // and the dictionaries that reached it are collected.
-    assert_eq!(report.text_glyphs_removed, 11);
+    // 11 glyphs for the outer Form plus 12 for the inner one, the same
+    // count as the direct-resources sibling above. Whether the outer
+    // Form's /Resources and its /XObject map are direct dictionaries or
+    // indirect objects is a writer's choice that says nothing about the
+    // page, so it must not change what extraction sees or what the
+    // rewrite removes.
+    assert_eq!(report.text_glyphs_removed, 23);
 
     let saved = document.save().expect("save");
     // 6 outer Form, 7 inner Form, 8 the outer's /Resources, 9 its
@@ -7314,6 +7311,10 @@ fn indirect_form_resources_do_not_strand_the_inner_original() {
         !saved_bytes_contain(&saved, FORM_SECRET),
         "the unredacted outer Form content must not survive"
     );
+    assert!(
+        !saved_bytes_contain(&saved, b"Inner secret"),
+        "the inner Form's text must not survive in the copy either"
+    );
     // Everything was collected, so nothing is due to be reported.
     assert!(
         !report
@@ -7322,5 +7323,355 @@ fn indirect_form_resources_do_not_strand_the_inner_original() {
             .any(|warning| warning.contains(SURVIVING_NESTED_FORM_WARNING)),
         "nothing was retained, so no nested warning is due: {:?}",
         report.warnings
+    );
+}
+
+// ---------------------------------------------------------------------
+// Indirect references on the extraction path.
+//
+// Every entry these fixtures reach for is legal as a direct object OR as
+// an indirect reference, and a writer's choice between the two says
+// nothing about the page. Extraction that reads only the direct spelling
+// loses the text or the geometry behind the other one, silently: the
+// redaction pass resolves the same entries through the file, so it finds
+// the Form, copies it, counts it rewritten, and paints the overlay over
+// text extraction never handed it. Each fixture below is the indirect
+// spelling of a shape the direct-spelling tests above already cover.
+// ---------------------------------------------------------------------
+
+/// One page whose `Resources /XObject` map is an INDIRECT object (7),
+/// naming Form 6, which draws `Form secret`. Same shape as
+/// [`build_redacted_form_pdf`] with one reference added.
+fn build_indirect_xobject_map_pdf() -> Vec<u8> {
+    let bodies: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> /XObject 7 0 R >> /Contents 4 0 R >>"
+            .to_vec(),
+        plain_content_object("q\n1 0 0 1 300 300 cm\n/Fm1 Do\nQ\n"),
+        HELVETICA_FONT_OBJECT.to_vec(),
+        plain_form_object("<< /Font << /F1 5 0 R >> >>", "Form secret"),
+        b"<< /Fm1 6 0 R >>".to_vec(),
+    ];
+    assemble_numbered_pdf(&bodies)
+}
+
+#[test]
+fn text_in_a_form_behind_an_indirect_xobject_map_extracts() {
+    let document =
+        PdfDocument::open(&build_indirect_xobject_map_pdf()).expect("fixture should open");
+
+    let extracted = document.extract_text(0).expect("extraction should succeed");
+    assert!(
+        extracted.text.contains("Form secret"),
+        "the Form's text must extract through an indirect /XObject map, got: {:?}",
+        extracted.text
+    );
+
+    // The glyphs have to carry the Form's placement too, not just its
+    // characters: the content stream puts the Form at (300, 300) and the
+    // Form's own text at 5pt above its origin.
+    let glyphs = document.page_glyphs(0).expect("glyphs should extract");
+    assert_eq!(glyphs.len(), 11, "\"Form secret\" is eleven glyphs");
+    let first = glyphs[0].quad.bounding_rect();
+    assert!(
+        (first.x - 300.0).abs() < 0.01 && (first.y - 303.56).abs() < 0.01,
+        "the first glyph should sit at the Form's placement, got {first:?}"
+    );
+}
+
+#[test]
+fn text_in_a_form_behind_an_indirect_xobject_map_is_searchable() {
+    let document =
+        PdfDocument::open(&build_indirect_xobject_map_pdf()).expect("fixture should open");
+
+    let matches = document
+        .search_text(0, "Form secret")
+        .expect("search should succeed");
+    assert_eq!(
+        matches.len(),
+        1,
+        "the Form's text must be findable, got {matches:?}"
+    );
+    let rect = matches[0]
+        .quads
+        .first()
+        .expect("a match carries geometry")
+        .bounding_rect();
+    assert!(
+        (rect.x - 300.0).abs() < 1.0,
+        "the match must land on the Form's placement, got {rect:?}"
+    );
+}
+
+#[test]
+fn a_form_behind_an_indirect_xobject_map_is_actually_redacted() {
+    // The whole point of the two tests above: what extraction cannot see
+    // the rewrite cannot remove, and the overlay would then ship over
+    // live text.
+    let mut document =
+        PdfDocument::open(&build_indirect_xobject_map_pdf()).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(form_target_strip_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.form_xobjects_rewritten, 1);
+    assert_eq!(report.text_glyphs_removed, 11);
+
+    let saved = document.save().expect("save");
+    assert!(
+        !saved_bytes_contain(&saved, FORM_SECRET),
+        "the Form's text must not survive the redaction"
+    );
+}
+
+/// One page drawing Form 6 at (300, 300) with the Form stream dictionary's
+/// `/Subtype` and `/Matrix` entries spelled by the caller, so the same
+/// shape can be built with direct values or with references into `extra`,
+/// whose objects are numbered from 7.
+fn build_form_dict_entry_pdf(subtype: &str, matrix: &str, extra: &[&str]) -> Vec<u8> {
+    let content = "BT\n/F1 12 Tf\n0 5 Td\n(Form secret) Tj\nET\n";
+    let mut form = format!(
+        "<< /Type /XObject /Subtype {subtype} /BBox [0 0 120 20] /Matrix {matrix} \
+         /Resources << /Font << /F1 5 0 R >> >> /Length {} >>\nstream\n",
+        content.len()
+    )
+    .into_bytes();
+    form.extend_from_slice(content.as_bytes());
+    form.extend_from_slice(b"\nendstream");
+
+    let mut bodies: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        plain_content_object("q\n1 0 0 1 300 300 cm\n/Fm1 Do\nQ\n"),
+        HELVETICA_FONT_OBJECT.to_vec(),
+        form,
+    ];
+    bodies.extend(extra.iter().map(|body| body.as_bytes().to_vec()));
+    assemble_numbered_pdf(&bodies)
+}
+
+#[test]
+fn a_form_whose_subtype_is_indirect_still_reads_as_a_form() {
+    // An XObject whose /Subtype does not read as /Form is skipped as an
+    // image, silently, because images carry no text. A reference is not a
+    // name, so an unresolved /Subtype turns every Form behind it into an
+    // image and drops its glyphs on the floor.
+    let document = PdfDocument::open(&build_form_dict_entry_pdf(
+        "7 0 R",
+        "[1 0 0 1 0 0]",
+        &["/Form"],
+    ))
+    .expect("fixture should open");
+
+    let extracted = document.extract_text(0).expect("extraction should succeed");
+    assert!(
+        extracted.text.contains("Form secret"),
+        "an indirect /Subtype must still identify a Form, got: {:?}",
+        extracted.text
+    );
+}
+
+#[test]
+fn an_indirect_form_matrix_still_places_the_forms_text() {
+    // /Matrix maps Form space into the space the Do sits in. Ignoring it
+    // does not lose the text, it moves it: the glyphs land at coordinates
+    // no target drawn over the visible ink would ever cover.
+    let document = PdfDocument::open(&build_form_dict_entry_pdf(
+        "/Form",
+        "7 0 R",
+        &["[1 0 0 1 40 0]"],
+    ))
+    .expect("fixture should open");
+
+    let glyphs = document.page_glyphs(0).expect("glyphs should extract");
+    assert_eq!(glyphs.len(), 11, "\"Form secret\" is eleven glyphs");
+    assert!(
+        (glyphs[0].bbox.x - 340.0).abs() < 0.01,
+        "the Form's /Matrix must shift the text 40pt right of (300, 300), got {:?}",
+        glyphs[0].bbox
+    );
+}
+
+/// One page drawing `content` through `/F1`, whose font dictionary body is
+/// `font` (object 5), plus any `extra` objects numbered from 6.
+fn build_single_font_page_pdf(font: &str, content: &str, extra: &[&str]) -> Vec<u8> {
+    let mut bodies: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        plain_content_object(content),
+        font.as_bytes().to_vec(),
+    ];
+    bodies.extend(extra.iter().map(|body| body.as_bytes().to_vec()));
+    assemble_numbered_pdf(&bodies)
+}
+
+#[test]
+fn an_indirect_font_subtype_still_selects_the_font_program() {
+    // /Subtype decides which loader runs. A reference reads as the empty
+    // name, which is no supported subtype at all, so the whole page fails
+    // to extract rather than one entry falling back.
+    let document = PdfDocument::open(&build_single_font_page_pdf(
+        "<< /Type /Font /Subtype 6 0 R /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        "BT\n/F1 12 Tf\n100 700 Td\n(Hi) Tj\nET\n",
+        &["/Type1"],
+    ))
+    .expect("fixture should open");
+
+    let extracted = document.extract_text(0).expect("extraction should succeed");
+    assert_eq!(extracted.text, "Hi");
+}
+
+#[test]
+fn indirect_first_char_and_widths_still_give_the_glyphs_their_advances() {
+    // Widths that do not load fall back to a flat 600 units for every
+    // code, which moves every glyph after the first one. Match geometry
+    // is built from those advances, so a redaction rect derived from a
+    // search lands next to the text instead of on it.
+    let document = PdfDocument::open(&build_single_font_page_pdf(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding \
+          /FirstChar 6 0 R /LastChar 66 /Widths 7 0 R >>",
+        "BT\n/F1 10 Tf\n100 700 Td\n(AB) Tj\nET\n",
+        &["65", "[1000 1000]"],
+    ))
+    .expect("fixture should open");
+
+    let glyphs = document.page_glyphs(0).expect("glyphs should extract");
+    assert_eq!(glyphs.len(), 2);
+    assert_eq!(
+        glyphs[0].width_units, 1000.0,
+        "the /Widths entry for the /FirstChar code must be the one that is read"
+    );
+    assert!(
+        (glyphs[1].bbox.x - 110.0).abs() < 0.01,
+        "the second glyph should sit a full 1000-unit em to the right, got {:?}",
+        glyphs[1].bbox
+    );
+}
+
+#[test]
+fn an_encoding_name_behind_a_reference_still_decodes_its_bytes() {
+    // /Encoding is a name or a dictionary, and either may sit behind a
+    // reference. Reading a reference as neither leaves the identity
+    // fallback in place, which answers every non-ASCII byte with U+FFFD:
+    // text that is on the page, extracted as a character no query can
+    // ever match.
+    let document = PdfDocument::open(&build_single_font_page_pdf(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding 6 0 R >>",
+        "BT\n/F1 12 Tf\n100 700 Td\n(Caff\\350) Tj\nET\n",
+        &["/WinAnsiEncoding"],
+    ))
+    .expect("fixture should open");
+
+    let extracted = document.extract_text(0).expect("extraction should succeed");
+    assert_eq!(extracted.text, "Caff\u{E8}");
+    assert!(
+        document
+            .search_text(0, "caff\u{E8}")
+            .expect("search should succeed")
+            .len()
+            == 1,
+        "the decoded word must be findable"
+    );
+}
+
+#[test]
+fn indirect_base_encoding_and_differences_still_decode_their_codes() {
+    // Both entries of an /Encoding dictionary may be references. Losing
+    // /BaseEncoding drops the page back to the identity fallback and
+    // losing /Differences drops the per-code overrides, so the same byte
+    // extracts as a different character than the one drawn.
+    let document = PdfDocument::open(&build_single_font_page_pdf(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding 6 0 R >>",
+        "BT\n/F1 12 Tf\n100 700 Td\n(A\\350) Tj\nET\n",
+        &[
+            "<< /Type /Encoding /BaseEncoding 7 0 R /Differences 8 0 R >>",
+            "/WinAnsiEncoding",
+            "[65 /bullet]",
+        ],
+    ))
+    .expect("fixture should open");
+
+    let extracted = document.extract_text(0).expect("extraction should succeed");
+    assert_eq!(
+        extracted.text, "\u{2022}\u{E8}",
+        "the /Differences override decides code 65 and /BaseEncoding decides 0xE8"
+    );
+}
+
+#[test]
+fn an_indirect_extgstate_font_array_still_selects_a_font() {
+    // A `gs` that carries /Font is the only thing selecting a font on
+    // this page. When the array does not load, the page has no font at
+    // the first Tj and extraction fails outright.
+    let bodies: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /ExtGState << /GS1 5 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        plain_content_object("/GS1 gs\nBT\n100 700 Td\n(Hi) Tj\nET\n"),
+        b"<< /Type /ExtGState /Font 6 0 R >>".to_vec(),
+        b"[7 0 R 8 0 R]".to_vec(),
+        HELVETICA_FONT_OBJECT.to_vec(),
+        b"40".to_vec(),
+    ];
+    let document = PdfDocument::open(&assemble_numbered_pdf(&bodies)).expect("fixture should open");
+
+    let extracted = document.extract_text(0).expect("extraction should succeed");
+    assert_eq!(extracted.text, "Hi");
+
+    // The size is the array's second element, and it may be a reference
+    // too. The glyph box is 0.8 em tall, so 32pt at the size the array
+    // names against 9.6pt at the 12pt fallback: the height says which
+    // number was read.
+    let glyphs = document.page_glyphs(0).expect("glyphs should extract");
+    assert!(
+        (glyphs[0].bbox.height - 32.0).abs() < 0.01,
+        "the /Font array's size entry must be read through its reference, got {:?}",
+        glyphs[0].bbox
+    );
+}
+
+#[test]
+fn an_indirect_descendant_font_chain_still_extracts_and_measures() {
+    // Every entry a Type 0 font is reached through may be a reference:
+    // the /DescendantFonts array, the descendant's /Subtype, its /DW and
+    // its /W. Losing the array fails the page; losing the widths moves
+    // every glyph after the first.
+    let document = PdfDocument::open(&build_single_font_page_pdf(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H \
+          /DescendantFonts 6 0 R >>",
+        "BT\n/F1 10 Tf\n100 700 Td\n<00410042> Tj\nET\n",
+        &[
+            "[7 0 R]",
+            "<< /Type /Font /Subtype 8 0 R /BaseFont /Test \
+              /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+              /DW 9 0 R /W 10 0 R >>",
+            "/CIDFontType2",
+            "500",
+            "[65 [1000]]",
+        ],
+    ))
+    .expect("fixture should open");
+
+    let extracted = document.extract_text(0).expect("extraction should succeed");
+    assert_eq!(extracted.text, "AB");
+
+    let glyphs = document.page_glyphs(0).expect("glyphs should extract");
+    assert_eq!(glyphs.len(), 2);
+    assert_eq!(glyphs[0].width_units, 1000.0, "/W covers CID 65");
+    assert_eq!(glyphs[1].width_units, 500.0, "/DW covers CID 66");
+    assert!(
+        (glyphs[1].bbox.x - 110.0).abs() < 0.01,
+        "the second glyph advances by the /W entry, got {:?}",
+        glyphs[1].bbox
     );
 }

@@ -63,6 +63,14 @@ Cycles — a Form `Do`-ing itself, or two Forms referencing each other — are b
 
 Image XObjects and XObjects with an unknown subtype are skipped silently at this layer — they carry no text.
 
+### Indirect references on the extraction path
+
+Every entry the extraction walk reads may be spelled as a direct object or as an indirect reference, and the choice between them is a writer's habit that says nothing about the page. So the walk resolves each one through the file before reading it: the `Resources.XObject` map and a Form stream dictionary's `/Subtype` and `/Matrix`; a font dictionary's `/Subtype`, `/FirstChar`, `/Widths`, and `/Encoding` (a name and a dictionary are both legal there, behind a reference or not), an encoding dictionary's `/BaseEncoding` and `/Differences`, an ExtGState `/Font` array and the size inside it, a Type 0 font's `/DescendantFonts` and the descendant's `/Subtype`, `/DW`, and `/W`, and a `/FontFile3` program's `/Subtype`.
+
+A reference that does not resolve reads as an absent entry, which is the answer these readers already gave any reference. The one exception is `/W`, which keeps its explicit-failure path: a present entry the reader cannot turn into a width array is an error rather than silently uniform default widths.
+
+This matters beyond extraction. The redaction pass resolves the same entries through the file, so an entry only extraction failed to resolve produced a Form that was found, copied, and counted as rewritten while none of its glyphs were ever attributed to it: an overlay painted over text that still shipped underneath.
+
 Redaction of pages that invoke a Form XObject is supported for text and vector content. Rewriting a Form's content stream in place would change it for every other page that shares it, so the redaction pipeline instead makes a per-page copy of every Form whose `BBox × Matrix × CTM` intersects a target, rewrites the copy, and repoints the page's `Resources.XObject` entry at it. Nested Forms recurse the same way, capped at `MAX_FORM_REDACTION_DEPTH = 8`; exceeding the cap fails explicitly. An intersecting Image XObject inside a Form also fails explicitly until nested-resource copy-on-write can remove or mask its raster stream. See `09-redaction-pipeline.md §6`.
 
 ---
