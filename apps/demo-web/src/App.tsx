@@ -63,6 +63,7 @@ export function App() {
   const [zoom, setZoom] = useState(1);
   const [collapsedPages, setCollapsedPages] = useState<Set<number>>(new Set());
   const [sanitizeHiddenOcgs, setSanitizeHiddenOcgs] = useState(false);
+  const [removeUnsupportedImages, setRemoveUnsupportedImages] = useState(false);
   // When opening an encrypted PDF fails with PdfError::InvalidPassword we
   // stash the bytes here so the user can enter a password and retry.
   const [pendingEncryptedBytes, setPendingEncryptedBytes] = useState<Uint8Array | null>(null);
@@ -269,6 +270,9 @@ export function App() {
       stripMetadata: true,
       stripAttachments: true,
       sanitizeHiddenOcgs,
+      // Omitted rather than sent as "error" when the box is unchecked, so
+      // the plan carries the engine's own default instead of restating it.
+      ...(removeUnsupportedImages ? { unsupportedImageFallback: "remove" as const } : {}),
     };
     try {
       const report = applyRedactions(handle, plan);
@@ -356,6 +360,8 @@ export function App() {
           onRedactionModeChange={setRedactionMode}
           sanitizeHiddenOcgs={sanitizeHiddenOcgs}
           onSanitizeHiddenOcgsChange={setSanitizeHiddenOcgs}
+          removeUnsupportedImages={removeUnsupportedImages}
+          onRemoveUnsupportedImagesChange={setRemoveUnsupportedImages}
           onApply={applyPlan}
           onClear={clearTargets}
           onDownload={downloadSanitizedPdf}

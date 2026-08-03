@@ -22,6 +22,8 @@ type SidebarProps = {
   onRedactionModeChange: (mode: RedactionMode) => void;
   sanitizeHiddenOcgs: boolean;
   onSanitizeHiddenOcgsChange: (value: boolean) => void;
+  removeUnsupportedImages: boolean;
+  onRemoveUnsupportedImagesChange: (value: boolean) => void;
   onApply: () => void;
   onClear: () => void;
   onDownload: () => void;
@@ -43,6 +45,8 @@ export function Sidebar({
   onRedactionModeChange,
   sanitizeHiddenOcgs,
   onSanitizeHiddenOcgsChange,
+  removeUnsupportedImages,
+  onRemoveUnsupportedImagesChange,
   onApply,
   onClear,
   onDownload,
@@ -112,6 +116,14 @@ export function Sidebar({
             onChange={(event) => onSanitizeHiddenOcgsChange(event.target.checked)}
           />
           <span>Strip hidden Optional Content Groups</span>
+        </label>
+        <label className="field field-checkbox">
+          <input
+            type="checkbox"
+            checked={removeUnsupportedImages}
+            onChange={(event) => onRemoveUnsupportedImagesChange(event.target.checked)}
+          />
+          <span>Remove unsupported images instead of failing</span>
         </label>
         <div className="button-row">
           <button
