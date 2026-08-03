@@ -11,12 +11,36 @@ A browser-first PDF redaction engine built in Rust and compiled to WebAssembly. 
 - Redaction removes content from PDF structure — a visible rectangle alone is not a redaction
 - Per-target placeholder labels can be oriented and clipped inside a concrete redaction quad, sized with Helvetica glyph metrics
 - Text extraction and search work in visual reading order: word gaps expressed only by glyph positioning are recovered, and rotated or angled lines cluster along their own baseline at any angle
+- Search covers literal queries, regular expressions, and whole-word matching, and reads a word back together across a line break that hyphenated it
 - Per-glyph geometry is available on demand, with quads that keep rotation and skew and a flag for invisible OCR text
 - Unredacted text stays searchable and selectable where the supported subset allows
 - Unsupported features return an explicit error rather than silently corrupting output
 - Deterministic full-document rewrite on every save
+- The wasm bundle ships under an enforced gzip budget, checked in CI on every build
 
 The [security model](https://fabifont.github.io/open-redact-pdf/security-model/) and [supported PDF subset](https://fabifont.github.io/open-redact-pdf/reference/supported-subset/) are documented in full.
+
+## Search
+
+Three ways to find text, all returning the same page-space quads that feed a redaction target:
+
+```ts
+searchText(handle, 0, "account");                        // literal, case- and whitespace-insensitive
+searchText(handle, 0, "eta", { wordBoundary: true });    // whole words only
+searchRegex(handle, 0, "[A-Z]{2}\\d{2}[ ]?[0-9A-Z]{4}"); // Rust regex syntax, page's own case
+```
+
+A literal query folds case on both sides and collapses whitespace on both sides, so it matches across a line break without knowing where the break fell. A word the page hyphenated across that break is joined back together first, so `overflow` finds a page printing `Over-` then `flow`, while a spaced dash at a line end is dropped rather than joined, so `synthetic -` then `synthetic` stays two words. Regular expressions run against a case-preserving twin of the same index, and a pattern that cannot compile or could only ever match text containing a newline throws rather than quietly finding nothing. The full constraints are in the [TypeScript](https://fabifont.github.io/open-redact-pdf/reference/ts-sdk/) and [Rust](https://fabifont.github.io/open-redact-pdf/reference/rust-api/) API references.
+
+## Bundle size
+
+The browser bundle is measured as gzipped bytes and gated by `scripts/wasm-size-budget.json`. Adding the regex engine cost 133,648 gzip bytes; a size-tuned `[profile.release]` landed first and saved more than that, so the current bundle is **9.1% smaller gzipped than the 0.8.0 release** (545,110 against 599,414) despite carrying a search engine 0.8.0 did not have. The budget is a blocking step in both CI and the demo deploy, so it cannot drift unnoticed. Check it locally with:
+
+```bash
+just check-wasm-size
+```
+
+Raising the budget is a deliberate act: the new measurement and the reason for the growth belong in the same commit.
 
 ## Quick start
 
@@ -32,6 +56,9 @@ just test
 
 # Start the demo dev server
 just dev
+
+# Rebuild the wasm bundle and check it against the gzip size budget
+just check-wasm-size
 ```
 
 See the [getting started guide](https://fabifont.github.io/open-redact-pdf/getting-started/) for prerequisites and a full walkthrough.

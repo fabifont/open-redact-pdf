@@ -98,6 +98,18 @@ applyRedactions(handle, {
 const output = savePdf(handle);
 ```
 
+`searchText` matches a literal query, case-insensitively and across line breaks: the page's whitespace runs and the query's both collapse to a single space, and a word the page hyphenated across a break is joined back together before matching, so `overflow` finds a page that prints `Over-` then `flow`. Two ways to narrow or widen that:
+
+```ts
+// Whole words only. `eta` no longer matches inside `Beta`.
+searchText(handle, 0, "eta", { wordBoundary: true });
+
+// Regular expressions, in Rust `regex` syntax, against the page's own case.
+searchRegex(handle, 0, "[A-Z]{2}\\d{2}[ ]?[0-9A-Z]{4}");
+```
+
+`searchRegex` throws rather than returning an empty array when a pattern cannot compile or could only ever match text containing a newline, which page text never does. Both functions return the same `TextMatch` shape, so either one feeds `quadGroup` targets the same way. See the [TypeScript and WASM API](reference/ts-sdk.md) reference for the full constraints.
+
 ## Next reading
 
 - [Rust API](reference/rust-api.md)

@@ -45,11 +45,45 @@ Both are stored on `ExtractedPageText`, along with `text` (the same characters a
 
 ## 3. Search normalization (`build_search_index`)
 
-The normalized index folds the page's stored `display_chars` into the form queries are matched against, for case-insensitive, whitespace-normalized matching. The display artefacts themselves are not rebuilt here:
+The normalized index folds the page's stored `display_chars` into the form queries are matched against. The display artefacts themselves are not rebuilt here:
 
-1. Collapse all runs of whitespace (spaces and newlines) to a single space character.
-2. Lowercase every character using `char::to_lowercase()`, which handles multi-character Unicode foldings (e.g., the German "ß" lowercases to "ss").
-3. Build `normalized_to_display`: a mapping from byte positions in the normalized text to character positions in the display string.
+1. Build the join mask (below) and skip every character it marks.
+2. Collapse all runs of whitespace (spaces and newlines) to a single space character. A skipped character leaves the "previous was whitespace" state exactly as it found it, which is what makes the elision rule work without a rule of its own.
+3. Lowercase every character using `char::to_lowercase()`, which handles multi-character Unicode foldings (the German "ß" lowercases to "ss"), **but only when `fold_case` is set**.
+4. Build `normalized_to_display`: a mapping from byte positions in the normalized text to character positions in the display string.
+
+### Two indexes, one builder
+
+`build_search_index(page, fold_case)` produces two different indexes from the same page, and `fold_case` is the *only* difference between them. The join mask, the whitespace collapsing, the one-entry-per-UTF-8-byte alignment of `normalized_to_display`, and the display arrays behind all of it are identical either way.
+
+| Index | Built by | Used by | Why |
+|---|---|---|---|
+| Lowercased | `fold_case = true` | `search_page_text_with_options` | Literal search promises case-insensitive matching, so both sides fold. |
+| Case-preserving | `fold_case = false` | `search_page_regex` | A pattern spells its own case. On a folded haystack `[A-Z]` could never match anything, which is a silent wrong answer rather than an error, and `(?i)` would be meaningless. |
+
+The two do not share offsets and never may. Case folding can change a character's byte length (`İ` folds to two chars), so an offset carried from one index into the other lands in the wrong place. Each search resolves its own offsets through its own `normalized_to_display` before anything leaves the function.
+
+### The join mask (`build_join_mask`)
+
+Before any character is emitted, one pass over `display_chars` marks the positions that are line-break artefacts rather than text, so the index can read a word a line break split. Three rules, all decided up front, which is what keeps the emit loop's byte-alignment logic untouched. Only U+002D HYPHEN-MINUS counts as a dash; U+2010 and the wider typographic dashes wait for a fixture showing a producer breaking a line on one, because reading a real punctuation dash as a break mark would join two words the page keeps apart.
+
+- **Rule A, soft hyphen.** U+00AD is always skipped, wherever it sits, because a producer emits it where a word *may* break and it is never part of the word. A line break immediately after it is skipped with it: a soft hyphen at a line end is exactly the case where the break really did split a word.
+- **Rule B, word-internal hyphen (a join).** A `-` between an alphabetic character and a line break whose next line starts alphabetic is a hyphenation mark. The dash *and* the break are both skipped and no space is emitted, so `Over-` / `flow` reads as `overflow`. Both neighbours are tested with `char::is_alphabetic`, which is Unicode-wide rather than ASCII: a producer that hyphenates at all hyphenates in whatever script it set.
+- **Rule C, spaced line-end dash (an elision, not a join).** A `-` preceded by whitespace and followed by a line break has *only the dash* skipped. The break still collapses into the space already emitted, so `synthetic -` / `synthetic` reads as `synthetic phrase` with the two words kept apart. This is the shape a heading or a clause uses at a line end, where joining the halves would invent a word.
+
+The two dash rules guard their neighbours differently on purpose. Rule B demands letters on both sides, so `2024-` / `2025` keeps its dash: that is a range the break happened to fall inside, not a split word. Rule C asks only that a space sit in front of the dash, whatever follows the break, so `2024 -` / `2025` reads as `2024 2025`. Poppler reads both the same way. A dash that no line break follows is a real dash on the page and is left alone, mid-line spaced dashes included: `alpha - beta` keeps its dash, because nothing broke there.
+
+Skipped characters are absent from the normalized text and from a match's own `text`, but they are still inside the display range a match spans, so their glyphs still carry the match's geometry. That is what keeps a hyphenated match's dash inside the painted region: the recovery walks the *contiguous* display span, not the surviving characters.
+
+### The false-negative class rule C creates
+
+An elided dash is not in the haystack, so a query carrying it cannot match. Three consequences, all measured, all deliberate:
+
+- A query spelling the dash returns **zero** matches: searching `synthetic - synthetic` against a page that broke the line there finds nothing, because the index holds `synthetic phrase`. Search for the text without the dash.
+- A row whose entire visible content is a spaced line-end dash disappears from the index. Its glyph is still on the page and still extractable through `PageText::text`, which keeps every mark the page prints; only the search index drops it.
+- Poppler behaves identically on both. The divergence is against a naive reading of the page, not against the oracle, which is why the differential harness does not flag it.
+
+Extraction is unaffected by all three rules. `PageText::text` is built from `display_chars` and keeps every mark the page prints; the join mask lives in the search index alone.
 
 ## 4. The byte-vs-char offset bug (and fix)
 
@@ -61,14 +95,37 @@ Any multi-byte UTF-8 character in the normalized text (e.g. an accented "é" fro
 
 ## 5. Match finding
 
-Given a query string, the match pipeline is:
+Both searches produce a byte range of their own normalized text and then hand it to the same recovery function, `match_from_normalized_range`. That function is the only place offsets turn back into geometry, which is what keeps the two paths from drifting.
 
-1. Normalize the query the same way (whitespace collapse, `to_lowercase`).
+### Literal search (`search_page_text_with_options`)
+
+1. Normalize the query the same way the index was normalized (whitespace collapse, `to_lowercase`), over the **lowercased** index.
 2. Call `str::find()` on the normalized text to get a byte-offset range `[start, end)`.
-3. Map `start` and `end` through `normalized_to_display` to get display character positions.
-4. Map display positions through `display_to_glyph` to get glyph indices (skipping `None` entries for synthetic characters).
-5. Collect the matched glyph indices.
-6. Pass the page and those indices to `coalesce_match_quads`.
+3. If `word_boundary` is set, test the occurrence's edges and reject it if it is glued to a surrounding word.
+4. Hand the accepted range to the shared recovery.
+
+A rejected occurrence resumes the scan one character past its *start*, not past its end. A query that overlaps itself can have an accepted occurrence beginning inside a rejected one, and skipping the whole rejected span would drop that match silently. Accepted matches stay non-overlapping either way, because a rejected occurrence emits nothing.
+
+### Regex search (`search_page_regex`)
+
+1. Compile the pattern first, so a pattern that is both malformed and newline-only reports the syntax error, which is the more actionable of the two. Compilation is capped by `PATTERN_SIZE_LIMIT` (2 MiB of compiled program) and `PATTERN_DFA_SIZE_LIMIT` (1 MiB of lazy-DFA cache), because a thirteen-character pattern such as `(?:ab){65535}` can otherwise take the tab down.
+2. Ask whether the pattern has any newline-free match at all, by walking the HIR the pattern compiled to rather than the text it was written as. Deciding it textually cannot work: a scan for `\n` refuses `[^\n]+`, the rest-of-line idiom whose whole meaning is that it does not match a newline, and misses `\x0a` and `\u{000a}`. The walk gets every spelling right at once because the translator has already folded them into the same shape. A pattern with no newline-free match is refused with `UnsupportedOption`; everything else runs.
+3. Run `find_iter` over the **case-preserving** index. The iterator owns the advancement, which is what keeps a zero-width pattern from spinning where a hand-rolled loop resuming at the match end would not move.
+4. Drop zero-width matches, apply the same `word_boundary` filter over the matched substring's own edges, and hand each surviving range to the shared recovery.
+
+The analysis over-approximates toward *accepting*: a pattern that fails to parse returns "acceptable" and leaves the already-run compile step to report the real error, and anything else that slips through can only find nothing. That is the safe direction, because refusing a pattern that works is worse than a documented no-match: a caller can recover from a wrong answer they were told about, not from a tool that will not run their query.
+
+### Shared recovery (`match_from_normalized_range`)
+
+1. Map `start` and `end` through `normalized_to_display` to get display character positions.
+2. Walk the **contiguous** display span between them, so a character the join mask skipped but that sits strictly inside the span still contributes its glyph. This is what keeps a hyphenated match's dash inside the painted region.
+3. Map display positions through `display_to_glyph` to get glyph indices, skipping `None` entries for synthetic characters.
+4. Pass the page and those indices to `coalesce_match_quads` (see section 6 for the direction-aware grouping this uses).
+5. Return `None` when the span carries no drawable glyph at all, so a run of glyph-less display characters is dropped rather than reported as a match with no geometry.
+
+### The match's own `text`
+
+`TextMatch::text` is rebuilt from the same display span under the same rules the index applies: skipped characters dropped, whitespace runs collapsed to one space, the result trimmed. It is deliberately *not* a raw slice of `PageText::text`, so a caller reads back `Overflow` and `synthetic phrase` rather than `Over-\nflow` and `synthetic -\nsynthetic`. It is always in the page's own case, for both searches, and it can never carry a line break into a field that is rendered inline.
 
 ## 6. Quad coalescing
 
@@ -122,6 +179,11 @@ Quads are returned as they are. The coalescer deliberately applies no padding: a
 | Clustering along each glyph's own baseline | The axis-aligned bounding rect of a rotated glyph carries no information about the line it belongs to. The quad's first edge is the advance direction, and it is correct at every angle. |
 | One common frame for cross-line ordering | Perpendicular coordinates measured in different frames are not comparable numbers, so a vertical stamp would splice itself into the reading flow at a position decided by an unrelated axis. |
 | Byte-indexed `normalized_to_display` | Rust's `str::find()` returns byte offsets, not char indices. Byte indexing makes the mapping direct and correct for all UTF-8 input. |
+| Two indexes from one builder, differing only in case folding | Literal search promises folding; a regex spells its own case. On a folded haystack `[A-Z]` matches nothing, silently, which on a redaction query means leaving the targeted text on the page. Sharing every other step is what keeps the two from disagreeing about what the page says. |
+| Skip mask computed before emission, not during | The emit loop maintains the byte-alignment invariant `normalized_to_display` rests on. Deciding joins inline would entangle the two, and the elision rule needs to leave the whitespace state untouched, which is only expressible as a pre-pass. |
+| Elision (rule C) rather than joining for a spaced line-end dash | A dash with a space in front of it separates two words; joining them invents one. Only the dash is dropped, and the break collapses into the space already emitted. Poppler reads it the same way. |
+| Refusing only patterns with no newline-free match | Page text has no newlines, so a pattern that can only match through one silently finds nothing, which on a redaction query is a sentence left on the page. But refusing everything that *can* match a newline would refuse `\s`, `(?s).` and `\D`, which all work here. The narrow test is decided from the compiled HIR, so every spelling is caught and nothing else is. |
+| `word_boundary` over `char::is_alphanumeric`, not over `\b` | The engine's own definition, applied identically to literal and regex matches, so the option means one thing across the API. It diverges from the regex crate's `\b` on `_`, which is documented on every surface exposing both. |
 | Synthetic spaces for gaps | PDF glyph sequences contain no explicit inter-word spaces; gaps must be inferred from geometry. |
 | Quad coalescing | Per-character highlight boxes produce hundreds of tiny rectangles for a single match and look incorrect in viewers. Coalesced quads produce clean word or line highlights. |
 | Coalescing in the line's own frame, from line membership | The axis-aligned bounding rect of a rotated glyph describes neither the line nor the run. Reusing the grouping that produced the reading order, rather than re-deriving one from the quads, is also what keeps the highlight and the matched text from drifting apart. |
@@ -134,6 +196,12 @@ Quads are returned as they are. The coalescer deliberately applies no padding: a
 - **Clustering on the axis-aligned bbox again:** Rotated and angled lines shatter into one cluster per glyph and stop matching entirely, with no error to signal it. A quarter-turn line also reverses.
 - **Applying the restart guard to same-row glyphs:** Every line at a non-axis angle is rejected glyph by glyph from its own cluster, for the same silent loss of searchability.
 - **Rebuilding the display arrays inside the search index:** Extraction and search can then disagree about what the page says, which is exactly the class of bug the single assembly pass removes.
+- **Folding case in the regex index:** `[A-Z]` and every uppercase literal stop matching, with no error, and `(?i)` becomes meaningless. A redaction query written against the page's real capitals then leaves the text on the page.
+- **Carrying an offset between the two indexes:** Case folding can change a character's byte length, so a folded offset used against the unfolded index lands mid-character and the recovered geometry belongs to different glyphs.
+- **Recovering only the surviving characters instead of the contiguous display span:** A hyphenated match stops covering its own dash, so the painted fill leaves the break mark visible.
+- **Making rule C a join instead of an elision:** `synthetic -` / `synthetic` becomes the single token `syntheticsynthetic`, which no query finds, and the two real words disappear from the index.
+- **Widening rule B to accept non-alphabetic neighbours:** `2024-` / `2025` joins into `20242025`, so a range on the page stops being findable as either of its endpoints.
+- **Refusing every pattern that can match a newline:** `\s`, `\D`, `\W` and `(?s).` all stop being usable, and each of them works correctly against this haystack.
 - **Too-aggressive line merging (raising thresholds):** Lines that are visually separate get merged; a query that spans the boundary of two paragraphs matches text that does not appear adjacent to the reader.
 - **No quad coalescing:** Each matched glyph produces an individual highlight rectangle, resulting in hundreds of overlapping boxes per word and incorrect visual output in PDF viewers.
 - **Coalescing in page axes again:** A quarter-turn line returns one box per glyph and a diagonal line returns one box spanning its full diagonal, 3.36× the area it should cover on `diagonal-text.pdf`.

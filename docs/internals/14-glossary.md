@@ -236,7 +236,17 @@ The caller-supplied JSON-serializable input that specifies targets, mode, fill c
 The mathematical convention chosen to match the PDF specification directly: points are represented as row vectors `[x, y, 1]` and transformed by right-multiplying by the matrix. Applied consistently in **`Matrix::transform_point`** and all matrix composition in the engine. See `05-graphics-state.md §3`.
 
 ### Search index
-A per-page view built over **`ExtractedPageText`** that supports case-insensitive, whitespace-normalizing substring search. Case folding is `char::to_lowercase`; diacritics are not folded, so "é" does not match "e". It borrows the page's stored display arrays rather than rebuilding them, and maintains a mapping from byte positions in the normalized text back to glyph indices so that a match can be converted to a set of page-space quads. See `07-search-geometry.md`.
+A per-page view built over **`ExtractedPageText`** that supports whitespace-normalizing search. It borrows the page's stored display arrays rather than rebuilding them, and maintains a mapping from byte positions in the normalized text back to glyph indices so that a match can be converted to a set of page-space quads.
+
+Two of them exist per page, built by the same function under a `fold_case` flag and differing in nothing else. The **lowercased** index backs literal search: case folding is `char::to_lowercase`, so diacritics are not folded and "é" does not match "e". The **case-preserving** index backs regex search, because a pattern spells its own case and `[A-Z]` against a folded haystack would match nothing without saying so. Their offsets are not interchangeable, since folding can change a character's byte length.
+
+Both apply the same **join mask** and the same whitespace collapsing before emitting anything. See `07-search-geometry.md §3`.
+
+### Join mask
+The per-display-character flags the search index computes before emitting text, marking positions that are line-break artefacts rather than page content. Three rules: a soft hyphen (U+00AD) is always skipped, along with a line break following it; a `-` between two alphabetic characters and a line break is *joined*, dropping both the dash and the break so `Over-` / `flow` indexes as `overflow`; and a `-` preceded by whitespace and followed by a line break is *elided*, dropping only the dash so `synthetic -` / `synthetic` indexes as two words. Masked characters are absent from the normalized text and from `TextMatch::text` but still sit inside the display span a match covers, so their glyphs still carry the match geometry. The mask exists only in the search index; extraction keeps every mark the page prints. Defined as `build_join_mask` in `crates/pdf_text/src/text.rs`. See `07-search-geometry.md §3`.
+
+### `SearchOptions`
+Caller-facing knobs for one search call, accepted by both `search_page_text_with_options` and `search_page_regex`. One field: `word_boundary`, which keeps a match only where the characters immediately around it are not alphanumeric, so `eta` stops matching inside `Beta`. Each side is tested only when the matched text's own edge on that side is alphanumeric, so a query that already ends in punctuation carries its own separator. Defined over `char::is_alphanumeric` and therefore deliberately different from the regex crate's `\b`, which counts `_` as a word character. Meaningless for unspaced scripts: CJK ideographs are alphanumeric, so the option yields zero matches there. Serialized in camelCase, so the wire name is `wordBoundary`. Defined in `crates/pdf_text/src/text.rs`.
 
 ### Strip mode
 A **redaction mode** in which targeted glyph bytes are physically removed from the content stream with no kern compensation and no overlay. Surrounding text shifts left to fill the gap. Use only when layout preservation is not required.
@@ -312,7 +322,7 @@ The geometric description of one page: `media_box: Rect`, `crop_box: Rect`, and 
 A flattened, inheritance-resolved description of one page: `page_ref`, `resources`, `page_box`, `content_refs`, and `annotation_refs`. Built by `collect_pages` during document parsing. Defined in `crates/pdf_objects/src/document.rs`.
 
 ### `PageSearchIndex`
-An internal struct built per page by the search subsystem. Stores normalized text, a mapping from normalized positions to display positions, and a mapping from display positions to glyph indices. Not part of the public API. Defined in `crates/pdf_text/src/text.rs`.
+An internal struct built per page by the search subsystem. Stores normalized text, a mapping from normalized positions to display positions (indexed by UTF-8 byte), a mapping from display positions to glyph indices, and the **join mask** it was built under. Two are built per page, one folded and one not; see **Search index**. Not part of the public API. Defined in `crates/pdf_text/src/text.rs`.
 
 ### `ParsedDocument`
 The top-level result of parsing a PDF file: a `PdfFile`, a `DocumentCatalog`, and a `Vec<PageInfo>`. The engine's entry-point types accept or return this. Defined in `crates/pdf_objects/src/document.rs`.
@@ -375,7 +385,11 @@ The output of a single text-showing operation. Fields: `text` (coalesced Unicode
 Which of the two orders an extraction call reports: `Visual` (the default, and what `extract_text` returns) or `ContentStream`. Selects `PageText::text` only; the items and their offsets are identical either way. Serialized in camelCase, so the wire values are `"visual"` and `"contentStream"`. Defined in `crates/pdf_text/src/text.rs`.
 
 ### `TextMatch`
-A search result. Fields: `text` (matched substring), `page_index`, and `quads` (a `Vec<Quad>` covering the matched glyphs in page space). One quad per run of matched glyphs on a visual line, tight in that line's own writing direction and so rotated when the line is, with a run split where the along-baseline gap is wide enough to be a column gap. Quads are emitted in reading order: display-line order across lines, along-baseline order within one. Returned by `search_page_text`. Defined in `crates/pdf_text/src/text.rs`.
+A search result. Fields: `text`, `page_index`, and `quads` (a `Vec<Quad>` covering the matched glyphs in page space). One quad per run of matched glyphs on a visual line, tight in that line's own writing direction and so rotated when the line is, with a run split where the along-baseline gap is wide enough to be a column gap. Quads are emitted in reading order: display-line order across lines, along-baseline order within one.
+
+`text` is a normalized reading rather than a slice of `PageText::text`: it is in the page's own case, but the characters the **join mask** skipped are dropped, whitespace runs are collapsed to one space, and the result is trimmed. So a caller reads back `Overflow` and `synthetic phrase` where the page prints `Over-` / `flow` and `synthetic -` / `synthetic`. It never carries a newline. A match that is entirely whitespace has an empty `text` and real quads.
+
+Returned by `search_page_text`, `search_page_text_with_options`, and `search_page_regex`, all three identically. Defined in `crates/pdf_text/src/text.rs`.
 
 ### `XrefEntry`
 A parsed entry from the **xref table**: `offset: usize`, `generation: u16`, `in_use: bool`. Defined in `crates/pdf_objects/src/types.rs`.

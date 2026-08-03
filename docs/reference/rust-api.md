@@ -26,7 +26,9 @@ Methods:
 - `PdfDocument::extract_text(&self, page_index: usize) -> PdfResult<PageText>`: returns the page text in visual reading order. Results are cached per-page; repeated calls on the same page skip the content-stream walk
 - `PdfDocument::extract_text_with_options(&self, page_index: usize, options: &ExtractOptions) -> PdfResult<PageText>`: the same extraction, with the assembly order chosen by the caller (see `ExtractOptions`)
 - `PdfDocument::page_glyphs(&self, page_index: usize) -> PdfResult<Vec<GlyphInfo>>`: per-glyph geometry for a page, in content-stream draw order. Derived from the same cached extraction, so calling it alongside `extract_text` costs one page walk
-- `PdfDocument::search_text(&self, page_index: usize, query: &str) -> PdfResult<Vec<TextMatch>>` — reuses the same per-page cache as `extract_text`
+- `PdfDocument::search_text(&self, page_index: usize, query: &str) -> PdfResult<Vec<TextMatch>>`: literal substring search, case-insensitive and whitespace-insensitive. Reuses the same per-page cache as `extract_text`
+- `PdfDocument::search_text_with_options(&self, page_index: usize, query: &str, options: &SearchOptions) -> PdfResult<Vec<TextMatch>>`: the same search under caller-chosen options. `search_text` is this call with `SearchOptions::default()`
+- `PdfDocument::search_regex(&self, page_index: usize, pattern: &str, options: &SearchOptions) -> PdfResult<Vec<TextMatch>>`: regular-expression search against a case-preserving index (see `SearchOptions` and the regex constraints below)
 - `PdfDocument::apply_redactions(&mut self, plan: RedactionPlan) -> PdfResult<ApplyReport>` — clears the per-page text cache before returning so later extractions reflect the rewritten content streams
 - `PdfDocument::save(&self) -> PdfResult<Vec<u8>>`
 
@@ -82,6 +84,42 @@ pub enum TextOrder {
 - `ContentStream`: the order the content stream draws in, which for many producers is neither reading order nor spaced into words. Kept reachable for debugging producer quirks.
 
 The option changes `PageText::text` only. `PageText::items` are identical in both modes, including their `byte_start` / `byte_end`, because an item's offsets record where its glyphs landed visually, which is a property of the page rather than of the string a given call returned. So under `Visual` the offsets slice the `text` in the same `PageText`; under `ContentStream` they do not, because they still index the visual string that call did not return. Callers that want both the content-stream string and sliceable offsets should call `extract_text` for the second.
+
+### `SearchOptions`
+
+Re-exported from `pdf_text`. Serialized in camelCase, so `word_boundary` crosses the wasm boundary as `wordBoundary`.
+
+```rust
+pub struct SearchOptions {
+    pub word_boundary: bool,
+}
+```
+
+`Default` is `word_boundary: false`, which is what `search_text` uses.
+
+When `word_boundary` is set, a match is kept only where it is not glued to a surrounding word: the character immediately before the match and the one immediately after it must not be alphanumeric. Searching `eta` on a page reading `Beta Gamma` then finds nothing, while `beta` still finds the word.
+
+Each side is tested only when the matched text's own edge character on that side is alphanumeric. A query ending in `)` already carries its own separator, so it does not additionally demand a non-alphanumeric character after the paren, and `(secret)` matches inside `a(secret)b`. A query that is entirely punctuation is therefore unaffected by the option. The test runs on the same normalized text the match was found in, so a line break, a hyphenation join, and a run of spaces all read as the single space they normalize to, and a query's own leading and trailing whitespace is trimmed before its edge characters are read.
+
+Two things the option is not:
+
+- **It is defined over `char::is_alphanumeric`, not over the regex crate's `\b`.** The two disagree on `_`, which `\b` counts as a word character and `is_alphanumeric` does not, so `_secret_` *is* bounded under `word_boundary` and is *not* under `\b`. Pick one; combining them on underscored text will disagree.
+- **It is meaningful only for space-separated scripts.** The boundary test asks for a non-alphanumeric neighbour, and CJK ideographs are alphanumeric, so a query inside a run of unspaced CJK text is glued on both sides and yields zero matches. The supported `UniGB-UCS2-H`, `UniKS-UCS2-H`, `UniJIS-UTF16-H`, and `UniCNS-UTF16-H` CMaps make that reachable on real documents. Leave the option off for those scripts.
+
+### Regex search constraints
+
+`search_regex` takes Rust `regex` crate syntax, not JavaScript's, and runs it against a **case-preserving** index: the page's own text with line breaks and whitespace runs collapsed to single spaces and hyphenation joins applied, with nothing folded. `[A-Z]` therefore matches the capitals the page draws, and `(?i)` is how case-insensitive matching is asked for. This is the one place the two searches differ: a literal query still matches case-insensitively.
+
+What the haystack cannot contain:
+
+- **No newlines.** Every line break collapses to a single space before the pattern runs, so `\s` only ever matches one space and `\s+` only ever a run of one. A pattern that can *only* match text containing a newline is rejected with `PdfError::UnsupportedOption` rather than silently never matching, because a silent no-match on a redaction query is a sentence left on the page. The test reads what the pattern compiled to rather than how it was spelled, so every spelling of the codepoint is caught and nothing else is. Rejected: `\n`, `\x0a`, `\u{000a}`, `[\n]`, `foo\nbar`, `\n+`. Accepted, because each has matches that are not newlines: `[^\n]+` (the rest-of-line idiom, which takes the whole page), `.`, `(?s).`, `\s`, `\S`, `\d`, `\D`, `\w`, `\W`, `[[:space:]]`, and `\n*` or `\n?`, which match the empty string.
+- **No whitespace other than the plain space.** The collapsing pass rewrites every whitespace character, so a tab, a carriage return, a form feed, a vertical tab, and a no-break space are all a plain space by the time a pattern runs. A pattern spelling one of them literally compiles and then finds nothing; only `\n` is refused outright. Two spaces on the page are also one space in the index, so ` {2,}` finds nothing.
+
+Not every construct compiles. Backreferences and lookaround are absent from the regex crate's syntax and always fail. The Unicode property classes `\p{...}` and `\P{...}` fail too wherever this crate's own feature selection holds, which includes the shipped browser bundle: it asks for `regex` without `unicode-gencat`, `unicode-script`, and `unicode-bool` to keep the bundle down. Cargo unifies features across a build, so a dependency graph that pulls those tables in for another reason gets the classes back. Do not depend on either answer. Every one of these failures is loud.
+
+Zero-width matches are dropped: an empty span has no glyph, so there is nothing to redact and nothing to draw. `a*` and a lone `\b` therefore return no matches rather than one per position.
+
+`word_boundary` composes with a pattern, filtering the matches the pattern found by the matched text's own edges.
 
 ### `TextItem`
 
@@ -148,6 +186,8 @@ Important fields:
 - `quads`
 
 Search results are returned as merged visual match regions rather than raw content-stream character order. One quad per run of matched glyphs on a visual line, tight in that line's own writing direction, so a match on a rotated or diagonal line comes back as a rotated quad rather than an axis-aligned box around it. A run splits where the along-baseline gap is wide enough to be a column gap, and quads are ordered top-to-bottom then along the baseline.
+
+`text` is the page's own characters in the page's own case, read out of the same normalized view the match was found in. It is not a raw slice of `PageText::text`: the marks the joining pass skipped are absent, whitespace runs are collapsed to a single space, and the result is trimmed. A caller therefore reads back `Overflow` and `synthetic phrase` where the page prints `Over-` / `flow` and `synthetic -` / `synthetic`. The field never carries a newline, so it is safe to render inline. Both searches populate it the same way, so a regex match's `text` is likewise collapsed and can be shorter than the span its quads cover.
 
 ### `RedactionMode`
 

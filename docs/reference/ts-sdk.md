@@ -50,9 +50,25 @@ Draw order is not the visual reading order `extractText` returns. It is the orde
 
 This returns one object per glyph, so a dense page yields thousands of them. Treat it as opt-in: request it for the page a tool is actually working on rather than for every page of a document.
 
-### `searchText(handle: PdfHandle, pageIndex: number, query: string): TextMatch[]`
+### `searchText(handle: PdfHandle, pageIndex: number, query: string, options?: SearchOptions): TextMatch[]`
 
-Searches text in visual glyph order and returns match geometry as quad arrays. Reuses the same per-page cache as `extractText`.
+Searches text in visual glyph order for a literal query and returns match geometry as quad arrays. Reuses the same per-page cache as `extractText`.
+
+Matching is case-insensitive, and whitespace-insensitive in both directions: the query's whitespace runs and the page's both collapse to a single space, so a query matches across a line break without knowing where the break fell. Omitting `options`, or passing `undefined` or `null`, uses the defaults.
+
+### `searchRegex(handle: PdfHandle, pageIndex: number, pattern: string, options?: SearchOptions): TextMatch[]`
+
+Searches the same page text with a regular expression and returns the same match geometry. `options` is optional in the same way `searchText`'s is.
+
+The pattern is Rust `regex` crate syntax, not JavaScript's. Unlike `searchText`, which folds case on both sides, the pattern runs against the page's text in its own case, so `[A-Z]` matches the capitals the page draws and `(?i)` is how case-insensitive matching is asked for.
+
+The page is one line by the time the pattern sees it: line breaks and whitespace runs are already collapsed to single spaces, so `\s` only ever matches one space and ` {2,}` finds nothing. Page text therefore contains no newline at all, and a pattern that can *only* match text containing one throws instead of silently finding nothing, because a silent no-match on a redaction query is a sentence left on the page. That is decided from what the pattern compiled to rather than from how it was typed, so `\n`, `\x0a`, `[\n]`, and `foo\nbar` throw, while everything with a newline-free match is accepted: `[^\n]+` (which takes the whole page), `.`, `(?s).`, `\s`, `\S`, `\d`, `\D`, `\w`, and `\W`.
+
+The collapsing pass rewrites every whitespace character, not only the line break, so a tab, a carriage return, a form feed, a vertical tab, or a no-break space spelled literally in a pattern compiles and then finds nothing. Only the newline is refused outright. Should a construct evade the analysis, the only consequence is likewise that it finds nothing.
+
+Three things throw rather than returning an empty array: a pattern that does not compile, a pattern whose compiled form exceeds the size cap (a huge bounded repetition such as `(?:ab){65535}`), and a pattern with no newline-free match. Backreferences and lookaround do not exist in this syntax and always throw, and so do the Unicode property classes `\p{...}` and `\P{...}`, whose tables are compiled out of the shipped wasm bundle to keep it down.
+
+Zero-width matches are dropped, so `a*` returns nothing rather than one empty match per position.
 
 ## Redaction
 
@@ -192,6 +208,25 @@ type Glyph = {
 
 Unlike the other payloads the engine serializes, glyph geometry is already camelCase on the wire, so `widthUnits` crosses the wasm boundary under that name. `TextItem` is not: the engine emits `byte_start` / `byte_end` and the SDK normalizes them to `byteStart` / `byteEnd`, the same way it normalizes `page_index` to `pageIndex`.
 
+### `SearchOptions`
+
+Accepted by `searchText` and `searchRegex`. Every field is optional; an omitted object means the defaults.
+
+```ts
+type SearchOptions = {
+  wordBoundary?: boolean
+}
+```
+
+When `wordBoundary` is `true`, a match is kept only where it is not glued to a surrounding word: the character immediately before the match and the one immediately after it must not be alphanumeric. Searching `eta` on a page reading `Beta Gamma` then finds nothing, while `beta` still finds the word. Defaults to `false`.
+
+Each side is tested only when the matched text's own edge character on that side is alphanumeric, so a query ending in `)` already carries its own separator and `(secret)` matches inside `a(secret)b`. The test runs on the same normalized text the match was found in, so a line break, a hyphenation join, and a run of spaces all read as the single space they normalize to. For `searchRegex` the edges tested are the matched substring's own.
+
+Two limits worth knowing before reaching for it:
+
+- The test is defined over alphanumeric characters, **not** over the regex crate's `\b`, which counts `_` as a word character. `_secret_` is bounded under `wordBoundary` and is not under `\b`, so combining the two on underscored text will disagree.
+- It is meaningful only for space-separated scripts. CJK ideographs are alphanumeric, so a query inside a run of unspaced CJK text is glued on both sides and returns zero matches. Leave the option off for those scripts.
+
 ### `TextMatch`
 
 ```ts
@@ -203,6 +238,8 @@ type TextMatch = {
 ```
 
 One quad per run of matched glyphs on a visual line, tight in that line's own writing direction, so a match on a rotated or diagonal line is a rotated quad and not an axis-aligned box around it. The four points are always a parallelogram walked with the first edge along the writing direction, which is what lets them be passed straight to a `quadGroup` target and stamped with a label in the line's orientation. Quads are ordered top-to-bottom, then along the baseline.
+
+`text` is the page's own characters in the page's own case, but not a raw slice of `PageText.text`: the marks the joining pass skipped are absent, whitespace runs are collapsed to a single space, and the result is trimmed. A caller reads back `Overflow` and `synthetic phrase` where the page prints `Over-` / `flow` and `synthetic -` / `synthetic`. The field never carries a newline, so it renders inline safely. Both search functions populate it the same way, so a regex match's `text` is likewise collapsed and can be shorter than the span its quads cover.
 
 ### `ApplyReport`
 

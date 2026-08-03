@@ -11,6 +11,8 @@ Core product rules:
 - Unsupported features must fail explicitly rather than silently degrade or corrupt output.
 - Page-space geometry is the canonical redaction input model. UI tools are adapters, not the engine.
 - Overlay labels are real page text and must stay clipped to concrete target geometry without undoing earlier resource rewrites.
+- Search must never answer "no matches" to a question it cannot ask. A pattern the engine cannot run is an error, not an empty result.
+- The wasm bundle is a shipped artefact with a size budget. Raising `scripts/wasm-size-budget.json` is a deliberate act that carries its new measurement and its reason in the same commit.
 
 ## Repository map
 
@@ -18,7 +20,7 @@ Core product rules:
 - `crates/pdf_objects`: parser, object model, serializer
 - `crates/pdf_content`: content stream parsing
 - `crates/pdf_graphics`: matrices, bounds, page-space transforms
-- `crates/pdf_text`: extraction, visual search order, match geometry
+- `crates/pdf_text`: extraction, visual search order, literal and regex search, match geometry
 - `crates/pdf_targets`: canonical target model and normalization
 - `crates/pdf_redact`: apply pipeline
 - `crates/pdf_writer`: deterministic full-save rewrite
@@ -38,10 +40,12 @@ Core product rules:
 - Start the demo: `pnpm --filter open-redact-pdf-demo-web dev`
 - Build the demo: `pnpm --filter open-redact-pdf-demo-web build`
 - Typecheck the demo: `pnpm --filter open-redact-pdf-demo-web test`
+- Build the wasm bundle and check it against the gzip budget: `just check-wasm-size`
 
 ## Working rules
 
 - If you change Rust code that affects browser behavior, rebuild the wasm bundle with `pnpm wasm:build`.
+- If a change adds a dependency the browser downloads, run `just check-wasm-size` before claiming it is done.
 - If you change public Rust or TS APIs, update both the code-level docs and the publishable docs in `docs/`.
 - Keep the fixture corpus and integration tests aligned with supported behavior. Do not widen support without tests.
 - Preserve the current MVP philosophy: smaller correct support is better than broad fragile support.
@@ -53,6 +57,8 @@ Core product rules:
 - For TS SDK or demo changes, run `pnpm --filter @fabifont/open-redact-pdf build`, `pnpm --filter open-redact-pdf-demo-web build`, and `pnpm --filter open-redact-pdf-demo-web test`.
 - When redaction behavior changes, prefer adding or updating integration coverage in `tests/integration/end_to_end.rs`.
 - Fixture PDFs are generated from `tests/fixtures/generate-fixtures.mjs`; regenerate them when the fixture corpus changes.
+- When a change touches the wasm bundle or its dependencies, run `just check-wasm-size`. The same check is a blocking step in CI and in the demo deploy.
+- The differential harness under `tests/differential` needs `python3` and `poppler-utils` and is developer-only. It runs advisory-only in CI; run `just test-diff` locally on any extraction or search change and read the result.
 
 ## Documentation instructions
 

@@ -209,6 +209,14 @@ Visual ordering can move a run's glyphs apart, so the resulting range is the *sm
 
 Items themselves are never reordered. They are emitted one per show operator as the interpreter walks the content stream, and assembly only fills in their byte ranges, so `PageText::items` stays in draw order while `PageText::text` is in reading order. Callers that want reading order should read `text`, or sort the items by `byte_start`.
 
+### What search builds on top
+
+`display_chars` and `display_to_glyph` are where the text system hands off to search. Search never rebuilds them; it folds them into a normalized index and keeps a byte-indexed map back. Three properties of that fold matter from this side, and `07-search-geometry.md §3` is the full account:
+
+- **Two indexes, differing only in case folding.** The lowercased one backs `search_page_text`, which promises case-insensitive matching. The case-preserving one backs `search_page_regex`, because a pattern spells its own case and `[A-Z]` on a folded haystack would match nothing, silently. Everything else about the two builds is identical, and offsets are never carried between them.
+- **A join mask runs before emission.** It marks the display characters that are line-break artefacts rather than text: a soft hyphen always, a word-internal hyphen plus its break when both sides are alphabetic, and the dash alone when a spaced dash sits at a line end. `Over-` / `flow` is therefore indexed as `overflow` while `synthetic -` / `synthetic` is indexed as two words. The mask lives entirely in the search index. Extraction is untouched, so `PageText::text` still prints every mark the page draws.
+- **`SearchOptions { word_boundary }` filters both searches** through one predicate over `char::is_alphanumeric`, reading the matched text's own edges against the normalized haystack.
+
 ---
 
 ## 6. Content stream interpretation loop

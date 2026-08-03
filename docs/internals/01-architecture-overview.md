@@ -40,7 +40,7 @@ pdf_targets                      pdf_text
 
 **pdf_content** — Content stream operator parser. Reads a decompressed stream byte sequence and produces a sequence of `ContentOperator` values with their operands. Handles inline images, dictionary operands, and the full operand stack. Does not interpret operators; that is the job of higher crates.
 
-**pdf_text** — Interprets content stream operators in the context of a graphics state and font map to extract glyph positions. Implements reading order sort, text normalization, and substring matching mapped back to glyph quads. The two primary entry points are `analyze_page_text()` and `search_page_text()`.
+**pdf_text** — Interprets content stream operators in the context of a graphics state and font map to extract glyph positions. Implements reading order sort, text normalization, and both literal and regular-expression matching mapped back to glyph quads. The primary entry points are `analyze_page_text()`, `search_page_text()` with its options-taking twin, and `search_page_regex()`.
 
 **pdf_targets** — Defines the `NormalizedPageTarget` type and the `normalize_plan()` function that validates and normalizes the caller-supplied redaction targets (Rect, Quad, QuadGroup) into verified page-space quads.
 
@@ -76,11 +76,15 @@ A complete redaction pass moves through six stages. Each stage has a well-define
 
 ### Stage 3: Search
 
-**Entry point:** `pdf_text::search_page_text(extracted, query)`
+**Entry points:** `pdf_text::search_page_text(extracted, query)`, `search_page_text_with_options(extracted, query, options)`, and `search_page_regex(extracted, pattern, options)`
 
-**What happens:** Glyphs are sorted into visual display order (left-to-right, top-to-bottom in page space). The concatenated character sequence is normalized (whitespace collapsing, Unicode normalization). The query string is matched against the normalized sequence. Each match is mapped back through the normalization index to the original `GlyphQuad` slice, yielding a set of quads in page space.
+**What happens:** The visual display arrays stage 2 already built are folded into a normalized index: line-break artefacts are masked out (soft hyphens, hyphenation dashes, spaced line-end dashes), whitespace runs collapse to a single space, and, for literal search only, case is folded with `char::to_lowercase`. There is no Unicode normalization pass of any kind, so a query matches only the codepoints actually on the page.
 
-**Output:** `Vec<SearchMatch>` where each match carries the matched text and its page-space quads.
+Two indexes exist per page and differ in exactly one thing. Literal search runs `str::find` over the **lowercased** one, so matching is case-insensitive. Regex search runs the compiled pattern over the **case-preserving** one, so `[A-Z]` matches the capitals the page draws and `(?i)` is how folding is requested. `SearchOptions { word_boundary }` filters either result through one predicate over `char::is_alphanumeric`.
+
+Every match, whichever path found it, goes through the same recovery: byte offsets map back through the index to display positions, the contiguous display span between them yields glyph indices, and `coalesce_match_quads` groups those by visual line and emits one tight quad per run in that line's own writing direction.
+
+**Output:** `Vec<TextMatch>` where each match carries the matched text and its page-space quads. Regex search returns `PdfResult<Vec<TextMatch>>` instead, because a pattern that cannot compile, compiles too large, or could only ever match text containing a newline is refused rather than answered with an empty list.
 
 ### Stage 4: Target normalization
 
@@ -133,10 +137,11 @@ pdf_text::analyze_page_text()          (stored for write-back)
   ExtractedPageText
         │
         ▼
-pdf_text::search_page_text()   ◄── query string from caller
+pdf_text::search_page_text()   ◄── query or regex from caller
+  pdf_text::search_page_regex()
         │
         ▼
-  Vec<SearchMatch>
+  Vec<TextMatch>
         │
         ▼
 pdf_targets::normalize_plan()  ◄── RedactionPlan from caller
