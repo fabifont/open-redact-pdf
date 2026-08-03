@@ -47,6 +47,7 @@ jobs:
           cargo test --workspace
           cargo clippy --workspace --all-targets -- -D warnings
           node scripts/build-wasm.mjs
+          node scripts/check-wasm-size.mjs
           pnpm --filter @fabifont/open-redact-pdf build
           pnpm --filter open-redact-pdf-demo-web build
           pnpm --filter open-redact-pdf-demo-web test
@@ -77,6 +78,10 @@ jobs:
           node scripts/check-release-version.mjs "${RELEASE_TAG}"
           node scripts/build-wasm.mjs
           pnpm --filter @fabifont/open-redact-pdf build
+      # Gates the exact bytes about to be published, not a rebuild of them.
+      # Blocking, like the CI and demo-deploy steps it mirrors.
+      - name: Check wasm bundle size
+        run: node scripts/check-wasm-size.mjs
       - name: Publish npm package
         run: npm publish --access public
         working-directory: packages/ts-sdk

@@ -16,7 +16,7 @@ A browser-first PDF redaction engine built in Rust and compiled to WebAssembly. 
 - Unredacted text stays searchable and selectable where the supported subset allows
 - Unsupported features return an explicit error rather than silently corrupting output
 - Deterministic full-document rewrite on every save
-- The wasm bundle ships under an enforced gzip budget, checked in CI on every build
+- The wasm bundle ships under an enforced gzip budget, checked in CI, in the demo deploy, and in the release build
 
 The [security model](https://fabifont.github.io/open-redact-pdf/security-model/) and [supported PDF subset](https://fabifont.github.io/open-redact-pdf/reference/supported-subset/) are documented in full.
 
@@ -34,7 +34,7 @@ A literal query folds case on both sides and collapses whitespace on both sides,
 
 ## Bundle size
 
-The browser bundle is measured as gzipped bytes and gated by `scripts/wasm-size-budget.json`. Adding the regex engine cost 133,648 gzip bytes; a size-tuned `[profile.release]` landed first and saved more than that, so the current bundle is **9.1% smaller gzipped than the 0.8.0 release** (545,110 against 599,414) despite carrying a search engine 0.8.0 did not have. The budget is a blocking step in both CI and the demo deploy, so it cannot drift unnoticed. Check it locally with:
+The browser bundle is measured as gzipped bytes and gated by `scripts/wasm-size-budget.json`. Adding the regex engine cost 133,648 gzip bytes; a size-tuned `[profile.release]` landed first and saved more than that, so the current bundle is **9.1% smaller gzipped than the 0.8.0 release** (545,110 against 599,414) despite carrying a search engine 0.8.0 did not have. The budget is a blocking step in CI, in the demo deploy, and in the release build immediately before the npm publish, so it cannot drift unnoticed. Check it locally with:
 
 ```bash
 just check-wasm-size

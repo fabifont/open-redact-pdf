@@ -175,6 +175,6 @@ pnpm --filter open-redact-pdf-demo-web test
 just check-wasm-size
 ```
 
-`just check-wasm-size` rebuilds the wasm bundle and gzips it against the budget in `scripts/wasm-size-budget.json`. It is blocking in CI and in the demo deploy, so a change that grows the browser download past the budget fails there whether or not it was run locally. Raising the budget is a deliberate act: put the new measurement and the reason for the growth in the same commit.
+`just check-wasm-size` rebuilds the wasm bundle and gzips it against the budget in `scripts/wasm-size-budget.json`. It is blocking in CI, in the demo deploy, and in the release build immediately before the npm publish, so a change that grows the browser download past the budget fails there whether or not it was run locally. Raising the budget is a deliberate act: put the new measurement and the reason for the growth in the same commit.
 
 `just test-diff` is not on this list. It is advisory (see above), and it needs `python3` and `poppler-utils` that a contributor may not have. Run it anyway for any change to extraction or search.
