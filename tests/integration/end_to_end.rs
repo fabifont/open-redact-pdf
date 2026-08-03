@@ -6775,7 +6775,10 @@ fn assert_objects_present(saved: &[u8], object_numbers: &[u32]) {
 
 /// The warning that says a masked image's original raster is still in the
 /// saved file because something this apply could not rewrite names it.
-const SURVIVING_ORIGINAL_WARNING: &str = "remains referenced by shared or inherited resources";
+/// Deliberately the image-specific half of the sentence: the Form warning
+/// shares the tail, and an assertion that matched both could not tell
+/// which kind of original survived.
+const SURVIVING_ORIGINAL_WARNING: &str = "original image object remains referenced";
 
 /// Assert page `page_index` still draws the untouched gradient with its
 /// untouched checkerboard alpha.
@@ -6914,4 +6917,253 @@ fn shared_indirect_page_resources_survive_for_the_page_that_was_not_redacted() {
     assert_objects_present(&saved, &[5, 6, 7, 8]);
     assert_page_draws_the_original_image(&saved, 1);
     assert_eq!(saved_image_count(&saved), 4);
+}
+
+// ---------------------------------------------------------------------
+// Form XObject copy-on-write originals.
+//
+// Redacting a Form allocates a per-page copy and repoints the page at
+// it. The Form it replaced still holds the unredacted operations, and
+// the writer emits every object whether or not anything reaches it, so
+// an original nothing points at any more ships the very text the
+// redaction removed. The fixtures below write their Form streams
+// UNCOMPRESSED on purpose: a surviving original then shows up as its own
+// plain text in the saved bytes, which is what makes the byte assertion
+// mean what it reads as.
+// ---------------------------------------------------------------------
+
+const FORM_SECRET: &[u8] = b"Form secret";
+
+const HELVETICA_FONT_OBJECT: &[u8] =
+    b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+
+/// An uncompressed Form XObject object body drawing `text` through /F1.
+fn plain_form_object(resources: &str, text: &str) -> Vec<u8> {
+    let content = format!("BT\n/F1 12 Tf\n0 5 Td\n({text}) Tj\nET\n");
+    let mut object = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 120 20] /Resources {resources} \
+         /Length {} >>\nstream\n",
+        content.len()
+    )
+    .into_bytes();
+    object.extend_from_slice(content.as_bytes());
+    object.extend_from_slice(b"\nendstream");
+    object
+}
+
+fn plain_content_object(content: &str) -> Vec<u8> {
+    let mut object = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+    object.extend_from_slice(content.as_bytes());
+    object.extend_from_slice(b"\nendstream");
+    object
+}
+
+/// One page drawing one Form at (300, 300). Object 6 is the Form.
+fn build_redacted_form_pdf() -> Vec<u8> {
+    let bodies: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        plain_content_object("q\n1 0 0 1 300 300 cm\n/Fm1 Do\nQ\n"),
+        HELVETICA_FONT_OBJECT.to_vec(),
+        plain_form_object("<< /Font << /F1 5 0 R >> >>", "Form secret"),
+    ];
+    assemble_numbered_pdf(&bodies)
+}
+
+/// Two pages drawing the SAME Form. Object 6 is the Form; only page 0 is
+/// redacted, so page 1 must keep drawing the original.
+fn build_shared_form_two_page_pdf() -> Vec<u8> {
+    let content = "q\n1 0 0 1 300 300 cm\n/Fm1 Do\nQ\n";
+    let page = |contents: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> \
+             /Contents {contents} 0 R >>"
+        )
+        .into_bytes()
+    };
+    let bodies: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 2 /Kids [3 0 R 7 0 R] >>".to_vec(),
+        page(4),
+        plain_content_object(content),
+        HELVETICA_FONT_OBJECT.to_vec(),
+        plain_form_object("<< /Font << /F1 5 0 R >> >>", "Form secret"),
+        page(8),
+        plain_content_object(content),
+    ];
+    assemble_numbered_pdf(&bodies)
+}
+
+/// One page drawing an outer Form that draws an inner Form, both over the
+/// same target. Object 6 is the outer Form, object 7 the inner one, and
+/// only the outer one is named by the page.
+fn build_nested_redacted_form_pdf() -> Vec<u8> {
+    let outer_content =
+        "BT\n/F1 12 Tf\n0 5 Td\n(Form secret) Tj\nET\nq\n1 0 0 1 0 0 cm\n/Fm2 Do\nQ\n";
+    let mut outer = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 120 20] \
+         /Resources << /Font << /F1 5 0 R >> /XObject << /Fm2 7 0 R >> >> \
+         /Length {} >>\nstream\n",
+        outer_content.len()
+    )
+    .into_bytes();
+    outer.extend_from_slice(outer_content.as_bytes());
+    outer.extend_from_slice(b"\nendstream");
+
+    let bodies: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        plain_content_object("q\n1 0 0 1 300 300 cm\n/Fm1 Do\nQ\n"),
+        HELVETICA_FONT_OBJECT.to_vec(),
+        outer,
+        plain_form_object("<< /Font << /F1 5 0 R >> >>", "Inner secret"),
+    ];
+    assemble_numbered_pdf(&bodies)
+}
+
+/// Strip-mode plan whose rect covers a Form placed at (300, 300) with a
+/// 120x20 BBox, with a margin on every side. Strip keeps the saved bytes
+/// free of an overlay, so a literal search for the Form's text answers
+/// only the question the test is asking.
+fn form_target_strip_plan() -> RedactionPlan {
+    use open_redact_pdf::RedactionMode;
+    RedactionPlan {
+        targets: vec![RedactionTarget::Rect {
+            page_index: 0,
+            x: 295.0,
+            y: 295.0,
+            width: 130.0,
+            height: 30.0,
+            label: None,
+        }],
+        mode: Some(RedactionMode::Strip),
+        remove_intersecting_annotations: Some(false),
+        strip_metadata: Some(false),
+        strip_attachments: Some(false),
+        ..Default::default()
+    }
+}
+
+/// True when the saved bytes literally contain `needle`.
+fn saved_bytes_contain(saved: &[u8], needle: &[u8]) -> bool {
+    saved.windows(needle.len()).any(|window| window == needle)
+}
+
+/// The warning that says a redacted Form's original is still in the file.
+const SURVIVING_FORM_WARNING: &str = "original Form object remains referenced";
+
+#[test]
+fn redacted_form_original_is_pruned_when_no_other_page_shares_it() {
+    let pdf = build_redacted_form_pdf();
+    assert!(
+        saved_bytes_contain(&pdf, FORM_SECRET),
+        "the fixture must carry its Form text in the clear"
+    );
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(form_target_strip_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.form_xobjects_rewritten, 1, "the Form was redacted");
+    assert!(
+        report.text_glyphs_removed > 0,
+        "the Form's glyphs were actually removed"
+    );
+
+    let saved = document.save().expect("save");
+    // Object 6 is the Form the copy replaced. Nothing else names it, so
+    // it must not reach the saved file, and neither must its text.
+    assert_objects_absent(&saved, &[6]);
+    assert!(
+        !saved_bytes_contain(&saved, FORM_SECRET),
+        "the unredacted Form content must not survive in the saved bytes"
+    );
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(SURVIVING_FORM_WARNING)),
+        "the original was collected, so no survival warning is due: {:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn shared_form_original_survives_for_the_page_that_was_not_redacted() {
+    // The other direction: page 1 still draws the Form, so the original
+    // has to stay, and the report has to say the unredacted content is
+    // still in the file.
+    let pdf = build_shared_form_two_page_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(form_target_strip_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.form_xobjects_rewritten, 1, "only page 0 is redacted");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(SURVIVING_FORM_WARNING)),
+        "a surviving Form original must be reported, got: {:?}",
+        report.warnings
+    );
+
+    let saved = document.save().expect("save");
+    assert_objects_present(&saved, &[6]);
+    let parsed = parse_pdf(&saved).expect("saved PDF should reopen");
+    let page1_form = parsed.pages[1]
+        .resources
+        .get("XObject")
+        .and_then(|value| parsed.file.resolve_dict(value).ok())
+        .and_then(|dict| dict.get("Fm1").cloned())
+        .expect("page 1 keeps an /Fm1 entry");
+    assert_eq!(
+        page1_form,
+        pdf_objects::PdfValue::Reference(pdf_objects::ObjectRef {
+            object_number: 6,
+            generation: 0,
+        }),
+        "page 1 must still draw the original Form"
+    );
+    assert!(
+        saved_bytes_contain(&saved, FORM_SECRET),
+        "page 1 legitimately still draws the original content"
+    );
+}
+
+#[test]
+fn nested_redacted_form_originals_cascade_out_of_the_file() {
+    // The outer original is the only thing naming the inner original, so
+    // once the sweep proves the outer dead it stops counting references
+    // out of it, and the inner one falls on the next pass.
+    let pdf = build_nested_redacted_form_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(form_target_strip_plan())
+        .expect("redaction should succeed");
+    assert_eq!(
+        report.form_xobjects_rewritten, 1,
+        "one top-level Form invocation was rewritten"
+    );
+
+    let saved = document.save().expect("save");
+    // 6 is the outer Form, 7 the inner one it named.
+    assert_objects_absent(&saved, &[6, 7]);
+    assert!(
+        !saved_bytes_contain(&saved, FORM_SECRET),
+        "the unredacted outer Form content must not survive"
+    );
+    assert!(
+        !saved_bytes_contain(&saved, b"Inner secret"),
+        "the unredacted inner Form content must not survive"
+    );
 }

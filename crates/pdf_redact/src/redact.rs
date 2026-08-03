@@ -100,9 +100,10 @@ pub fn apply_redactions(
     // pixels as a dangling indirect object, whether they dangle on their
     // own or behind a resource dictionary nothing reads any more.
     let mut cowed_image_originals: BTreeSet<ObjectRef> = BTreeSet::new();
-    // Every image a partial mask replaced, with the page and names that
-    // asked for it, so the sweep's outcome can be reported per image.
-    let mut masked_originals: Vec<(usize, String, ObjectRef)> = Vec::new();
+    // Every original a copy-on-write rewrite replaced, with the page and
+    // names that reached it, so the sweep's outcome can be reported per
+    // object.
+    let mut displaced_originals: Vec<DisplacedOriginal> = Vec::new();
 
     // Allocated lazily on the first page that actually needs to stamp an
     // overlay label. Shared across pages so the saved PDF contains a single
@@ -146,11 +147,18 @@ pub fn apply_redactions(
             &form_glyph_groups,
             plan.mode,
             &mut report.warnings,
+            &mut cowed_image_originals,
         )?;
         let redacted_form_names: BTreeSet<String> =
             form_redactions.iter().map(|r| r.name.clone()).collect();
         for redaction in &form_redactions {
             report.text_glyphs_removed += redaction.glyphs_removed;
+            displaced_originals.push(DisplacedOriginal {
+                page_index,
+                names: redaction.name.clone(),
+                original_ref: redaction.original_ref,
+                kind: DisplacedKind::Form,
+            });
         }
         report.form_xobjects_rewritten += form_redactions.len();
         if !form_redactions.is_empty() {
@@ -235,11 +243,12 @@ pub fn apply_redactions(
                 &mut report.warnings,
             ) {
                 Ok(()) => {
-                    masked_originals.push((
+                    displaced_originals.push(DisplacedOriginal {
                         page_index,
-                        names.iter().cloned().collect::<Vec<_>>().join(", "),
-                        *original_ref,
-                    ));
+                        names: names.iter().cloned().collect::<Vec<_>>().join(", "),
+                        original_ref: *original_ref,
+                        kind: DisplacedKind::Image,
+                    });
                 }
                 Err(PdfError::Unsupported(reason)) => {
                     for name in names {
@@ -365,41 +374,68 @@ pub fn apply_redactions(
     if !cowed_image_originals.is_empty() {
         prune_unreferenced_images(file, &cowed_image_originals);
     }
-    report_surviving_masked_originals(file, &masked_originals, &mut report.warnings);
+    report_surviving_originals(file, &displaced_originals, &mut report.warnings);
 
     Ok(report)
 }
 
-/// Report every partially masked image whose ORIGINAL stream survived
+/// One copy-on-write replacement this apply made, recorded so the
+/// sweep's outcome can be reported against the names the caller knows.
+struct DisplacedOriginal {
+    page_index: usize,
+    /// The page resource names that reached the original.
+    names: String,
+    original_ref: ObjectRef,
+    kind: DisplacedKind,
+}
+
+/// What kind of object was displaced, which decides what a surviving one
+/// still discloses: unmasked pixels for an image, unredacted operations
+/// for a Form.
+enum DisplacedKind {
+    Image,
+    Form,
+}
+
+/// Report every copy-on-write replacement whose ORIGINAL object survived
 /// the sweep, because something the apply did not rewrite still names
-/// it: another page that draws the same image, or a `/Resources`
+/// it: another page that draws the same object, or a `/Resources`
 /// dictionary shared with, or inherited from, an ancestor `/Pages` node.
 ///
 /// The sweep is deliberately conservative here. Rewriting or dropping an
 /// ancestor's resources would need proof that no other page still reads
 /// them, which needs cross-page content analysis this engine does not
 /// do, and getting it wrong breaks a page that never asked to be
-/// redacted. So the original raster stays in the file, and the caller is
-/// told rather than left to assume it went away: a redaction consumer
-/// who does not know the unmasked pixels are still there cannot decide
-/// what to do about them.
-fn report_surviving_masked_originals(
+/// redacted. So the original stays in the file, and the caller is told
+/// rather than left to assume it went away: a redaction consumer who
+/// does not know the original content is still there cannot decide what
+/// to do about it.
+fn report_surviving_originals(
     file: &PdfFile,
-    masked_originals: &[(usize, String, ObjectRef)],
+    displaced: &[DisplacedOriginal],
     warnings: &mut Vec<String>,
 ) {
     let mut reported: BTreeSet<ObjectRef> = BTreeSet::new();
-    for (page_index, name_list, original_ref) in masked_originals {
-        if !file.objects.contains_key(original_ref) {
+    for entry in displaced {
+        if !file.objects.contains_key(&entry.original_ref) {
             continue;
         }
-        if !reported.insert(*original_ref) {
+        if !reported.insert(entry.original_ref) {
             continue;
         }
-        warnings.push(format!(
-            "page {page_index}: image(s) {name_list}: original image object remains \
-             referenced by shared or inherited resources and is not removed from the file"
-        ));
+        let DisplacedOriginal {
+            page_index, names, ..
+        } = entry;
+        warnings.push(match entry.kind {
+            DisplacedKind::Image => format!(
+                "page {page_index}: image(s) {names}: original image object remains \
+                 referenced by shared or inherited resources and is not removed from the file"
+            ),
+            DisplacedKind::Form => format!(
+                "page {page_index}: Form XObject(s) {names}: original Form object remains \
+                 referenced by shared or inherited resources and is not removed from the file"
+            ),
+        });
     }
 }
 
@@ -2221,6 +2257,10 @@ fn serialize_operations(operations: &[Operation]) -> Vec<u8> {
 #[derive(Debug, Clone)]
 struct FormRedaction {
     name: String,
+    /// The Form this copy replaced. Its content stream still carries the
+    /// unredacted text and paint, so the caller both proposes it to the
+    /// sweep and reports it if the sweep could not collect it.
+    original_ref: ObjectRef,
     new_ref: ObjectRef,
     glyphs_removed: usize,
 }
@@ -2236,6 +2276,7 @@ fn redact_intersecting_forms(
     form_glyph_groups: &BTreeMap<ObjectRef, Vec<Glyph>>,
     mode: RedactionMode,
     warnings: &mut Vec<String>,
+    displaced: &mut BTreeSet<ObjectRef>,
 ) -> PdfResult<Vec<FormRedaction>> {
     // Walk the page content stream once to find each Do of a Form XObject
     // whose bounding quad in page space intersects a redaction target. We
@@ -2306,10 +2347,12 @@ fn redact_intersecting_forms(
             base_ctm,
             mode,
             warnings,
+            displaced,
             0,
         )?;
         redactions.push(FormRedaction {
             name,
+            original_ref: form_ref,
             new_ref,
             glyphs_removed: removed,
         });
@@ -2344,6 +2387,7 @@ fn redact_form_xobject(
     base_ctm: Matrix,
     mode: RedactionMode,
     warnings: &mut Vec<String>,
+    displaced: &mut BTreeSet<ObjectRef>,
     depth: usize,
 ) -> PdfResult<(ObjectRef, usize)> {
     if depth >= MAX_FORM_REDACTION_DEPTH {
@@ -2425,6 +2469,7 @@ fn redact_form_xobject(
             invocation_ctm,
             mode,
             warnings,
+            displaced,
             depth + 1,
         )?;
         inner_overrides.insert(name, new_ref);
@@ -2494,6 +2539,16 @@ fn redact_form_xobject(
             Some(value) => file.resolve_dict(value).cloned().unwrap_or_default(),
             None => PdfDictionary::new(),
         };
+        // Inlining this Form's resources strands whatever indirect
+        // objects they came from, and a stranded `/XObject` map still
+        // names the ORIGINAL inner Forms. Proposing them to the sweep is
+        // what lets the cascade below reach those inner originals.
+        if let Some(PdfValue::Reference(resources_ref)) = original.dict.get("Resources") {
+            displaced.insert(*resources_ref);
+        }
+        if let Some(PdfValue::Reference(xobjects_ref)) = form_resources.get("XObject") {
+            displaced.insert(*xobjects_ref);
+        }
         let mut new_xobject = existing_xobject;
         for (name, new_ref) in &inner_overrides {
             new_xobject.insert(name.clone(), PdfValue::Reference(*new_ref));
@@ -2511,6 +2566,20 @@ fn redact_form_xobject(
             data,
         }),
     );
+    // The Form this copy replaces still holds the unredacted operations,
+    // and the writer emits every object whether or not anything reaches
+    // it, so an original nothing points at any more ships the text the
+    // redaction just removed. Propose it to the sweep, which drops only
+    // what nothing references: a Form another page still draws survives.
+    //
+    // Nested Forms cascade on their own. Every recursion above records
+    // its own `form_ref` here, so an inner original is a candidate too;
+    // once the outer original is proven dead the sweep stops counting
+    // references out of it, which is what frees the inner one on the
+    // next pass. The chain of resource dictionaries between them is
+    // recorded above for the same reason: an indirect `/XObject` map
+    // left behind would keep the inner original alive on its own.
+    displaced.insert(form_ref);
     Ok((new_ref, glyphs_removed_total))
 }
 
@@ -3087,7 +3156,7 @@ fn format_number(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
         MAX_FORM_REDACTION_DEPTH, OverlayParams, ensure_supported_operators, label_frame,
@@ -3312,6 +3381,7 @@ mod tests {
             xref_form: XrefForm::Classic,
         };
         let mut warnings = Vec::new();
+        let mut displaced = BTreeSet::new();
         let error = redact_form_xobject(
             &mut file,
             ObjectRef::new(1, 0),
@@ -3321,11 +3391,15 @@ mod tests {
             Matrix::identity(),
             RedactionMode::Redact,
             &mut warnings,
+            &mut displaced,
             MAX_FORM_REDACTION_DEPTH,
         )
         .expect_err("over-depth Form content must never pass through");
 
         assert!(error.to_string().contains("supported recursion depth"));
+        // A Form that was never copied displaced nothing, so nothing may
+        // be proposed to the sweep on the failure path either.
+        assert!(displaced.is_empty(), "a refused Form displaced nothing");
         assert!(
             warnings.is_empty(),
             "a hard failure should not be a warning"
