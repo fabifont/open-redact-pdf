@@ -3692,6 +3692,127 @@ fn unsupported_image_on_a_later_page_leaves_earlier_pages_untouched() {
     );
 }
 
+/// Refuse a two-page plan whose page 1 image carries `blocked`, and
+/// assert the refusal was transactional: the pre-flight names the page
+/// and the image, and page 0's mask never reached the saved bytes.
+///
+/// A blocker the pre-flight misses still fails the apply, so the error
+/// alone proves nothing. The byte comparison is the assertion that
+/// distinguishes the two.
+fn assert_blocked_image_refused_before_any_page_is_written(
+    blocked: (String, Vec<u8>),
+    expected_reason: &str,
+) {
+    use pdf_objects::PdfError;
+    let (entries, data) = blocked;
+    let pdf = build_two_page_maskable_then_blocked_pdf(&entries, &data);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+    let before = document.save().expect("save before the rejected apply");
+
+    let plan = RedactionPlan {
+        targets: vec![
+            RedactionTarget::Rect {
+                page_index: 0,
+                x: 90.0,
+                y: 620.0,
+                width: 40.0,
+                height: 40.0,
+                label: None,
+            },
+            RedactionTarget::Rect {
+                page_index: 1,
+                x: 90.0,
+                y: 620.0,
+                width: 40.0,
+                height: 40.0,
+                label: None,
+            },
+        ],
+        remove_intersecting_annotations: Some(false),
+        ..Default::default()
+    };
+    let error = document
+        .apply_redactions(plan)
+        .expect_err("a blocker readable from the dictionary must refuse the whole apply");
+    assert!(
+        matches!(error, PdfError::Unsupported(_)),
+        "expected Unsupported, got: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("page 1: image /Im1"),
+        "expected the pre-flight to name the page and the image, got: {error}"
+    );
+    assert!(
+        error.to_string().contains(expected_reason),
+        "expected the error to name the blocker ({expected_reason}), got: {error}"
+    );
+
+    let after = document.save().expect("save after the rejected apply");
+    assert_eq!(
+        before, after,
+        "page 0 must not carry a mask from a plan that was refused"
+    );
+}
+
+#[test]
+fn array_decode_parms_is_refused_before_any_page_is_written() {
+    // Per-filter /DecodeParms arrays are refused by the decoder, and the
+    // shape is plainly visible in the image dictionary, so the pre-flight
+    // owes the caller this verdict before a single page moves.
+    assert_blocked_image_refused_before_any_page_is_written(
+        array_decode_parms_image(32, 32),
+        "DecodeParms",
+    );
+}
+
+#[test]
+fn tiff_predictor_below_eight_bpc_is_refused_before_any_page_is_written() {
+    // The TIFF predictor only runs at 8 bits per component, and sub-byte
+    // depths are exactly what the packed mask path invites, so this pair
+    // is reachable rather than theoretical. It is also a dictionary read.
+    assert_blocked_image_refused_before_any_page_is_written(
+        tiff_predictor_gray1_image(32, 32),
+        "TIFF predictor",
+    );
+}
+
+/// Apply the shared partial-overlap plan to a single-page fixture whose
+/// image carries `blocked`, under the opt-in removal policy, and assert
+/// the image was dropped loudly rather than silently kept or masked.
+fn assert_blocked_image_falls_back_loudly(blocked: (String, Vec<u8>), expected_reason: &str) {
+    use open_redact_pdf::UnsupportedImageFallback;
+    let (entries, data) = blocked;
+    let pdf = build_partial_image_pdf(32, 32, &entries, &data);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+    let report = document
+        .apply_redactions(RedactionPlan {
+            unsupported_image_fallback: Some(UnsupportedImageFallback::Remove),
+            ..upper_right_quarter_plan()
+        })
+        .expect("the opt-in policy must turn the refusal into a removal");
+    assert_eq!(report.image_draws_removed_unsupported, 1);
+    assert_eq!(report.image_draws_masked, 0);
+    assert_eq!(report.image_draws_removed, 0);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(expected_reason)),
+        "expected a warning naming the blocker ({expected_reason}), got: {:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn array_decode_parms_falls_back_loudly_when_opted_in() {
+    assert_blocked_image_falls_back_loudly(array_decode_parms_image(32, 32), "DecodeParms");
+}
+
+#[test]
+fn tiff_predictor_below_eight_bpc_falls_back_loudly_when_opted_in() {
+    assert_blocked_image_falls_back_loudly(tiff_predictor_gray1_image(32, 32), "TIFF predictor");
+}
+
 fn build_partial_image_jpeg_pdf(width: u32, height: u32) -> Vec<u8> {
     use jpeg_encoder::{ColorType, Encoder};
 
@@ -5401,12 +5522,52 @@ fn build_partial_image_jbig2_pdf(width: u32, height: u32) -> Vec<u8> {
     )
 }
 
+/// A maskable-looking Flate RGB image whose `/DecodeParms` wears the
+/// per-filter array spelling. Every codec name in the chain is one the
+/// mask path supports, so nothing but the parameter shape stands between
+/// this image and a mask, and that shape is readable from the dictionary.
+fn array_decode_parms_image(width: u32, height: u32) -> (String, Vec<u8>) {
+    (
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode \
+         /DecodeParms [ << /Predictor 1 >> ]"
+            .to_string(),
+        flate_fixture_bytes(&image_gradient_rgb(width, height)),
+    )
+}
+
+/// A 1 bpc DeviceGray image under a TIFF predictor. The depth is one the
+/// packed mask path masks natively, so the image reads as supported right
+/// up to the point where the predictor refuses to run at anything but 8
+/// bits per component.
+fn tiff_predictor_gray1_image(width: u32, height: u32) -> (String, Vec<u8>) {
+    let row_bytes = width.div_ceil(8) as usize;
+    (
+        format!(
+            "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode \
+             /DecodeParms << /Predictor 2 /Colors 1 /BitsPerComponent 1 /Columns {width} >>"
+        ),
+        flate_fixture_bytes(&vec![0xFFu8; row_bytes * height as usize]),
+    )
+}
+
 /// Two pages, each drawing its own image at the same placement: page 0
 /// carries a maskable Flate RGB image, page 1 a `/JBIG2Decode` one. The
 /// apply walks pages in ascending order, so without a pre-flight page 0
 /// is masked and written before page 1's codec refuses, and the caller
 /// is handed a half-redacted document.
 fn build_two_page_maskable_then_jbig2_pdf() -> Vec<u8> {
+    build_two_page_maskable_then_blocked_pdf(
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+        &[0u8; 8],
+    )
+}
+
+/// [`build_two_page_maskable_then_jbig2_pdf`] with page 1's image
+/// dictionary entries and stream bytes supplied by the caller, so any
+/// blocker can be put behind a page the apply reaches second. Page 0's
+/// image is always maskable, which is what makes a byte-identical save
+/// after a refusal mean something: it says page 0 was never written.
+fn build_two_page_maskable_then_blocked_pdf(blocked_entries: &str, blocked_data: &[u8]) -> Vec<u8> {
     let content = "q\n160 0 0 160 72 600 cm\n/Im1 Do\nQ\n";
     let maskable = flate_fixture_bytes(&image_gradient_rgb(32, 32));
 
@@ -5461,12 +5622,14 @@ fn build_two_page_maskable_then_jbig2_pdf() -> Vec<u8> {
           /Resources << /XObject << /Im1 8 0 R >> >> /Contents 7 0 R >>",
     );
     object(&mut pdf, &mut offsets, 7, &content_object);
-    let mut jbig2_object = b"<< /Type /XObject /Subtype /Image /Width 32 /Height 32 \
-         /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /Length 8 >>\nstream\n"
-        .to_vec();
-    jbig2_object.extend_from_slice(&[0u8; 8]);
-    jbig2_object.extend_from_slice(b"\nendstream");
-    object(&mut pdf, &mut offsets, 8, &jbig2_object);
+    let mut blocked_object = format!(
+        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 {blocked_entries} /Length {} >>\nstream\n",
+        blocked_data.len()
+    )
+    .into_bytes();
+    blocked_object.extend_from_slice(blocked_data);
+    blocked_object.extend_from_slice(b"\nendstream");
+    object(&mut pdf, &mut offsets, 8, &blocked_object);
 
     let size = offsets.len() + 1;
     let xref_offset = pdf.len();

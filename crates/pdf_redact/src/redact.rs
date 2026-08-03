@@ -806,7 +806,63 @@ fn resolve_supported_alpha(
         ));
     }
     crate::image_spec::check_mask_support(&spec)?;
+    check_decode_parms_support(&stream.dict, &spec)?;
     Ok((stream, spec))
+}
+
+/// The two `/DecodeParms` shapes `decode_stream` refuses, asked of the
+/// dictionary instead of the decoded bytes. Both are answerable before
+/// anything moves, so leaving them to the decode is what turns a
+/// refusal into a half-redacted document:
+///
+/// - the per-filter array spelling, which the decoder does not thread
+///   through a chain (`pdf_objects::stream`);
+/// - a TIFF predictor at any depth but 8, which is exactly the pairing a
+///   1, 2 or 4 bpc image invites now that the packed path masks those.
+///
+/// Only the packed path is asked: the `DCTDecode` path reads the raw
+/// stream bytes rather than decoding through the filter chain, so the
+/// same entries never reach a predictor there and refusing them would
+/// cost an image the apply can in fact mask.
+///
+/// Every read here is deliberately unresolved, because `decode_stream`
+/// reads them the same way. A shape neither branch recognises is left
+/// alone: those are `Corrupt`, which aborts under both policies, and
+/// converting one into a codec fallback here would be the pre-flight
+/// answering a question it was not asked.
+fn check_decode_parms_support(
+    dict: &PdfDictionary,
+    spec: &crate::image_spec::ImageSpec,
+) -> PdfResult<()> {
+    if !matches!(
+        crate::image_spec::classify_mask_path(spec),
+        Some(crate::image_spec::MaskPath::Packed)
+    ) {
+        return Ok(());
+    }
+    match dict.get("DecodeParms") {
+        Some(PdfValue::Array(_)) => Err(PdfError::Unsupported(
+            "Image XObject per-filter /DecodeParms arrays are not supported".to_string(),
+        )),
+        Some(PdfValue::Dictionary(parms)) => {
+            let predictor = parms
+                .get("Predictor")
+                .and_then(PdfValue::as_integer)
+                .unwrap_or(1);
+            let bpc = parms
+                .get("BitsPerComponent")
+                .and_then(PdfValue::as_integer)
+                .unwrap_or(8);
+            if predictor == 2 && bpc != 8 {
+                return Err(PdfError::Unsupported(format!(
+                    "Image XObject TIFF predictor with /DecodeParms /BitsPerComponent {bpc} is \
+                     not supported (only 8)"
+                )));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The stencil stream an image's `/Mask` names, if it names one. A
@@ -824,7 +880,8 @@ fn stencil_mask_ref(mask: &Option<PdfValue>) -> PdfResult<Option<ObjectRef>> {
 }
 
 /// Every support decision the partial-mask path takes from dictionaries
-/// alone: the base image's own spec, plus the spec of each alpha stream
+/// alone: the base image's own spec, the `/DecodeParms` shapes the
+/// decoder refuses, and the same pair of questions for each alpha stream
 /// hanging off it, in the order the rewrite would meet them. Nothing is
 /// decoded, so the pre-flight can ask this question of a page before a
 /// single byte of the document has moved.
@@ -835,6 +892,7 @@ fn check_partial_mask_support(
 ) -> PdfResult<()> {
     let spec = crate::image_spec::resolve_image_spec(file, resources, dict)?;
     crate::image_spec::check_mask_support(&spec)?;
+    check_decode_parms_support(dict, &spec)?;
     if let Some(smask_ref) = spec.smask {
         resolve_supported_alpha(file, smask_ref).map_err(unsupported_alpha)?;
     }
