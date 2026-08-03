@@ -36,6 +36,7 @@ const crateEntries = readdirSync(cratesDir).filter((entry) =>
 );
 const pinPattern = /^\s*[A-Za-z0-9_-]+\s*=\s*\{[^}]*package\s*=\s*"(open-redact-pdf[A-Za-z0-9_-]*)"[^}]*version\s*=\s*"([^"]+)"[^}]*\}/gm;
 const pinMismatches = [];
+let pinCount = 0;
 for (const entry of crateEntries) {
   const manifestPath = resolve(cratesDir, entry, "Cargo.toml");
   let manifest;
@@ -48,6 +49,7 @@ for (const entry of crateEntries) {
   let match;
   while ((match = pinPattern.exec(manifest)) !== null) {
     const [, pkg, pinned] = match;
+    pinCount += 1;
     if (pinned !== version) {
       pinMismatches.push(`${manifestPath}: ${pkg} pinned at "${pinned}" (expected "${version}")`);
     }
@@ -62,7 +64,7 @@ if (pinMismatches.length > 0) {
 }
 
 console.log(
-  `release version ${version} matches root package, TS SDK, Cargo workspace, and ${crateEntries.length} inter-crate pins`,
+  `release version ${version} matches root package, TS SDK, Cargo workspace, and ${pinCount} inter-crate pins across ${crateEntries.length} crate manifests`,
 );
 
 function matchValue(source, pattern) {

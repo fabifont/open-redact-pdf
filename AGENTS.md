@@ -79,7 +79,7 @@ Core product rules:
 ## Commit guidance
 
 - Use short imperative commit messages.
-- Follow [Conventional Commits](https://www.conventionalcommits.org/) so the changelog generator can pick the right section: `feat`, `fix`, `perf`, `refactor`, `build`, `ops`, `chore`, `docs`, `style`, `test`, `revert`. The first three plus `revert` make it into `CHANGELOG.md`; `docs`, `style`, `test`, and `chore` are skipped.
+- Follow [Conventional Commits](https://www.conventionalcommits.org/) so the changelog generator can pick the right section: `feat`, `fix`, `perf`, `refactor`, `build`, `ops`, `chore`, `docs`, `style`, `test`, `revert`. `feat`, `fix`, `perf`, `refactor`, `build`, `ops`, and `revert` make it into `CHANGELOG.md` (as Added, Fixed, Performance, Changed, Build, Build, and Reverted); `docs`, `style`, `test`, and `chore` are skipped.
 - Keep refactors, behavior fixes, and fixture updates together only when they are directly coupled.
 - After public API changes, update `README.md`, `AGENTS.md`, and the relevant docs pages in the same change.
 
