@@ -38,15 +38,52 @@ class DevtoolError(RuntimeError):
         self.returncode = returncode
 
 
+def _query_of(args):
+    """The value passed to --query, or None."""
+    args = list(args)
+    for index, arg in enumerate(args[:-1]):
+        if arg == "--query":
+            return args[index + 1]
+    return None
+
+
+def redact(args):
+    """Replace the value after --query with its length.
+
+    A failure on a local-corpus page would otherwise print the query, and
+    gate F derives its queries from documents whose text must never be
+    written down. The length is enough to identify which query failed while
+    debugging.
+    """
+    safe, redact_next = [], False
+    for arg in args:
+        if redact_next:
+            safe.append(f"<query, {len(arg)} chars>")
+            redact_next = False
+            continue
+        safe.append(arg)
+        redact_next = arg == "--query"
+    return safe
+
+
+def scrub(text, query):
+    """Remove a query echoed back inside captured output."""
+    if not query:
+        return text
+    return text.replace(query, f"<query, {len(query)} chars>")
+
+
 class DevtoolCrash(RuntimeError):
     """The tool did not produce a usable JSON document on stdout."""
 
     def __init__(self, args, returncode, stdout, stderr):
+        query = _query_of(args)
+        stdout, stderr = scrub(stdout, query), scrub(stderr, query)
         super().__init__(
-            f"orp-devtool {args} exited {returncode} without parseable JSON; "
+            f"orp-devtool {redact(args)} exited {returncode} without parseable JSON; "
             f"stdout={_clip(stdout)!r} stderr={_clip(stderr)!r}"
         )
-        self.args_used = list(args)
+        self.args_used = redact(args)
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
@@ -63,7 +100,10 @@ def _run(binary, args):
     if completed.returncode != 0:
         body = payload.get("error") if isinstance(payload, dict) else None
         if isinstance(body, dict) and body.get("kind") in ERROR_KINDS:
-            raise DevtoolError(body["kind"], body.get("message", ""), completed.returncode)
+            # The message is human-facing prose that may quote the query
+            # back, so it goes through the same scrub as a crash dump.
+            message = scrub(body.get("message", ""), _query_of(args))
+            raise DevtoolError(body["kind"], message, completed.returncode)
         raise DevtoolCrash(args, completed.returncode, stdout, stderr)
     return payload
 

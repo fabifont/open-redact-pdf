@@ -9,11 +9,18 @@ README.md before adding any dump or cache of the bank.
 
 The bank has two halves. Single words catch a decoding or index defect: a
 word poppler reads and the engine cannot find is a hole in the search
-index. Adjacent pairs catch a spacing or line-clustering defect: the engine
-has to agree with the oracle about where one word ends and the next begins,
-which is the property the whole extraction stack exists to get right. The
-pair bank is not restricted to letters, which is what keeps spaced account
-numbers and spaced IBANs in it.
+index. Adjacent pairs catch a line-membership defect: two words the oracle
+sets tightly together must still be adjacent once the engine has assembled
+its visual lines. The pair bank is not restricted to letters, which is what
+keeps spaced account numbers and spaced IBANs in it.
+
+Be precise about what the pair half does not cover. Its geometry filter
+admits only pairs closer than 0.4 glyph heights, so a lost positional word
+gap is outside it by construction and a line-end dash is outside it because
+pairs never span two oracle lines. Those live in the Rust integration
+suite. On the committed fixtures the pair half is thin for the same reason:
+the fixtures built to reproduce word-gap defects contribute no queries at
+all. Its real subject is the local corpus.
 
 Unlike every other gate here, gate F grades a document rather than a page.
 The bank is still built per page and still capped per page, so a long
@@ -50,10 +57,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 GATE_F_SINGLE, GATE_F_MULTI = "F-single", "F-multi"
 
-# A pair whose words sit closer than this many points is still one pair;
-# poppler occasionally reports boxes that touch or overlap by a hair.
-MIN_PAIR_GAP = -0.1
-
 # Unicode-aware "all letters": no digits, no underscore, no punctuation.
 ALPHABETIC = re.compile(r"[^\W\d_]+")
 
@@ -86,6 +89,12 @@ _LIGATURE = (
 #
 # This entry is permanent. No task deletes it; a future engine that folded
 # ligatures in the search index would.
+#
+# Unlike the registries below it, this one skips rather than xfails, and so
+# carries no floor. That is only acceptable because the exempted bank is a
+# single query: there is no room under it for a regression to hide. Should
+# a file ever be exempted here with a bank of more than one query, it needs
+# the floor treatment the pair registries get.
 ORACLE_DIVERGENT_F = {
     "encoding-differences.pdf": {GATE_F_MULTI: _LIGATURE},
 }
@@ -109,16 +118,30 @@ ORACLE_DIVERGENT_F = {
 # pin at the bottom of this file hangs on.
 KNOWN_LINE_CLUSTER_GAP = {"Buddy.pdf"}
 
-# Files where the pair gate is out of band because the engine and poppler
-# disagree about whether a single character belongs to the word beside it.
+# Files where the pair gate is out of band, with the measured value and the
+# measured cause. Every miss behind this entry was classified from the
+# oracle's own glyph boxes; none of them is the engine gluing two words
+# together.
 #
-# Measured on ING.pdf: 287/300 = 0.9567. Twelve of the thirteen misses have
-# a one-character half, in both directions. Five are pairs poppler splits
-# off the front of a word that the engine reads whole, where the engine is
-# the one that is right and the query is fictitious. Six are a word next to
-# a one-character table cell that poppler puts on one line and the engine
-# separates. Exactly one miss, a nine-character and a three-character half
-# the engine runs together, is an ordinary lost word gap.
+# Measured on ING.pdf: 287/300 = 0.9567, thirteen misses in two groups.
+#
+# Seven are poppler over-splitting one word into two boxes. Both halves sit
+# at the same height and the same baseline (identical yMin and yMax), the
+# gap between them is 0.91 to 1.82 pt against a per-page median of 2.00 to
+# 2.91 pt for pairs that do hit, and the engine has the joined form as a
+# single token. The engine is right and the query is fictitious. This group
+# includes the one miss whose halves are nine and three characters, at a
+# 1.42 pt gap: it is not a lost word gap, which is what an earlier revision
+# of this comment claimed.
+#
+# Six are superscripts. A 5.33 pt glyph sits 3.34 pt above the baseline of
+# the 8.00 pt word beside it, poppler keeps them on one line, and the
+# engine splits the raised glyph onto its own visual line. That is the
+# documented line-detection limitation in docs/internals/13-limitations.md,
+# where a glyph offset by more than 10% of the surrounding dominant height
+# leaves the line. sanitized-4.pdf page 0 misses its two pairs the same way
+# (an 18.08 pt box beside an 11.30 pt one, offset 5.52 pt) and is in band
+# anyway. It is a different defect from Buddy.pdf's merged table rows.
 #
 # This is NOT the hyphenation gap the research synthesis predicted here. The
 # line-end dash elision landed and works: the synthetic phrase pin below is
@@ -129,8 +152,8 @@ KNOWN_LINE_CLUSTER_GAP = {"Buddy.pdf"}
 # pair appears in the engine's text, which is true for a word poppler split
 # as well as for a word the engine glued.
 #
-# Not fixed by any task in this plan. Tracked with the table-row clustering
-# follow-up, since the six table-cell misses are the same defect.
+# Not fixed by any task in this plan. Tracked with the superscript
+# line-split follow-up, not with the table-row clustering one.
 KNOWN_PAIR_SEGMENTATION_GAP = {"ING.pdf"}
 
 
@@ -193,14 +216,22 @@ def multi_word_bank(pdf, page):
     The geometry filter is what makes this half meaningful. Without it the
     bank fills with pairs that straddle a column gap or a tab stop, where
     disagreeing with the oracle is not a defect. Measured on the local
-    corpus: naive same-line bigrams score 0.9467, pair_gap_factor 1.0 scores
-    0.9613, and 0.4 scores 0.9787.
+    corpus today: unfiltered same-line bigrams score 1461/1500 = 0.9740,
+    pair_gap_factor 1.0 scores 1457/1500 = 0.9713, and 0.4 scores
+    1484/1500 = 0.9893.
+
+    The filter also decides what this half does *not* grade. A word gap
+    wide enough to be a positional layout gap is out of the bank by
+    construction: on the three fixtures built to reproduce lost word gaps
+    the gaps run from 0.65 to 0.97 of glyph height against a 0.4 ceiling,
+    so none of them contributes a single query. Lost word gaps are covered
+    by the Rust integration suite, not here.
     """
     queries = []
     for line in poppler.page_words(pdf, page):
         for left, right in zip(line, line[1:]):
             gap = right.x_min - left.x_max
-            if not MIN_PAIR_GAP <= gap <= GATE_F["pair_gap_factor"] * max(
+            if not GATE_F["min_pair_gap"] <= gap <= GATE_F["pair_gap_factor"] * max(
                 left.height, right.height
             ):
                 continue
@@ -295,23 +326,50 @@ def test_gate_f_single_word_parity(devtool_bin, pdf_file):
 
 @pytest.mark.poppler
 def test_gate_f_multi_word_parity(devtool_bin, pdf_file):
-    """Adjacent oracle words must stay adjacent in the engine's index.
+    """Tightly spaced adjacent oracle words must stay adjacent in the index.
 
-    This is the gate that fails when a word gap is lost, when a line-end
-    dash is not elided, or when two table rows are clustered into one visual
-    line. It is the strongest single signal in the harness that extraction
-    and search agree with each other about the document.
+    Scope is exactly the bank: pairs the oracle sets less than 0.4 glyph
+    heights apart, inside one oracle line. That catches a raised or
+    offset glyph leaving its visual line, and a pair of table cells the
+    engine reads in a different order from the oracle. It does not catch a
+    lost positional word gap, because a gap that wide never enters the bank,
+    and it cannot catch a missing line-end dash elision, because a line-end
+    dash sits between two oracle lines and a pair never spans two. Both of
+    those are covered by the Rust integration suite.
+
+    The gate has two parts. The ratio is taken over the document, which is
+    the unit the floor was measured against. The per-page cap is the
+    locality backstop: a long document's ratio can absorb one page that
+    collapses, and counting misses per page catches that without turning
+    into a second, stricter copy of the ratio.
     """
     minimum = GATE_F["multi_word_hit_rate_min"]
     size, missed = _grade(devtool_bin, pdf_file, GATE_F_MULTI, multi_word_bank)
     rate = (size - len(missed)) / size
+
+    # Registered files keep a floor. A registry records a measured value; on
+    # its own it would also license every value below that one, so a
+    # regression on a registered file would XFAIL exactly like the known gap.
+    registered = pdf_file.name in KNOWN_PAIR_SEGMENTATION_GAP or (
+        pdf_file.name in KNOWN_LINE_CLUSTER_GAP
+    )
+    if registered:
+        floor = GATE_F["registered_hit_rate_floor"]
+        assert rate >= floor, _report(devtool_bin, pdf_file, GATE_F_MULTI, size, missed)
     if rate < minimum and pdf_file.name in KNOWN_PAIR_SEGMENTATION_GAP:
         # Conditional, so the day the disagreement is resolved this flips to
         # a real pass rather than to an XPASS.
-        pytest.xfail(f"{pdf_file.name} disagrees with poppler about single-character words")
+        pytest.xfail(f"{pdf_file.name} splits raised glyphs poppler keeps on the line")
     if rate < minimum and pdf_file.name in KNOWN_LINE_CLUSTER_GAP:
         pytest.xfail(f"{pdf_file.name} merges table rows into one visual line")
+
     assert rate >= minimum, _report(devtool_bin, pdf_file, GATE_F_MULTI, size, missed)
+    worst_page, worst = Counter(page for page, _ in missed).most_common(1)[0] if missed else (0, 0)
+    assert worst <= GATE_F["max_page_misses"], (
+        f"{pdf_file.name} gate {GATE_F_MULTI} is in band overall at {rate:.4f} but page "
+        f"{worst_page} misses {worst} of its queries\n"
+        f"  {_report(devtool_bin, pdf_file, GATE_F_MULTI, size, missed)}"
+    )
 
 
 # ---------------------------------------------------------------------------

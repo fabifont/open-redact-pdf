@@ -20,16 +20,30 @@ nonspace_ratio_max = 1.01
 [gate_f]
 # Search parity. The two rates are hit rates over a query bank derived at
 # runtime from the oracle's own words, so 1.0 means "every word poppler
-# reads on this page is findable through search".
+# reads in this document is findable through search". Both are taken over
+# the whole document, which is the unit they were measured against.
 single_word_hit_rate_min = 1.0
 multi_word_hit_rate_min = 0.98
+# The floor under a file listed in one of the pair-gate registries. A
+# registry says "this file is out of band and here is the measured value";
+# without a floor it would also say "and it may fall anywhere below". Set
+# under the lowest measured registered value (ING.pdf at 0.9567) and far
+# above collapse, so a registered file still fails on a real regression.
+registered_hit_rate_floor = 0.95
+# Locality backstop for the pair gate, since a document-wide ratio can
+# absorb one badly broken page in a long file. Counted in misses rather
+# than as a ratio so it does not turn into a second, stricter per-page
+# version of the gate. The worst in-band page measured anywhere in either
+# corpus is sanitized-4.pdf page 0 at 2 misses out of 60.
+max_page_misses = 4
 # Bank shape. Short queries are dropped because they match everywhere and
 # grade nothing; the pair gap factor keeps a pair in the bank only when the
 # two words are close enough for one space to be the whole story between
-# them. Measured: 0.4 scores 0.9787 on the local corpus where naive
-# same-line bigrams score 0.9467 and a factor of 1.0 scores 0.9613.
+# them, and min_pair_gap allows for oracle boxes that touch or overlap by
+# a hair.
 min_single_word_len = 4
 min_pair_len = 7
+min_pair_gap = -0.1
 pair_gap_factor = 0.4
 max_queries_per_page = 60
 

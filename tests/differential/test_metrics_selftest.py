@@ -1,5 +1,6 @@
-"""Self-tests for the metric helpers. No PDFs, no oracles, pure functions."""
+"""Self-tests for the harness helpers. No PDFs, no oracles, pure functions."""
 
+import devtool
 import metrics
 
 
@@ -57,3 +58,19 @@ def test_fold_query_lowercases_rather_than_casefolds():
     # str.casefold maps U+00DF to "ss"; Rust's char::to_lowercase does not,
     # so neither may this.
     assert metrics.fold_query("Straße") == "straße"
+
+
+def test_devtool_redacts_the_query_argument():
+    # Gate F's queries come from documents whose text may never be written
+    # down, so no failure path may print one.
+    args = ["search", "--page", "0", "--query", "xxxxx yyyyy", "doc.pdf"]
+    redacted = devtool.redact(args)
+    assert "xxxxx yyyyy" not in redacted
+    assert redacted == ["search", "--page", "0", "--query", "<query, 11 chars>", "doc.pdf"]
+
+
+def test_devtool_scrubs_a_query_echoed_in_output():
+    assert devtool.scrub("no match for 'xxxxx yyyyy'", "xxxxx yyyyy") == (
+        "no match for '<query, 11 chars>'"
+    )
+    assert devtool.scrub("unrelated failure", None) == "unrelated failure"
