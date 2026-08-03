@@ -114,6 +114,11 @@ pub fn search_text(
 /// how it was typed, and only patterns with no newline-free match at all
 /// are refused: `\n`, `\x0a` and `[\n]` throw, while `[^\n]+`, `.`,
 /// `(?s).`, `\s` and `\D` are all accepted and search normally.
+///
+/// The size cap is on the compiled program, not on how long the search
+/// runs. A small pattern can pass it and still take seconds on a large
+/// page, and this call is synchronous, so run it in a worker when the tab
+/// has to stay responsive.
 #[wasm_bindgen(js_name = searchRegex)]
 pub fn search_regex(
     handle: &PdfHandle,

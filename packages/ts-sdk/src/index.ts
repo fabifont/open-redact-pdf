@@ -252,6 +252,12 @@ export function searchText(
  * crate's `\b`, which counts `_` as a word character, so the two disagree
  * on underscored text.
  *
+ * The oversize check is on the compiled program, not on how long the
+ * search runs: a twelve-character pattern such as `[\s\S]{5000}` compiles
+ * well under the cap and then takes seconds on a large page. This call is
+ * synchronous and blocks whichever thread makes it, so run it in a web
+ * worker when the tab has to stay responsive.
+ *
  * @throws when the pattern does not compile, compiles to an oversized
  * program, or has no match that is free of newlines.
  */

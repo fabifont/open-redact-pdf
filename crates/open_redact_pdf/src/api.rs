@@ -281,6 +281,10 @@ impl PdfDocument {
     /// found, and is defined over [`char::is_alphanumeric`] rather than
     /// the regex crate's `\b`, which counts `_` as a word character.
     ///
+    /// The size cap bounds the compiled program, not the search: a small
+    /// pattern can pass it and still take seconds on a large page, so
+    /// call this off any thread that has to stay responsive.
+    ///
     /// See [`pdf_text::search_page_regex`] for the full behaviour.
     ///
     /// # Errors

@@ -119,6 +119,8 @@ Not every construct compiles. Backreferences and lookaround are absent from the 
 
 Zero-width matches are dropped: an empty span has no glyph, so there is nothing to redact and nothing to draw. `a*` and a lone `\b` therefore return no matches rather than one per position.
 
+A pattern that compiles too large is refused, but that cap bounds the compiled program and its allocation, not the time the search takes. A twelve-character pattern such as `[\s\S]{5000}` passes the cap and then takes seconds on a single large page. `search_regex` makes no promise about how long it runs, so call it off any thread that has to stay responsive.
+
 `word_boundary` composes with a pattern, filtering the matches the pattern found by the matched text's own edges.
 
 ### `TextItem`

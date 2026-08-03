@@ -68,6 +68,8 @@ The collapsing pass rewrites every whitespace character, not only the line break
 
 Three things throw rather than returning an empty array: a pattern that does not compile, a pattern whose compiled form exceeds the size cap (a huge bounded repetition such as `(?:ab){65535}`), and a pattern with no newline-free match. Backreferences and lookaround do not exist in this syntax and always throw, and so do the Unicode property classes `\p{...}` and `\P{...}`, whose tables are compiled out of the shipped wasm bundle to keep it down.
 
+That size cap bounds the compiled program, not the time the search takes. A twelve-character pattern such as `[\s\S]{5000}` compiles well under it and then takes seconds on a large page. `searchRegex` is synchronous and blocks whichever thread calls it, so run it in a web worker when the tab has to stay responsive.
+
 Zero-width matches are dropped, so `a*` returns nothing rather than one empty match per position.
 
 ## Redaction

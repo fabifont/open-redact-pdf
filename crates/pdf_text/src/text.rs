@@ -442,6 +442,12 @@ pub fn search_page_text_with_options(
 /// matches the empty string at every position, and an empty span has no
 /// glyph, so there is nothing to redact and nothing to draw.
 ///
+/// Nothing here bounds how long the search takes. [`PATTERN_SIZE_LIMIT`]
+/// refuses a pattern that compiles too large, not one that runs too
+/// slowly, and a twelve-character pattern can pass the cap and then take
+/// seconds on a single large page. Call this off any thread that has to
+/// stay responsive.
+///
 /// # Errors
 ///
 /// [`PdfError::UnsupportedOption`] when the pattern does not compile (the
@@ -483,6 +489,15 @@ pub fn search_page_regex(
         if found.start() == found.end() {
             continue;
         }
+        // A rejected match is simply dropped here. `find_iter` has
+        // already advanced past its end, so this path does not do the
+        // literal search's resume-one-character-past-the-rejected-start
+        // dance, and a match nested inside a boundary-rejected one is not
+        // recovered. That is a documented asymmetry between the two
+        // search paths, not a bug: the literal path knows the query's
+        // exact length and can step by one, while here the iterator owns
+        // the advancement and giving it back is what would let a
+        // zero-width pattern spin.
         if options.word_boundary
             && !sits_on_word_boundaries(
                 &index.normalized_text,
@@ -506,10 +521,28 @@ pub fn search_page_regex(
 ///
 /// A pattern is user input arriving in a browser tab, and a short one can
 /// compile to an arbitrarily large program: `(?:ab){65535}` is thirteen
-/// characters. Every real pattern measured compiles in single-digit
-/// milliseconds and a small fraction of this, so the cap costs nothing
-/// and turns a tab-killing allocation into the ordinary rejected-pattern
-/// path.
+/// characters and needs more than this. Every real pattern measured
+/// compiles in single-digit milliseconds and a small fraction of this, so
+/// the cap costs nothing and turns an unbounded allocation into the
+/// ordinary rejected-pattern path.
+///
+/// What it bounds is the compiled program and the peak allocation behind
+/// it. It does **not** bound match time, and a pattern that is small
+/// enough to accept can still be slow enough to hurt. `[\s\S]{5000}` is
+/// twelve characters, compiles to 2,081,688 bytes, fits under this cap,
+/// and then takes about 1.3 s to scan a 41 KB page natively, more in
+/// wasm, where the call is on the main thread.
+///
+/// Lowering the cap is not the fix, because compiled size is not even a
+/// monotonic proxy for run time: `(?:\w+[ ]){1,20}` needs 405 KiB and
+/// runs in 1.3 ms, while `[\s\S]{500}` needs 203 KiB and runs in 119 ms.
+/// Any threshold low enough to refuse the slow pattern refuses the fast,
+/// larger, legitimate one first, so there is no clean cut to make.
+/// (Measured with regex 1.12.3 under this crate's feature selection and
+/// [`PATTERN_DFA_SIZE_LIMIT`], on a 41 KB haystack.)
+///
+/// A caller that must stay responsive runs the search off the thread it
+/// cares about. This function makes no promise about how long it takes.
 const PATTERN_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Ceiling on the lazy DFA cache one search may build, in bytes.
