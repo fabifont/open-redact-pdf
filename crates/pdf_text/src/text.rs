@@ -1676,7 +1676,7 @@ fn enter_form_xobject(
     if depth + 1 > MAX_FORM_XOBJECT_DEPTH {
         return Ok(());
     }
-    let Some(xobject_ref) = lookup_xobject_ref(file, outer_resources, name) else {
+    let Some(xobject_ref) = lookup_xobject_ref(file, outer_resources, name)? else {
         return Ok(());
     };
     if !xobject_stack.insert(xobject_ref) {
@@ -1760,13 +1760,27 @@ fn enter_form_xobject(
     result
 }
 
-fn lookup_xobject_ref(file: &PdfFile, resources: &PdfDictionary, name: &str) -> Option<ObjectRef> {
-    let xobjects = file.resolve_dict(resources.get("XObject")?).ok()?;
+/// The object a `Do` operand names, or `None` when this scope's
+/// resources do not name it.
+///
+/// A `/XObject` map that is present but unreadable is an error rather
+/// than an empty map: answering "this scope has no XObjects" would drop
+/// every Form behind it out of extraction and search silently. This
+/// mirrors the redact-side twin, `pdf_redact`'s `lookup_form_ref`.
+fn lookup_xobject_ref(
+    file: &PdfFile,
+    resources: &PdfDictionary,
+    name: &str,
+) -> PdfResult<Option<ObjectRef>> {
+    let Some(xobjects_value) = resources.get("XObject") else {
+        return Ok(None);
+    };
+    let xobjects = file.resolve_dict(xobjects_value)?;
     // The entry itself is always a reference: an XObject is a stream, and
     // a stream is only ever an indirect object (PDF 32000-1 § 7.3.8).
-    match xobjects.get(name)? {
-        PdfValue::Reference(object_ref) => Some(*object_ref),
-        _ => None,
+    match xobjects.get(name) {
+        Some(PdfValue::Reference(object_ref)) => Ok(Some(*object_ref)),
+        _ => Ok(None),
     }
 }
 
@@ -1979,12 +1993,21 @@ fn load_single_font(
             let first_char = resolved_entry(file, font_dict, "FirstChar")
                 .and_then(PdfValue::as_integer)
                 .unwrap_or(0) as u16;
+            // Each element resolves too: a width read as absent silently
+            // becomes 600 units, which moves every glyph after it and
+            // moves the match geometry a redaction rect is derived from
+            // along with them.
             let widths = resolved_entry(file, font_dict, "Widths")
                 .and_then(PdfValue::as_array)
                 .map(|widths| {
                     widths
                         .iter()
-                        .map(|value| value.as_number().unwrap_or(600.0))
+                        .map(|value| {
+                            file.resolve(value)
+                                .ok()
+                                .and_then(PdfValue::as_number)
+                                .unwrap_or(600.0)
+                        })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -2662,6 +2685,12 @@ fn parse_simple_encoding(file: &PdfFile, font_dict: &pdf_objects::PdfDictionary)
     // is. A reference that lands anywhere else is an encoding the reader
     // cannot read: what it would have said is unknown, so keep the default
     // rather than substituting the font program's opinion.
+    //
+    // That last part is a known asymmetry, not a principle: the same
+    // nonsense value spelled DIRECTLY falls through to the arm below and
+    // does consult the font program's built-in encoding. Preserved as-is
+    // because it is the pre-existing answer and it fails toward U+FFFD
+    // rather than toward a plausible wrong character.
     let encoding_value = match font_dict.get("Encoding") {
         Some(value @ PdfValue::Reference(_)) => match file.resolve(value) {
             Ok(resolved @ (PdfValue::Name(_) | PdfValue::Dictionary(_))) => Some(resolved),
@@ -2681,7 +2710,7 @@ fn parse_simple_encoding(file: &PdfFile, font_dict: &pdf_objects::PdfDictionary)
                 .map(simple_encoding_base_from_name);
             let differences = resolved_entry(file, dict, "Differences")
                 .and_then(PdfValue::as_array)
-                .map(parse_differences_array)
+                .map(|entries| parse_differences_array(file, entries))
                 .unwrap_or_default();
             let mut encoding = SimpleEncoding {
                 base: named_base.unwrap_or_default(),
@@ -2751,11 +2780,24 @@ fn simple_encoding_base_from_name(name: &str) -> SimpleEncodingBase {
     }
 }
 
-fn parse_differences_array(entries: &[PdfValue]) -> BTreeMap<u8, String> {
+/// Reads an `/Encoding` dictionary's `/Differences` array into a
+/// code-to-glyph-name map (PDF 32000-1 § 9.6.6.1).
+///
+/// The array is positional: a number sets the running code and each name
+/// after it takes that code and bumps it. So an element the reader
+/// cannot use is not a local loss. Skipping it while leaving the counter
+/// alone hands every later name to the wrong code, and a byte the page
+/// draws as one character then extracts as a different, perfectly
+/// plausible one. Elements are therefore resolved through the file like
+/// any other entry, and anything still unreadable ends the run rather
+/// than shifting it: the names after it are dropped until the next code
+/// number restarts the count.
+fn parse_differences_array(file: &PdfFile, entries: &[PdfValue]) -> BTreeMap<u8, String> {
     let mut output = BTreeMap::new();
     let mut code: u16 = 0;
     let mut have_code = false;
     for entry in entries {
+        let entry = file.resolve(entry).unwrap_or(&PdfValue::Null);
         match entry {
             PdfValue::Integer(value) => {
                 if *value >= 0 && *value <= 255 {
@@ -2783,7 +2825,9 @@ fn parse_differences_array(entries: &[PdfValue]) -> BTreeMap<u8, String> {
                     }
                 }
             }
-            _ => {}
+            // Neither a code nor a name, so the position of everything
+            // after it is unknown. Stop assigning until the next number.
+            _ => have_code = false,
         }
     }
     output
@@ -2886,6 +2930,13 @@ fn load_composite_font(
     // the reader cannot turn into a width array is an error, not silently
     // uniform default widths, and a reference that does not resolve is
     // exactly such an entry.
+    //
+    // Its ELEMENTS are deliberately left unresolved, unlike `/Widths` and
+    // `/Differences`. Every element position in `parse_cid_widths` rejects
+    // anything it cannot read with an explicit `Corrupt`, so an indirect
+    // element there fails the page loudly. There is no path by which it
+    // yields a plausible-but-wrong width, which is the only reason those
+    // two needed element resolution.
     let widths = descendant_dict
         .get("W")
         .map(|value| parse_cid_widths(file.resolve(value)?))

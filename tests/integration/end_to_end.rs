@@ -7724,3 +7724,73 @@ fn an_indirect_form_matrix_redacts_exactly_as_the_direct_one_does() {
         assert_eq!(report.text_glyphs_removed, 11, "{label}");
     }
 }
+
+#[test]
+fn an_indirect_differences_code_does_not_shift_the_names_after_it() {
+    // The codes in a /Differences array are positional: a name takes the
+    // running code and bumps it. An element the reader skips without
+    // touching that counter hands every DIRECT name after it to the wrong
+    // code, so a byte the page draws as one character extracts as another
+    // one entirely. Wrong text is worse than missing text: a query for
+    // what the page says finds nothing, and a query for what extraction
+    // invented returns a false positive carrying real geometry.
+    let document = PdfDocument::open(&build_single_font_page_pdf(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding 6 0 R >>",
+        "BT\n/F1 12 Tf\n100 700 Td\n(AF) Tj\nET\n",
+        &[
+            "<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences 7 0 R >>",
+            "[65 /bullet 8 0 R /dagger]",
+            "70",
+        ],
+    ))
+    .expect("fixture should open");
+
+    let extracted = document.extract_text(0).expect("extraction should succeed");
+    assert_eq!(
+        extracted.text, "\u{2022}\u{2020}",
+        "code 65 is the bullet and code 70 the dagger, whichever way the \
+         second code is spelled"
+    );
+}
+
+#[test]
+fn an_indirect_widths_entry_still_gives_its_code_the_right_advance() {
+    // A width read as absent silently becomes a flat 600 units, which
+    // moves every glyph after it. Match geometry is built from those
+    // advances, so a redaction rect derived from a search lands beside
+    // the text instead of on it.
+    let document = PdfDocument::open(&build_single_font_page_pdf(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding \
+          /FirstChar 65 /LastChar 66 /Widths [6 0 R 1000] >>",
+        "BT\n/F1 10 Tf\n100 700 Td\n(AB) Tj\nET\n",
+        &["1000"],
+    ))
+    .expect("fixture should open");
+
+    let glyphs = document.page_glyphs(0).expect("glyphs should extract");
+    assert_eq!(glyphs.len(), 2);
+    assert_eq!(
+        glyphs[0].width_units, 1000.0,
+        "an indirect width entry is still that code's width"
+    );
+    assert!(
+        (glyphs[1].bbox.x - 110.0).abs() < 0.01,
+        "the second glyph advances by a full em, got {:?}",
+        glyphs[1].bbox
+    );
+
+    let matches = document
+        .search_text(0, "AB")
+        .expect("search should succeed");
+    let rect = matches
+        .first()
+        .expect("the word is on the page")
+        .quads
+        .first()
+        .expect("a match carries geometry")
+        .bounding_rect();
+    assert!(
+        (rect.width - 20.0).abs() < 0.01,
+        "the match quad spans both full-em glyphs, got {rect:?}"
+    );
+}
