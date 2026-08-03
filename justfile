@@ -52,12 +52,12 @@ test-js:
 # Run the differential oracle harness against the committed fixture corpus
 test-diff *ARGS:
     cargo build --release -p orp-devtool
-    python3 -m pytest tests/differential {{ARGS}}
+    python3 -m pytest tests/differential --strict-oracles {{ARGS}}
 
 # Full local run including the gitignored real corpus
 test-diff-local:
     cargo build --release -p orp-devtool
-    python3 -m pytest tests/differential --corpus all
+    python3 -m pytest tests/differential --corpus all --strict-oracles
 
 # ── Lint ──────────────────────────────────────────────────────────────────────
 

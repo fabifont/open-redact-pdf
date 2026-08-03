@@ -80,7 +80,9 @@ jobs:
       - name: Build the devtool
         run: cargo build --release -p orp-devtool
       - name: Differential harness (committed fixtures only)
-        run: python3 -m pytest tests/differential --corpus fixtures -q
+        # --strict-oracles turns a missing pdftotext into a failure instead
+        # of a silent skip, so a broken poppler install cannot print green.
+        run: python3 -m pytest tests/differential --corpus fixtures --strict-oracles -q
 
   web:
     runs-on: ubuntu-latest
