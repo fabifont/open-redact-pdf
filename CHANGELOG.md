@@ -6,6 +6,30 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 and this project adheres to pre-1.0 [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 under `0.x.y`, every minor bump may include behavioural changes that callers should review.
 
+## [0.9.0] — 2026-08-03
+
+### Added
+
+- **text**: Coalesce match quads along the line direction
+- **text**: Join hyphenated and dash split words in the search index
+- **text**: Add word boundary search option across the api
+- **text**: Add regex search over a case preserving index
+
+### Fixed
+
+- **text**: Reject only patterns that can match a newline
+- **text**: Decode type1c builtin encodings for fonts without an encoding entry
+
+### Changed
+
+- **text**: Record visual line membership on extracted pages
+- **text**: Extract shared match recovery from literal search
+
+### Build
+
+- Add size tuned release profile and wasm bundle budget
+- **ci**: Run the differential harness as an advisory job
+
 ## [0.8.0] — 2026-08-02
 
 ### Added
