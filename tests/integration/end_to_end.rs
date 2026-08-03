@@ -2499,6 +2499,11 @@ fn line_end_hyphens_and_dashes_join_in_the_search_index() {
         "extraction must keep the hyphen and the line break: {:?}",
         extracted.text
     );
+    assert!(
+        extracted.text.contains("so\u{00AD}ft"),
+        "extraction must keep the soft hyphen the index skips: {:?}",
+        extracted.text
+    );
 
     // A word-internal hyphen before a line break joins both halves and
     // emits no space between them.
@@ -2533,6 +2538,20 @@ fn line_end_hyphens_and_dashes_join_in_the_search_index() {
     );
     assert_eq!(spaced[0].text, "synthetic phrase");
     assert_eq!(spaced[0].quads.len(), 2);
+
+    // The other side of that rule, pinned deliberately: an elided dash is
+    // gone from the index, so a query that spells it out no longer
+    // matches, and a line whose only content is a dash cannot be found at
+    // all. A caller writes the query the way the words read, without the
+    // dash the line break carried. Poppler drops the same dash, so this
+    // is the shape of the page both readers agree on, not a defect.
+    assert!(
+        document
+            .search_text(0, "synthetic - synthetic")
+            .expect("search should succeed")
+            .is_empty(),
+        "an elided dash cannot be searched for"
+    );
 
     // The same spaced dash in the middle of a line is a real dash and
     // must never be elided.
@@ -2615,6 +2634,27 @@ fn a_joined_match_covers_the_hyphen_it_read_through() {
         ],
         "the second line of a joined match",
     );
+}
+
+#[test]
+fn a_match_text_reads_as_one_line_even_where_nothing_joined() {
+    // Rebuilding a match's text from the characters the index emitted
+    // collapses whitespace for every match, not only the joined ones, so
+    // a plain match across a line break no longer hands a caller a raw
+    // '\n' in a field that is rendered inline. dense-layout.pdf carries
+    // no dash and no soft hyphen: its rows read "Account A 1111" down to
+    // "Account D 4444", and this query crosses the break between the
+    // first two.
+    let document = PdfDocument::open(&fixture("dense-layout.pdf")).expect("fixture should open");
+    let matches = document
+        .search_text(0, "1111 Account B")
+        .expect("search should succeed");
+    assert_eq!(matches.len(), 1, "expected one match, got {matches:?}");
+    assert_eq!(
+        matches[0].text, "1111 Account B",
+        "the line break should read as the single space the query has"
+    );
+    assert_eq!(matches[0].quads.len(), 2, "one quad per row");
 }
 
 #[test]

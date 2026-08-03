@@ -505,6 +505,10 @@ const SOFT_HYPHEN: char = '\u{00AD}';
 ///   emitted, so `Over-` / `flow` reads as `overflow`. Requiring the next
 ///   character to be alphabetic is what rejects a next line that starts
 ///   with a real space glyph, which is a page that did not hyphenate.
+///   Both neighbours are tested with [`char::is_alphabetic`], which is
+///   Unicode-wide rather than ASCII: an ideographic half joins to an
+///   ideographic half, deliberately, because a producer that hyphenates
+///   at all hyphenates in whatever script it set.
 /// - **Spaced line-end dash.** A `-` preceded by whitespace and followed
 ///   by a line break is *elided*, not joined: only the dash is skipped,
 ///   the break still collapses into the space already emitted, and
@@ -512,9 +516,18 @@ const SOFT_HYPHEN: char = '\u{00AD}';
 ///   shape a heading or a clause uses at a line end, where the two halves
 ///   are separate words and joining them would invent one.
 ///
-/// A dash next to a digit, or one that no line break follows, is a real
-/// dash on the page and is left alone. So is a mid-line spaced dash:
-/// `alpha - beta` keeps its dash, because nothing broke there.
+/// The two rules guard their neighbours differently, and the difference
+/// is deliberate. Hyphenation demands letters on both sides, so `2024-` /
+/// `2025` keeps its dash: that is a range the break happens to fall
+/// inside, not a split word. Elision asks only that a space sit in front
+/// of the dash, whatever follows the break, so `2024 -` / `2025` reads as
+/// `2024 2025`: a dash standing alone at the end of a line is punctuation
+/// the line break already carries, whether letters or digits surround it.
+/// Poppler reads both the same way.
+///
+/// A dash that no line break follows is a real dash on the page and is
+/// left alone, mid-line spaced dashes included: `alpha - beta` keeps its
+/// dash, because nothing broke there.
 ///
 /// Only U+002D HYPHEN-MINUS counts as a dash here. U+2010 HYPHEN and the
 /// wider typographic dashes wait for a fixture that shows a producer
@@ -3777,6 +3790,12 @@ mod tests {
                 "2024-\n2025",
                 "..........",
                 "a dash between digits is a range, not a hyphenation",
+            ),
+            (
+                "2024 -\n2025",
+                ".....#.....",
+                "a space in front makes the same dash a line-end mark, \
+                 whatever follows the break",
             ),
             (
                 "trailing-",
