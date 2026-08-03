@@ -267,6 +267,25 @@ pub(crate) fn check_mask_support(spec: &ImageSpec) -> PdfResult<()> {
             )));
         }
     }
+    // A fax stream is bilevel by construction: the decoder emits one bit
+    // per pixel and nothing else. A dictionary that claims otherwise
+    // describes samples the codec cannot produce, so the mask path would
+    // be reading its own guess rather than the image, and the image falls
+    // back instead.
+    if is_ccitt_chain(&spec.filters) {
+        if spec.color_space.device_family() != Some(DeviceFamily::Gray) {
+            return Err(PdfError::Unsupported(format!(
+                "Image XObject /CCITTFaxDecode colour space {} is not supported (only DeviceGray)",
+                color_space_label(&spec.color_space)
+            )));
+        }
+        if spec.bpc != 1 {
+            return Err(PdfError::Unsupported(format!(
+                "Image XObject /CCITTFaxDecode /BitsPerComponent {} is not supported (only 1)",
+                spec.bpc
+            )));
+        }
+    }
     // Sub-byte depths are a packed-path capability: the packed writer
     // masks at native depth, so /BitsPerComponent and /ColorSpace stay
     // as they were. The JPEG path re-encodes through the decoder's own
@@ -359,6 +378,26 @@ const PACKED_SAFE_FILTERS: &[&str] = &[
     "AHx",
 ];
 
+/// `CCITTFaxDecode` and its inline-image abbreviation. It is not in
+/// `PACKED_SAFE_FILTERS` because it can only ever be the last filter:
+/// `decode_stream` turns coded runs into pixels, not into bytes another
+/// filter could read.
+const CCITT_FILTERS: &[&str] = &["CCITTFaxDecode", "CCF"];
+
+/// True for a chain that ends in CCITT and wraps it in nothing but
+/// packed-safe filters, which is what `decode_stream` accepts.
+fn is_ccitt_chain(filters: &[String]) -> bool {
+    match filters.split_last() {
+        Some((last, leading)) => {
+            CCITT_FILTERS.contains(&last.as_str())
+                && leading
+                    .iter()
+                    .all(|filter| PACKED_SAFE_FILTERS.contains(&filter.as_str()))
+        }
+        None => false,
+    }
+}
+
 pub(crate) fn classify_mask_path(spec: &ImageSpec) -> Option<MaskPath> {
     // DCTDecode has to be the whole chain: `mask_jpeg` reads the raw
     // stream bytes, so a wrapper like [/ASCII85Decode /DCTDecode] would
@@ -368,6 +407,12 @@ pub(crate) fn classify_mask_path(spec: &ImageSpec) -> Option<MaskPath> {
             1 => Some(MaskPath::Jpeg),
             _ => None,
         };
+    }
+    // A fax stream decodes to the same packed 1 bpc rows the packed path
+    // already writes, and the mask path re-encodes to plain Flate, so the
+    // codec does not survive the rewrite and does not have to.
+    if is_ccitt_chain(&spec.filters) {
+        return Some(MaskPath::Packed);
     }
     spec.filters
         .iter()
@@ -810,6 +855,16 @@ mod tests {
             // wrapper would hand the decoder ASCII.
             (&["ASCII85Decode", "DCTDecode"], None),
             (&["DCTDecode", "FlateDecode"], None),
+            // CCITT decodes to the same packed rows, but only as the
+            // last filter: it emits pixels, not bytes for the next one.
+            (&["CCITTFaxDecode"], Some("packed")),
+            (&["CCF"], Some("packed")),
+            (&["ASCII85Decode", "CCITTFaxDecode"], Some("packed")),
+            (&["FlateDecode", "CCF"], Some("packed")),
+            (&["CCITTFaxDecode", "FlateDecode"], None),
+            (&["CCITTFaxDecode", "CCITTFaxDecode"], None),
+            (&["DCTDecode", "CCITTFaxDecode"], None),
+            (&["JBIG2Decode", "CCITTFaxDecode"], None),
             (&["JBIG2Decode"], None),
             (&["JPXDecode"], None),
             (&["FlateDecode", "JPXDecode"], None),
@@ -865,6 +920,61 @@ mod tests {
         assert!(matches!(err, PdfError::Unsupported(_)), "{err}");
         assert!(err.to_string().contains("/BitsPerComponent 4"), "{err}");
         assert!(err.to_string().contains("DCTDecode"), "{err}");
+    }
+
+    #[test]
+    fn ccitt_gate_admits_one_bit_gray_and_nothing_else() {
+        let file = empty_file();
+        let ccitt_dict = |cs: PdfValue, bpc: i64, chain: &[&str]| {
+            let mut dict = image_dict(cs, bpc);
+            dict.insert(
+                "Filter".to_string(),
+                PdfValue::Array(
+                    chain
+                        .iter()
+                        .map(|name| PdfValue::Name((*name).to_string()))
+                        .collect(),
+                ),
+            );
+            dict
+        };
+
+        // The shape a scanned page arrives in, bare and wrapped.
+        for chain in [&["CCITTFaxDecode"][..], &["ASCII85Decode", "CCF"][..]] {
+            let dict = ccitt_dict(PdfValue::Name("DeviceGray".to_string()), 1, chain);
+            let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+            assert!(check_mask_support(&spec).is_ok(), "chain {chain:?}");
+        }
+
+        // A fax stream carries one bit per pixel; a dictionary claiming 8
+        // describes samples the codec cannot produce.
+        let dict = ccitt_dict(
+            PdfValue::Name("DeviceGray".to_string()),
+            8,
+            &["CCITTFaxDecode"],
+        );
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(matches!(err, PdfError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("CCITTFaxDecode"), "{err}");
+        assert!(err.to_string().contains("/BitsPerComponent 8"), "{err}");
+
+        // Same for a colour space the codec has no samples for, whether
+        // it is a device space or an [/Indexed ...] palette over one.
+        let indexed = PdfValue::Array(vec![
+            PdfValue::Name("Indexed".to_string()),
+            PdfValue::Name("DeviceGray".to_string()),
+            PdfValue::Integer(1),
+            PdfValue::String(pdf_objects::PdfString(vec![0, 255])),
+        ]);
+        for cs in [PdfValue::Name("DeviceRGB".to_string()), indexed] {
+            let dict = ccitt_dict(cs.clone(), 1, &["CCITTFaxDecode"]);
+            let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+            let err = check_mask_support(&spec).unwrap_err();
+            assert!(matches!(err, PdfError::Unsupported(_)), "{cs:?}: {err}");
+            assert!(err.to_string().contains("CCITTFaxDecode"), "{cs:?}: {err}");
+            assert!(err.to_string().contains("colour space"), "{cs:?}: {err}");
+        }
     }
 
     #[test]

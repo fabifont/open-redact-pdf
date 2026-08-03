@@ -5544,3 +5544,153 @@ fn partial_image_iccbased_masks_pixels() {
         other => panic!("expected the [/ICCBased ...] colour space, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------
+// CCITTFaxDecode: the codec scanned bilevel pages arrive in.
+//
+// These fixtures are the corpus exception at 16x16 rather than the 32x32
+// every other image fixture uses: the encoded bytes below were produced
+// with libtiff and verified byte for byte against the decoder, so they
+// are pinned data, not something a helper regenerates. The pattern is a
+// black 8x8 square in the top-left corner on a white field.
+// ---------------------------------------------------------------------
+
+/// CCITT G4 (K = -1), 16x16, top-left 8x8 black square.
+const CCITT_G4_SQUARE: &[u8] = &[0x26, 0xa2, 0xff, 0xff, 0xfe, 0x3f, 0xe0, 0x02, 0x00, 0x20];
+
+/// Same pattern, CCITT G3 2D (K = 4), with EOL markers and tag bits.
+const CCITT_G3_2D_SQUARE: &[u8] = &[
+    0x00, 0x19, 0xa8, 0xb3, 0x00, 0x17, 0x00, 0x19, 0xa8, 0xb3, 0x00, 0x17, 0x00, 0x19, 0xa8, 0xb3,
+    0x00, 0x17, 0x00, 0x19, 0xa8, 0xb3, 0x00, 0x17, 0x00, 0x1d, 0x40, 0x02, 0x80, 0x0e, 0xa0, 0x01,
+    0x40, 0x07, 0x50, 0x00, 0xa0, 0x03, 0xa8, 0x00, 0x50,
+];
+
+/// The sample the fixture pattern stores at (x, y): 0 is black at 1 bpc
+/// DeviceGray, and only the top-left 8x8 square is black.
+fn ccitt_square_sample(x: u32, y: u32) -> u16 {
+    if x < 8 && y < 8 { 0 } else { 1 }
+}
+
+fn build_partial_image_ccitt_g4_pdf() -> Vec<u8> {
+    build_partial_image_pdf(
+        16,
+        16,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode \
+         /DecodeParms << /K -1 /Columns 16 /Rows 16 >>",
+        CCITT_G4_SQUARE,
+    )
+}
+
+fn build_partial_image_ccitt_g3_2d_pdf() -> Vec<u8> {
+    build_partial_image_pdf(
+        16,
+        16,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode \
+         /DecodeParms << /K 4 /Columns 16 /Rows 16 /EndOfLine true >>",
+        CCITT_G3_2D_SQUARE,
+    )
+}
+
+/// Pixels x in 10..14 and y in 2..6 of the 16x16 image, which sits well
+/// inside the white field: the black square survives the mask, so a
+/// misplaced rewrite shows up in the pattern rather than hiding in it.
+/// The image is drawn 160pt wide at (72, 600), so 10pt per pixel; every
+/// edge is inset half a point so float noise cannot move the floor/ceil
+/// pixel mapping.
+fn ccitt_white_field_plan() -> RedactionPlan {
+    RedactionPlan {
+        targets: vec![RedactionTarget::Rect {
+            page_index: 0,
+            x: 172.5,
+            y: 700.5,
+            width: 39.0,
+            height: 39.0,
+            label: None,
+        }],
+        remove_intersecting_annotations: Some(false),
+        strip_metadata: Some(false),
+        strip_attachments: Some(false),
+        ..Default::default()
+    }
+}
+
+/// Every CCITT fixture masks the same rect and re-reads the same pattern,
+/// so the assertions live here and each test names its own encoding.
+fn assert_ccitt_square_masked(saved: &[u8]) {
+    let (width, height, bpc, components, samples) = decode_image_samples(saved, "Im1");
+    // Masking happens at native depth, so /Width, /Height and
+    // /BitsPerComponent are the ones the fixture wrote.
+    assert_eq!((width, height, bpc, components), (16, 16, 1, 1));
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let inside = (10..14).contains(&x) && (2..6).contains(&y);
+            let expected = if inside { 0 } else { ccitt_square_sample(x, y) };
+            assert_eq!(samples[(y * 16 + x) as usize], expected, "pixel ({x},{y})");
+        }
+    }
+    // The fax codec is gone from the saved file, and with it the
+    // /DecodeParms that described it.
+    assert_saved_image_is_plain_flate(saved);
+}
+
+#[test]
+fn partial_image_ccitt_g4_masks_pixels() {
+    let pdf = build_partial_image_ccitt_g4_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(ccitt_white_field_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    assert_ccitt_square_masked(&saved);
+}
+
+#[test]
+fn partial_image_ccitt_g3_2d_masks_pixels() {
+    let pdf = build_partial_image_ccitt_g3_2d_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(ccitt_white_field_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    assert_ccitt_square_masked(&saved);
+}
+
+#[test]
+fn full_cover_ccitt_image_drops_to_n() {
+    let pdf = build_partial_image_ccitt_g4_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    // Cover the entire image (and then some).
+    let report = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 50.0,
+                y: 580.0,
+                width: 200.0,
+                height: 200.0,
+                label: None,
+            }],
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: Some(false),
+            strip_attachments: Some(false),
+            ..Default::default()
+        })
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 0);
+    assert_eq!(
+        report.image_draws_removed, 1,
+        "image should be fully dropped"
+    );
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+}

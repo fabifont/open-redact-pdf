@@ -28,6 +28,10 @@ const-oid = "0.9"
 der = "0.7"
 flate2 = "1.1"
 getrandom = "0.2"
+# CCITT G3/G4 fax decoding for scanned bilevel images. Zero dependencies,
+# `no_std` and `forbid(unsafe_code)`, so it adds one decoder and nothing
+# else to the browser bundle.
+hayro-ccitt = "0.3.0"
 jpeg-decoder = "0.3"
 jpeg-encoder = "0.6"
 js-sys = "0.3"

@@ -37,6 +37,19 @@ pub fn decode_stream(stream: &PdfStream) -> PdfResult<Vec<u8>> {
                 };
                 lzw_decode(&decoded, early_change)?
             }
+            // CCITT needs its DecodeParms and the stream dictionary: the
+            // row count lives in /Rows when present and in the image's
+            // /Height when it is not. It also has to be the last filter,
+            // because it turns coded runs into pixels rather than bytes
+            // another filter could read.
+            "CCITTFaxDecode" | "CCF" => {
+                if !is_last {
+                    return Err(PdfError::Unsupported(
+                        "CCITTFaxDecode must terminate the filter chain".to_string(),
+                    ));
+                }
+                crate::ccitt::ccitt_decode(&decoded, decode_parms, &stream.dict)?
+            }
             _ => apply_filter(filter_name, &decoded)?,
         };
     }
@@ -119,7 +132,7 @@ fn lzw_early_change(decode_parms: Option<&PdfValue>) -> PdfResult<bool> {
 
 /// Maximum decompressed stream size (256 MiB). Prevents decompression bombs from
 /// exhausting memory in WASM or native contexts.
-const MAX_DECOMPRESSED_SIZE: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_DECOMPRESSED_SIZE: u64 = 256 * 1024 * 1024;
 
 fn inflate(data: &[u8]) -> PdfResult<Vec<u8>> {
     let decoder = ZlibDecoder::new(data);
