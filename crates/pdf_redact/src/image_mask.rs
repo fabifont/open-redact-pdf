@@ -36,7 +36,9 @@
 //! the palette when the bit depth leaves a free code point (the only
 //! case where `/ColorSpace` is rewritten, and then only on the
 //! copy-on-write dictionary), and otherwise the nearest existing entry
-//! is written and reported through [`MaskedImage::palette_note`].
+//! is written. That last case is reported through
+//! [`MaskedImage::palette_note`] unless the entry matches the fill
+//! exactly, which is a full palette that already held the colour.
 //!
 //! Anything else (16 bits per component, a sub-byte `DCTDecode` image,
 //! `JBIG2Decode`, `JPXDecode`, `CCITTFaxDecode`, `Lab`, `Separation`,
@@ -72,9 +74,11 @@ pub(crate) struct MaskedImage {
     pub new_dict: PdfDictionary,
     pub new_data: Vec<u8>,
     /// Set when the fill colour could not be written exactly: an Indexed
-    /// image whose palette was already full is masked with its nearest
-    /// entry, which is a reportable outcome, not a silent substitution.
-    /// `None` on every other path, the JPEG one included.
+    /// image whose palette was already full, and held no entry equal to
+    /// the fill, is masked with its nearest one, which is a reportable
+    /// outcome, not a silent substitution. `None` on every other path,
+    /// the JPEG one included, and `None` when a full palette happened to
+    /// hold the fill colour already.
     pub palette_note: Option<String>,
 }
 
@@ -190,7 +194,7 @@ fn mask_raw_or_flate(
 /// previously named or indirect colour space onto this copy alone: the
 /// original object is untouched, so every other page that references it
 /// keeps the palette it had. Returns the note the caller reports when
-/// the palette was full and the fill had to be approximated.
+/// the palette was full and held nothing matching the fill exactly.
 fn write_back_palette(
     new_dict: &mut PdfDictionary,
     color_space: &ImageColorSpace,
@@ -430,8 +434,8 @@ pub(crate) enum FillSamples {
     Direct(Vec<u16>),
     /// Indexed: the index sample to write, plus a grown palette and new
     /// hival when the append strategy fired (the caller writes them
-    /// back into the COW dict), and whether the nearest-entry
-    /// approximation was used instead.
+    /// back into the COW dict), and whether the entry that was picked
+    /// instead renders a different colour than the fill.
     Indexed {
         index: u16,
         grown_lookup: Option<Vec<u8>>,
@@ -525,8 +529,9 @@ fn device_fill_bytes(family: DeviceFamily, fill_color: Color) -> Vec<u8> {
 /// `/BitsPerComponent` on every masked image. So the fill colour has to
 /// become an index. When the bit depth leaves an unused code point the
 /// exact colour is appended to the palette; when every code point is
-/// taken the nearest entry is used and the caller reports the
-/// approximation rather than passing it off as the requested fill.
+/// taken the nearest entry is used, and the caller reports that as an
+/// approximation rather than passing it off as the requested fill,
+/// unless the palette already held the fill colour exactly.
 fn indexed_fill_samples(
     bpc: u8,
     base: &ImageColorSpace,
@@ -585,12 +590,20 @@ fn indexed_fill_samples(
             best_distance = distance;
             best_index = index as u16;
         }
+        if best_distance == 0 {
+            // Nothing beats an exact match, and the lowest such index
+            // keeps the choice deterministic.
+            break;
+        }
     }
     Ok(FillSamples::Indexed {
         index: best_index,
         grown_lookup: None,
         hival,
-        approximated: true,
+        // A full palette that already holds the fill colour renders it
+        // exactly, so there is nothing to report. Only a substitution
+        // that changes the colour is an approximation.
+        approximated: best_distance != 0,
     })
 }
 
@@ -954,22 +967,47 @@ mod tests {
             FillSamples::Direct(_) => panic!("expected Indexed"),
         }
         // One entry more and the append would need index 256, which no
-        // 8 bpc sample can hold.
+        // 8 bpc sample can hold, so an existing entry has to serve.
         lookup.extend_from_slice(&[8, 8, 8]);
         let spec = indexed_spec_for_test(8, 255, lookup);
         match fill_samples(&spec, Color::BLACK).unwrap() {
             FillSamples::Indexed {
                 index,
+                grown_lookup,
                 hival,
                 approximated,
-                ..
             } => {
-                // Entry 0 is (0, 0, 0), an exact match for the fill.
+                // Entry 0 is (0, 0, 0), an exact match for the fill, so
+                // the palette does not grow and nothing is approximated.
                 assert_eq!(index, 0);
+                assert!(grown_lookup.is_none());
                 assert_eq!(hival, 255);
-                assert!(approximated);
+                assert!(!approximated);
             }
             FillSamples::Direct(_) => panic!("expected Indexed"),
+        }
+    }
+
+    #[test]
+    fn indexed_fill_exact_hit_in_a_full_palette_is_not_approximated() {
+        // 2 bpc, hival 3 (full). Entries: red, green, black, white. The
+        // palette cannot grow, but it already renders the fill colour
+        // exactly, so the mask is byte-exact and the report must not
+        // call it an approximation.
+        let spec = indexed_spec_for_test(2, 3, vec![255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255]);
+        match fill_samples(&spec, Color::BLACK).unwrap() {
+            FillSamples::Indexed {
+                index,
+                grown_lookup,
+                hival,
+                approximated,
+            } => {
+                assert_eq!(index, 2);
+                assert!(grown_lookup.is_none());
+                assert_eq!(hival, 3);
+                assert!(!approximated);
+            }
+            FillSamples::Direct(_) => panic!("expected Indexed, got Direct"),
         }
     }
 
