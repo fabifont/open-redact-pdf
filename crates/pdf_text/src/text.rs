@@ -888,7 +888,7 @@ const SOFT_HYPHEN: char = '\u{00AD}';
 /// - **Spaced line-end dash.** A `-` preceded by whitespace and followed
 ///   by a line break is *elided*, not joined: only the dash is skipped,
 ///   the break still collapses into the space already emitted, and
-///   `synthetic -` / `synthetic` reads as `synthetic phrase`. This is the
+///   `Cantabile -` / `Andante` reads as `cantabile andante`. This is the
 ///   shape a heading or a clause uses at a line end, where the two halves
 ///   are separate words and joining them would invent one.
 ///
@@ -1040,8 +1040,8 @@ impl PageSearchIndex<'_> {
     /// The page's own characters, in the page's own case, minus the marks
     /// the joining pass skipped and with whitespace collapsed the way the
     /// index collapses it. A caller therefore reads back `Overflow` and
-    /// `synthetic phrase` rather than the raw slice's `Over-\nflow` and
-    /// `synthetic -\nsynthetic`: what it searched for, spelled as the page
+    /// `Cantabile Andante` rather than the raw slice's `Over-\nflow` and
+    /// `Cantabile -\nAndante`: what it searched for, spelled as the page
     /// spells it, and never carrying a line break into a field that is
     /// rendered inline.
     fn match_text(&self, display_start: usize, display_end: usize) -> String {
@@ -4722,7 +4722,7 @@ mod tests {
                 "a word-internal hyphen takes the line break with it",
             ),
             (
-                "synthetic -\nsynthetic",
+                "Cantabile -\nAndante",
                 "..........#........",
                 "a spaced line-end dash is elided, the break is not",
             ),
@@ -4789,10 +4789,10 @@ mod tests {
                 "a hyphenated word reads as one word",
             ),
             (
-                vec!["synthetic -", "synthetic"],
-                "synthetic phrase",
-                "synthetic phrase",
-                "synthetic phrase",
+                vec!["Cantabile -", "Andante"],
+                "cantabile andante",
+                "cantabile andante",
+                "Cantabile Andante",
                 2,
                 "an elided dash leaves exactly one space behind",
             ),

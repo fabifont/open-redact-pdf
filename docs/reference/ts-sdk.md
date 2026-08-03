@@ -241,7 +241,7 @@ type TextMatch = {
 
 One quad per run of matched glyphs on a visual line, tight in that line's own writing direction, so a match on a rotated or diagonal line is a rotated quad and not an axis-aligned box around it. The four points are always a parallelogram walked with the first edge along the writing direction, which is what lets them be passed straight to a `quadGroup` target and stamped with a label in the line's orientation. Quads are ordered top-to-bottom, then along the baseline.
 
-`text` is the page's own characters in the page's own case, but not a raw slice of `PageText.text`: the marks the joining pass skipped are absent, whitespace runs are collapsed to a single space, and the result is trimmed. A caller reads back `Overflow` and `synthetic phrase` where the page prints `Over-` / `flow` and `synthetic -` / `synthetic`. The field never carries a newline, so it renders inline safely. Both search functions populate it the same way, so a regex match's `text` is likewise collapsed and can be shorter than the span its quads cover.
+`text` is the page's own characters in the page's own case, but not a raw slice of `PageText.text`: the marks the joining pass skipped are absent, whitespace runs are collapsed to a single space, and the result is trimmed. A caller reads back `Overflow` and `Cantabile Andante` where the page prints `Over-` / `flow` and `Cantabile -` / `Andante`. The field never carries a newline, so it renders inline safely. Both search functions populate it the same way, so a regex match's `text` is likewise collapsed and can be shorter than the span its quads cover.
 
 ### `ApplyReport`
 

@@ -2797,14 +2797,14 @@ fn line_end_hyphens_and_dashes_join_in_the_search_index() {
     // A dash that ends a line after a space is elided, not joined: the
     // word break survives, so the two halves stay two words.
     let spaced = document
-        .search_text(0, "synthetic phrase")
+        .search_text(0, "Cantabile Andante")
         .expect("search should succeed");
     assert_eq!(
         spaced.len(),
         1,
         "a spaced line-end dash should be elided, got {spaced:?}"
     );
-    assert_eq!(spaced[0].text, "synthetic phrase");
+    assert_eq!(spaced[0].text, "Cantabile Andante");
     assert_eq!(spaced[0].quads.len(), 2);
 
     // The other side of that rule, pinned deliberately: an elided dash is
@@ -2815,7 +2815,7 @@ fn line_end_hyphens_and_dashes_join_in_the_search_index() {
     // is the shape of the page both readers agree on, not a defect.
     assert!(
         document
-            .search_text(0, "synthetic - synthetic")
+            .search_text(0, "Cantabile - Andante")
             .expect("search should succeed")
             .is_empty(),
         "an elided dash cannot be searched for"

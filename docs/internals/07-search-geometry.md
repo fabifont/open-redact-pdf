@@ -69,7 +69,7 @@ Before any character is emitted, one pass over `display_chars` marks the positio
 
 - **Rule A, soft hyphen.** U+00AD is always skipped, wherever it sits, because a producer emits it where a word *may* break and it is never part of the word. A line break immediately after it is skipped with it: a soft hyphen at a line end is exactly the case where the break really did split a word.
 - **Rule B, word-internal hyphen (a join).** A `-` between an alphabetic character and a line break whose next line starts alphabetic is a hyphenation mark. The dash *and* the break are both skipped and no space is emitted, so `Over-` / `flow` reads as `overflow`. Both neighbours are tested with `char::is_alphabetic`, which is Unicode-wide rather than ASCII: a producer that hyphenates at all hyphenates in whatever script it set.
-- **Rule C, spaced line-end dash (an elision, not a join).** A `-` preceded by whitespace and followed by a line break has *only the dash* skipped. The break still collapses into the space already emitted, so `synthetic -` / `synthetic` reads as `synthetic phrase` with the two words kept apart. This is the shape a heading or a clause uses at a line end, where joining the halves would invent a word.
+- **Rule C, spaced line-end dash (an elision, not a join).** A `-` preceded by whitespace and followed by a line break has *only the dash* skipped. The break still collapses into the space already emitted, so `Cantabile -` / `Andante` reads as `cantabile andante` with the two words kept apart. This is the shape a heading or a clause uses at a line end, where joining the halves would invent a word.
 
 The two dash rules guard their neighbours differently on purpose. Rule B demands letters on both sides, so `2024-` / `2025` keeps its dash: that is a range the break happened to fall inside, not a split word. Rule C asks only that a space sit in front of the dash, whatever follows the break, so `2024 -` / `2025` reads as `2024 2025`. Poppler reads both the same way. A dash that no line break follows is a real dash on the page and is left alone, mid-line spaced dashes included: `alpha - beta` keeps its dash, because nothing broke there.
 
@@ -79,7 +79,7 @@ Skipped characters are absent from the normalized text and from a match's own `t
 
 An elided dash is not in the haystack, so a query carrying it cannot match. Three consequences, all measured, all deliberate:
 
-- A query spelling the dash returns **zero** matches: searching `synthetic - synthetic` against a page that broke the line there finds nothing, because the index holds `synthetic phrase`. Search for the text without the dash.
+- A query spelling the dash returns **zero** matches: searching `Cantabile - Andante` against a page that broke the line there finds nothing, because the index holds `cantabile andante`. Search for the text without the dash.
 - A row whose entire visible content is a spaced line-end dash disappears from the index. Its glyph is still on the page and still extractable through `PageText::text`, which keeps every mark the page prints; only the search index drops it.
 - Poppler behaves identically on both. The divergence is against a naive reading of the page, not against the oracle, which is why the differential harness does not flag it.
 
@@ -125,7 +125,7 @@ The analysis over-approximates toward *accepting*: a pattern that fails to parse
 
 ### The match's own `text`
 
-`TextMatch::text` is rebuilt from the same display span under the same rules the index applies: skipped characters dropped, whitespace runs collapsed to one space, the result trimmed. It is deliberately *not* a raw slice of `PageText::text`, so a caller reads back `Overflow` and `synthetic phrase` rather than `Over-\nflow` and `synthetic -\nsynthetic`. It is always in the page's own case, for both searches, and it can never carry a line break into a field that is rendered inline.
+`TextMatch::text` is rebuilt from the same display span under the same rules the index applies: skipped characters dropped, whitespace runs collapsed to one space, the result trimmed. It is deliberately *not* a raw slice of `PageText::text`, so a caller reads back `Overflow` and `Cantabile Andante` rather than `Over-\nflow` and `Cantabile -\nAndante`. It is always in the page's own case, for both searches, and it can never carry a line break into a field that is rendered inline.
 
 ## 6. Quad coalescing
 
@@ -199,7 +199,7 @@ Quads are returned as they are. The coalescer deliberately applies no padding: a
 - **Folding case in the regex index:** `[A-Z]` and every uppercase literal stop matching, with no error, and `(?i)` becomes meaningless. A redaction query written against the page's real capitals then leaves the text on the page.
 - **Carrying an offset between the two indexes:** Case folding can change a character's byte length, so a folded offset used against the unfolded index lands mid-character and the recovered geometry belongs to different glyphs.
 - **Recovering only the surviving characters instead of the contiguous display span:** A hyphenated match stops covering its own dash, so the painted fill leaves the break mark visible.
-- **Making rule C a join instead of an elision:** `synthetic -` / `synthetic` becomes the single token `syntheticsynthetic`, which no query finds, and the two real words disappear from the index.
+- **Making rule C a join instead of an elision:** `Cantabile -` / `Andante` becomes the single token `cantabileandante`, which no query finds, and the two real words disappear from the index.
 - **Widening rule B to accept non-alphabetic neighbours:** `2024-` / `2025` joins into `20242025`, so a range on the page stops being findable as either of its endpoints.
 - **Refusing every pattern that can match a newline:** `\s`, `\D`, `\W` and `(?s).` all stop being usable, and each of them works correctly against this haystack.
 - **Too-aggressive line merging (raising thresholds):** Lines that are visually separate get merged; a query that spans the boundary of two paragraphs matches text that does not appear adjacent to the reader.

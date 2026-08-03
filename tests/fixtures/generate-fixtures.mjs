@@ -1850,8 +1850,8 @@ writeFixture("metadata-attachments.pdf", {
 // Flowing prose whose line breaks carry every shape the search index has
 // to join, plus the one shape it must leave alone. Reading down the page:
 // `Over-` / `flow` is a word-internal hyphen split across a line break;
-// `synthetic -` / `synthetic` is a dash that ends a line after a space, the
-// shape Italian court headings use, where the dash is elided but the word
+// `Cantabile -` / `Andante` is a dash that ends a line after a space, the
+// shape a printed heading uses, where the dash is elided but the word
 // break survives; `alpha - beta` is the same spaced dash in the middle of
 // a line, which must never be elided; `so<AD>ft` hides a soft hyphen
 // (U+00AD, byte 0xAD under WinAnsi) inside a word; and `Redac<AD>` /
@@ -1861,8 +1861,8 @@ writeFixture("metadata-attachments.pdf", {
 // the printed page, so the joins live in the search index alone and ORP's
 // extracted text keeps the three marks poppler drops during its own
 // layout analysis. Enough graded text around them keeps every differential
-// gate in band on this page (measured: A 0.983, C recall 0.970 / jaccard
-// 0.924, D 1.005, G 1.023) instead of buying an oracle exemption.
+// gate in band on this page (measured: A 0.982, C recall 0.969 / jaccard
+// 0.922, D 1.005, G 1.023) instead of buying an oracle exemption.
 //
 // Every code is 600/1000 em wide, including the space and the soft
 // hyphen, so this engine and pdftotext place the glyphs identically and
@@ -1889,8 +1889,8 @@ writeFixture("hyphen-join.pdf", {
             "flow is one word split by a hyphen at the end of a printed line,",
             "and extraction keeps every character that the page really shows.",
             "A second pattern puts a spaced dash where a clause ends, as in",
-            "the heading of an Italian court per la synthetic -",
-            "synthetic synthetic, whose second half opens the following row.",
+            "the printed heading of a concert programme Cantabile -",
+            "Andante mosso, whose second half opens the following row.",
             "The third case is a mid line pair alpha - beta which must never",
             "be glued together, because no break follows its dash.",
             "A so\xADft hyphen hides inside a word without any visible mark,",

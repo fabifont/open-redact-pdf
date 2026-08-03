@@ -189,7 +189,7 @@ Important fields:
 
 Search results are returned as merged visual match regions rather than raw content-stream character order. One quad per run of matched glyphs on a visual line, tight in that line's own writing direction, so a match on a rotated or diagonal line comes back as a rotated quad rather than an axis-aligned box around it. A run splits where the along-baseline gap is wide enough to be a column gap, and quads are ordered top-to-bottom then along the baseline.
 
-`text` is the page's own characters in the page's own case, read out of the same normalized view the match was found in. It is not a raw slice of `PageText::text`: the marks the joining pass skipped are absent, whitespace runs are collapsed to a single space, and the result is trimmed. A caller therefore reads back `Overflow` and `synthetic phrase` where the page prints `Over-` / `flow` and `synthetic -` / `synthetic`. The field never carries a newline, so it is safe to render inline. Both searches populate it the same way, so a regex match's `text` is likewise collapsed and can be shorter than the span its quads cover.
+`text` is the page's own characters in the page's own case, read out of the same normalized view the match was found in. It is not a raw slice of `PageText::text`: the marks the joining pass skipped are absent, whitespace runs are collapsed to a single space, and the result is trimmed. A caller therefore reads back `Overflow` and `Cantabile Andante` where the page prints `Over-` / `flow` and `Cantabile -` / `Andante`. The field never carries a newline, so it is safe to render inline. Both searches populate it the same way, so a regex match's `text` is likewise collapsed and can be shorter than the span its quads cover.
 
 ### `RedactionMode`
 
