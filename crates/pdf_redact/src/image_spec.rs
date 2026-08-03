@@ -22,6 +22,12 @@ use pdf_objects::{
 /// reported as an unresolved colour space rather than followed.
 const MAX_COLOR_SPACE_DEPTH: u8 = 4;
 
+/// Report label for an image whose colour space entry is absent. A null
+/// entry reads the same way: PDF 32000-1 7.3.9 makes null equivalent to
+/// omitting the key, and the rest of this module already treats
+/// `/Filter`, `/Decode`, `/SMask` and `/Mask` that way.
+const MISSING_COLOR_SPACE: &str = "missing /ColorSpace";
+
 /// The device rule a fill colour is converted through before it is
 /// written into an image's samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,8 +155,8 @@ pub(crate) fn resolve_image_spec(
             )));
         }
         let color_space = match dict.get("ColorSpace") {
+            None | Some(PdfValue::Null) => ImageColorSpace::Other(MISSING_COLOR_SPACE.to_string()),
             Some(value) => resolve_color_space(file, resources, value, 0)?,
-            None => ImageColorSpace::Other("missing /ColorSpace".to_string()),
         };
         (bpc as u8, color_space)
     };
@@ -291,6 +297,9 @@ fn resolve_color_space(
         ));
     }
     match value {
+        // Reached through a reference to a free object or an explicit
+        // null; absent, not malformed.
+        PdfValue::Null => Ok(ImageColorSpace::Other(MISSING_COLOR_SPACE.to_string())),
         PdfValue::Name(name) => resolve_color_space_name(file, resources, name, depth),
         PdfValue::Reference(_) => {
             let resolved = file.resolve(value)?;
@@ -374,7 +383,12 @@ fn resolve_iccbased(
             "[/ICCBased ...] profile object is not a stream".to_string(),
         ));
     };
-    let equivalent = match profile.dict.get("Alternate") {
+    // A null /Alternate is an absent /Alternate, so /N still decides.
+    let alternate = profile
+        .dict
+        .get("Alternate")
+        .filter(|value| !matches!(value, PdfValue::Null));
+    let equivalent = match alternate {
         Some(alternate) => resolve_color_space(file, resources, alternate, depth + 1)?,
         None => match resolved_integer(file, profile.dict.get("N"))? {
             Some(1) => ImageColorSpace::DeviceGray,
@@ -692,5 +706,137 @@ mod tests {
         assert_eq!(spec.filters, vec!["FlateDecode".to_string()]);
         // /Decode is not consulted by the support gate yet.
         assert!(check_mask_support(&spec).is_ok());
+    }
+
+    #[test]
+    fn resolves_colour_space_reached_through_an_indirect_reference() {
+        let mut file = empty_file();
+        let cs_ref = ObjectRef {
+            object_number: 7,
+            generation: 0,
+        };
+        file.objects.insert(
+            cs_ref,
+            PdfObject::Value(PdfValue::Name("DeviceRGB".to_string())),
+        );
+        file.max_object_number = 7;
+        let dict = image_dict(PdfValue::Reference(cs_ref), 8);
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        assert_eq!(spec.color_space, ImageColorSpace::DeviceRgb);
+        assert!(check_mask_support(&spec).is_ok());
+    }
+
+    #[test]
+    fn resolves_one_element_device_arrays() {
+        let file = empty_file();
+        for (name, expected) in [
+            ("DeviceGray", ImageColorSpace::DeviceGray),
+            ("DeviceRGB", ImageColorSpace::DeviceRgb),
+            ("DeviceCMYK", ImageColorSpace::DeviceCmyk),
+        ] {
+            let cs = PdfValue::Array(vec![PdfValue::Name(name.to_string())]);
+            let dict = image_dict(cs, 8);
+            let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+            assert_eq!(spec.color_space, expected, "[/{name}]");
+            assert!(check_mask_support(&spec).is_ok(), "[/{name}]");
+        }
+    }
+
+    #[test]
+    fn resolves_inline_image_abbreviations() {
+        let file = empty_file();
+        for (name, expected, components) in [
+            ("G", ImageColorSpace::DeviceGray, 1u8),
+            ("RGB", ImageColorSpace::DeviceRgb, 3),
+            ("CMYK", ImageColorSpace::DeviceCmyk, 4),
+        ] {
+            let dict = image_dict(PdfValue::Name(name.to_string()), 8);
+            let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+            assert_eq!(spec.color_space, expected, "/{name}");
+            assert_eq!(spec.color_space.components(), Some(components), "/{name}");
+            assert!(check_mask_support(&spec).is_ok(), "/{name}");
+        }
+    }
+
+    #[test]
+    fn null_colour_space_falls_back_like_a_missing_one() {
+        // Directly null, and null reached through a reference: both are
+        // absent per PDF 32000-1 7.3.9, so the image falls back to
+        // whole-invocation removal instead of aborting the apply.
+        let mut file = empty_file();
+        let null_ref = ObjectRef {
+            object_number: 8,
+            generation: 0,
+        };
+        file.objects
+            .insert(null_ref, PdfObject::Value(PdfValue::Null));
+        file.max_object_number = 8;
+        for value in [PdfValue::Null, PdfValue::Reference(null_ref)] {
+            let dict = image_dict(value.clone(), 8);
+            let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+            assert_eq!(
+                spec.color_space,
+                ImageColorSpace::Other(MISSING_COLOR_SPACE.to_string()),
+                "{value:?}"
+            );
+            assert!(
+                matches!(check_mask_support(&spec), Err(PdfError::Unsupported(_))),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn null_iccbased_alternate_falls_through_to_n() {
+        let mut file = empty_file();
+        let profile_ref = ObjectRef {
+            object_number: 5,
+            generation: 0,
+        };
+        let mut profile_dict = PdfDictionary::default();
+        profile_dict.insert("Alternate".to_string(), PdfValue::Null);
+        profile_dict.insert("N".to_string(), PdfValue::Integer(4));
+        file.objects.insert(
+            profile_ref,
+            PdfObject::Stream(PdfStream {
+                dict: profile_dict,
+                data: Vec::new(),
+            }),
+        );
+        file.max_object_number = 5;
+        let cs = PdfValue::Array(vec![
+            PdfValue::Name("ICCBased".to_string()),
+            PdfValue::Reference(profile_ref),
+        ]);
+        let dict = image_dict(cs, 8);
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        assert_eq!(
+            spec.color_space,
+            ImageColorSpace::IccBased {
+                equivalent: Box::new(ImageColorSpace::DeviceCmyk)
+            }
+        );
+    }
+
+    #[test]
+    fn cyclic_named_colour_space_hits_the_depth_cap_and_falls_back() {
+        // /CS0 names /CS1 which names /CS0 again. The depth cap has to
+        // end the walk with a fallback, not a hang and not an abort.
+        let file = empty_file();
+        let mut cs_dict = PdfDictionary::default();
+        cs_dict.insert("CS0".to_string(), PdfValue::Name("CS1".to_string()));
+        cs_dict.insert("CS1".to_string(), PdfValue::Name("CS0".to_string()));
+        let mut resources = PdfDictionary::default();
+        resources.insert("ColorSpace".to_string(), PdfValue::Dictionary(cs_dict));
+        let dict = image_dict(PdfValue::Name("CS0".to_string()), 8);
+        let spec = resolve_image_spec(&file, &resources, &dict).unwrap();
+        assert_eq!(
+            spec.color_space,
+            ImageColorSpace::Other("colour space indirection is nested too deeply".to_string())
+        );
+        assert!(matches!(
+            check_mask_support(&spec),
+            Err(PdfError::Unsupported(_))
+        ));
     }
 }
