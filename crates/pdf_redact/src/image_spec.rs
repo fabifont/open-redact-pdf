@@ -102,9 +102,7 @@ pub(crate) struct ImageSpec {
     // so a `[1 0]` image still masks to the colour the plan asked for.
     pub decode: Option<Vec<f64>>,
     pub filters: Vec<String>,
-    #[allow(dead_code)]
     pub smask: Option<ObjectRef>,
-    #[allow(dead_code)]
     pub mask: Option<PdfValue>,
     pub image_mask: bool,
 }
@@ -218,6 +216,33 @@ pub(crate) fn resolve_image_spec(
         mask,
         image_mask,
     })
+}
+
+/// Resolve the spec of an alpha image: an `/SMask` target, or the
+/// stencil stream an image's `/Mask` points at. Same as
+/// [`resolve_image_spec`] except for the two ways an alpha differs from
+/// a colour image.
+///
+/// A missing `/ColorSpace` defaults to `/DeviceGray` rather than being
+/// reported as missing: an `/SMask` has one component by definition
+/// (PDF 32000-1 8.9.5.4), so an absent entry says nothing the samples do
+/// not already say. And `/ImageMask true` is tolerated and cleared,
+/// because the caller rewrites the stencil's samples directly at the
+/// 1 bpc gray layout the flag already implies, which is exactly what
+/// making a stencil paint over a region needs.
+///
+/// No page resources are consulted: an alpha stream is reached through
+/// the image dictionary, not through a resource name, so a colour space
+/// that only resolves against a page would be a colour space this alpha
+/// cannot legally carry. Such a spec stays unresolved and
+/// [`check_mask_support`] refuses it.
+pub(crate) fn resolve_alpha_spec(file: &PdfFile, dict: &PdfDictionary) -> PdfResult<ImageSpec> {
+    let mut spec = resolve_image_spec(file, &PdfDictionary::default(), dict)?;
+    spec.image_mask = false;
+    if spec.color_space == ImageColorSpace::Other(MISSING_COLOR_SPACE.to_string()) {
+        spec.color_space = ImageColorSpace::DeviceGray;
+    }
+    Ok(spec)
 }
 
 /// Dict-only support check, never decodes. Single gate shared by the
@@ -990,6 +1015,60 @@ mod tests {
         assert_eq!(spec.bpc, 1);
         let err = check_mask_support(&spec).unwrap_err();
         assert!(err.to_string().contains("stencil masks"), "{err}");
+    }
+
+    #[test]
+    fn alpha_spec_defaults_the_colour_space_and_clears_the_stencil_flag() {
+        let file = empty_file();
+        // A stencil /Mask target: no colour space, no bit depth, just the
+        // flag. The alpha path rewrites its samples directly at the
+        // 1 bpc gray layout the flag implies, so the flag is cleared and
+        // the gate that refuses stencils no longer fires.
+        let mut stencil = PdfDictionary::default();
+        stencil.insert("Subtype".to_string(), PdfValue::Name("Image".to_string()));
+        stencil.insert("Width".to_string(), PdfValue::Integer(4));
+        stencil.insert("Height".to_string(), PdfValue::Integer(4));
+        stencil.insert("ImageMask".to_string(), PdfValue::Bool(true));
+        let spec = resolve_alpha_spec(&file, &stencil).unwrap();
+        assert!(!spec.image_mask);
+        assert_eq!(spec.bpc, 1);
+        assert_eq!(spec.color_space, ImageColorSpace::DeviceGray);
+        assert!(check_mask_support(&spec).is_ok());
+
+        // An /SMask carries one component by definition, so an absent
+        // /ColorSpace is not a blocker the way it is for a colour image.
+        let mut smask = PdfDictionary::default();
+        smask.insert("Subtype".to_string(), PdfValue::Name("Image".to_string()));
+        smask.insert("Width".to_string(), PdfValue::Integer(4));
+        smask.insert("Height".to_string(), PdfValue::Integer(4));
+        smask.insert("BitsPerComponent".to_string(), PdfValue::Integer(8));
+        let spec = resolve_alpha_spec(&file, &smask).unwrap();
+        assert_eq!(spec.color_space, ImageColorSpace::DeviceGray);
+        assert!(check_mask_support(&spec).is_ok());
+        // The same dictionary read as a colour image still reports the
+        // missing entry: the default belongs to the alpha path alone.
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &smask).unwrap();
+        assert_eq!(
+            spec.color_space,
+            ImageColorSpace::Other(MISSING_COLOR_SPACE.to_string())
+        );
+    }
+
+    #[test]
+    fn alpha_spec_still_refuses_a_codec_it_cannot_read() {
+        // The default colour space is not a licence to guess at samples:
+        // a JPX alpha has to reach the caller as Unsupported so the whole
+        // image group falls back instead of masking colour alone.
+        let file = empty_file();
+        let mut dict = image_dict(PdfValue::Name("DeviceGray".to_string()), 8);
+        dict.insert(
+            "Filter".to_string(),
+            PdfValue::Name("JPXDecode".to_string()),
+        );
+        let spec = resolve_alpha_spec(&file, &dict).unwrap();
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(matches!(err, PdfError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("JPXDecode"), "{err}");
     }
 
     #[test]

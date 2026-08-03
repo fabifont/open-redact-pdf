@@ -220,13 +220,12 @@ pub fn apply_redactions(
                     original_ref: *original_ref,
                     pixel_rects,
                     xobject_names: names,
+                    cowed_originals: &mut cowed_image_originals,
                 },
                 plan.fill_color,
                 &mut report.warnings,
             ) {
-                Ok(()) => {
-                    cowed_image_originals.insert(*original_ref);
-                }
+                Ok(()) => {}
                 Err(PdfError::Unsupported(reason)) => {
                     for name in names {
                         fallback_image_to_drop(&mut operations, name);
@@ -374,35 +373,56 @@ fn validate_overlay_labels(plan: &NormalizedRedactionPlan) -> PdfResult<()> {
 
 /// Remove every entry of `candidates` from `file.objects` that no
 /// remaining live indirect object references. Reachability is computed
-/// over a single sweep of `file.objects` (excluding the candidate
-/// streams themselves) plus the trailer.
+/// over sweeps of `file.objects` plus the trailer.
+///
+/// Run to a fixpoint rather than in one pass, because one candidate can
+/// be reachable only through another: an image's alpha is reached
+/// through the image's own dictionary. Whether that reference is live
+/// depends on whether the referring image itself survives, and a single
+/// pass cannot answer both questions at once. Counting a reference from
+/// a dead image would keep a replaced alpha alive; ignoring a reference
+/// from a live one would drop the alpha of an image another page still
+/// draws.
 fn prune_unreferenced_images(file: &mut PdfFile, candidates: &BTreeSet<ObjectRef>) {
-    let mut still_referenced: BTreeSet<ObjectRef> = BTreeSet::new();
-    for (object_ref, object) in &file.objects {
-        if candidates.contains(object_ref) {
-            // The object referencing itself does not count as a live
-            // reference — we are deciding whether anything else points
-            // at it.
-            continue;
-        }
-        match object {
-            PdfObject::Value(value) => {
-                collect_referenced_into(value, candidates, &mut still_referenced)
+    let mut dead: BTreeSet<ObjectRef> = BTreeSet::new();
+    loop {
+        let mut still_referenced: BTreeSet<ObjectRef> = BTreeSet::new();
+        for (object_ref, object) in &file.objects {
+            if dead.contains(object_ref) {
+                continue;
             }
-            PdfObject::Stream(stream) => {
-                for value in stream.dict.values() {
-                    collect_referenced_into(value, candidates, &mut still_referenced);
+            // Collected per object so a self-reference can be discarded:
+            // an object pointing at itself is not something else
+            // pointing at it.
+            let mut from_this: BTreeSet<ObjectRef> = BTreeSet::new();
+            match object {
+                PdfObject::Value(value) => {
+                    collect_referenced_into(value, candidates, &mut from_this)
+                }
+                PdfObject::Stream(stream) => {
+                    for value in stream.dict.values() {
+                        collect_referenced_into(value, candidates, &mut from_this);
+                    }
                 }
             }
+            from_this.remove(object_ref);
+            still_referenced.append(&mut from_this);
         }
-    }
-    for value in file.trailer.values() {
-        collect_referenced_into(value, candidates, &mut still_referenced);
-    }
-    for candidate in candidates {
-        if !still_referenced.contains(candidate) {
-            file.objects.remove(candidate);
+        for value in file.trailer.values() {
+            collect_referenced_into(value, candidates, &mut still_referenced);
         }
+        let newly_dead: Vec<ObjectRef> = candidates
+            .iter()
+            .filter(|candidate| !dead.contains(candidate) && !still_referenced.contains(candidate))
+            .copied()
+            .collect();
+        if newly_dead.is_empty() {
+            break;
+        }
+        dead.extend(newly_dead);
+    }
+    for candidate in &dead {
+        file.objects.remove(candidate);
     }
 }
 
@@ -555,11 +575,130 @@ fn collect_reachable_refs(
 }
 
 /// One image stream and everything a single page asks of it: the pixel
-/// rectangles to mask and the resource names that reach it.
+/// rectangles to mask, the resource names that reach it, and the sweep
+/// candidate set every original the masker replaces is recorded into.
 struct MaskGroup<'a> {
     original_ref: ObjectRef,
     pixel_rects: &'a [crate::image_mask::ImagePixelRect],
     xobject_names: &'a BTreeSet<String>,
+    /// Refs the later [`prune_unreferenced_images`] sweep should
+    /// consider: the base image and every alpha stream hanging off it.
+    /// Recorded even when the group fails, because the sweep only drops
+    /// what nothing references, and an alpha whose base was removed
+    /// entirely is an orphan that still carries the redacted shape.
+    cowed_originals: &'a mut BTreeSet<ObjectRef>,
+}
+
+/// Fully opaque alpha is the alpha image's own maximum sample, inverse
+/// mapped through its own `/Decode`, which is exactly what a white fill
+/// produces through the same pipeline the base image masks with. Under
+/// `/Decode [1 0]` that stored sample is 0, and a naive max would make
+/// the region fully transparent instead.
+const OPAQUE_ALPHA: Color = Color {
+    r: 255,
+    g: 255,
+    b: 255,
+};
+
+/// Route every alpha failure to the caller's fallback. Masking the base
+/// while leaving the alpha untouched is the disclosure this path exists
+/// to prevent, so the whole image group is dropped instead: an alpha the
+/// engine cannot read is a reason to remove the image, never a reason to
+/// abandon the rest of the apply.
+fn unsupported_alpha(err: PdfError) -> PdfError {
+    PdfError::Unsupported(format!("image alpha channel: {err}"))
+}
+
+/// Rescale a base-image pixel rect onto another grid, rounding OUTWARD
+/// (floor the min corner, ceil the max corner) so no translucent fringe
+/// survives around the redaction. Clamped to the target grid, minimum
+/// one pixel.
+fn rescale_rect(
+    rect: crate::image_mask::ImagePixelRect,
+    from: (u32, u32),
+    to: (u32, u32),
+) -> crate::image_mask::ImagePixelRect {
+    let (x, w) = rescale_span(rect.x, rect.w, from.0, to.0);
+    let (y, h) = rescale_span(rect.y, rect.h, from.1, to.1);
+    crate::image_mask::ImagePixelRect { x, y, w, h }
+}
+
+/// One axis of [`rescale_rect`], as a (start, length) pair.
+fn rescale_span(start: u32, length: u32, from: u32, to: u32) -> (u32, u32) {
+    if to == 0 {
+        return (0, 0);
+    }
+    if from == 0 {
+        // A zero-extent source says nothing about which part of the
+        // target the redaction covers, so cover all of it rather than
+        // guess a sub-range. Unreachable through the resolver, which
+        // rejects a zero /Width or /Height.
+        return (0, to);
+    }
+    let ratio = f64::from(to) / f64::from(from);
+    let lo = (f64::from(start) * ratio).floor().clamp(0.0, f64::from(to)) as u32;
+    let hi = (f64::from(start.saturating_add(length)) * ratio)
+        .ceil()
+        .clamp(0.0, f64::from(to)) as u32;
+    // Keep the span inside the grid and never let the floor / ceil pair
+    // collapse: a redaction that maps to no pixels at all would leave
+    // the alpha of the covered region exactly as it was.
+    let lo = lo.min(to - 1);
+    (lo, hi.max(lo + 1) - lo)
+}
+
+/// Copy-on-write body for the alpha image at `alpha_ref`: decode it,
+/// paint `pixel_rects` (given on the base image's grid, rescaled onto
+/// the alpha's own grid) with `fill`, and hand back the rewritten
+/// stream.
+///
+/// Nothing is inserted and nothing is rewired here, so an alpha the
+/// engine cannot decode fails while the document is still untouched and
+/// the caller can fall back cleanly.
+fn mask_alpha_stream(
+    file: &PdfFile,
+    alpha_ref: ObjectRef,
+    base_dims: (u32, u32),
+    pixel_rects: &[crate::image_mask::ImagePixelRect],
+    fill: Color,
+) -> PdfResult<PdfStream> {
+    let stream = match file.get_object(alpha_ref)? {
+        PdfObject::Stream(stream) => stream.clone(),
+        _ => {
+            return Err(PdfError::Corrupt(format!(
+                "image alpha {} {} did not resolve to a stream",
+                alpha_ref.object_number, alpha_ref.generation
+            )));
+        }
+    };
+    let spec = crate::image_spec::resolve_alpha_spec(file, &stream.dict)?;
+    // An alpha stream may not carry an alpha of its own (PDF 32000-1
+    // 8.9.5.4). One that does would ride into the copy-on-write copy
+    // untouched, which is the leak this whole path exists to close, so
+    // the image falls back rather than being masked around it.
+    if spec.smask.is_some() || spec.mask.is_some() {
+        return Err(PdfError::Unsupported(
+            "alpha stream carries an alpha channel of its own".to_string(),
+        ));
+    }
+    let rects: Vec<crate::image_mask::ImagePixelRect> = pixel_rects
+        .iter()
+        .map(|rect| rescale_rect(*rect, base_dims, (spec.width, spec.height)))
+        .collect();
+    let masked = crate::image_mask::mask_image_region_multi(&stream, &spec, &rects, fill)?;
+    if masked.palette_note.is_some() {
+        // Only an Indexed alpha can land here, which is malformed to
+        // begin with. An alpha written to the nearest palette entry
+        // instead of the value asked for is not the value asked for, and
+        // "nearly opaque" over a redaction is a translucent fringe.
+        return Err(PdfError::Unsupported(
+            "alpha samples could not be written exactly".to_string(),
+        ));
+    }
+    Ok(PdfStream {
+        dict: masked.new_dict,
+        data: masked.new_data,
+    })
 }
 
 /// Removes the underlying stream objects for neutralized XObjects.
@@ -575,6 +714,19 @@ struct MaskGroup<'a> {
 /// whose palette was already full) still succeeds, but says so through
 /// `warnings`: the covered pixels are gone either way, and the shade
 /// they were replaced with is the caller's to know.
+///
+/// An image's alpha is masked alongside its colour. `/SMask` and a
+/// stencil `/Mask` are copy-on-written the same way the base image is
+/// and rewritten over the same region, because an image whose
+/// information lives in its alpha (a signature composited as a flat
+/// colour plus a shape-carrying `/SMask`) is not redacted at all by a
+/// colour-only mask. A colour-key `/Mask` array is dropped instead:
+/// it hides pixels by sample value, so a range that happens to cover the
+/// fill would turn the painted block itself invisible.
+///
+/// Every fallible step runs before the first insertion, so an alpha the
+/// engine cannot read leaves the document exactly as it found it and the
+/// caller falls back to dropping the whole group.
 fn apply_partial_masks_for_image(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
@@ -587,6 +739,7 @@ fn apply_partial_masks_for_image(
         original_ref,
         pixel_rects,
         xobject_names,
+        cowed_originals,
     } = group;
     let stream = match file.get_object(original_ref)? {
         PdfObject::Stream(stream) => stream.clone(),
@@ -601,11 +754,71 @@ fn apply_partial_masks_for_image(
     // is still borrowed mutably for the rewiring below.
     let resources = pages[page_index].resources.clone();
     let spec = crate::image_spec::resolve_image_spec(file, &resources, &stream.dict)?;
-    let masked =
+
+    // Offer the alpha streams to the sweep before anything can fail. The
+    // sweep drops only what nothing references, so on the failure path
+    // this is what keeps a dropped image from leaving its alpha behind.
+    if let Some(smask_ref) = spec.smask {
+        cowed_originals.insert(smask_ref);
+    }
+    if let Some(PdfValue::Reference(stencil_ref)) = spec.mask {
+        cowed_originals.insert(stencil_ref);
+    }
+
+    let mut masked =
         crate::image_mask::mask_image_region_multi(&stream, &spec, pixel_rects, fill_color)?;
+    let base_dims = (spec.width, spec.height);
+    let name_list = xobject_names.iter().cloned().collect::<Vec<_>>().join(", ");
+
+    // Alpha rewrites, still computed against an untouched document.
+    let smask_cow = spec
+        .smask
+        .map(|smask_ref| {
+            mask_alpha_stream(file, smask_ref, base_dims, pixel_rects, OPAQUE_ALPHA)
+                .map(|stream| (smask_ref, stream))
+                .map_err(unsupported_alpha)
+        })
+        .transpose()?;
+    // A stencil sample of 0 means "paint" under the default `/Decode
+    // [0 1]`, so a black fill makes the base's masked block visible over
+    // the region and destroys the shape the stencil carried. The decode
+    // inversion handles a `/Decode [1 0]` stencil.
+    let stencil_cow = match &spec.mask {
+        None | Some(PdfValue::Array(_)) => None,
+        Some(PdfValue::Reference(stencil_ref)) => Some((
+            *stencil_ref,
+            mask_alpha_stream(file, *stencil_ref, base_dims, pixel_rects, Color::BLACK)
+                .map_err(unsupported_alpha)?,
+        )),
+        Some(other) => {
+            return Err(PdfError::Corrupt(format!(
+                "Image /Mask is neither a stencil reference nor a colour-key array: {other:?}"
+            )));
+        }
+    };
+    let drop_color_key = matches!(spec.mask, Some(PdfValue::Array(_)));
+
+    // Everything below mutates.
     if let Some(note) = &masked.palette_note {
-        let name_list = xobject_names.iter().cloned().collect::<Vec<_>>().join(", ");
         warnings.push(format!("page {page_index}: image(s) {name_list}: {note}"));
+    }
+    if drop_color_key {
+        masked.new_dict.remove("Mask");
+        warnings.push(format!(
+            "page {page_index}: image(s) {name_list}: colour-key /Mask dropped from the masked copy"
+        ));
+    }
+    for (key, cow) in [("SMask", smask_cow), ("Mask", stencil_cow)] {
+        let Some((old_ref, alpha_stream)) = cow else {
+            continue;
+        };
+        let alpha_ref = file.allocate_object_ref();
+        file.objects
+            .insert(alpha_ref, PdfObject::Stream(alpha_stream));
+        masked
+            .new_dict
+            .insert(key.to_string(), PdfValue::Reference(alpha_ref));
+        cowed_originals.insert(old_ref);
     }
     let new_stream = PdfStream {
         dict: masked.new_dict,
@@ -619,6 +832,7 @@ fn apply_partial_masks_for_image(
     for name in xobject_names {
         rewire_page_xobject(file, pages, page_index, name, new_ref)?;
     }
+    cowed_originals.insert(original_ref);
     Ok(())
 }
 
@@ -2793,8 +3007,9 @@ mod tests {
 
     use super::{
         MAX_FORM_REDACTION_DEPTH, OverlayParams, ensure_supported_operators, label_frame,
-        overlay_stream_bytes, redact_form_xobject,
+        overlay_stream_bytes, redact_form_xobject, rescale_rect,
     };
+    use crate::image_mask::ImagePixelRect;
     use pdf_content::Operation;
     use pdf_graphics::{Color, Matrix, Point, Quad, Rect};
     use pdf_objects::{ObjectRef, PdfFile, XrefForm};
@@ -3030,6 +3245,81 @@ mod tests {
         assert!(
             warnings.is_empty(),
             "a hard failure should not be a warning"
+        );
+    }
+
+    #[test]
+    fn rescale_rect_rounds_outward() {
+        // Base 32x32 -> alpha 16x16: rect x=3 w=5 (3..8) maps to 1..4,
+        // i.e. floor(3/2)=1 to ceil(8/2)=4.
+        let r = rescale_rect(
+            ImagePixelRect {
+                x: 3,
+                y: 9,
+                w: 5,
+                h: 6,
+            },
+            (32, 32),
+            (16, 16),
+        );
+        assert_eq!(
+            r,
+            ImagePixelRect {
+                x: 1,
+                y: 4,
+                w: 3,
+                h: 4
+            }
+        );
+    }
+
+    #[test]
+    fn rescale_rect_never_degenerates() {
+        // A 1x1 rect on a 64x64 base maps to at least 1x1 on an 8x8 alpha.
+        let r = rescale_rect(
+            ImagePixelRect {
+                x: 63,
+                y: 63,
+                w: 1,
+                h: 1,
+            },
+            (64, 64),
+            (8, 8),
+        );
+        assert_eq!(
+            r,
+            ImagePixelRect {
+                x: 7,
+                y: 7,
+                w: 1,
+                h: 1
+            }
+        );
+    }
+
+    #[test]
+    fn rescale_rect_upscales_without_leaving_a_fringe() {
+        // The alpha may also be finer than the base. Rounding still goes
+        // outward, so the mapped region covers every alpha pixel the base
+        // rect touches even partially.
+        let r = rescale_rect(
+            ImagePixelRect {
+                x: 1,
+                y: 0,
+                w: 2,
+                h: 1,
+            },
+            (8, 8),
+            (20, 20),
+        );
+        assert_eq!(
+            r,
+            ImagePixelRect {
+                x: 2,
+                y: 0,
+                w: 6,
+                h: 3
+            }
         );
     }
 }

@@ -3612,8 +3612,16 @@ fn page_image_stream_named<'a>(
     document: &'a pdf_objects::ParsedDocument,
     name: &str,
 ) -> &'a pdf_objects::PdfStream {
+    page_image_stream_on_page(document, 0, name)
+}
+
+fn page_image_stream_on_page<'a>(
+    document: &'a pdf_objects::ParsedDocument,
+    page_index: usize,
+    name: &str,
+) -> &'a pdf_objects::PdfStream {
     use pdf_objects::{PdfObject, PdfValue};
-    let page = &document.pages[0];
+    let page = &document.pages[page_index];
     let xobjects_value = page
         .resources
         .get("XObject")
@@ -5693,4 +5701,634 @@ fn full_cover_ccitt_image_drops_to_n() {
         "image should be fully dropped"
     );
     assert_eq!(report.image_draws_removed_unsupported, 0);
+}
+
+// ---------------------------------------------------------------------
+// Alpha-channel masking tests.
+//
+// An image's information can live entirely in its alpha: a scanned
+// signature composited as one flat colour plus a shape-carrying /SMask
+// reads as a shape, not as a colour field. Masking only the colour
+// channels there changes nothing a reader can see, so the tests below
+// assert on the SAVED alpha stream and not only on the base image.
+// ---------------------------------------------------------------------
+
+/// Zlib-compress fixture bytes, which every alpha stream below needs.
+fn flate_fixture_bytes(raw: &[u8]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write as _;
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(raw).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// An image object body wrapping already encoded bytes, ready to be
+/// handed to [`build_partial_image_pdf_with_objects`] as object 7. The
+/// caller supplies the entries that say what the samples mean, so the
+/// same helper builds an 8 bpc gray `/SMask` and a 1 bpc stencil.
+fn alpha_object_with_entries(width: u32, height: u32, entries: &str, data: &[u8]) -> Vec<u8> {
+    let mut object = format!(
+        "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} \
+         {entries} /Filter /FlateDecode /Length {} >>\nstream\n",
+        data.len()
+    )
+    .into_bytes();
+    object.extend_from_slice(data);
+    object.extend_from_slice(b"\nendstream");
+    object
+}
+
+/// An 8 bpc DeviceGray Flate `/SMask` object body.
+fn alpha_image_object(width: u32, height: u32, samples: &[u8]) -> Vec<u8> {
+    alpha_object_with_entries(
+        width,
+        height,
+        "/ColorSpace /DeviceGray /BitsPerComponent 8",
+        &flate_fixture_bytes(samples),
+    )
+}
+
+/// Alpha samples that carry information: a checkerboard of two clearly
+/// different opacities, so an alpha the mask path left alone shows up in
+/// the saved samples instead of hiding in a flat field.
+fn alpha_checkerboard_sample(x: u32, y: u32) -> u16 {
+    if (x + y) % 2 == 0 { 40 } else { 220 }
+}
+
+fn alpha_checkerboard(width: u32, height: u32) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            raw.push(alpha_checkerboard_sample(x, y) as u8);
+        }
+    }
+    raw
+}
+
+/// The 32x32 RGB gradient with a checkerboard `/SMask` of `alpha_dims`,
+/// which may be coarser than the base image.
+fn build_partial_image_smask_pdf(alpha_dims: (u32, u32)) -> Vec<u8> {
+    let (alpha_width, alpha_height) = alpha_dims;
+    build_partial_image_pdf_with_objects(
+        32,
+        32,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /SMask 7 0 R",
+        &flate_fixture_bytes(&image_gradient_rgb(32, 32)),
+        &[alpha_image_object(
+            alpha_width,
+            alpha_height,
+            &alpha_checkerboard(alpha_width, alpha_height),
+        )],
+    )
+}
+
+/// The shape the alpha carries in [`build_partial_image_smask_shape_pdf`]:
+/// an 8x8 dark square on a light field, sitting inside the redacted
+/// quarter of the image.
+fn alpha_shape_sample(x: u32, y: u32) -> u16 {
+    if (18..26).contains(&x) && (4..12).contains(&y) {
+        16
+    } else {
+        240
+    }
+}
+
+/// The actual disclosure regression: the base image is a single flat
+/// colour, so every pixel of information lives in the alpha. A mask that
+/// only rewrites the colour channels here leaves the redacted shape
+/// legible at full fidelity.
+fn build_partial_image_smask_shape_pdf() -> Vec<u8> {
+    let mut flat = Vec::with_capacity(32 * 32 * 3);
+    let mut shape = Vec::with_capacity(32 * 32);
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            flat.extend_from_slice(&[200, 0, 0]);
+            shape.push(alpha_shape_sample(x, y) as u8);
+        }
+    }
+    build_partial_image_pdf_with_objects(
+        32,
+        32,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /SMask 7 0 R",
+        &flate_fixture_bytes(&flat),
+        &[alpha_image_object(32, 32, &shape)],
+    )
+}
+
+/// The gradient fixture with a colour-key `/Mask` whose range covers
+/// pure black, which is the default fill colour: kept in place, the
+/// masked block would itself become transparent.
+fn build_partial_image_colorkey_pdf() -> Vec<u8> {
+    build_partial_image_pdf(
+        32,
+        32,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Mask [0 0 0 0 0 0]",
+        &flate_fixture_bytes(&image_gradient_rgb(32, 32)),
+    )
+}
+
+/// The gradient with an `/SMask` whose `/Decode [1 0]` inverts it: every
+/// stored sample is the complement of the checkerboard, so the alpha
+/// renders exactly like [`build_partial_image_smask_pdf`] does. Opaque
+/// here is the stored sample 0, and a rewrite that wrote a naive maximum
+/// would make the redacted region fully TRANSPARENT instead, which is
+/// the precise inverse of the intent.
+fn build_partial_image_smask_inverted_pdf() -> Vec<u8> {
+    let mut inverted = Vec::with_capacity(32 * 32);
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            inverted.push(255 - alpha_checkerboard_sample(x, y) as u8);
+        }
+    }
+    build_partial_image_pdf_with_objects(
+        32,
+        32,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /SMask 7 0 R",
+        &flate_fixture_bytes(&image_gradient_rgb(32, 32)),
+        &[alpha_object_with_entries(
+            32,
+            32,
+            "/ColorSpace /DeviceGray /BitsPerComponent 8 /Decode [1 0]",
+            &flate_fixture_bytes(&inverted),
+        )],
+    )
+}
+
+/// The gradient with a stencil `/Mask`. A stencil sample of 0 marks the
+/// area that is painted, so the 8x8 square of zeroes is the only part of
+/// the base image a reader ever sees: the shape lives in the stencil,
+/// not in the colour channels.
+fn build_partial_image_stencil_mask_pdf() -> Vec<u8> {
+    let mut samples = Vec::with_capacity(32 * 32);
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let painted = (18..26).contains(&x) && (4..12).contains(&y);
+            samples.push(u16::from(!painted));
+        }
+    }
+    build_partial_image_pdf_with_objects(
+        32,
+        32,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Mask 7 0 R",
+        &flate_fixture_bytes(&image_gradient_rgb(32, 32)),
+        &[alpha_object_with_entries(
+            32,
+            32,
+            "/ImageMask true",
+            &flate_fixture_bytes(&pack_image_samples(&samples, 32, 32, 1, 1)),
+        )],
+    )
+}
+
+/// A maskable base whose `/SMask` wears `/JPXDecode`. The alpha bytes are
+/// a placeholder because nothing ever decodes them: the filter name is
+/// rejected before any decode, which is what makes the placeholder an
+/// honest stand-in for a codec the engine cannot read.
+fn build_partial_image_smask_jpx_pdf() -> Vec<u8> {
+    let placeholder = [0u8; 8];
+    let mut alpha_object = format!(
+        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 \
+         /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /JPXDecode /Length {} >>\nstream\n",
+        placeholder.len()
+    )
+    .into_bytes();
+    alpha_object.extend_from_slice(&placeholder);
+    alpha_object.extend_from_slice(b"\nendstream");
+    build_partial_image_pdf_with_objects(
+        32,
+        32,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /SMask 7 0 R",
+        &flate_fixture_bytes(&image_gradient_rgb(32, 32)),
+        &[alpha_object],
+    )
+}
+
+/// Decode the alpha image the named page image points at through `key`
+/// (`SMask` or `Mask`) and unpack its packed rows into one sample per
+/// pixel, so an assertion reads the alpha the same way
+/// [`decode_image_samples`] reads colour. Returns (width, height, bpc,
+/// samples).
+fn decode_alpha_samples(saved: &[u8], name: &str, key: &str) -> (u32, u32, u8, Vec<u16>) {
+    decode_alpha_samples_on_page(saved, 0, name, key)
+}
+
+fn decode_alpha_samples_on_page(
+    saved: &[u8],
+    page_index: usize,
+    name: &str,
+    key: &str,
+) -> (u32, u32, u8, Vec<u16>) {
+    use pdf_objects::{PdfObject, PdfValue};
+    let document = parse_pdf(saved).expect("saved PDF should reopen");
+    let base = page_image_stream_on_page(&document, page_index, name);
+    let alpha_ref = match base.dict.get(key) {
+        Some(PdfValue::Reference(reference)) => *reference,
+        other => panic!("/{key} should be an indirect reference, got {other:?}"),
+    };
+    let stream = match document.file.get_object(alpha_ref).expect("alpha object") {
+        PdfObject::Stream(stream) => stream,
+        _ => panic!("/{key} should point at a stream"),
+    };
+    let integer = |key: &str| stream.dict.get(key).and_then(|value| value.as_integer());
+    let width = integer("Width").expect("alpha /Width") as u32;
+    let height = integer("Height").expect("alpha /Height") as u32;
+    let bpc = integer("BitsPerComponent").unwrap_or(1) as u8;
+    let data = pdf_objects::decode_stream(stream).expect("decode alpha");
+    let samples = unpack_image_samples(&data, width, height, 1, bpc);
+    (width, height, bpc, samples)
+}
+
+/// How many Image XObject streams the saved file still holds. A partial
+/// mask leaves exactly the copy-on-write copies behind, so an extra one
+/// here is an original a reader could still recover.
+fn saved_image_count(saved: &[u8]) -> usize {
+    use pdf_objects::PdfObject;
+    let document = parse_pdf(saved).expect("saved PDF should reopen");
+    document
+        .file
+        .objects
+        .values()
+        .filter(|object| match object {
+            PdfObject::Stream(stream) => {
+                stream.dict.get("Subtype").and_then(|value| value.as_name()) == Some("Image")
+            }
+            _ => false,
+        })
+        .count()
+}
+
+#[test]
+fn partial_image_smask_same_dims_masks_alpha_opaque() {
+    let pdf = build_partial_image_smask_pdf((32, 32));
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    let (width, height, bpc, samples) = decode_alpha_samples(&saved, "Im1", "SMask");
+    assert_eq!((width, height, bpc), (32, 32, 8));
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let inside = (16..32).contains(&x) && (0..16).contains(&y);
+            let expected = if inside {
+                255
+            } else {
+                alpha_checkerboard_sample(x, y)
+            };
+            assert_eq!(samples[(y * 32 + x) as usize], expected, "alpha ({x},{y})");
+        }
+    }
+    // Base and alpha copy-on-write copies, and nothing else: the two
+    // originals lost their last referent and were swept.
+    assert_eq!(
+        saved_image_count(&saved),
+        2,
+        "the original base and alpha streams must not survive"
+    );
+}
+
+#[test]
+fn partial_image_smask_downscaled_covers_fringe() {
+    // A 16x16 alpha under a 32x32 base: every base pixel the redaction
+    // touches has to land inside the mapped alpha region, so the mapping
+    // rounds outward. A translucent fringe around a redaction is a leak.
+    let pdf = build_partial_image_smask_pdf((16, 16));
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    // Base pixels x in 3..8 and y in 9..15 of the 32x32 image, drawn
+    // 160pt wide at (72, 600), so 5pt per pixel. Every edge is inset half
+    // a point so float noise cannot move the floor/ceil pixel mapping.
+    let report = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 87.5,
+                y: 685.5,
+                width: 24.0,
+                height: 29.0,
+                label: None,
+            }],
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: Some(false),
+            strip_attachments: Some(false),
+            ..Default::default()
+        })
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+
+    let saved = document.save().expect("save");
+    let (width, height, _, samples) = decode_alpha_samples(&saved, "Im1", "SMask");
+    assert_eq!((width, height), (16, 16));
+    // floor(3/2)=1 to ceil(8/2)=4, and floor(9/2)=4 to ceil(15/2)=8.
+    for y in 4..8u32 {
+        for x in 1..4u32 {
+            assert_eq!(samples[(y * 16 + x) as usize], 255, "alpha ({x},{y})");
+        }
+    }
+    // Outward rounding covers the fringe, it does not swallow the image:
+    // an alpha pixel clear of the mapped region keeps its own value.
+    assert_eq!(
+        samples[(4 * 16 + 6) as usize],
+        alpha_checkerboard_sample(6, 4),
+        "alpha outside the mapped region must survive"
+    );
+}
+
+#[test]
+fn partial_image_smask_shape_leak_is_destroyed() {
+    // The regression this task exists for: the base is one flat colour,
+    // so a colour-only mask leaves the redacted shape fully legible in
+    // the alpha channel.
+    let pdf = build_partial_image_smask_shape_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+
+    let saved = document.save().expect("save");
+    let (width, height, _, samples) = decode_alpha_samples(&saved, "Im1", "SMask");
+    assert_eq!((width, height), (32, 32));
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let inside = (16..32).contains(&x) && (0..16).contains(&y);
+            // The whole 8x8 square sits inside the redacted quarter, so
+            // after the mask no sample anywhere still carries it.
+            let expected = if inside { 255 } else { 240 };
+            assert_eq!(samples[(y * 32 + x) as usize], expected, "alpha ({x},{y})");
+        }
+    }
+    assert_eq!(
+        saved_image_count(&saved),
+        2,
+        "the original alpha carrying the shape must not survive"
+    );
+}
+
+#[test]
+fn partial_image_colorkey_mask_is_dropped() {
+    // Colour-key masking makes pixels transparent BY SAMPLE VALUE. This
+    // fixture's key range covers pure black, which is the fill, so a
+    // surviving /Mask would turn the whole painted block invisible.
+    let pdf = build_partial_image_colorkey_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    let parsed = parse_pdf(&saved).expect("saved PDF should reopen");
+    let dict = &page_image_stream(&parsed).dict;
+    assert!(
+        dict.get("Mask").is_none(),
+        "colour-key /Mask must not survive on the masked copy, got {:?}",
+        dict.get("Mask")
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("colour-key /Mask dropped")),
+        "expected a dropped-colour-key warning, got: {:?}",
+        report.warnings
+    );
+    let (_, _, pixels) = decode_flate_image(&saved);
+    assert_rgb_gradient_masked_top_right(&pixels);
+}
+
+#[test]
+fn partial_image_undecodable_smask_falls_back() {
+    // Masking the base while leaving the alpha untouched is the leak
+    // this path closes, so an alpha the engine cannot decode has to take
+    // the whole image group down with it.
+    let pdf = build_partial_image_smask_jpx_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("apply should succeed");
+    assert_eq!(report.image_draws_removed_unsupported, 1);
+    assert_eq!(report.image_draws_masked, 0, "nothing may be masked");
+    assert_eq!(report.image_draws_removed, 0);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("alpha") && warning.contains("JPXDecode")),
+        "the warning must name the alpha and the codec, got: {:?}",
+        report.warnings
+    );
+
+    let saved = document.save().expect("save");
+    // The base was dropped at invocation level, so its alpha lost its
+    // last referent too: neither may survive as an orphan stream.
+    assert_eq!(
+        saved_image_count(&saved),
+        0,
+        "a dropped image must not leave its alpha behind"
+    );
+}
+
+#[test]
+fn partial_image_inverted_smask_masks_alpha_opaque() {
+    // Opaque is the alpha's own maximum inverse mapped through its own
+    // /Decode. Under [1 0] that stored sample is 0; a rewrite that wrote
+    // a naive 255 would make the redacted region fully transparent and
+    // uncover whatever the page paints beneath the image.
+    let pdf = build_partial_image_smask_inverted_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    let (width, height, bpc, samples) = decode_alpha_samples(&saved, "Im1", "SMask");
+    assert_eq!((width, height, bpc), (32, 32, 8));
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let inside = (16..32).contains(&x) && (0..16).contains(&y);
+            let expected = if inside {
+                0
+            } else {
+                255 - alpha_checkerboard_sample(x, y)
+            };
+            assert_eq!(samples[(y * 32 + x) as usize], expected, "alpha ({x},{y})");
+        }
+    }
+    assert_eq!(saved_image_count(&saved), 2);
+}
+
+#[test]
+fn partial_image_stencil_mask_is_painted_over_the_region() {
+    // A stencil hides everything it does not mark, so leaving it alone
+    // would keep the base image's masked block invisible and the shape
+    // the stencil carries fully legible. Painting the region makes the
+    // fill show through and destroys the shape.
+    let pdf = build_partial_image_stencil_mask_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    let (width, height, bpc, samples) = decode_alpha_samples(&saved, "Im1", "Mask");
+    assert_eq!((width, height, bpc), (32, 32, 1));
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let inside = (16..32).contains(&x) && (0..16).contains(&y);
+            // 0 paints. The whole 8x8 square sat inside the redacted
+            // quarter, so nothing outside it is painted any more.
+            let expected = u16::from(!inside);
+            assert_eq!(
+                samples[(y * 32 + x) as usize],
+                expected,
+                "stencil ({x},{y})"
+            );
+        }
+    }
+    // The masked copy still declares a stencil, and the original stencil
+    // stream is gone from the saved file.
+    let parsed = parse_pdf(&saved).expect("saved PDF should reopen");
+    assert!(matches!(
+        page_image_stream(&parsed).dict.get("Mask"),
+        Some(pdf_objects::PdfValue::Reference(_))
+    ));
+    assert_eq!(saved_image_count(&saved), 2);
+
+    // The base image was masked in the same pass.
+    let (_, _, pixels) = decode_flate_image(&saved);
+    assert_rgb_gradient_masked_top_right(&pixels);
+}
+
+/// Two pages drawing the same Image XObject, which carries a checkerboard
+/// `/SMask`. Copy-on-write exists so a shared image survives untouched
+/// wherever it was not redacted, and an image that survives has to keep
+/// its alpha: a pruned alpha would leave page 1 pointing at nothing.
+fn build_shared_smask_two_page_pdf() -> Vec<u8> {
+    let content = "q\n160 0 0 160 72 600 cm\n/Im1 Do\nQ\n";
+    let image_data = flate_fixture_bytes(&image_gradient_rgb(32, 32));
+    let alpha_data = flate_fixture_bytes(&alpha_checkerboard(32, 32));
+
+    let mut pdf: Vec<u8> = Vec::new();
+    let mut offsets: Vec<usize> = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+
+    let object = |pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, number: usize, body: &[u8]| {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{number} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    };
+
+    object(
+        &mut pdf,
+        &mut offsets,
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+    );
+    object(
+        &mut pdf,
+        &mut offsets,
+        2,
+        b"<< /Type /Pages /Count 2 /Kids [3 0 R 7 0 R] >>",
+    );
+    object(
+        &mut pdf,
+        &mut offsets,
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    let mut content_object = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+    content_object.extend_from_slice(content.as_bytes());
+    content_object.extend_from_slice(b"\nendstream");
+    object(&mut pdf, &mut offsets, 4, &content_object);
+    let mut image_object = format!(
+        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /SMask 6 0 R /Filter /FlateDecode /Length {} >>\nstream\n",
+        image_data.len()
+    )
+    .into_bytes();
+    image_object.extend_from_slice(&image_data);
+    image_object.extend_from_slice(b"\nendstream");
+    object(&mut pdf, &mut offsets, 5, &image_object);
+    let mut alpha_object = format!(
+        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceGray \
+         /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+        alpha_data.len()
+    )
+    .into_bytes();
+    alpha_object.extend_from_slice(&alpha_data);
+    alpha_object.extend_from_slice(b"\nendstream");
+    object(&mut pdf, &mut offsets, 6, &alpha_object);
+    object(
+        &mut pdf,
+        &mut offsets,
+        7,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /XObject << /Im1 5 0 R >> >> /Contents 8 0 R >>",
+    );
+    object(&mut pdf, &mut offsets, 8, &content_object);
+
+    let size = offsets.len() + 1;
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {size} /Root 1 0 R >>\n").as_bytes());
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+#[test]
+fn shared_image_keeps_its_alpha_on_the_page_that_was_not_redacted() {
+    // The alpha sweep has to answer two questions at once: drop the alpha
+    // a redaction replaced, keep the alpha of an image another page still
+    // draws. Getting the second one wrong leaves page 1 with a dangling
+    // /SMask reference.
+    let pdf = build_shared_smask_two_page_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "only page 0 is redacted");
+
+    let saved = document.save().expect("save");
+    let (_, _, _, masked) = decode_alpha_samples_on_page(&saved, 0, "Im1", "SMask");
+    let (_, _, _, untouched) = decode_alpha_samples_on_page(&saved, 1, "Im1", "SMask");
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let index = (y * 32 + x) as usize;
+            let inside = (16..32).contains(&x) && (0..16).contains(&y);
+            let original = alpha_checkerboard_sample(x, y);
+            assert_eq!(
+                masked[index],
+                if inside { 255 } else { original },
+                "page 0 alpha ({x},{y})"
+            );
+            assert_eq!(untouched[index], original, "page 1 alpha ({x},{y})");
+        }
+    }
+    // The original pair still serves page 1, and page 0 has its own pair.
+    assert_eq!(saved_image_count(&saved), 4);
 }
