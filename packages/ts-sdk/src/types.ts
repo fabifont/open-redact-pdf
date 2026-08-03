@@ -151,6 +151,29 @@ export type PageText = {
   items: TextItem[];
 };
 
+/** Caller-facing knobs for a single {@link searchText} call. */
+export type SearchOptions = {
+  /**
+   * When `true`, a match is kept only where it is not glued to a
+   * surrounding word: the character immediately before the match, and the
+   * one immediately after it, must not be alphanumeric. Searching `eta` on
+   * a page reading `Beta Gamma` then finds nothing, while `beta` still
+   * finds the word.
+   *
+   * Each side is tested only when the query's own edge character on that
+   * side is alphanumeric. A query ending in `)` already carries its own
+   * separator, so it does not additionally demand a non-alphanumeric
+   * character after the paren, and `(secret)` matches inside `a(secret)b`.
+   *
+   * The test runs on the same normalized text the match was found in, so a
+   * line break, a hyphenation join, and a run of spaces all read as the
+   * single space they normalize to.
+   *
+   * @defaultValue `false`
+   */
+  wordBoundary?: boolean;
+};
+
 /** Search result returned in visual glyph order. */
 export type TextMatch = {
   text: string;

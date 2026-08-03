@@ -109,6 +109,32 @@ pub struct ExtractOptions {
     pub order: TextOrder,
 }
 
+/// Caller-facing knobs for a single search call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SearchOptions {
+    /// When set, a match is kept only where it is not glued to a
+    /// surrounding word: the character immediately before the match, and
+    /// the one immediately after it, must not be alphanumeric. Searching
+    /// `eta` on a page reading `Beta Gamma` then finds nothing, while
+    /// `beta` still finds the word.
+    ///
+    /// Each side is tested only when the query's own edge character on
+    /// that side is alphanumeric. A query ending in `)` already carries
+    /// its own separator, so it does not additionally demand a
+    /// non-alphanumeric character after the paren, and `(secret)` matches
+    /// inside `a(secret)b`. A query that is entirely punctuation is
+    /// therefore unaffected by this option.
+    ///
+    /// The test runs on the same normalized text the match itself was
+    /// found in, so a line break, a hyphenation join, and a run of spaces
+    /// all read as the single space they normalize to, and the query is
+    /// compared after its own normalization: leading and trailing
+    /// whitespace is trimmed off a query before its edge characters are
+    /// read.
+    pub word_boundary: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractedPageText {
     pub page_index: usize,
@@ -292,7 +318,22 @@ pub fn analyze_page_text(
     interpret_page_text(file, page_index, page, &parsed, &fonts, &extgstate_fonts)
 }
 
+/// Searches a page for a literal query, with default options.
 pub fn search_page_text(page: &ExtractedPageText, query: &str) -> Vec<TextMatch> {
+    search_page_text_with_options(page, query, &SearchOptions::default())
+}
+
+/// Searches a page for a literal query under caller-chosen options.
+///
+/// Matching is case-insensitive and whitespace-insensitive: both the page
+/// and the query are folded to lowercase and their whitespace runs
+/// collapsed to a single space before the search, so a query never has to
+/// know where the page broke a line.
+pub fn search_page_text_with_options(
+    page: &ExtractedPageText,
+    query: &str,
+    options: &SearchOptions,
+) -> Vec<TextMatch> {
     if query.is_empty() {
         return Vec::new();
     }
@@ -307,17 +348,72 @@ pub fn search_page_text(page: &ExtractedPageText, query: &str) -> Vec<TextMatch>
     while let Some(position) = index.normalized_text[search_offset..].find(&normalized_query) {
         let normalized_start = search_offset + position;
         let normalized_end = normalized_start + normalized_query.len();
-        if let Some(found) =
-            match_from_normalized_range(&index, page, normalized_start, normalized_end)
-        {
-            matches.push(found);
+        let accepted = !options.word_boundary
+            || sits_on_word_boundaries(
+                &index.normalized_text,
+                &normalized_query,
+                normalized_start,
+                normalized_end,
+            );
+        if accepted {
+            if let Some(found) =
+                match_from_normalized_range(&index, page, normalized_start, normalized_end)
+            {
+                matches.push(found);
+            }
+            search_offset = normalized_end;
+        } else {
+            // Resume one character past a rejected occurrence's start, not
+            // past its end. A query that overlaps itself can have an
+            // accepted occurrence beginning inside a rejected one, and
+            // skipping the whole rejected span would drop that match
+            // silently. Accepted matches stay non-overlapping either way,
+            // because a rejected occurrence emits nothing.
+            search_offset = next_char_boundary(&index.normalized_text, normalized_start);
         }
-        search_offset = normalized_end;
         if search_offset >= index.normalized_text.len() {
             break;
         }
     }
     matches
+}
+
+/// Whether the occurrence of `query` at `start..end` of `haystack` stands
+/// as a word rather than sitting inside one.
+///
+/// Both arguments are already normalized, so the peek reads the same
+/// collapsed, lowercased text the match was found in. A side is tested
+/// only when the query's own edge character on that side is alphanumeric:
+/// a query that already ends in punctuation carries its own separator and
+/// must not additionally demand one after it. Running off either end of
+/// the haystack accepts, because the start and the end of a page are word
+/// boundaries.
+///
+/// Both indices are byte offsets returned by `str::find`, so both are char
+/// boundaries and the slicing here cannot panic.
+fn sits_on_word_boundaries(haystack: &str, query: &str, start: usize, end: usize) -> bool {
+    let glued_before = query.chars().next().is_some_and(char::is_alphanumeric)
+        && haystack[..start]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+    let glued_after = query.chars().next_back().is_some_and(char::is_alphanumeric)
+        && haystack[end..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric);
+    !glued_before && !glued_after
+}
+
+/// The offset one character past `from`, or the end of the string when
+/// `from` is already at it. Never returns `from` for an in-bounds offset,
+/// which is what keeps the search loop advancing.
+fn next_char_boundary(text: &str, from: usize) -> usize {
+    text[from..]
+        .chars()
+        .next()
+        .map(|character| from + character.len_utf8())
+        .unwrap_or(text.len())
 }
 
 /// Recovers the page-space match for a byte range of the index's
@@ -2820,10 +2916,10 @@ fn operand_string(operation: &Operation, index: usize) -> PdfResult<&pdf_objects
 mod tests {
     use super::{
         CompositeEncoding, CompositeFont, DecodedGlyph, ExtractOptions, ExtractedPageText, Glyph,
-        LoadedFont, SimpleEncoding, SimpleEncodingBase, SimpleFont, TextOrder,
-        WORD_GAP_HEIGHT_RATIO, build_search_index, build_visual_lines, decode_composite_glyphs,
-        decode_font_glyphs, glyph_along_extent, glyph_axis_coords, glyph_baseline_dir,
-        search_page_text,
+        LoadedFont, SearchOptions, SimpleEncoding, SimpleEncodingBase, SimpleFont, TextMatch,
+        TextOrder, WORD_GAP_HEIGHT_RATIO, build_search_index, build_visual_lines,
+        decode_composite_glyphs, decode_font_glyphs, glyph_along_extent, glyph_axis_coords,
+        glyph_baseline_dir, search_page_text, search_page_text_with_options,
     };
     use pdf_graphics::{Matrix, Point, Quad, Rect};
     use std::collections::BTreeMap;
@@ -2852,6 +2948,33 @@ mod tests {
         let explicit: ExtractOptions =
             serde_json::from_str(r#"{"order":"contentStream"}"#).expect("deserialize");
         assert!(matches!(explicit.order, TextOrder::ContentStream));
+    }
+
+    #[test]
+    fn search_options_round_trip_through_their_wire_names() {
+        // Unlike `ExtractOptions`, these cross the wasm boundary, so the
+        // spelling here is the spelling a browser caller types. Pinning it
+        // is what stops `wordBoundary` from silently becoming
+        // `word_boundary` and being read as a default.
+        assert_eq!(
+            serde_json::to_string(&SearchOptions::default()).expect("serialize"),
+            r#"{"wordBoundary":false}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&SearchOptions {
+                word_boundary: true,
+            })
+            .expect("serialize"),
+            r#"{"wordBoundary":true}"#
+        );
+        // `default` on the container means an absent field is plain
+        // substring search rather than a deserialization error, which is
+        // what lets a caller pass `{}`.
+        let empty: SearchOptions = serde_json::from_str("{}").expect("deserialize");
+        assert!(!empty.word_boundary);
+        let explicit: SearchOptions =
+            serde_json::from_str(r#"{"wordBoundary":true}"#).expect("deserialize");
+        assert!(explicit.word_boundary);
     }
 
     fn empty_composite(encoding: CompositeEncoding) -> CompositeFont {
@@ -3748,6 +3871,119 @@ mod tests {
         assert_eq!(
             matches[0].text, "and",
             "match text should be 'and', not a shifted substring"
+        );
+    }
+
+    /// Convenience wrapper: search `lines` with `word_boundary` on.
+    fn boundary_matches(page: &ExtractedPageText, query: &str) -> Vec<TextMatch> {
+        search_page_text_with_options(
+            page,
+            query,
+            &SearchOptions {
+                word_boundary: true,
+            },
+        )
+    }
+
+    #[test]
+    fn word_boundary_rejects_a_match_glued_to_a_word() {
+        let page = page_of_lines(&["Secret Alpha", "Beta Gamma"]);
+        assert_eq!(
+            search_page_text(&page, "eta").len(),
+            1,
+            "without the option `eta` is still a substring of `Beta`"
+        );
+        assert!(
+            boundary_matches(&page, "eta").is_empty(),
+            "`eta` sits inside `Beta`, so a bounded search must reject it"
+        );
+        assert_eq!(
+            boundary_matches(&page, "beta")
+                .iter()
+                .map(|found| found.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Beta"],
+            "the whole word is still found, in the page's own case"
+        );
+        // A word at the very start and at the very end of the page text
+        // has no neighbouring character at all, which accepts.
+        assert_eq!(boundary_matches(&page, "secret").len(), 1, "page start");
+        assert_eq!(boundary_matches(&page, "gamma").len(), 1, "page end");
+    }
+
+    #[test]
+    fn word_boundary_checks_only_the_sides_whose_query_edge_is_alphanumeric() {
+        let page = page_of_lines(&["a(secret)b"]);
+        // Both edges of the query are punctuation, so neither side is
+        // tested and the surrounding letters do not reject the match.
+        assert_eq!(
+            boundary_matches(&page, "(secret)").len(),
+            1,
+            "a query that carries its own separators demands no others"
+        );
+        // Only the leading edge is punctuation. The trailing `t` is still
+        // tested, and the `)` after it is not alphanumeric, so it passes.
+        assert_eq!(
+            boundary_matches(&page, "(secret").len(),
+            1,
+            "the tested side is the one whose query edge is a letter"
+        );
+        // The trailing `1` is alphanumeric and so is the `2` after it.
+        let digits = page_of_lines(&["ref-12"]);
+        assert!(
+            boundary_matches(&digits, "-1").is_empty(),
+            "digits are alphanumeric, so a truncated number is glued"
+        );
+        assert_eq!(
+            boundary_matches(&digits, "-12").len(),
+            1,
+            "the whole number reaches the end of the text"
+        );
+    }
+
+    #[test]
+    fn word_boundary_reads_the_joined_normalized_text() {
+        // The line break between the two lines normalizes to one space,
+        // so it separates words even though no space glyph exists.
+        let split = page_of_lines(&["alpha", "beta"]);
+        assert_eq!(
+            boundary_matches(&split, "alpha").len(),
+            1,
+            "a line break is a word separator"
+        );
+        // A hyphenation join makes one word out of two lines, so the
+        // halves are no longer words of their own.
+        let joined = page_of_lines(&["Over-", "flow"]);
+        assert_eq!(
+            boundary_matches(&joined, "overflow").len(),
+            1,
+            "the joined word is what the bounded search sees"
+        );
+        assert!(
+            boundary_matches(&joined, "over").is_empty(),
+            "half of a joined word is not a word"
+        );
+        // The query is normalized and trimmed before its edges are read,
+        // so padding does not turn the edges into whitespace and disable
+        // the test.
+        assert!(
+            boundary_matches(&split, " eta ").is_empty(),
+            "a padded query is trimmed before its edge characters are read"
+        );
+    }
+
+    #[test]
+    fn word_boundary_keeps_an_accepted_match_that_starts_inside_a_rejected_one() {
+        // `a-a` overlaps itself, so on `xa-a-a` the first occurrence
+        // (rejected, glued to `x`) covers the start of the second
+        // (accepted, preceded by a dash). Resuming past the rejected span
+        // rather than past its first character would drop the good one.
+        let page = page_of_lines(&["xa-a-a"]);
+        let found = boundary_matches(&page, "a-a");
+        assert_eq!(
+            found.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            ["a-a"],
+            "the accepted occurrence overlapping a rejected one survives"
         );
     }
 

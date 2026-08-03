@@ -8,7 +8,7 @@ use pdf_objects::{
 };
 use pdf_redact::{ApplyReport, apply_redactions};
 use pdf_targets::{NormalizedRedactionPlan, normalize_plan};
-use pdf_text::{ExtractedPageText, analyze_page_text, search_page_text};
+use pdf_text::{ExtractedPageText, analyze_page_text, search_page_text_with_options};
 use pdf_writer::save_document;
 use serde::{Deserialize, Serialize};
 
@@ -226,9 +226,27 @@ impl PdfDocument {
     }
 
     /// Searches page text in visual glyph order and returns page-space match geometry.
+    ///
+    /// Matching is case-insensitive, and whitespace-insensitive in both
+    /// directions: a query's own whitespace runs collapse to one space,
+    /// and so do the page's, so a query matches across a line break
+    /// without knowing where the break fell.
     pub fn search_text(&self, page_index: usize, query: &str) -> PdfResult<Vec<TextMatch>> {
+        self.search_text_with_options(page_index, query, &SearchOptions::default())
+    }
+
+    /// Searches page text under caller-chosen options.
+    ///
+    /// See [`SearchOptions::word_boundary`] for the one knob and for what
+    /// it does at a match whose own edges are not alphanumeric.
+    pub fn search_text_with_options(
+        &self,
+        page_index: usize,
+        query: &str,
+        options: &SearchOptions,
+    ) -> PdfResult<Vec<TextMatch>> {
         let extracted = self.cached_page_text(page_index)?;
-        Ok(search_page_text(&extracted, query))
+        Ok(search_page_text_with_options(&extracted, query, options))
     }
 
     /// Applies a redaction plan in place to the opened document.
@@ -287,4 +305,4 @@ pub use pdf_graphics::{Point, Quad, Rect};
 pub use pdf_objects::PdfError;
 pub use pdf_redact::OverlayLabelClip;
 pub use pdf_targets::{FillColor, RedactionMode, RedactionPlan, RedactionTarget};
-pub use pdf_text::{ExtractOptions, TextItem, TextMatch, TextOrder};
+pub use pdf_text::{ExtractOptions, SearchOptions, TextItem, TextMatch, TextOrder};

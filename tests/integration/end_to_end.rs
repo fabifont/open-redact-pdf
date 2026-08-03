@@ -1,4 +1,4 @@
-use open_redact_pdf::{PdfDocument, RedactionPlan, RedactionTarget};
+use open_redact_pdf::{PdfDocument, RedactionPlan, RedactionTarget, SearchOptions};
 use pdf_graphics::Point;
 use pdf_objects::parse_pdf;
 
@@ -66,6 +66,65 @@ fn extracts_text_from_simple_fixture() {
         .expect("text extraction should succeed");
     assert!(extracted.text.contains("Secret Alpha"));
     assert!(extracted.text.contains("Beta Gamma"));
+}
+
+#[test]
+fn word_boundary_search_keeps_whole_words_and_drops_substrings() {
+    // simple-text.pdf reads "Secret Alpha" then "Beta Gamma", so `eta`
+    // exists on the page only inside `Beta`.
+    let document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
+    let bounded = SearchOptions {
+        word_boundary: true,
+    };
+
+    let loose = document
+        .search_text(0, "eta")
+        .expect("search should succeed");
+    assert_eq!(
+        loose.len(),
+        1,
+        "the default search is a substring search and still finds `eta` in `Beta`"
+    );
+    assert!(
+        document
+            .search_text_with_options(0, "eta", &bounded)
+            .expect("search should succeed")
+            .is_empty(),
+        "a bounded search must not redact half of a word"
+    );
+
+    // The option filters matches; it does not move the ones it keeps.
+    let whole = document
+        .search_text_with_options(0, "beta", &bounded)
+        .expect("search should succeed");
+    let unbounded_whole = document
+        .search_text(0, "beta")
+        .expect("search should succeed");
+    assert_eq!(whole.len(), 1, "the whole word survives the boundary test");
+    assert_eq!(whole[0].text, "Beta", "match text keeps the page's case");
+    assert_eq!(
+        whole[0].quads, unbounded_whole[0].quads,
+        "an accepted match carries the same geometry either way"
+    );
+
+    // The boundary test reads the normalized text, where the line break
+    // between the two rows is a single space, so a query can still span
+    // the rows and be bounded at both of its own ends.
+    assert_eq!(
+        document
+            .search_text_with_options(0, "alpha beta", &bounded)
+            .expect("search should succeed")
+            .len(),
+        1,
+        "a line break is a word separator on both sides of the query"
+    );
+    assert!(
+        document
+            .search_text_with_options(0, "lpha beta", &bounded)
+            .expect("search should succeed")
+            .is_empty(),
+        "a query that starts mid-word is still rejected when it spans rows"
+    );
 }
 
 #[test]
