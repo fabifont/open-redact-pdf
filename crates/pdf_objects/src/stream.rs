@@ -522,30 +522,54 @@ fn png_predictor_decode(data: &[u8], parms: &crate::types::PdfDictionary) -> Pdf
     let columns = parms
         .get("Columns")
         .and_then(PdfValue::as_integer)
-        .unwrap_or(1) as usize;
+        .unwrap_or(1);
     let colors = parms
         .get("Colors")
         .and_then(PdfValue::as_integer)
-        .unwrap_or(1) as usize;
+        .unwrap_or(1);
     let bits_per_component = parms
         .get("BitsPerComponent")
         .and_then(PdfValue::as_integer)
-        .unwrap_or(8) as usize;
+        .unwrap_or(8);
 
-    if bits_per_component != 8 {
-        return Err(PdfError::Unsupported(format!(
-            "PNG predictor with BitsPerComponent {bits_per_component} is not supported"
+    if !matches!(bits_per_component, 1 | 2 | 4 | 8 | 16) {
+        return Err(PdfError::Corrupt(format!(
+            "PNG predictor BitsPerComponent {bits_per_component} is not a legal value"
         )));
     }
-    if columns == 0 || colors == 0 {
+    if columns <= 0 || colors <= 0 {
         return Err(PdfError::Corrupt(
             "PNG predictor Columns/Colors must be positive".to_string(),
         ));
     }
-    let bytes_per_pixel = colors; // bits_per_component == 8
-    let row_data_len = columns * bytes_per_pixel;
-    let row_stride = row_data_len + 1; // leading filter byte
+    // Rows are packed MSB-first and padded to a byte boundary, so below
+    // 8 bpc a pixel is narrower than a byte: the row shrinks and the
+    // left neighbour moves closer. At 8 bpc these are the byte-per-
+    // component lengths the predictor started with.
+    //
+    // The lengths are computed in u64 so a hostile /Columns cannot wrap
+    // the product on a 32-bit target (wasm32); a saturated length fails
+    // the row-length check below instead of addressing the wrong bytes.
+    let bits_per_pixel = (colors as u64).saturating_mul(bits_per_component as u64);
+    let bytes_per_pixel = usize::try_from(bits_per_pixel.div_ceil(8))
+        .unwrap_or(usize::MAX)
+        .max(1);
+    let row_bits = (columns as u64).saturating_mul(bits_per_pixel);
+    let row_data_len = usize::try_from(row_bits.div_ceil(8)).unwrap_or(usize::MAX);
+    // Plus the leading filter byte.
+    let Some(row_stride) = row_data_len.checked_add(1) else {
+        return Err(PdfError::Corrupt(
+            "PNG predictor row is wider than this target can address".to_string(),
+        ));
+    };
 
+    // An empty stream decodes to nothing at any row length. Returning
+    // here keeps the row buffers below bounded by the data we actually
+    // have, since a non-empty stream whose length is a multiple of the
+    // stride proves the stride is no larger than the stream.
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
     if data.len() % row_stride != 0 {
         return Err(PdfError::Corrupt(format!(
             "PNG predictor row length mismatch: data={} stride={row_stride}",
@@ -730,6 +754,83 @@ mod tests {
         let stream = make_stream(dict, compressed);
         let decoded = decode_stream(&stream).expect("decode");
         assert_eq!(decoded, original.to_vec());
+    }
+
+    fn predictor_parms(predictor: i64, colors: i64, bits: i64, columns: i64) -> PdfValue {
+        let mut parms = PdfDictionary::new();
+        parms.insert("Predictor".to_string(), PdfValue::Integer(predictor));
+        parms.insert("Colors".to_string(), PdfValue::Integer(colors));
+        parms.insert("BitsPerComponent".to_string(), PdfValue::Integer(bits));
+        parms.insert("Columns".to_string(), PdfValue::Integer(columns));
+        PdfValue::Dictionary(parms)
+    }
+
+    #[test]
+    fn png_predictor_sub_byte_gray1() {
+        // 10 columns, 1 colour, 1 bpc: 2 data bytes per row (the last
+        // row byte is padding) plus the type byte. Row 1 uses Up
+        // filtering against row 0.
+        let raw_rows: [[u8; 2]; 2] = [[0b1010_1010, 0b1100_0000], [0b0101_0101, 0b0100_0000]];
+        let mut data = Vec::new();
+        data.push(0x00); // None
+        data.extend_from_slice(&raw_rows[0]);
+        data.push(0x02); // Up
+        let up: Vec<u8> = raw_rows[1]
+            .iter()
+            .zip(raw_rows[0].iter())
+            .map(|(cur, prev)| cur.wrapping_sub(*prev))
+            .collect();
+        data.extend_from_slice(&up);
+
+        let parms = predictor_parms(15, 1, 1, 10);
+        let decoded = apply_predictor(&data, Some(&parms)).expect("1 bpc predictor");
+        assert_eq!(
+            decoded,
+            vec![0b1010_1010, 0b1100_0000, 0b0101_0101, 0b0100_0000]
+        );
+    }
+
+    #[test]
+    fn png_predictor_sub_byte_rgb4_left_neighbour_is_two_bytes_back() {
+        // 4 columns, 3 colours, 4 bpc: 12 bits per pixel, so the left
+        // neighbour sits ceil(12 / 8) = 2 bytes back and a row is
+        // ceil(4 * 12 / 8) = 6 bytes. Reading the distance as `colors`
+        // (3, the 8 bpc answer) decodes to different bytes.
+        let raw: [u8; 6] = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC];
+        let mut data = vec![0x01]; // Sub
+        for (index, byte) in raw.iter().enumerate() {
+            let left = if index >= 2 { raw[index - 2] } else { 0 };
+            data.push(byte.wrapping_sub(left));
+        }
+
+        let parms = predictor_parms(15, 3, 4, 4);
+        let decoded = apply_predictor(&data, Some(&parms)).expect("4 bpc predictor");
+        assert_eq!(decoded, raw.to_vec());
+    }
+
+    #[test]
+    fn png_predictor_illegal_bit_depth_is_corrupt() {
+        // 3 is not a legal /BitsPerComponent anywhere in PDF, so the
+        // stream is malformed rather than merely outside our subset.
+        let parms = predictor_parms(15, 1, 3, 4);
+        match apply_predictor(&[0x00, 0x00, 0x00], Some(&parms)) {
+            Err(PdfError::Corrupt(msg)) => assert!(msg.contains("BitsPerComponent"), "got: {msg}"),
+            other => panic!("expected Corrupt, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tiff_predictor_at_one_bit_stays_unsupported() {
+        // Sub-byte TIFF prediction differs from the byte-wise rule (it
+        // subtracts the previous sample, not the previous byte), and no
+        // real file has been seen carrying it.
+        let parms = predictor_parms(2, 1, 1, 10);
+        match apply_predictor(&[0xAA, 0xC0], Some(&parms)) {
+            Err(PdfError::Unsupported(msg)) => {
+                assert!(msg.contains("TIFF predictor"), "got: {msg}")
+            }
+            other => panic!("expected Unsupported, got: {other:?}"),
+        }
     }
 
     #[test]

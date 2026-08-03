@@ -3493,7 +3493,7 @@ fn build_partial_image_gray1_pdf(width: u32, height: u32) -> Vec<u8> {
 
 #[test]
 fn unsupported_image_partial_redaction_is_counted_and_warned() {
-    let pdf = build_partial_image_gray1_pdf(32, 32);
+    let pdf = build_partial_image_jbig2_pdf(32, 32);
     let mut document = PdfDocument::open(&pdf).expect("fixture should open");
     let report = document
         .apply_redactions(RedactionPlan {
@@ -3510,7 +3510,7 @@ fn unsupported_image_partial_redaction_is_counted_and_warned() {
         })
         .expect("apply should succeed");
     // The 40x40 rect covers only part of the 160x160 drawn image, the
-    // codec (1 bpc) is outside the masking subset, so the whole image is
+    // codec (JBIG2) is outside the masking subset, so the whole image is
     // dropped. That must land in the dedicated counter with a warning.
     assert_eq!(report.image_draws_removed_unsupported, 1);
     assert_eq!(report.image_draws_removed, 0);
@@ -3521,6 +3521,14 @@ fn unsupported_image_partial_redaction_is_counted_and_warned() {
             .iter()
             .any(|w| w.contains("removed entirely instead of partially masked")),
         "expected an unsupported fallback warning, got: {:?}",
+        report.warnings
+    );
+    // The warning has to name the blocker, not just the fallback: a
+    // reader who sees this needs to know which codec cost them the
+    // pixels.
+    assert!(
+        report.warnings.iter().any(|w| w.contains("JBIG2Decode")),
+        "expected the warning to name the codec, got: {:?}",
         report.warnings
     );
 }
@@ -3597,6 +3605,13 @@ fn build_partial_image_jpeg_pdf(width: u32, height: u32) -> Vec<u8> {
 }
 
 fn page_image_stream(document: &pdf_objects::ParsedDocument) -> &pdf_objects::PdfStream {
+    page_image_stream_named(document, "Im1")
+}
+
+fn page_image_stream_named<'a>(
+    document: &'a pdf_objects::ParsedDocument,
+    name: &str,
+) -> &'a pdf_objects::PdfStream {
     use pdf_objects::{PdfObject, PdfValue};
     let page = &document.pages[0];
     let xobjects_value = page
@@ -3607,14 +3622,16 @@ fn page_image_stream(document: &pdf_objects::ParsedDocument) -> &pdf_objects::Pd
         .file
         .resolve_dict(xobjects_value)
         .expect("XObject resolves to dict");
-    let im1 = xobjects.get("Im1").expect("Im1 entry present");
-    let image_ref = match im1 {
+    let entry = xobjects
+        .get(name)
+        .unwrap_or_else(|| panic!("/{name} entry present"));
+    let image_ref = match entry {
         PdfValue::Reference(r) => *r,
-        _ => panic!("Im1 must be an indirect reference"),
+        _ => panic!("/{name} must be an indirect reference"),
     };
     match document.file.get_object(image_ref).expect("image obj") {
         PdfObject::Stream(stream) => stream,
-        _ => panic!("Im1 should be a stream"),
+        _ => panic!("/{name} should be a stream"),
     }
 }
 
@@ -4933,4 +4950,309 @@ fn overlay_isolated_from_unbalanced_clipping_path() {
         big_q_count >= 2,
         "expected outer `Q` + overlay `Q`, got {big_q_count} in: {text}"
     );
+}
+
+// ---------------------------------------------------------------------
+// Sub-byte bit depths.
+//
+// Scanned pages are 1 bit per component far more often than 8, and the
+// packed writer masks at native depth: /BitsPerComponent and
+// /ColorSpace survive the rewrite untouched. The helpers below unpack
+// saved rows into per-component samples so the assertions read the same
+// way at any depth.
+// ---------------------------------------------------------------------
+
+/// Unpack MSB-first packed rows, each padded to a byte boundary, into
+/// one u16 per component sample.
+fn unpack_image_samples(data: &[u8], width: u32, height: u32, components: u8, bpc: u8) -> Vec<u16> {
+    let per_row = width as usize * components as usize;
+    let stride = (per_row * bpc as usize).div_ceil(8);
+    let mut samples = Vec::with_capacity(per_row * height as usize);
+    for y in 0..height as usize {
+        let row = &data[y * stride..(y + 1) * stride];
+        for index in 0..per_row {
+            let start = index * bpc as usize;
+            let mut value = 0u16;
+            for bit in 0..bpc as usize {
+                let pos = start + bit;
+                value = (value << 1) | u16::from((row[pos / 8] >> (7 - pos % 8)) & 1);
+            }
+            samples.push(value);
+        }
+    }
+    samples
+}
+
+/// Inverse of [`unpack_image_samples`], used to build the fixtures.
+fn pack_image_samples(
+    samples: &[u16],
+    width: u32,
+    height: u32,
+    components: u8,
+    bpc: u8,
+) -> Vec<u8> {
+    let per_row = width as usize * components as usize;
+    let stride = (per_row * bpc as usize).div_ceil(8);
+    let mut data = vec![0u8; stride * height as usize];
+    for y in 0..height as usize {
+        for index in 0..per_row {
+            let value = samples[y * per_row + index];
+            let start = index * bpc as usize;
+            for bit in 0..bpc as usize {
+                if (value >> (bpc as usize - 1 - bit)) & 1 == 1 {
+                    let pos = start + bit;
+                    data[y * stride + pos / 8] |= 1 << (7 - pos % 8);
+                }
+            }
+        }
+    }
+    data
+}
+
+/// Decode the named page image from saved PDF bytes and unpack its
+/// packed rows into per-component u16 samples, so assertions are bit
+/// depth agnostic. Returns (width, height, bpc, components, samples).
+fn decode_image_samples(saved: &[u8], name: &str) -> (u32, u32, u8, u8, Vec<u16>) {
+    let document = parse_pdf(saved).expect("saved PDF should reopen");
+    let stream = page_image_stream_named(&document, name);
+    let integer = |key: &str| stream.dict.get(key).and_then(|value| value.as_integer());
+    let width = integer("Width").expect("image /Width") as u32;
+    let height = integer("Height").expect("image /Height") as u32;
+    let bpc = integer("BitsPerComponent").unwrap_or(8) as u8;
+    let components = match stream
+        .dict
+        .get("ColorSpace")
+        .and_then(|value| value.as_name())
+    {
+        Some("DeviceGray") => 1u8,
+        Some("DeviceRGB") => 3,
+        Some("DeviceCMYK") => 4,
+        other => panic!("decode_image_samples cannot read /ColorSpace {other:?}"),
+    };
+    let data = pdf_objects::decode_stream(stream).expect("decode image");
+    let samples = unpack_image_samples(&data, width, height, components, bpc);
+    (width, height, bpc, components, samples)
+}
+
+/// Component `c` of pixel `(x, y)` is `(3x + 5y + 7c) mod 16`, which
+/// changes along every axis so a mask that slips a row, a column or a
+/// component shows up in the untouched samples.
+fn image_gradient_rgb4_samples(width: u32, height: u32) -> Vec<u16> {
+    let mut samples = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            for component in 0..3u32 {
+                samples.push(((3 * x + 5 * y + 7 * component) % 16) as u16);
+            }
+        }
+    }
+    samples
+}
+
+fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = i32::from(a) + i32::from(b) - i32::from(c);
+    let pa = (p - i32::from(a)).abs();
+    let pb = (p - i32::from(b)).abs();
+    let pc = (p - i32::from(c)).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Encode packed rows with the PNG predictor, cycling the per-row filter
+/// type through None, Sub, Up, Average and Paeth. `bytes_per_pixel` is
+/// the left-neighbour distance the decoder has to derive from the bit
+/// depth, `ceil(colors * bpc / 8)`, which is not `colors` below 8 bpc.
+fn png_predict_rows(raw: &[u8], row_len: usize, bytes_per_pixel: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + raw.len().div_ceil(row_len.max(1)));
+    let mut prev = vec![0u8; row_len];
+    for (y, row) in raw.chunks(row_len).enumerate() {
+        let filter = (y % 5) as u8;
+        out.push(filter);
+        for index in 0..row_len {
+            let left = if index >= bytes_per_pixel {
+                row[index - bytes_per_pixel]
+            } else {
+                0
+            };
+            let up = prev[index];
+            let up_left = if index >= bytes_per_pixel {
+                prev[index - bytes_per_pixel]
+            } else {
+                0
+            };
+            let predicted = match filter {
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => png_paeth(left, up, up_left),
+                _ => 0,
+            };
+            out.push(row[index].wrapping_sub(predicted));
+        }
+        prev.copy_from_slice(row);
+    }
+    out
+}
+
+/// 4 bpc DeviceRGB: 12 bits per pixel, so rows are ceil(width * 12 / 8)
+/// bytes and the predictor's left neighbour is 2 bytes back. The PNG
+/// predictor is part of the fixture on purpose: a sub-byte image that
+/// carries one fails inside decode_stream before the mask path ever
+/// sees bytes unless the predictor knows its own bit depth.
+fn build_partial_image_rgb4_pdf(width: u32, height: u32) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write as _;
+
+    let raw = pack_image_samples(
+        &image_gradient_rgb4_samples(width, height),
+        width,
+        height,
+        3,
+        4,
+    );
+    let row_len = (width as usize * 3 * 4).div_ceil(8);
+    let predicted = png_predict_rows(&raw, row_len, 2);
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&predicted).unwrap();
+    let compressed = encoder.finish().unwrap();
+    build_partial_image_pdf(
+        width,
+        height,
+        &format!(
+            "/ColorSpace /DeviceRGB /BitsPerComponent 4 /Filter /FlateDecode \
+             /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 4 /Columns {width} >>"
+        ),
+        &compressed,
+    )
+}
+
+/// A 1 bpc DeviceGray image wearing /JBIG2Decode. The stream bytes are a
+/// placeholder because nothing decodes them: check_mask_support rejects
+/// the filter name first, which is precisely what makes this an honest
+/// stand-in for a codec the engine cannot read.
+fn build_partial_image_jbig2_pdf(width: u32, height: u32) -> Vec<u8> {
+    build_partial_image_pdf(
+        width,
+        height,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+        &[0u8; 8],
+    )
+}
+
+/// Page-space rect covering image pixels x in 3..10 and y in 5..11 of a
+/// 32x32 image drawn 160pt wide at (72, 600), so 5pt per pixel. Inset
+/// half a point on every side so float noise cannot push the floor/ceil
+/// pixel mapping either way. At 4 bpc RGB both x edges land mid-byte.
+fn mid_byte_rect_plan() -> RedactionPlan {
+    RedactionPlan {
+        targets: vec![RedactionTarget::Rect {
+            page_index: 0,
+            x: 87.5,
+            y: 705.5,
+            width: 34.0,
+            height: 29.0,
+            label: None,
+        }],
+        remove_intersecting_annotations: Some(false),
+        strip_metadata: Some(false),
+        strip_attachments: Some(false),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn gray1_image_partial_redaction_is_masked() {
+    let pdf = build_partial_image_gray1_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    // The saved dictionary still says 1 bpc DeviceGray: masking happens
+    // at native depth, so neither entry is rewritten.
+    let (width, height, bpc, components, samples) = decode_image_samples(&saved, "Im1");
+    assert_eq!((width, height, bpc, components), (32, 32, 1, 1));
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            // The fixture is all bits set (white); black at 1 bpc is 0.
+            let inside = (16..32).contains(&x) && (0..16).contains(&y);
+            let expected = if inside { 0 } else { 1 };
+            assert_eq!(samples[(y * 32 + x) as usize], expected, "pixel ({x},{y})");
+        }
+    }
+    assert_saved_image_is_plain_flate(&saved);
+}
+
+#[test]
+fn full_cover_gray1_image_drops_to_n() {
+    let pdf = build_partial_image_gray1_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    // Cover the entire image (and then some).
+    let report = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 50.0,
+                y: 580.0,
+                width: 200.0,
+                height: 200.0,
+                label: None,
+            }],
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: Some(false),
+            strip_attachments: Some(false),
+            ..Default::default()
+        })
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 0);
+    assert_eq!(
+        report.image_draws_removed, 1,
+        "image should be fully dropped"
+    );
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+}
+
+#[test]
+fn partial_image_rgb4_masks_pixels() {
+    let pdf = build_partial_image_rgb4_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(mid_byte_rect_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    let (width, height, bpc, components, samples) = decode_image_samples(&saved, "Im1");
+    assert_eq!((width, height, bpc, components), (32, 32, 4, 3));
+    let original = image_gradient_rgb4_samples(32, 32);
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            for component in 0..3u32 {
+                let index = ((y * 32 + x) * 3 + component) as usize;
+                // Black at 4 bpc through the default decode is sample 0.
+                let inside = (3..10).contains(&x) && (5..11).contains(&y);
+                let expected = if inside { 0 } else { original[index] };
+                assert_eq!(
+                    samples[index], expected,
+                    "sample ({x},{y}) component {component}"
+                );
+            }
+        }
+    }
+    assert_saved_image_is_plain_flate(&saved);
 }

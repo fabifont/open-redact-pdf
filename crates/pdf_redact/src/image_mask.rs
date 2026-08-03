@@ -15,9 +15,12 @@
 //! Supported formats:
 //! - Raw (no `/Filter`) raster and any chain of the text-safe filters
 //!   `FlateDecode`, `LZWDecode`, `RunLengthDecode`, `ASCII85Decode` and
-//!   `ASCIIHexDecode`, with optional TIFF / PNG predictor, at 8 bits per
-//!   component, in `/DeviceGray`, `/DeviceRGB`, or `/DeviceCMYK`. The
-//!   masked stream is always re-encoded as predictor-free `FlateDecode`.
+//!   `ASCIIHexDecode`, with optional TIFF / PNG predictor, at 1, 2, 4 or
+//!   8 bits per component, in `/DeviceGray`, `/DeviceRGB`, or
+//!   `/DeviceCMYK`. Sub-byte depths are masked at their native depth, so
+//!   `/BitsPerComponent` and `/ColorSpace` survive the rewrite; only the
+//!   masked stream changes, and it is always re-encoded as
+//!   predictor-free `FlateDecode`.
 //! - `DCTDecode` (JPEG) at 8 bits per component, decoded via
 //!   `jpeg-decoder` and re-emitted via `jpeg-encoder` at quality 85.
 //!
@@ -26,9 +29,9 @@
 //! rather than its complement. A decode array that cannot be inverted,
 //! and any decode array at all on the JPEG path, is `Unsupported`.
 //!
-//! Anything else (`/Indexed`, `/ICCBased`, `BitsPerComponent != 8`,
-//! `JBIG2Decode`, `JPXDecode`, `CCITTFaxDecode`, etc.) returns
-//! `Unsupported`.
+//! Anything else (`/Indexed`, `/ICCBased`, 16 bits per component, a
+//! sub-byte `DCTDecode` image, `JBIG2Decode`, `JPXDecode`,
+//! `CCITTFaxDecode`, etc.) returns `Unsupported`.
 
 use jpeg_decoder::{Decoder as JpegDecoder, PixelFormat};
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};

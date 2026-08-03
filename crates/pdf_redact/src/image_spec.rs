@@ -245,10 +245,26 @@ pub(crate) fn check_mask_support(spec: &ImageSpec) -> PdfResult<()> {
             )));
         }
     }
-    if spec.bpc != 8 {
+    // Sub-byte depths are a packed-path capability: the packed writer
+    // masks at native depth, so /BitsPerComponent and /ColorSpace stay
+    // as they were. The JPEG path re-encodes through the decoder's own
+    // 8 bpc sample space, which cannot express them, and 16 bpc stays
+    // out on both paths.
+    let jpeg = matches!(classify_mask_path(spec), Some(MaskPath::Jpeg));
+    let supported = if jpeg {
+        spec.bpc == 8
+    } else {
+        matches!(spec.bpc, 1 | 2 | 4 | 8)
+    };
+    if !supported {
         return Err(PdfError::Unsupported(format!(
-            "Image XObject /BitsPerComponent {} is not supported (only 8)",
-            spec.bpc
+            "Image XObject /BitsPerComponent {} is not supported (only {})",
+            spec.bpc,
+            if jpeg {
+                "8 on the DCTDecode path"
+            } else {
+                "1, 2, 4 and 8"
+            }
         )));
     }
     check_decode_support(spec)?;
@@ -716,6 +732,37 @@ mod tests {
             };
             assert_eq!(label, *expected, "chain {chain:?}");
         }
+    }
+
+    #[test]
+    fn bit_depth_gate_admits_sub_byte_packed_images_but_not_jpeg() {
+        let file = empty_file();
+        for bpc in [1, 2, 4, 8] {
+            let dict = image_dict(PdfValue::Name("DeviceGray".to_string()), bpc);
+            let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+            assert!(check_mask_support(&spec).is_ok(), "{bpc} bpc packed");
+        }
+        // 16 bpc is legal PDF but stays out: two-byte samples are not
+        // what the fixture corpus or the writer have been exercised on.
+        let dict = image_dict(PdfValue::Name("DeviceGray".to_string()), 16);
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(matches!(err, PdfError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("/BitsPerComponent 16"), "{err}");
+        // Sub-byte depths are a packed-path capability. The JPEG path
+        // re-encodes through the decoder's own 8 bpc sample space, so a
+        // 4 bpc DCTDecode image has to fall back, not mask at 8 and
+        // leave the dictionary claiming 4.
+        let mut dict = image_dict(PdfValue::Name("DeviceGray".to_string()), 4);
+        dict.insert(
+            "Filter".to_string(),
+            PdfValue::Name("DCTDecode".to_string()),
+        );
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(matches!(err, PdfError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("/BitsPerComponent 4"), "{err}");
+        assert!(err.to_string().contains("DCTDecode"), "{err}");
     }
 
     #[test]
