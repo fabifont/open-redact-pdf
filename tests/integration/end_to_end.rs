@@ -6640,3 +6640,278 @@ fn shared_indirect_xobject_dict_survives_for_the_page_that_was_not_redacted() {
     // The original pair still serves page 1, and page 0 has its own.
     assert_eq!(saved_image_count(&saved), 4);
 }
+
+/// A page whose indirect `/XObject` dictionary carries BOTH a Form that
+/// intersects one target and an image partially overlapped by another.
+/// Form redaction inlines that dictionary before the mask loop ever
+/// runs, so this is the shape where the mask loop finds nothing indirect
+/// left to record and the original image would ship unregistered.
+fn build_form_and_partial_image_indirect_dict_pdf() -> Vec<u8> {
+    let page_content = "q\n160 0 0 160 72 600 cm\n/Im1 Do\nQ\nq\n1 0 0 1 300 300 cm\n/Fm1 Do\nQ\n";
+    let form_content = "BT\n/F1 12 Tf\n0 5 Td\n(Form secret) Tj\nET\n";
+
+    let image_data = flate_fixture_bytes(&image_gradient_rgb(32, 32));
+    let mut image_object = format!(
+        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /SMask 7 0 R /Filter /FlateDecode /Length {} >>\nstream\n",
+        image_data.len()
+    )
+    .into_bytes();
+    image_object.extend_from_slice(&image_data);
+    image_object.extend_from_slice(b"\nendstream");
+
+    let mut content_object = format!("<< /Length {} >>\nstream\n", page_content.len()).into_bytes();
+    content_object.extend_from_slice(page_content.as_bytes());
+    content_object.extend_from_slice(b"\nendstream");
+
+    let mut form_object = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 120 20] \
+         /Resources << /Font << /F1 5 0 R >> >> /Length {} >>\nstream\n",
+        form_content.len()
+    )
+    .into_bytes();
+    form_object.extend_from_slice(form_content.as_bytes());
+    form_object.extend_from_slice(b"\nendstream");
+
+    // 1 catalog, 2 pages, 3 page, 4 content, 5 font, 6 image, 7 alpha,
+    // 8 form, 9 the indirect /XObject dict naming the image and the form.
+    let bodies: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> /XObject 9 0 R >> /Contents 4 0 R >>"
+            .to_vec(),
+        content_object,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+        image_object,
+        alpha_image_object(32, 32, &alpha_checkerboard(32, 32)),
+        form_object,
+        b"<< /Im1 6 0 R /Fm1 8 0 R >>".to_vec(),
+    ];
+    assemble_numbered_pdf(&bodies)
+}
+
+/// Two pages that own no `/Resources` at all and inherit one from the
+/// `/Pages` node. Redacting one of them cannot collect the inherited
+/// dictionary: the ancestor still names it, and proving no other page
+/// reads it needs cross-page analysis this engine does not do.
+fn build_inherited_resources_two_page_pdf() -> Vec<u8> {
+    let content = "q\n160 0 0 160 72 600 cm\n/Im1 Do\nQ\n";
+    let mut content_object = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+    content_object.extend_from_slice(content.as_bytes());
+    content_object.extend_from_slice(b"\nendstream");
+
+    let image_data = flate_fixture_bytes(&image_gradient_rgb(32, 32));
+    let mut image_object = format!(
+        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /SMask 9 0 R /Filter /FlateDecode /Length {} >>\nstream\n",
+        image_data.len()
+    )
+    .into_bytes();
+    image_object.extend_from_slice(&image_data);
+    image_object.extend_from_slice(b"\nendstream");
+
+    // 1 catalog, 2 pages (carrying the inherited /Resources), 3 page 0,
+    // 4 content 0, 5 page 1, 6 content 1, 7 the /XObject dict,
+    // 8 image, 9 alpha.
+    let page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ";
+    let mut page0 = page.to_vec();
+    page0.extend_from_slice(b"4 0 R >>");
+    let mut page1 = page.to_vec();
+    page1.extend_from_slice(b"6 0 R >>");
+    let bodies: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] /Resources << /XObject 7 0 R >> >>".to_vec(),
+        page0,
+        content_object.clone(),
+        page1,
+        content_object,
+        b"<< /Im1 8 0 R >>".to_vec(),
+        image_object,
+        alpha_image_object(32, 32, &alpha_checkerboard(32, 32)),
+    ];
+    assemble_numbered_pdf(&bodies)
+}
+
+/// Wrap object bodies numbered 1..=n in a classic-xref PDF whose trailer
+/// names object 1 as the catalog.
+fn assemble_numbered_pdf(bodies: &[Vec<u8>]) -> Vec<u8> {
+    let mut pdf: Vec<u8> = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+    let mut offsets: Vec<usize> = Vec::new();
+    for (index, body) in bodies.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let size = offsets.len() + 1;
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {size} /Root 1 0 R >>\n").as_bytes());
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+/// Assert every one of `object_numbers` is still in the saved file.
+fn assert_objects_present(saved: &[u8], object_numbers: &[u32]) {
+    let document = parse_pdf(saved).expect("saved PDF should reopen");
+    for number in object_numbers {
+        let object_ref = pdf_objects::ObjectRef {
+            object_number: *number,
+            generation: 0,
+        };
+        assert!(
+            document.file.objects.contains_key(&object_ref),
+            "object {number} 0 must survive in the saved file"
+        );
+    }
+}
+
+/// The warning that says a masked image's original raster is still in the
+/// saved file because something this apply could not rewrite names it.
+const SURVIVING_ORIGINAL_WARNING: &str = "remains referenced by shared or inherited resources";
+
+/// Assert page `page_index` still draws the untouched gradient with its
+/// untouched checkerboard alpha.
+fn assert_page_draws_the_original_image(saved: &[u8], page_index: usize) {
+    let parsed = parse_pdf(saved).expect("saved PDF should reopen");
+    let image = page_image_stream_on_page(&parsed, page_index, "Im1");
+    assert_eq!(
+        pdf_objects::decode_stream(image).expect("decode image"),
+        image_gradient_rgb(32, 32),
+        "page {page_index} must still draw the untouched gradient"
+    );
+    let (_, _, _, alpha) = decode_alpha_samples_on_page(saved, page_index, "Im1", "SMask");
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            assert_eq!(
+                alpha[(y * 32 + x) as usize],
+                alpha_checkerboard_sample(x, y),
+                "page {page_index} alpha ({x},{y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn form_rewrite_does_not_strand_the_original_of_a_masked_image() {
+    // Form redaction inlines the page's indirect /XObject dictionary
+    // before the mask loop runs, so the mask loop finds a direct dict and
+    // has nothing indirect of its own to record. The dictionary the Form
+    // rewrite displaced still names the ORIGINAL image, so unless that
+    // rewrite registers it too, the unmasked raster ships.
+    let pdf = build_form_and_partial_image_indirect_dict_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![
+                RedactionTarget::Rect {
+                    page_index: 0,
+                    x: 152.0,
+                    y: 680.0,
+                    width: 80.0,
+                    height: 80.0,
+                    label: None,
+                },
+                RedactionTarget::Rect {
+                    page_index: 0,
+                    x: 295.0,
+                    y: 295.0,
+                    width: 130.0,
+                    height: 30.0,
+                    label: None,
+                },
+            ],
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: Some(false),
+            strip_attachments: Some(false),
+            ..Default::default()
+        })
+        .expect("redaction should succeed");
+    assert_eq!(report.form_xobjects_rewritten, 1, "the Form was redacted");
+    assert_eq!(report.image_draws_masked, 1, "the image was partly masked");
+
+    let saved = document.save().expect("save");
+    // 9 is the /XObject dict the Form rewrite inlined, 6 the image it
+    // named and 7 that image's alpha.
+    assert_objects_absent(&saved, &[6, 7, 9]);
+    assert_eq!(
+        saved_image_count(&saved),
+        2,
+        "only the masked base and its masked alpha may survive"
+    );
+    // Nothing retained the original, so nothing should claim otherwise.
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(SURVIVING_ORIGINAL_WARNING)),
+        "the original was collected, so no survival warning is due: {:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn inherited_resources_keep_the_original_and_the_report_says_so() {
+    // Both pages inherit one /Resources from the /Pages node. Redacting
+    // one page cannot collect that dictionary: the ancestor still names
+    // it, and rewriting an ancestor's resources needs proof no other page
+    // reads them. So the original raster stays, and the caller is told.
+    let pdf = build_inherited_resources_two_page_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "only page 0 is redacted");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(SURVIVING_ORIGINAL_WARNING)),
+        "a surviving original must be reported, got: {:?}",
+        report.warnings
+    );
+
+    let saved = document.save().expect("save");
+    // The inherited chain and everything it names is still live.
+    assert_objects_present(&saved, &[7, 8, 9]);
+    assert_page_draws_the_original_image(&saved, 1);
+    let (_, _, _, masked) = decode_alpha_samples_on_page(&saved, 0, "Im1", "SMask");
+    assert_eq!(masked[16], 255, "page 0 alpha is opaque over the redaction");
+}
+
+#[test]
+fn shared_indirect_page_resources_survive_for_the_page_that_was_not_redacted() {
+    // The other direction of the /Resources registration: two pages share
+    // one indirect /Resources object, so it, the /XObject dict it names,
+    // the original image and its alpha all have to stay.
+    let pdf = build_indirect_xobject_dict_pdf(2, true);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "only page 0 is redacted");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(SURVIVING_ORIGINAL_WARNING)),
+        "a surviving original must be reported, got: {:?}",
+        report.warnings
+    );
+
+    let saved = document.save().expect("save");
+    // 8 is the shared /Resources, 7 the /XObject dict it names.
+    assert_objects_present(&saved, &[5, 6, 7, 8]);
+    assert_page_draws_the_original_image(&saved, 1);
+    assert_eq!(saved_image_count(&saved), 4);
+}

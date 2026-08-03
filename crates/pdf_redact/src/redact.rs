@@ -100,6 +100,9 @@ pub fn apply_redactions(
     // pixels as a dangling indirect object, whether they dangle on their
     // own or behind a resource dictionary nothing reads any more.
     let mut cowed_image_originals: BTreeSet<ObjectRef> = BTreeSet::new();
+    // Every image a partial mask replaced, with the page and names that
+    // asked for it, so the sweep's outcome can be reported per image.
+    let mut masked_originals: Vec<(usize, String, ObjectRef)> = Vec::new();
 
     // Allocated lazily on the first page that actually needs to stamp an
     // overlay label. Shared across pages so the saved PDF contains a single
@@ -151,7 +154,12 @@ pub fn apply_redactions(
         }
         report.form_xobjects_rewritten += form_redactions.len();
         if !form_redactions.is_empty() {
-            override_page_xobject_refs(file, &mut pages[page_index], &form_redactions)?;
+            override_page_xobject_refs(
+                file,
+                &mut pages[page_index],
+                &form_redactions,
+                &mut cowed_image_originals,
+            )?;
         }
 
         let glyph_removals = collect_glyph_removals(&page_glyphs, &targets);
@@ -226,7 +234,13 @@ pub fn apply_redactions(
                 plan.fill_color,
                 &mut report.warnings,
             ) {
-                Ok(()) => {}
+                Ok(()) => {
+                    masked_originals.push((
+                        page_index,
+                        names.iter().cloned().collect::<Vec<_>>().join(", "),
+                        *original_ref,
+                    ));
+                }
                 Err(PdfError::Unsupported(reason)) => {
                     for name in names {
                         fallback_image_to_drop(&mut operations, name);
@@ -351,8 +365,42 @@ pub fn apply_redactions(
     if !cowed_image_originals.is_empty() {
         prune_unreferenced_images(file, &cowed_image_originals);
     }
+    report_surviving_masked_originals(file, &masked_originals, &mut report.warnings);
 
     Ok(report)
+}
+
+/// Report every partially masked image whose ORIGINAL stream survived
+/// the sweep, because something the apply did not rewrite still names
+/// it: another page that draws the same image, or a `/Resources`
+/// dictionary shared with, or inherited from, an ancestor `/Pages` node.
+///
+/// The sweep is deliberately conservative here. Rewriting or dropping an
+/// ancestor's resources would need proof that no other page still reads
+/// them, which needs cross-page content analysis this engine does not
+/// do, and getting it wrong breaks a page that never asked to be
+/// redacted. So the original raster stays in the file, and the caller is
+/// told rather than left to assume it went away: a redaction consumer
+/// who does not know the unmasked pixels are still there cannot decide
+/// what to do about them.
+fn report_surviving_masked_originals(
+    file: &PdfFile,
+    masked_originals: &[(usize, String, ObjectRef)],
+    warnings: &mut Vec<String>,
+) {
+    let mut reported: BTreeSet<ObjectRef> = BTreeSet::new();
+    for (page_index, name_list, original_ref) in masked_originals {
+        if !file.objects.contains_key(original_ref) {
+            continue;
+        }
+        if !reported.insert(*original_ref) {
+            continue;
+        }
+        warnings.push(format!(
+            "page {page_index}: image(s) {name_list}: original image object remains \
+             referenced by shared or inherited resources and is not removed from the file"
+        ));
+    }
 }
 
 /// Check every overlay label and its concrete text frame, so unsupported text
@@ -910,28 +958,38 @@ fn rewire_page_xobject(
     // writer emits the updated XObject pointer.
     let page_ref = pages[page_index].page_ref;
     let updated_resources = pages[page_index].resources.clone();
+    write_page_resources_inline(file, page_ref, updated_resources, stale)
+}
+
+/// Write `resources` into the page object as a direct dictionary,
+/// recording an indirect `/Resources` object the write displaces.
+///
+/// The page now carries its own copy, so the object it used to point at
+/// is stranded, and a stranded `/Resources` still names every resource
+/// dictionary it held. Left in the file that keeps an original image
+/// reachable, and the writer emits every object it holds whether or not
+/// anything reads it. Recording the ref only proposes it to the sweep,
+/// which drops what nothing references, so a `/Resources` object another
+/// page or an ancestor `/Pages` node still names survives untouched.
+fn write_page_resources_inline(
+    file: &mut PdfFile,
+    page_ref: ObjectRef,
+    resources: PdfDictionary,
+    stale: &mut BTreeSet<ObjectRef>,
+) -> PdfResult<()> {
     match file.get_object_mut(page_ref)? {
         PdfObject::Value(PdfValue::Dictionary(page_dict)) => {
-            // The page's own `/Resources` may itself be indirect. Writing
-            // the updated copy inline strands that object too, and it
-            // still points at the `/XObject` dictionary replaced above,
-            // which would keep the whole stale chain reachable.
             if let Some(PdfValue::Reference(resources_ref)) = page_dict.get("Resources") {
                 stale.insert(*resources_ref);
             }
-            page_dict.insert(
-                "Resources".to_string(),
-                PdfValue::Dictionary(updated_resources),
-            );
+            page_dict.insert("Resources".to_string(), PdfValue::Dictionary(resources));
+            Ok(())
         }
-        _ => {
-            return Err(PdfError::Corrupt(format!(
-                "page {} {} is not a dictionary",
-                page_ref.object_number, page_ref.generation
-            )));
-        }
+        _ => Err(PdfError::Corrupt(format!(
+            "page {} {} is not a dictionary",
+            page_ref.object_number, page_ref.generation
+        ))),
     }
-    Ok(())
 }
 
 /// Rewrite the `Do` invocation that targets `name` to a no-op `n`.
@@ -2456,15 +2514,28 @@ fn redact_form_xobject(
     Ok((new_ref, glyphs_removed_total))
 }
 
+/// Repoint the page's `/XObject` names at the per-page Form copies.
+///
+/// This inlines both the `/XObject` map and the page's `/Resources`, so
+/// like [`rewire_page_xobject`] it strands whatever indirect objects
+/// those replaced, and a stranded `/XObject` map still names the
+/// ORIGINAL images. It runs before the partial-mask loop on the same
+/// page, so without this registration a page carrying both a redacted
+/// Form and a partially masked image would leave the mask loop nothing
+/// indirect left to record, and the unmasked original would ship.
 fn override_page_xobject_refs(
     file: &mut PdfFile,
     page: &mut PageInfo,
     redactions: &[FormRedaction],
+    stale: &mut BTreeSet<ObjectRef>,
 ) -> PdfResult<()> {
     let existing_xobject: PdfDictionary = match page.resources.get("XObject") {
         Some(value) => file.resolve_dict(value).cloned().unwrap_or_default(),
         None => PdfDictionary::new(),
     };
+    if let Some(PdfValue::Reference(xobjects_ref)) = page.resources.get("XObject") {
+        stale.insert(*xobjects_ref);
+    }
     let mut new_xobject = existing_xobject;
     for redaction in redactions {
         new_xobject.insert(
@@ -2484,16 +2555,7 @@ fn override_page_xobject_refs(
     page.resources = new_resources.clone();
 
     let page_ref = page.page_ref;
-    match file.get_object_mut(page_ref)? {
-        PdfObject::Value(PdfValue::Dictionary(page_dict)) => {
-            page_dict.insert("Resources".to_string(), PdfValue::Dictionary(new_resources));
-            Ok(())
-        }
-        _ => Err(PdfError::Corrupt(format!(
-            "page {} {} is not a dictionary",
-            page_ref.object_number, page_ref.generation
-        ))),
-    }
+    write_page_resources_inline(file, page_ref, new_resources, stale)
 }
 
 /// Rejects documents whose default Optional Content configuration marks any
