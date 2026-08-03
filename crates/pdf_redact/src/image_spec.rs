@@ -118,7 +118,16 @@ pub(crate) fn resolve_image_spec(
     resources: &PdfDictionary,
     dict: &PdfDictionary,
 ) -> PdfResult<ImageSpec> {
-    if dict.get("Subtype").and_then(PdfValue::as_name) != Some("Image") {
+    // Resolved, like the `/Subtype` read that classified this XObject as an
+    // image in the first place (`load_xobjects`). A guard that reads only
+    // the direct spelling would refuse the very dictionary that read sent
+    // here.
+    if dict
+        .get("Subtype")
+        .and_then(|value| file.resolve(value).ok())
+        .and_then(PdfValue::as_name)
+        != Some("Image")
+    {
         return Err(PdfError::Unsupported(
             "image-mask path requires /Subtype /Image".to_string(),
         ));
@@ -705,6 +714,28 @@ mod tests {
         assert_eq!(spec.color_space, ImageColorSpace::DeviceRgb);
         assert_eq!(spec.color_space.components(), Some(3));
         assert!(check_mask_support(&spec).is_ok());
+    }
+
+    #[test]
+    fn accepts_an_image_whose_subtype_is_indirect() {
+        // `load_xobjects` resolves `/Subtype` before it decides an XObject
+        // is an image and sends its dictionary here. A guard reading only
+        // the direct spelling would then refuse a dictionary that read
+        // already accepted, failing the whole apply on a document whose
+        // only unusual trait is where it put a name.
+        let mut file = empty_file();
+        file.insert_object(
+            ObjectRef::new(1, 0),
+            PdfObject::Value(PdfValue::Name("Image".to_string())),
+        );
+        let resources = PdfDictionary::default();
+        let mut dict = image_dict(PdfValue::Name("DeviceRGB".to_string()), 8);
+        dict.insert(
+            "Subtype".to_string(),
+            PdfValue::Reference(ObjectRef::new(1, 0)),
+        );
+        let spec = resolve_image_spec(&file, &resources, &dict).expect("indirect /Subtype");
+        assert_eq!(spec.color_space, ImageColorSpace::DeviceRgb);
     }
 
     #[test]

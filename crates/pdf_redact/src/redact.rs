@@ -1165,9 +1165,7 @@ fn load_xobjects(
                 ));
             }
         };
-        let subtype = stream
-            .dict
-            .get("Subtype")
+        let subtype = resolved_entry(file, &stream.dict, "Subtype")
             .and_then(PdfValue::as_name)
             .unwrap_or("");
         let kind = match subtype {
@@ -1176,8 +1174,8 @@ fn load_xobjects(
                 dict: stream.dict.clone(),
             },
             "Form" => XObjectKind::Form {
-                bbox: parse_form_bbox(&stream.dict),
-                matrix: parse_form_matrix(&stream.dict),
+                bbox: parse_form_bbox(file, &stream.dict),
+                matrix: parse_form_matrix(file, &stream.dict),
             },
             other => {
                 return Err(PdfError::Unsupported(format!(
@@ -1190,12 +1188,32 @@ fn load_xobjects(
     Ok(output)
 }
 
-fn parse_form_bbox(dict: &PdfDictionary) -> Rect {
-    // Default to the unit square when the BBox is missing or malformed. Any
-    // intersection test against a user target will either correctly return
-    // true (when the target covers the origin) or correctly return false
-    // otherwise, which is the most conservative safe fallback.
-    let Some(PdfValue::Array(values)) = dict.get("BBox") else {
+/// A dictionary entry, resolved through the file when it is an indirect
+/// reference. A reference that does not resolve to a value reads as an
+/// absent entry.
+///
+/// Extraction resolves the same Form stream dictionary entries
+/// (`pdf_text`), and the two sides have to agree: a Form whose placement
+/// only one of them can read is a Form the apply pass copies, counts as
+/// rewritten, and leaves every glyph in.
+fn resolved_entry<'a>(
+    file: &'a PdfFile,
+    dict: &'a PdfDictionary,
+    key: &str,
+) -> Option<&'a PdfValue> {
+    file.resolve(dict.get(key)?).ok()
+}
+
+fn parse_form_bbox(file: &PdfFile, dict: &PdfDictionary) -> Rect {
+    // Default to the unit square when the BBox is missing or malformed.
+    // This is not a conservative fallback: for a Form whose content sits
+    // away from the origin it is the permissive answer, because the
+    // intersection test then misses every target that does not cover the
+    // origin and the Form is left alone. It stands only because a BBox
+    // the reader cannot read at all is a corrupt file rather than a
+    // spelling choice, and resolving indirection removes the one spelling
+    // that used to land here legitimately.
+    let Some(PdfValue::Array(values)) = resolved_entry(file, dict, "BBox") else {
         return Rect {
             x: 0.0,
             y: 0.0,
@@ -1237,8 +1255,8 @@ fn parse_form_bbox(dict: &PdfDictionary) -> Rect {
     }
 }
 
-fn parse_form_matrix(dict: &PdfDictionary) -> Matrix {
-    let Some(PdfValue::Array(values)) = dict.get("Matrix") else {
+fn parse_form_matrix(file: &PdfFile, dict: &PdfDictionary) -> Matrix {
+    let Some(PdfValue::Array(values)) = resolved_entry(file, dict, "Matrix") else {
         return Matrix::identity();
     };
     if values.len() != 6 {
@@ -2440,7 +2458,7 @@ fn redact_form_xobject(
         }
     };
 
-    let form_matrix = parse_form_matrix(&original.dict);
+    let form_matrix = parse_form_matrix(file, &original.dict);
     // CTM active while interpreting this Form's content stream.
     let form_invocation_ctm = form_matrix.multiply(base_ctm);
 

@@ -7675,3 +7675,52 @@ fn an_indirect_descendant_font_chain_still_extracts_and_measures() {
         glyphs[1].bbox
     );
 }
+
+/// The Form of [`build_form_dict_entry_pdf`] shifted 130pt right of its
+/// `Do`, so its text sits at x 430 rather than x 300 and the two
+/// placements cannot be confused for one another.
+const SHIFTED_FORM_MATRIX: &str = "[1 0 0 1 130 0]";
+
+/// Covers the shifted Form's BBox with a margin: page-space x 425..555,
+/// y 295..325 against a quad of x 430..550, y 300..320.
+fn shifted_form_strip_plan() -> RedactionPlan {
+    strip_plan(vec![RedactionTarget::Rect {
+        page_index: 0,
+        x: 425.0,
+        y: 295.0,
+        width: 130.0,
+        height: 30.0,
+        label: None,
+    }])
+}
+
+#[test]
+fn an_indirect_form_matrix_redacts_exactly_as_the_direct_one_does() {
+    // Extraction resolves a Form's /Matrix through the file, so it knows
+    // where the Form's text really is. If the apply path does not, the two
+    // disagree about the placement, and they disagree in the direction
+    // that ships text: the Form is found, copied and counted as
+    // rewritten while not one of its glyphs is attributed to it, and the
+    // overlay goes down over live text.
+    let direct = build_form_dict_entry_pdf("/Form", SHIFTED_FORM_MATRIX, &[]);
+    let indirect = build_form_dict_entry_pdf("/Form", "7 0 R", &[SHIFTED_FORM_MATRIX]);
+
+    let mut reports = Vec::new();
+    for (label, pdf) in [("direct", direct), ("indirect", indirect)] {
+        let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+        let report = document
+            .apply_redactions(shifted_form_strip_plan())
+            .expect("redaction should succeed");
+        let saved = document.save().expect("save");
+        assert!(
+            !saved_bytes_contain(&saved, FORM_SECRET),
+            "{label}: the Form's text must not survive the redaction"
+        );
+        reports.push((label, report));
+    }
+
+    for (label, report) in &reports {
+        assert_eq!(report.form_xobjects_rewritten, 1, "{label}");
+        assert_eq!(report.text_glyphs_removed, 11, "{label}");
+    }
+}
