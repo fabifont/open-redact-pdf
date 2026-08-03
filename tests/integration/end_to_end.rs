@@ -7154,6 +7154,10 @@ fn nested_redacted_form_originals_cascade_out_of_the_file() {
         report.form_xobjects_rewritten, 1,
         "one top-level Form invocation was rewritten"
     );
+    // Both Forms had their text removed: 11 glyphs for the outer plus 12
+    // for the inner. The inner count is what proves the recursion carried
+    // the redaction all the way down, not just the copy.
+    assert_eq!(report.text_glyphs_removed, 23);
 
     let saved = document.save().expect("save");
     // 6 is the outer Form, 7 the inner one it named.
@@ -7165,5 +7169,158 @@ fn nested_redacted_form_originals_cascade_out_of_the_file() {
     assert!(
         !saved_bytes_contain(&saved, b"Inner secret"),
         "the unredacted inner Form content must not survive"
+    );
+}
+
+/// An uncompressed outer Form drawing `Form secret` and then invoking
+/// /Fm2, with its `/Resources` entry supplied by the caller so the same
+/// shape can be built with a direct dictionary or an indirect one.
+fn nested_outer_form_object(resources_entry: &str) -> Vec<u8> {
+    let content = "BT\n/F1 12 Tf\n0 5 Td\n(Form secret) Tj\nET\nq\n1 0 0 1 0 0 cm\n/Fm2 Do\nQ\n";
+    let mut object = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 120 20] /Resources {resources_entry} \
+         /Length {} >>\nstream\n",
+        content.len()
+    )
+    .into_bytes();
+    object.extend_from_slice(content.as_bytes());
+    object.extend_from_slice(b"\nendstream");
+    object
+}
+
+/// Page 0 draws outer Form 6, which draws inner Form 7. Page 1 draws
+/// Form 7 DIRECTLY and is not redacted. So the outer original loses its
+/// last referent and is collected while the inner original is legitimately
+/// retained: the shape where reporting only the outer one reports nothing.
+fn build_nested_form_with_shared_inner_pdf() -> Vec<u8> {
+    let bodies: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 2 /Kids [3 0 R 8 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        plain_content_object("q\n1 0 0 1 300 300 cm\n/Fm1 Do\nQ\n"),
+        HELVETICA_FONT_OBJECT.to_vec(),
+        nested_outer_form_object("<< /Font << /F1 5 0 R >> /XObject << /Fm2 7 0 R >> >>"),
+        plain_form_object("<< /Font << /F1 5 0 R >> >>", "Inner secret"),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> /XObject << /Fm2 7 0 R >> >> /Contents 9 0 R >>"
+            .to_vec(),
+        plain_content_object("q\n1 0 0 1 100 100 cm\n/Fm2 Do\nQ\n"),
+    ];
+    assemble_numbered_pdf(&bodies)
+}
+
+/// One page, outer Form 6 whose own `/Resources` (8) and `/XObject` map
+/// (9) are INDIRECT objects, reaching inner Form 7. Redacting the outer
+/// Form inlines both dictionaries, so both are stranded; if they were
+/// left in the file they would keep naming the inner original forever.
+fn build_nested_form_indirect_resources_pdf() -> Vec<u8> {
+    let bodies: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        plain_content_object("q\n1 0 0 1 300 300 cm\n/Fm1 Do\nQ\n"),
+        HELVETICA_FONT_OBJECT.to_vec(),
+        nested_outer_form_object("8 0 R"),
+        plain_form_object("<< /Font << /F1 5 0 R >> >>", "Inner secret"),
+        b"<< /Font << /F1 5 0 R >> /XObject 9 0 R >>".to_vec(),
+        b"<< /Fm2 7 0 R >>".to_vec(),
+    ];
+    assemble_numbered_pdf(&bodies)
+}
+
+/// The warning that names a retained nested Form original by object.
+const SURVIVING_NESTED_FORM_WARNING: &str = "a nested Form original";
+
+#[test]
+fn retained_nested_form_original_is_reported_on_its_own() {
+    // The outer original is collected and the inner one is not, because
+    // an unredacted page draws the inner Form directly. Reporting only
+    // the outer original would emit nothing at all here, and a consumer
+    // who does not know the inner Form's unredacted text is still in the
+    // file cannot decide what to do about it.
+    let pdf = build_nested_form_with_shared_inner_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(form_target_strip_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.form_xobjects_rewritten, 1, "only page 0 is redacted");
+
+    let saved = document.save().expect("save");
+    // 6 lost its last referent; 7 is still drawn by page 1.
+    assert_objects_absent(&saved, &[6]);
+    assert_objects_present(&saved, &[7]);
+    assert!(
+        !saved_bytes_contain(&saved, FORM_SECRET),
+        "the collected outer original must not survive"
+    );
+    assert!(
+        saved_bytes_contain(&saved, b"Inner secret"),
+        "page 1 legitimately still draws the inner Form"
+    );
+    // The outer original is gone, so its own warning is correctly not
+    // raised, and the nested one has to carry the report by itself.
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(SURVIVING_FORM_WARNING)),
+        "the outer original was collected, so no outer warning is due: {:?}",
+        report.warnings
+    );
+    assert!(
+        report.warnings.iter().any(|warning| {
+            warning.contains(SURVIVING_NESTED_FORM_WARNING) && warning.contains("(7 0 R)")
+        }),
+        "the retained nested original must be reported by object number, got: {:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn indirect_form_resources_do_not_strand_the_inner_original() {
+    // The outer Form reaches the inner one through two indirect
+    // dictionaries. Redacting the outer Form inlines both; left in the
+    // file they would name the inner original forever, so the inner
+    // Form's unredacted text would ship with nothing reporting it.
+    let pdf = build_nested_form_indirect_resources_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(form_target_strip_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.form_xobjects_rewritten, 1);
+    // Only the outer Form's 11 glyphs are removed here, against 23 in the
+    // direct-resources sibling above: text extraction reaches a nested
+    // Form only through a DIRECT /XObject map, so the inner Form's glyphs
+    // are never attributed and the inner COPY keeps its own text. That is
+    // a separate pre-existing defect (pdf_text lookup_xobject_ref),
+    // recorded in the task report, and it is why this test does not
+    // assert the inner needle is absent from the saved bytes. What it
+    // does assert is the property it exists for: the ORIGINAL inner Form
+    // and the dictionaries that reached it are collected.
+    assert_eq!(report.text_glyphs_removed, 11);
+
+    let saved = document.save().expect("save");
+    // 6 outer Form, 7 inner Form, 8 the outer's /Resources, 9 its
+    // /XObject map. Nothing else names any of them, and without the
+    // registration of 8 and 9 the sweep would keep naming 7 forever.
+    assert_objects_absent(&saved, &[6, 7, 8, 9]);
+    assert!(
+        !saved_bytes_contain(&saved, FORM_SECRET),
+        "the unredacted outer Form content must not survive"
+    );
+    // Everything was collected, so nothing is due to be reported.
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(SURVIVING_NESTED_FORM_WARNING)),
+        "nothing was retained, so no nested warning is due: {:?}",
+        report.warnings
     );
 }
