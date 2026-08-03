@@ -906,6 +906,11 @@ fn mask_alpha_stream(
 /// Every fallible step runs before the first insertion, so an alpha the
 /// engine cannot read leaves the document exactly as it found it and the
 /// caller falls back to dropping the whole group.
+///
+/// Any support decision added here that a dictionary alone can answer
+/// belongs in [`check_partial_mask_support`] as well: the pre-flight
+/// promises the same verdict this path reaches, and a check only one
+/// side knows about is the drift that promise cannot survive.
 fn apply_partial_masks_for_image(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
@@ -1940,16 +1945,28 @@ fn walk_image_invocations<'a>(
 
 /// Read-only pass over every targeted page, run before any mutation when
 /// the plan's fallback policy is [`UnsupportedImageFallback::Error`].
-/// Fails on the first partially overlapped image whose format — its own
-/// or that of an alpha channel hanging off it — the mask path cannot
-/// rewrite, so a rejected plan leaves the document exactly as it was
-/// instead of half redacted.
+/// Fails on the first partially overlapped image the mask path cannot
+/// rewrite, whether the blocker is the image's own format or that of an
+/// alpha channel hanging off it, so a rejected plan leaves the document
+/// exactly as it was instead of half redacted.
 ///
 /// Every question asked here is answered from dictionaries alone, which
-/// is what lets it run ahead of the apply at all. A blocker only a decode
-/// can reveal (a corrupt JPEG, a 16-bit one) still surfaces mid-apply,
-/// and so do images intersecting targets inside Form XObjects, which are
-/// refused where they are met.
+/// is what lets it run ahead of the apply at all. That is also the limit
+/// of what it can promise. These still fail inside the per-page loop,
+/// after earlier pages have been written:
+///
+/// - a blocker only a decode can reveal: a corrupt JPEG, a 16-bit one,
+///   an alpha whose samples cannot be written exactly;
+/// - an image intersecting a target inside a Form XObject, refused where
+///   it is met by `redact_form_xobject`;
+/// - [`ensure_supported_operators`], for an operator outside the
+///   supported set and outside a `BX` / `EX` section;
+/// - [`analyze_page_text`], for a font or encoding extraction cannot
+///   read.
+///
+/// The last two are not about images at all and are left where they are:
+/// pre-flighting them means running extraction twice, which is a cost
+/// this pass deliberately does not pay.
 ///
 /// Geometry failures are NOT errors here: an overlap whose pixel rect
 /// cannot be computed stays on the removal path whatever the policy says,

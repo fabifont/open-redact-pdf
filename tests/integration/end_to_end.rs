@@ -3597,6 +3597,51 @@ fn full_cover_unsupported_image_still_removes_by_default() {
 }
 
 #[test]
+fn geometry_fallback_removes_the_image_under_both_policies() {
+    use open_redact_pdf::UnsupportedImageFallback;
+    // An overlap whose pixel rect cannot be computed carries no question
+    // about the image's format, so there is nothing for the option to
+    // govern: the invocation is removed and warned about whether the
+    // policy says error or remove. This is the half of the split the
+    // codec tests cannot see.
+    for fallback in [None, Some(UnsupportedImageFallback::Remove)] {
+        let pdf = build_degenerate_ctm_image_pdf();
+        let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+        let report = document
+            .apply_redactions(RedactionPlan {
+                targets: vec![RedactionTarget::Rect {
+                    page_index: 0,
+                    x: 90.0,
+                    y: 620.0,
+                    width: 40.0,
+                    height: 40.0,
+                    label: None,
+                }],
+                remove_intersecting_annotations: Some(false),
+                unsupported_image_fallback: fallback,
+                ..Default::default()
+            })
+            .unwrap_or_else(|error| {
+                panic!("the geometry fallback must not consult the policy ({fallback:?}): {error}")
+            });
+        assert_eq!(
+            report.image_draws_removed_unsupported, 1,
+            "policy {fallback:?}"
+        );
+        assert_eq!(report.image_draws_masked, 0, "policy {fallback:?}");
+        assert_eq!(report.image_draws_removed, 0, "policy {fallback:?}");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("geometry could not be computed")),
+            "policy {fallback:?}: expected the geometry warning, got: {:?}",
+            report.warnings
+        );
+    }
+}
+
+#[test]
 fn unsupported_image_on_a_later_page_leaves_earlier_pages_untouched() {
     use pdf_objects::PdfError;
     // Page 0's image masks cleanly, page 1's codec does not. The apply
@@ -5356,6 +5401,72 @@ fn build_two_page_maskable_then_jbig2_pdf() -> Vec<u8> {
     jbig2_object.extend_from_slice(&[0u8; 8]);
     jbig2_object.extend_from_slice(b"\nendstream");
     object(&mut pdf, &mut offsets, 8, &jbig2_object);
+
+    let size = offsets.len() + 1;
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {size} /Root 1 0 R >>\n").as_bytes());
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+/// A maskable Flate/DeviceRGB image placed under a `cm` whose
+/// determinant is zero: the unit square lands on the diagonal segment
+/// from (72, 600) to (232, 760), so the quad still bounds a region a
+/// target can hit, but the transform cannot be inverted and no pixel
+/// rect exists to mask. Nothing about the image format is in question
+/// here, which is what makes it the geometry fallback in isolation.
+fn build_degenerate_ctm_image_pdf() -> Vec<u8> {
+    let content = "q\n160 160 0 0 72 600 cm\n/Im1 Do\nQ\n";
+    let image_data = flate_fixture_bytes(&image_gradient_rgb(32, 32));
+
+    let mut pdf: Vec<u8> = Vec::new();
+    let mut offsets: Vec<usize> = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+
+    let object = |pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, number: usize, body: &[u8]| {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{number} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    };
+
+    object(
+        &mut pdf,
+        &mut offsets,
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+    );
+    object(
+        &mut pdf,
+        &mut offsets,
+        2,
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+    );
+    object(
+        &mut pdf,
+        &mut offsets,
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    let mut content_object = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+    content_object.extend_from_slice(content.as_bytes());
+    content_object.extend_from_slice(b"\nendstream");
+    object(&mut pdf, &mut offsets, 4, &content_object);
+    let mut image_object = format!(
+        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+        image_data.len()
+    )
+    .into_bytes();
+    image_object.extend_from_slice(&image_data);
+    image_object.extend_from_slice(b"\nendstream");
+    object(&mut pdf, &mut offsets, 5, &image_object);
 
     let size = offsets.len() + 1;
     let xref_offset = pdf.len();

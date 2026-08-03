@@ -86,8 +86,12 @@ export type RedactionPlan = {
   /**
    * What happens when a target partially overlaps an image whose format
    * the mask path cannot rewrite. `"error"` (the default) refuses the
-   * apply and leaves the document untouched; `"remove"` drops each such
-   * image invocation entirely and records a warning.
+   * apply: every blocker readable from the image dictionaries is caught
+   * before any page is modified, so a plan rejected for one of those
+   * leaves the document untouched. A JPEG that only fails once decoded,
+   * and other malformed-content errors, are still reported mid-apply.
+   * `"remove"` drops each such image invocation entirely and records a
+   * warning.
    */
   unsupportedImageFallback?: "error" | "remove";
 };
