@@ -144,6 +144,9 @@ pub struct ExtractedPageText {
     /// stored in `glyph_lines`. A line's own baseline direction, not the
     /// page's dominant one, so a quarter-turn run reports the axis it
     /// actually advances along.
+    // Scoped to the non-test build for the same reason as `glyph_lines`
+    // above: only the unit tests read it so far, and the expectation is
+    // meant to go stale once the match-geometry pass consumes it.
     #[cfg_attr(not(test), expect(dead_code, reason = "consumed by match geometry"))]
     pub(crate) line_dirs: Vec<(f64, f64)>,
 }
@@ -3289,12 +3292,47 @@ mod tests {
         assert_eq!(lines.len(), 2, "different writing axes must not merge");
     }
 
+    /// Three upright body lines and one quarter-turn margin stamp: the
+    /// smallest page on which the three orderings that matter here all
+    /// disagree. The stamp's own perpendicular coordinate is a negated x,
+    /// so the clustering feeder sorts it below every body line and creates
+    /// its cluster last, while the cross-line sort ranks it by its y in
+    /// the page frame and emits it first. 31 upright glyphs against 17
+    /// stamp glyphs keeps the page frame horizontal.
+    fn mixed_direction_glyphs() -> Vec<Glyph> {
+        let upright = |text: &str, y: f64| {
+            text.chars()
+                .enumerate()
+                .map(|(index, character)| {
+                    make_transformed_glyph(
+                        character,
+                        index as f64 * 9.5,
+                        Matrix::translate(60.0, y),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut glyphs = upright("Alpha one", 760.0);
+        glyphs.extend(upright("Bravo two", 740.0));
+        glyphs.extend(upright("Charlie three", 720.0));
+        glyphs.extend(
+            "CONFIDENTIAL COPY"
+                .chars()
+                .enumerate()
+                .map(|(index, character)| {
+                    make_transformed_glyph(
+                        character,
+                        index as f64 * 9.5,
+                        Matrix::rotate_degrees(90).multiply(Matrix::translate(50.0, 700.0)),
+                    )
+                }),
+        );
+        glyphs
+    }
+
     #[test]
     fn rotated_page_records_one_visual_line_with_its_own_direction() {
-        // Three glyphs advancing up the page at a fixed column. The
-        // recorded direction has to be the line's own baseline, not the
-        // page's dominant axis, or a consumer would project the run onto
-        // the wrong axis.
+        // Three glyphs advancing up the page at a fixed column.
         let glyphs = "Rot"
             .chars()
             .enumerate()
@@ -3313,13 +3351,73 @@ mod tests {
             vec![(0.0, 1.0)],
             "the line direction runs up the page"
         );
+
+        // The page above cannot tell own-direction from page-frame: with a
+        // single line the dominant direction *is* that line's direction, so
+        // reporting the frame for every line would pass. A mixed page can:
+        // its frame is horizontal, and exactly one of its lines is not.
+        let page = page_of("", mixed_direction_glyphs());
+        let vertical = page
+            .line_dirs
+            .iter()
+            .filter(|(dx, _dy)| dx.abs() < 0.5)
+            .count();
+        assert_eq!(
+            vertical, 1,
+            "the stamp must report its own axis, got {:?}",
+            page.line_dirs
+        );
     }
 
     #[test]
-    fn line_indices_follow_display_order_not_draw_order() {
-        // The lower row is drawn first, so an index taken before the
-        // cross-line sort would number it 0 and disagree with the line
-        // the display string emits first.
+    fn line_indices_follow_display_order_not_cluster_order() {
+        let glyphs = mixed_direction_glyphs();
+        let clusters = build_visual_lines(&glyphs);
+        assert_eq!(clusters.len(), 4, "three body lines and one stamp");
+        assert_eq!(
+            clusters[3].dir,
+            (0.0, 1.0),
+            "the stamp must cluster last for this test to bite: recording the \
+             index before the cross-line sort would number it 3"
+        );
+
+        let page = page_of("", glyphs);
+        assert_eq!(
+            page.glyph_lines[page.glyphs.len() - 1],
+            Some(0),
+            "but the stamp is the first line the display string emits"
+        );
+
+        // Oracle rather than a hand-written vector: a glyph's recorded line
+        // is the number of line breaks that precede it in the display
+        // string. That is the whole contract, and it assumes nothing about
+        // angles, line counts, or which internal pass produced the order.
+        let mut line_breaks = 0u32;
+        for (position, character) in page.display_chars.iter().enumerate() {
+            if *character == '\n' {
+                line_breaks += 1;
+                continue;
+            }
+            let Some(glyph_index) = page.display_to_glyph[position] else {
+                continue;
+            };
+            assert_eq!(
+                page.glyph_lines[glyph_index],
+                Some(line_breaks),
+                "display position {position} ({character:?}) reports the wrong line"
+            );
+        }
+        assert_eq!(line_breaks, 3, "four lines means three breaks");
+    }
+
+    #[test]
+    fn horizontal_rows_report_their_display_line() {
+        // A smoke test for the common case, and nothing more: on a page
+        // whose lines share one writing direction the clustering feeder
+        // already visits them top down, so cluster order and display order
+        // agree by accident and this would still pass if the line index
+        // were recorded before the cross-line sort. The invariant itself
+        // is pinned by `line_indices_follow_display_order_not_cluster_order`.
         let mut glyphs = "cd"
             .chars()
             .enumerate()
