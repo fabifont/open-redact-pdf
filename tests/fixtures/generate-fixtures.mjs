@@ -1958,7 +1958,7 @@ function cffCard16(value) {
 // Encoding that assigns the six codes below. No outline is drawn — every
 // charstring is a bare `endchar` — because the encoding table is the only
 // thing under test.
-function buildBuiltinEncodingCff() {
+function buildBuiltinEncodingCff({ truncate = false } = {}) {
   // Standard SIDs: A, B, agrave, adieresis, eacute, udieresis.
   const charsetSids = [34, 35, 203, 202, 207, 224];
   const codes = [0x41, 0x42, 0xe0, 0xe4, 0xe9, 0xfc];
@@ -2010,17 +2010,84 @@ function buildBuiltinEncodingCff() {
     throw new Error("top DICT length drifted; offsets would be stale");
   }
 
-  return Buffer.concat([
+  const indexes = Buffer.concat([
     header,
     nameIndex,
     topDictIndex,
     stringIndex,
     globalSubrIndex,
-    charset,
-    encoding,
-    charStrings,
-    privateDict,
   ]);
+  // Truncated: the four top-level INDEXes survive, so the Top DICT still
+  // parses and still names its tables, but every offset it publishes now
+  // points past the end of the buffer. A reader that trusts those offsets
+  // without bounds-checking them reads out of range.
+  if (truncate) return indexes;
+
+  return Buffer.concat([indexes, charset, encoding, charStrings, privateDict]);
+}
+
+// The three fixtures below share one page, one font dictionary shape and one
+// embedded font program, and differ only in what the dictionary says about
+// that program. Together they pin the whole gating rule for built-in
+// encodings: consulted when the dictionary names no base encoding, ignored
+// when it names one, and degrading to U+FFFD rather than to an error when
+// the program cannot be read.
+function builtinEncodingDocument({ encoding, program }) {
+  return {
+    objects: [
+      { id: 1, value: { Type: "/Catalog", Pages: { ref: [2, 0] } } },
+      { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
+      basePageObjects({
+        pageId: 3,
+        pagesId: 2,
+        contentId: 4,
+        resources: { Font: { F1: { ref: [5, 0] } } },
+      }),
+      {
+        id: 4,
+        stream: {
+          dict: {},
+          data: "BT\n/F1 24 Tf\n72 700 Td\n(A\\340\\344\\351\\374B) Tj\nET\n",
+        },
+      },
+      {
+        id: 5,
+        value: {
+          Type: "/Font",
+          Subtype: "/Type1",
+          BaseFont: "/ORPBuiltinEnc",
+          ...(encoding ? { Encoding: encoding } : {}),
+          FirstChar: 0,
+          LastChar: 255,
+          Widths: Array.from({ length: 256 }, () => 500),
+          FontDescriptor: { ref: [6, 0] },
+        },
+      },
+      {
+        id: 6,
+        value: {
+          Type: "/FontDescriptor",
+          FontName: "/ORPBuiltinEnc",
+          Flags: 4, // Symbolic: the font program's own encoding governs
+          FontBBox: [0, -200, 600, 800],
+          ItalicAngle: 0,
+          Ascent: 800,
+          Descent: -200,
+          CapHeight: 700,
+          StemV: 80,
+          FontFile3: { ref: [7, 0] },
+        },
+      },
+      {
+        id: 7,
+        stream: {
+          dict: { Subtype: "/Type1C" },
+          data: program.toString("binary"),
+        },
+      },
+    ],
+    trailer: { Root: { ref: [1, 0] } },
+  };
 }
 
 // Built-in CFF encoding fixture: a simple Type1 font whose dictionary has
@@ -2030,57 +2097,32 @@ function buildBuiltinEncodingCff() {
 // 0xE0/0xE4/0xE9/0xFC to agrave/adieresis/eacute/udieresis, plus two ASCII
 // codes as a control. Without reading that table every high byte decodes to
 // U+FFFD, which is the shape of the only encoding hole the local corpus had.
-writeFixture("cff-builtin-encoding.pdf", {
-  objects: [
-    { id: 1, value: { Type: "/Catalog", Pages: { ref: [2, 0] } } },
-    { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
-    basePageObjects({
-      pageId: 3,
-      pagesId: 2,
-      contentId: 4,
-      resources: { Font: { F1: { ref: [5, 0] } } },
-    }),
-    {
-      id: 4,
-      stream: {
-        dict: {},
-        data: "BT\n/F1 24 Tf\n72 700 Td\n(A\\340\\344\\351\\374B) Tj\nET\n",
-      },
-    },
-    {
-      id: 5,
-      value: {
-        Type: "/Font",
-        Subtype: "/Type1",
-        BaseFont: "/ORPBuiltinEnc",
-        FirstChar: 0,
-        LastChar: 255,
-        Widths: Array.from({ length: 256 }, () => 500),
-        FontDescriptor: { ref: [6, 0] },
-      },
-    },
-    {
-      id: 6,
-      value: {
-        Type: "/FontDescriptor",
-        FontName: "/ORPBuiltinEnc",
-        Flags: 4, // Symbolic: the font program's own encoding governs
-        FontBBox: [0, -200, 600, 800],
-        ItalicAngle: 0,
-        Ascent: 800,
-        Descent: -200,
-        CapHeight: 700,
-        StemV: 80,
-        FontFile3: { ref: [7, 0] },
-      },
-    },
-    {
-      id: 7,
-      stream: {
-        dict: { Subtype: "/Type1C" },
-        data: buildBuiltinEncodingCff().toString("binary"),
-      },
-    },
-  ],
-  trailer: { Root: { ref: [1, 0] } },
-});
+writeFixture(
+  "cff-builtin-encoding.pdf",
+  builtinEncodingDocument({ program: buildBuiltinEncodingCff() }),
+);
+
+// Precedence guard for the same program: the dictionary now names
+// /MacRomanEncoding, so the built-in encoding must NOT be consulted at all.
+// The six codes decode through Mac Roman (0xE0 = U+2021, 0xE4 = U+2030,
+// 0xE9 = U+00C8, 0xFC = U+00B8), which is a completely different string from
+// the built-in reading. If the built-in layer ever wins over an explicitly
+// named base encoding, this fixture is what notices.
+writeFixture(
+  "cff-explicit-encoding-wins.pdf",
+  builtinEncodingDocument({
+    encoding: "/MacRomanEncoding",
+    program: buildBuiltinEncodingCff(),
+  }),
+);
+
+// Malformed-program guard: same dictionary as cff-builtin-encoding.pdf, but
+// the /FontFile3 stream is cut off after the top-level INDEXes, so every
+// table offset in its Top DICT points past the end of the buffer. Extraction
+// must degrade to the identity path and its honest U+FFFD marker rather than
+// erroring the page or reading out of bounds. The replacement characters in
+// this fixture's text are the expected result, not a defect.
+writeFixture(
+  "cff-truncated-program.pdf",
+  builtinEncodingDocument({ program: buildBuiltinEncodingCff({ truncate: true }) }),
+);

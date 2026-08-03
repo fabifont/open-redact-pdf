@@ -2043,6 +2043,49 @@ fn type1c_builtin_encoding_decodes_a_font_dictionary_with_no_encoding() {
 }
 
 #[test]
+fn an_explicitly_named_encoding_beats_the_font_programs_builtin_one() {
+    // The same embedded Type1C program as cff-builtin-encoding.pdf, but the
+    // dictionary names /MacRomanEncoding. PDF 32000-1 § 9.6.6.2 only falls
+    // back to the program's built-in encoding when the dictionary names
+    // nothing, so the built-in table must not be consulted here at all: the
+    // four high codes decode through Mac Roman (0xE0 = U+2021, 0xE4 =
+    // U+2030, 0xE9 = U+00C8, 0xFC = U+00B8), not as agrave/adieresis/
+    // eacute/udieresis. Poppler reads this fixture the same way.
+    let document = PdfDocument::open(&fixture("cff-explicit-encoding-wins.pdf"))
+        .expect("cff-explicit-encoding-wins fixture should open");
+    let extracted = document
+        .extract_text(0)
+        .expect("text extraction should succeed");
+    assert_eq!(
+        extracted.text, "A\u{2021}\u{2030}\u{C8}\u{B8}B",
+        "the named base encoding must win over the font program's built-in one"
+    );
+    assert!(
+        !extracted.text.contains('\u{E0}'),
+        "the built-in encoding's agrave must not leak through a named encoding"
+    );
+}
+
+#[test]
+fn a_truncated_font_program_degrades_to_replacement_characters() {
+    // Same dictionary as cff-builtin-encoding.pdf, but the /FontFile3 stream
+    // is cut off after the top-level INDEXes so every table offset in its Top
+    // DICT points past the end of the buffer. An unreadable program must not
+    // error the page and must not be guessed at: decoding falls back to the
+    // identity path, where the four high codes have no source and U+FFFD is
+    // the honest marker.
+    let document = PdfDocument::open(&fixture("cff-truncated-program.pdf"))
+        .expect("cff-truncated-program fixture should open");
+    let extracted = document
+        .extract_text(0)
+        .expect("a malformed font program must not fail the page");
+    assert_eq!(
+        extracted.text, "A\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}B",
+        "ASCII still decodes; the high codes degrade rather than being guessed"
+    );
+}
+
+#[test]
 fn vector_v_and_y_curve_segments_are_included_in_path_bounds() {
     // The fixture draws a filled curved shape built from v and y Bezier
     // shorthands directly under "Curve Secret". A search-driven redaction

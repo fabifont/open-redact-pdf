@@ -11,11 +11,24 @@ import pytest
 # entry that stops holding fails loudly (xfail is strict).
 KNOWN_ENCODING_HOLE: set[str] = set()
 
+# Fixtures whose bytes have no decodable source *by construction*, where
+# U+FFFD is the intended output rather than a defect. The gate inverts on
+# these rather than xfailing, so the file still carries a hard assertion: if
+# one of them ever decodes, the fixture has stopped reproducing what it was
+# built to reproduce and must be restated, not quietly re-graded.
+DELIBERATELY_UNDECODABLE = {"cff-truncated-program.pdf"}
+
 
 def test_gate_e_no_replacement_characters(devtool_bin, pdf_page):
     pdf, page = pdf_page
     text = devtool.extract(devtool_bin, pdf, page)["text"]
     count = metrics.fffd_count(text)
+    if pdf.name in DELIBERATELY_UNDECODABLE:
+        assert count > 0, (
+            f"{pdf.name} page {page} decoded cleanly, but it exists to prove "
+            "that an unreadable font program degrades to U+FFFD"
+        )
+        return
     if count and pdf.name in KNOWN_ENCODING_HOLE:
         pytest.xfail(f"{pdf.name} has an encoding-map hole, tracked separately from spacing")
     assert count == 0, f"{count} replacement characters in {pdf.name} page {page}"

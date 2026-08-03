@@ -7,8 +7,8 @@ extraction reported the raw content-stream string; they pass for real now
 that it reports visual reading order, so a regression is a plain failure
 and not a return to xfail.
 
-The only remaining xfail in this suite lives in test_encoding.py and covers
-sanitized-4's encoding-map hole, which is a separate defect.
+No gate in the harness xfails any more: test_encoding.py's last one covered
+sanitized-4's encoding-map hole, which is closed.
 """
 
 import tomllib
@@ -30,6 +30,11 @@ _OCG = (
 _DENSE = "poppler merges sub-point rows and loses repeated tokens"
 _SMP = "poppler drops the U+20000 surrogate pair this fixture exists to cover"
 _DIAGONAL = "poppler shreds 45-degree text into two-character fragments"
+_TRUNCATED = (
+    "the /FontFile3 program is deliberately truncated, so poppler substitutes "
+    "a font and reads three of the six codes through it while ORP keeps all "
+    "six and marks the four with no decodable source as U+FFFD"
+)
 
 # Gate pairs poppler cannot grade, keyed by fixture and then by gate so that
 # no gate is silenced anywhere without a measured out-of-band value behind
@@ -45,12 +50,14 @@ _DIAGONAL = "poppler shreds 45-degree text into two-character fragments"
 #   type0-utf16-h         2.0000   0.0000 / 0.0000         2.0000   1.0000
 #   ultra-dense-layout    0.9722   1.0000 / 1.0000         1.0938   1.1250
 #   diagonal-text         4.0000   0.0000 / 0.0000         1.0000   0.2500
+#   cff-truncated-program 6.0000   0.0000 / 0.0000         2.0000   0.3333
 #
-# Eight of those twenty-four combinations are in band and are deliberately
-# not exempt: gate A on all but type0-utf16-h and diagonal-text, gate C on
-# the two dense layouts, gate G on type0-utf16-h, and gate D on
-# diagonal-text. A perfect gate C on the dense layouts is the strongest
-# regression signal the committed corpus has for visual ordering.
+# Nine of those twenty-eight combinations are in band and are deliberately
+# not exempt: gate A on the three fixtures that are not type0-utf16-h,
+# diagonal-text or cff-truncated-program, gate C on the two dense layouts,
+# gate G on type0-utf16-h, and gate D on diagonal-text. A perfect gate C on
+# the dense layouts is the strongest regression signal the committed corpus
+# has for visual ordering.
 #
 # Every out-of-band value on the first five sits above its band, never
 # below: poppler's output drops content that is really on the page, so it
@@ -68,11 +75,27 @@ _DIAGONAL = "poppler shreds 45-degree text into two-character fragments"
 # nothing is lost or invented. Only the gates that compare token *shape*
 # are silenced.
 #
-# All six carry Rust integration coverage too: type0-utf16-h is pinned by
+# cff-truncated-program is the only fixture here that is deliberately
+# malformed, and it diverges in both directions at once: poppler substitutes
+# a font for the broken program and reads three of the six codes through it
+# across two lines, so gate D lands at 2.0000 above its band while gate G
+# lands at 0.3333 below it. It is graded on gate B and on gate E, which
+# asserts the *presence* of the replacement characters through
+# DELIBERATELY_UNDECODABLE in test_encoding.py, so nothing about this page
+# goes unchecked.
+#
+# All seven carry Rust integration coverage too: type0-utf16-h is pinned by
 # an assert_eq! on the whole extracted string, diagonal-text by an
-# assert_eq! on the search match text, the other four by contains
+# assert_eq! on the search match text, cff-truncated-program by an
+# assert_eq! on the whole extracted string, the other four by contains
 # assertions on the lines that matter.
 ORACLE_DIVERGENT = {
+    "cff-truncated-program.pdf": {
+        GATE_A: _TRUNCATED,
+        GATE_C: _TRUNCATED,
+        GATE_D: _TRUNCATED,
+        GATE_G: _TRUNCATED,
+    },
     "diagonal-text.pdf": {GATE_A: _DIAGONAL, GATE_C: _DIAGONAL, GATE_G: _DIAGONAL},
     "ocg-base-state-off.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "ocg-hidden-content.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
