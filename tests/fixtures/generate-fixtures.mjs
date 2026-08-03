@@ -1918,3 +1918,169 @@ writeFixture("hyphen-join.pdf", {
   ],
   trailer: { Root: { ref: [1, 0] } },
 });
+
+// A CFF INDEX (CFF spec § 5): count, offSize, count+1 one-based offsets, data.
+// Two-byte offsets are used unconditionally; every item here is far below
+// 64 KiB, and a fixed width keeps the structure easy to read in a hex dump.
+function cffIndex(items) {
+  if (items.length === 0) return Buffer.from([0, 0]);
+  const offSize = 2;
+  const head = Buffer.alloc(3 + (items.length + 1) * offSize);
+  head.writeUInt16BE(items.length, 0);
+  head.writeUInt8(offSize, 2);
+  let offset = 1;
+  head.writeUInt16BE(offset, 3);
+  items.forEach((item, index) => {
+    offset += item.length;
+    head.writeUInt16BE(offset, 3 + (index + 1) * offSize);
+  });
+  return Buffer.concat([head, ...items]);
+}
+
+// A DICT integer operand written in the fixed 5-byte 32-bit form (b0 = 29).
+// The compact forms would be shorter, but a fixed width means back-patching
+// the real offsets cannot change the DICT's length and shift them again.
+function cffDictInt(value) {
+  const out = Buffer.alloc(5);
+  out.writeUInt8(29, 0);
+  out.writeInt32BE(value, 1);
+  return out;
+}
+
+function cffCard16(value) {
+  const out = Buffer.alloc(2);
+  out.writeUInt16BE(value, 0);
+  return out;
+}
+
+// A minimal bare CFF: seven glyphs (.notdef plus six real ones), a format 0
+// charset naming them through standard SIDs, and a format 0 built-in
+// Encoding that assigns the six codes below. No outline is drawn — every
+// charstring is a bare `endchar` — because the encoding table is the only
+// thing under test.
+function buildBuiltinEncodingCff() {
+  // Standard SIDs: A, B, agrave, adieresis, eacute, udieresis.
+  const charsetSids = [34, 35, 203, 202, 207, 224];
+  const codes = [0x41, 0x42, 0xe0, 0xe4, 0xe9, 0xfc];
+
+  const charset = Buffer.concat([Buffer.from([0]), ...charsetSids.map(cffCard16)]);
+  const encoding = Buffer.concat([Buffer.from([0, codes.length]), Buffer.from(codes)]);
+  // Glyph 0 is .notdef; codes map to glyphs 1..6 in charset order.
+  const charStrings = cffIndex(
+    Array.from({ length: charsetSids.length + 1 }, () => Buffer.from([14])),
+  );
+  const privateDict = Buffer.concat([
+    cffDictInt(500),
+    Buffer.from([20]), // defaultWidthX
+    cffDictInt(0),
+    Buffer.from([21]), // nominalWidthX
+  ]);
+
+  const header = Buffer.from([1, 0, 4, 2]); // major, minor, hdrSize, offSize
+  const nameIndex = cffIndex([Buffer.from("ORPBuiltinEnc", "ascii")]);
+  const stringIndex = cffIndex([]); // only standard SIDs are used
+  const globalSubrIndex = cffIndex([]);
+
+  const topDict = (charsetOff, encodingOff, charStringsOff, privateOff) =>
+    Buffer.concat([
+      cffDictInt(charsetOff),
+      Buffer.from([15]), // charset
+      cffDictInt(encodingOff),
+      Buffer.from([16]), // Encoding
+      cffDictInt(charStringsOff),
+      Buffer.from([17]), // CharStrings
+      cffDictInt(privateDict.length),
+      cffDictInt(privateOff),
+      Buffer.from([18]), // Private
+    ]);
+
+  const placeholder = cffIndex([topDict(0, 0, 0, 0)]);
+  const prefix =
+    header.length +
+    nameIndex.length +
+    placeholder.length +
+    stringIndex.length +
+    globalSubrIndex.length;
+  const charsetOff = prefix;
+  const encodingOff = charsetOff + charset.length;
+  const charStringsOff = encodingOff + encoding.length;
+  const privateOff = charStringsOff + charStrings.length;
+  const topDictIndex = cffIndex([topDict(charsetOff, encodingOff, charStringsOff, privateOff)]);
+  if (topDictIndex.length !== placeholder.length) {
+    throw new Error("top DICT length drifted; offsets would be stale");
+  }
+
+  return Buffer.concat([
+    header,
+    nameIndex,
+    topDictIndex,
+    stringIndex,
+    globalSubrIndex,
+    charset,
+    encoding,
+    charStrings,
+    privateDict,
+  ]);
+}
+
+// Built-in CFF encoding fixture: a simple Type1 font whose dictionary has
+// NO /Encoding entry and no /ToUnicode, so PDF 32000-1 § 9.6.6.2 makes the
+// embedded font program's own encoding the base encoding. The program is a
+// bare CFF (/FontFile3 with /Subtype /Type1C) whose built-in Encoding maps
+// 0xE0/0xE4/0xE9/0xFC to agrave/adieresis/eacute/udieresis, plus two ASCII
+// codes as a control. Without reading that table every high byte decodes to
+// U+FFFD, which is the shape of the only encoding hole the local corpus had.
+writeFixture("cff-builtin-encoding.pdf", {
+  objects: [
+    { id: 1, value: { Type: "/Catalog", Pages: { ref: [2, 0] } } },
+    { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
+    basePageObjects({
+      pageId: 3,
+      pagesId: 2,
+      contentId: 4,
+      resources: { Font: { F1: { ref: [5, 0] } } },
+    }),
+    {
+      id: 4,
+      stream: {
+        dict: {},
+        data: "BT\n/F1 24 Tf\n72 700 Td\n(A\\340\\344\\351\\374B) Tj\nET\n",
+      },
+    },
+    {
+      id: 5,
+      value: {
+        Type: "/Font",
+        Subtype: "/Type1",
+        BaseFont: "/ORPBuiltinEnc",
+        FirstChar: 0,
+        LastChar: 255,
+        Widths: Array.from({ length: 256 }, () => 500),
+        FontDescriptor: { ref: [6, 0] },
+      },
+    },
+    {
+      id: 6,
+      value: {
+        Type: "/FontDescriptor",
+        FontName: "/ORPBuiltinEnc",
+        Flags: 4, // Symbolic: the font program's own encoding governs
+        FontBBox: [0, -200, 600, 800],
+        ItalicAngle: 0,
+        Ascent: 800,
+        Descent: -200,
+        CapHeight: 700,
+        StemV: 80,
+        FontFile3: { ref: [7, 0] },
+      },
+    },
+    {
+      id: 7,
+      stream: {
+        dict: { Subtype: "/Type1C" },
+        data: buildBuiltinEncodingCff().toString("binary"),
+      },
+    },
+  ],
+  trailer: { Root: { ref: [1, 0] } },
+});

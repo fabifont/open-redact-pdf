@@ -2019,6 +2019,30 @@ fn encoding_differences_array_resolves_glyph_names() {
 }
 
 #[test]
+fn type1c_builtin_encoding_decodes_a_font_dictionary_with_no_encoding() {
+    // The font dictionary carries no /Encoding and no /ToUnicode, so PDF
+    // 32000-1 § 9.6.6.2 makes the embedded font program's own encoding the
+    // base encoding. That program is a bare CFF (/FontFile3, /Subtype
+    // /Type1C) whose built-in Encoding maps 0xE0/0xE4/0xE9/0xFC to
+    // agrave/adieresis/eacute/udieresis. Without reading it every one of
+    // those bytes decodes to U+FFFD.
+    let document = PdfDocument::open(&fixture("cff-builtin-encoding.pdf"))
+        .expect("cff-builtin-encoding fixture should open");
+    let extracted = document
+        .extract_text(0)
+        .expect("text extraction should succeed");
+    assert_eq!(
+        extracted.text, "A\u{E0}\u{E4}\u{E9}\u{FC}B",
+        "built-in encoding should decode every code the CFF assigns"
+    );
+    assert!(
+        !extracted.text.contains('\u{FFFD}'),
+        "no replacement character should appear, got: {}",
+        extracted.text
+    );
+}
+
+#[test]
 fn vector_v_and_y_curve_segments_are_included_in_path_bounds() {
     // The fixture draws a filled curved shape built from v and y Bezier
     // shorthands directly under "Curve Secret". A search-driven redaction

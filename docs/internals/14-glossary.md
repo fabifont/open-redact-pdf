@@ -39,8 +39,11 @@ The final output coordinate system — pixels on a screen or dots on a printer. 
 ### Embedded file
 A file attached to a PDF document via the `Names/EmbeddedFiles` name tree. Embedded files exist outside the **content stream** and are invisible to content-stream redaction. The engine always removes them when `strip_attachments` is enabled.
 
+### Encoding (built-in)
+The `Encoding` table inside a font program rather than inside the PDF font dictionary. PDF 32000-1 § 9.6.6.2 makes it the base encoding of a simple font whose dictionary names none. This engine reads it for bare CFF programs embedded as `/FontFile3` with `/Subtype /Type1C`, mapping code → GID through the table, GID → SID through the CFF charset, and SID → glyph name through the predefined standard strings or the font's String INDEX. See `06-text-system.md §1` and `crates/pdf_text/src/cff_encoding.rs`.
+
 ### Encoding (font)
-The mapping from byte values in a string operand to glyph codes. Simple fonts use a single-byte encoding; this engine supports `WinAnsiEncoding`, `MacRomanEncoding`, and `StandardEncoding` fully, plus `/Encoding` dictionaries with a `/Differences` array resolved through an Adobe Glyph List subset. Composite fonts use multi-byte encodings; this engine supports `Identity-H` only.
+The mapping from byte values in a string operand to glyph codes. Simple fonts use a single-byte encoding; this engine supports `WinAnsiEncoding`, `MacRomanEncoding`, and `StandardEncoding` fully, plus `/Encoding` dictionaries with a `/Differences` array resolved through an Adobe Glyph List subset, plus the **built-in encoding** of an embedded Type1C font program when the font dictionary names no base encoding. Composite fonts use multi-byte encodings; this engine supports `Identity-H` only.
 
 ### ExtGState
 A named graphics state parameter dictionary stored in the page's `/Resources/ExtGState` subdictionary. Applied with the `gs` operator. Can carry a `Font` array that sets the current font and size; the engine pre-loads these fonts at page initialization. See `06-text-system.md §1`.
@@ -49,7 +52,7 @@ A named graphics state parameter dictionary stored in the page's `/Resources/Ext
 A compression or encoding algorithm applied to a **stream**'s raw bytes. Multiple filters can be chained (e.g. `[/ASCII85Decode /FlateDecode]`). The engine supports `FlateDecode`, `ASCII85Decode`, `ASCIIHexDecode`, `LZWDecode` (with `DecodeParms /EarlyChange`), and `RunLengthDecode`; any other filter causes `decode_stream` to return an explicit `PdfError::Unsupported`.
 
 ### Font descriptor
-A dictionary associated with a font object that describes global font metrics and properties: `FontBBox`, `Ascent`, `Descent`, `CapHeight`, `Flags`, and a reference to the embedded font program. This engine does not parse font descriptor metrics; glyph height is estimated by heuristic. See `06-text-system.md §3`.
+A dictionary associated with a font object that describes global font metrics and properties: `FontBBox`, `Ascent`, `Descent`, `CapHeight`, `Flags`, and a reference to the embedded font program. This engine does not parse font descriptor metrics; glyph height is estimated by heuristic. The only entry it follows is `/FontFile3`, and only to read a Type1C program's **built-in encoding**. See `06-text-system.md §3`.
 
 ### Form XObject
 A self-contained reusable content unit stored as a **stream** with its own operators, resources, and coordinate space. Invoked with the `Do` operator. Text extraction and search recurse into Form XObjects (applying the Form's `Matrix` to the CTM and preferring the Form's `Resources` over the page's). Redaction is intersection-aware and copy-on-write: when the Form's `BBox × Matrix × CTM` does not overlap any target, the Form is left alone; when it does, the engine allocates a per-page copy and rewrites targeted text glyphs and vector paint. Nested Forms are handled recursively up to depth 8, with each outer Form's `Resources.XObject` repointed at the redacted inner copy. Over-depth recursion and intersecting Image XObjects inside Forms fail explicitly. Pages sharing the originals remain unaffected. See `06-text-system.md §1` and `09-redaction-pipeline.md §6`.

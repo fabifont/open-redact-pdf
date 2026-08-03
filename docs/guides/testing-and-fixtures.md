@@ -44,6 +44,7 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 - **encoding-differences.pdf** — `/Encoding /Differences` + Adobe Glyph List subset
 - **mac-roman-encoding.pdf** — `/Encoding /MacRomanEncoding` with Mac-specific bytes (`0xD2`/`0xD3` curly quotes)
 - **standard-encoding.pdf** — `/Encoding /StandardEncoding` with the `0x27`/`0x60` = `quoteright`/`quoteleft` quirk
+- **cff-builtin-encoding.pdf** — no `/Encoding` in the font dictionary; the built-in Encoding of an embedded `/FontFile3` `/Subtype /Type1C` program is the only source
 - **extgstate-font.pdf** — font installed via an ExtGState `gs` operator
 - **form-xobject-text.pdf** / **form-xobject-nested.pdf** — Form XObject copy-on-write redaction (single + nested)
 - **nested-cm.pdf** — nested `q`/`cm`/`Q` blocks
@@ -111,9 +112,9 @@ The committed corpus used to be unable to detect the word-break defect at all: e
 
 ### Gate status
 
-Since extraction moved to visual reading order, `python3 -m pytest tests/differential --corpus all` reports **364 passed, 11 skipped, 11 xfailed**. The spacing xfails are gone: every gate in `test_extract_spacing.py` is now a plain assertion, so a regression there fails rather than quietly returning to xfail. The 11 remaining xfails are gate E, one per page of `sanitized-4.pdf`, whose encoding-map hole is a separate defect from spacing. The 11 skips are exactly the `ORACLE_DIVERGENT` entries above minus the gate D ones, which never skip.
+`python3 -m pytest tests/differential --corpus all` reports **393 passed, 11 skipped, 0 xfailed**. There are no xfails left in the harness at all: every gate in `test_extract_spacing.py` and `test_encoding.py` is a plain assertion, so a regression fails rather than quietly returning to xfail. Gate E's last holdout was the encoding hole in `sanitized-4.pdf`, closed by reading the built-in encoding of embedded Type1C font programs; `KNOWN_ENCODING_HOLE` is now an empty registry kept for the next one. The 11 skips are exactly the `ORACLE_DIVERGENT` entries above minus the gate D ones, which never skip.
 
-The committed-fixture run (`just test-diff`) has no local corpus and therefore no xfails at all: **225 passed, 11 skipped**.
+The committed-fixture run (`just test-diff`) has no local corpus: **243 passed, 11 skipped**.
 
 ### Local corpus privacy
 

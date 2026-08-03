@@ -35,6 +35,7 @@ Spec references use ISO 32000-1:2008 section numbers.
 | TJ operator | ISO 32000 9.4.3 | `crates/pdf_text/src/text.rs`, `crates/pdf_redact/src/redact.rs` | `TJ` handler, `build_compensated_array` |
 | Simple fonts | ISO 32000 9.6 | `crates/pdf_text/src/text.rs` | `SimpleFont`, `load_single_font` |
 | Type0 fonts | ISO 32000 9.7 | `crates/pdf_text/src/text.rs` | `CompositeFont`, `load_composite_font` |
+| Built-in font encoding | ISO 32000 9.6.6.2 | `crates/pdf_text/src/cff_encoding.rs` | `parse_builtin_encoding`, `apply_builtin_encoding` |
 | ToUnicode | ISO 32000 9.10.3 | `crates/pdf_text/src/text.rs` | `parse_to_unicode_cmap` |
 | CID widths | ISO 32000 9.7.4.3 | `crates/pdf_text/src/text.rs` | `parse_cid_widths` |
 | ExtGState | ISO 32000 8.4.5 | `crates/pdf_text/src/text.rs` | `ExtGStateFontMap`, `gs` operator handler |
@@ -59,5 +60,5 @@ The following PDF features are explicitly out of scope. Encountering any of thes
 - **Multimedia** (ISO 32000 13) — sound, video, 3D, and rich media annotations are not interpreted.
 - **Transparency and blending** (ISO 32000 11) — transparency groups, soft masks, and blend modes are parsed as content operators but their effect on rendering is not modeled.
 - **Type3 fonts** (ISO 32000 9.6.5) — glyph procedures defined as content streams are not executed.
-- **CFF / OpenType fonts** — CFF (Compact Font Format) embedded font programs are not parsed for advance widths or outlines.
+- **CFF / OpenType fonts** — CFF (Compact Font Format) embedded font programs are not parsed for advance widths or outlines. Only the built-in `Encoding` table of a `/FontFile3` `/Subtype /Type1C` program is read, and only for a simple font whose dictionary names no base encoding (ISO 32000 9.6.6.2); see `crates/pdf_text/src/cff_encoding.rs`.
 - **Pattern and shading fills** (ISO 32000 8.7) — tiling patterns and shading patterns are passed through uninterpreted; their geometry is not included in path bounds calculations.

@@ -1,3 +1,4 @@
+mod cff_encoding;
 pub mod text;
 
 pub use text::{

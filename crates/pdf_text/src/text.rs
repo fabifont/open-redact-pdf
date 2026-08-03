@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::cff_encoding;
 use pdf_content::{Operation, ParsedPageContent, parse_content_stream, parse_page_contents};
 use pdf_graphics::{Matrix, Point, Quad, Rect};
 use pdf_objects::{
@@ -1787,6 +1788,10 @@ struct SimpleEncoding {
     /// Byte-level overrides from an `/Encoding` dictionary's `/Differences`
     /// array. Keys are byte codes; values are PDF glyph names (e.g. `"Adieresis"`).
     differences: BTreeMap<u8, String>,
+    /// Code → glyph name read out of the embedded font program's own
+    /// encoding table. Populated only when the font dictionary names no base
+    /// encoding and the program is a readable bare CFF; empty otherwise.
+    builtin: BTreeMap<u8, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2121,6 +2126,16 @@ fn decode_simple_byte(font: &SimpleFont, byte: u8) -> String {
             return character.to_string();
         }
         return '\u{FFFD}'.to_string();
+    }
+    // The font program's own encoding, consulted only when the dictionary
+    // named no base encoding. Unlike `/Differences` above, a name this engine
+    // cannot resolve falls *through* to the base table rather than
+    // short-circuiting to U+FFFD: the builtin map is best-effort recovery,
+    // not an author-declared override.
+    if let Some(glyph_name) = font.encoding.builtin.get(&byte) {
+        if let Some(character) = glyph_name_to_char(glyph_name) {
+            return character.to_string();
+        }
     }
     let character = match font.encoding.base {
         SimpleEncodingBase::WinAnsi => winansi_byte_to_char(byte),
@@ -2596,27 +2611,83 @@ fn parse_simple_encoding(file: &PdfFile, font_dict: &pdf_objects::PdfDictionary)
         Some(PdfValue::Name(name)) => SimpleEncoding {
             base: simple_encoding_base_from_name(name),
             differences: BTreeMap::new(),
+            builtin: BTreeMap::new(),
         },
         Some(value @ PdfValue::Reference(_)) | Some(value @ PdfValue::Dictionary(_)) => {
             match file.resolve_dict(value) {
                 Ok(dict) => {
-                    let base = dict
+                    let named_base = dict
                         .get("BaseEncoding")
                         .and_then(PdfValue::as_name)
-                        .map(simple_encoding_base_from_name)
-                        .unwrap_or_default();
+                        .map(simple_encoding_base_from_name);
                     let differences = dict
                         .get("Differences")
                         .and_then(PdfValue::as_array)
                         .map(parse_differences_array)
                         .unwrap_or_default();
-                    SimpleEncoding { base, differences }
+                    let mut encoding = SimpleEncoding {
+                        base: named_base.unwrap_or_default(),
+                        differences,
+                        builtin: BTreeMap::new(),
+                    };
+                    if named_base.is_none() {
+                        apply_builtin_encoding(file, font_dict, &mut encoding);
+                    }
+                    encoding
                 }
+                // The dictionary named an encoding that cannot be read. What
+                // it would have said is unknown, so keep today's behaviour
+                // rather than substituting the font program's opinion.
                 Err(_) => SimpleEncoding::default(),
             }
         }
-        _ => SimpleEncoding::default(),
+        _ => {
+            let mut encoding = SimpleEncoding::default();
+            apply_builtin_encoding(file, font_dict, &mut encoding);
+            encoding
+        }
     }
+}
+
+/// Fills in the base encoding from the embedded font program, per PDF 32000-1
+/// § 9.6.6.2: a simple font whose dictionary names no base encoding uses the
+/// font program's built-in one.
+///
+/// Only bare CFF programs (`/FontFile3` with `/Subtype /Type1C`) are read.
+/// Type1 `/FontFile` and TrueType `/FontFile2` programs are not parsed, and a
+/// program that is malformed or uses a construct the reader declines leaves
+/// `encoding` untouched — the identity fallback and its `U+FFFD` marker stand
+/// rather than the page failing to extract.
+fn apply_builtin_encoding(
+    file: &PdfFile,
+    font_dict: &pdf_objects::PdfDictionary,
+    encoding: &mut SimpleEncoding,
+) {
+    let Some(program) = type1c_font_program(file, font_dict) else {
+        return;
+    };
+    match cff_encoding::parse_builtin_encoding(&program) {
+        Some(cff_encoding::BuiltinEncoding::Standard) => {
+            encoding.base = SimpleEncodingBase::Standard;
+        }
+        Some(cff_encoding::BuiltinEncoding::Custom(map)) => encoding.builtin = map,
+        None => {}
+    }
+}
+
+/// Decoded bytes of the font descriptor's `/FontFile3` stream, but only when
+/// it declares `/Subtype /Type1C`. Every other font program subtype
+/// (`/CIDFontType0C`, `/OpenType`) and every failure along the way is `None`.
+fn type1c_font_program(file: &PdfFile, font_dict: &pdf_objects::PdfDictionary) -> Option<Vec<u8>> {
+    let descriptor = file.resolve_dict(font_dict.get("FontDescriptor")?).ok()?;
+    let PdfValue::Reference(reference) = descriptor.get("FontFile3")? else {
+        return None;
+    };
+    let stream = get_stream(file, *reference).ok()?;
+    if stream.dict.get("Subtype").and_then(PdfValue::as_name) != Some("Type1C") {
+        return None;
+    }
+    decode_stream(stream).ok()
 }
 
 fn simple_encoding_base_from_name(name: &str) -> SimpleEncodingBase {
@@ -3261,6 +3332,7 @@ mod tests {
             encoding: SimpleEncoding {
                 base: SimpleEncodingBase::WinAnsi,
                 differences,
+                builtin: BTreeMap::new(),
             },
         }
     }
