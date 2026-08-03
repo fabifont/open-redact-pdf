@@ -15,6 +15,32 @@ def normalize(text):
     return unicodedata.normalize("NFKC", text)
 
 
+def fold_query(text):
+    """Fold text the way the engine's search index folds it.
+
+    Mirrors `normalize_search_text` in `crates/pdf_text/src/text.rs`: runs of
+    whitespace collapse to a single U+0020, every other character goes
+    through per-character lowercasing, and the result is stripped.
+
+    Deliberately not `normalize`, which applies NFKC that the engine does
+    not: folding an oracle word with NFKC would paper over exactly the
+    ligature divergence gate F exists to surface. Deliberately not
+    `str.casefold` either, which maps U+00DF to "ss" while Rust's
+    `char::to_lowercase` leaves it alone.
+    """
+    folded = []
+    previous_was_whitespace = False
+    for character in text:
+        if character.isspace():
+            if not previous_was_whitespace:
+                folded.append(" ")
+                previous_was_whitespace = True
+        else:
+            folded.append(character.lower())
+            previous_was_whitespace = False
+    return "".join(folded).strip()
+
+
 def tokenize(text):
     return normalize(text).split()
 

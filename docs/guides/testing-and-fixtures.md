@@ -96,12 +96,19 @@ just test-diff-local  # fixtures plus the gitignored local corpus
 | D | non-space character count, ORP over oracle | in `[0.99, 1.01]` |
 | G | token count, ORP over oracle | in `[0.90, 1.10]` |
 | E | count of U+FFFD replacement characters | `== 0`, no oracle needed |
+| F | share of oracle-derived queries that search finds | single words `>= 1.0`, adjacent pairs `>= 0.98` |
 
 Thresholds live in `tests/differential/thresholds.toml` and were measured, not guessed.
 
 Gate D is the character-loss canary and its band is two-sided on purpose: the ratio is unbounded above, so an extractor that emitted every glyph twice would score 2.0. Do not relax it to a lower bound only. Gate G exists because gates A through C all improve monotonically as a word-gap threshold drops, so without it a tuning pass could shatter real words and still look better.
 
 A few fixture pages cannot be graded against poppler, for four distinct reasons. Three of them are poppler dropping content that is really there: optional-content visibility, which poppler applies and this engine deliberately does not; sub-point row merging; and one surrogate-pair decode. The fourth runs the other way: on `diagonal-text.pdf` poppler does not drop the 45-degree line, it shreds it into eight fragments (six two-character and two one-character), so the oracle *invents* tokens rather than losing them. `ORACLE_DIVERGENT` in `tests/differential/test_extract_spacing.py` records those exemptions keyed by fixture **and** by gate, each one backed by a measured out-of-band value. Gate pairs that are in band are not exempt, so gate C still grades the dense-layout fixtures, where it currently scores a perfect recall and Jaccard and is the strongest regression signal the committed corpus has for visual ordering.
+
+Gate F is the only gate that grades search rather than extraction, and the only one that grades a document rather than a page. It builds a query bank from the oracle's own words at run time and asks how many of them `search_text` can find: every word of four characters or more that is all letters, and every adjacent pair of words on one oracle line whose horizontal gap is at most 0.4 of the taller word's height, folded the way the search index folds text and capped at 60 queries per page. The pair half is deliberately not restricted to letters, because that is what keeps spaced account numbers and IBANs in the bank. The gap filter is what makes the pair half meaningful: without it the bank fills with pairs straddling a column gap, where disagreeing with the oracle is not a defect, and on the local corpus that scores 0.9467 against 0.9787 for the filtered bank.
+
+The bank is derived at run time and never written anywhere, which is what lets gate F grade the gitignored local corpus without a single page character reaching the repository. Failure messages carry counts and ratios only. Do not add a flag that dumps the bank.
+
+The document is the grading unit because that is the unit the 0.98 pair floor was measured against. On a 60-query page the same floor would allow exactly one miss, which is a stricter gate than the measurement supports; the failure message reports the per-page miss counts, so attribution survives. Gate F carries two registries of its own. `ORACLE_DIVERGENT_F` exempts the pair half of `encoding-differences.pdf`, where poppler decomposes `U+FB01` to the ASCII pair `fi` and the engine keeps the ligature it read from `ToUnicode`, so the oracle's query is unfindable by construction; the single-word half of the same file stays graded. `KNOWN_PAIR_SEGMENTATION_GAP` records `ING.pdf` at 287/300, where twelve of the thirteen misses are pairs with a one-character half that the engine and poppler assign to different words. Both are conditional, so a fix flips them to real passes rather than to XPASS.
 
 Gate D never skips. On an exempt page it drops its upper bound and still enforces its lower bound. That is sound because the three content-dropping divergences all run one way: poppler losing content can only make extraction look richer than the oracle, never poorer, so keeping the lower bound means losing the hidden optional-content block or the surrogate pair is still caught. The shredding divergence does not push gate D at all, since fragmenting a line changes token shape but not the non-space character count; gate D measures exactly that count, sits in band at 1.0000 on `diagonal-text.pdf`, and stays fully graded there. Only the gates that compare token shape (A, C, and G) are silenced on that page, and gate G is the one that lands *below* its band, at 0.2500, because this engine emits the two real tokens while the oracle emits eight false ones.
 
@@ -114,9 +121,21 @@ The committed corpus used to be unable to detect the word-break defect at all: e
 
 ### Gate status
 
-`python3 -m pytest tests/differential --corpus all` reports **402 passed, 14 skipped, 0 xfailed**. There are no xfails left in the harness at all: every gate in `test_extract_spacing.py` and `test_encoding.py` is a plain assertion, so a regression fails rather than quietly returning to xfail. Gate E's last holdout was the encoding hole in `sanitized-4.pdf`, closed by reading the built-in encoding of embedded Type1C font programs; `KNOWN_ENCODING_HOLE` is now an empty registry kept for the next one. Gate E also carries a second, inverted registry: `DELIBERATELY_UNDECODABLE` names fixtures whose bytes have no decodable source by construction, where the gate asserts that the replacement characters are *present* so the fixture cannot silently stop reproducing what it was built for. The 14 skips are exactly the `ORACLE_DIVERGENT` entries above minus the gate D ones, which never skip.
+`python3 -m pytest tests/differential --corpus all` reports **477 passed, 38 skipped, 2 xfailed**. Every gate in `test_extract_spacing.py` and `test_encoding.py` is a plain assertion, so a regression there fails rather than quietly returning to xfail. Gate E's last holdout was the encoding hole in `sanitized-4.pdf`, closed by reading the built-in encoding of embedded Type1C font programs; `KNOWN_ENCODING_HOLE` is now an empty registry kept for the next one. Gate E also carries a second, inverted registry: `DELIBERATELY_UNDECODABLE` names fixtures whose bytes have no decodable source by construction, where the gate asserts that the replacement characters are *present* so the fixture cannot silently stop reproducing what it was built for.
 
-The committed-fixture run (`just test-diff`) has no local corpus: **252 passed, 14 skipped**.
+Both remaining xfails belong to gate F and to the same underlying defect: `ING.pdf` on the pair half, and the `synthetic phrase` pin on `Buddy.pdf`, where two table rows merge into one visual line and an amount and two dates end up spliced between the two halves of a description. Of the 38 skips, 14 are the `ORACLE_DIVERGENT` entries above minus the gate D ones, which never skip; the other 24 are gate F, 23 of them files that produce no bank of one kind or the other and one the `ORACLE_DIVERGENT_F` ligature entry.
+
+Gate F scores, measured per document:
+
+| corpus | single words | adjacent pairs |
+|---|---|---|
+| committed fixtures | 149/149 | 48/48 with the ligature exemption, 48/49 without |
+| `Buddy.pdf` | 180/180 | 180/180 |
+| `ING.pdf` | 289/289 | 287/300, registered |
+| `marzo.pdf` | 360/360 | 359/360 |
+| `sanitized-4.pdf` | 644/644 | 658/660 |
+
+The committed-fixture run (`just test-diff`) has no local corpus: **320 passed, 38 skipped, 1 xfailed**, the xfail being the `synthetic phrase` pin. Without the four local PDFs present the pins skip instead and it is **315 passed, 44 skipped**.
 
 ### Local corpus privacy
 

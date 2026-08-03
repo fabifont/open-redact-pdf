@@ -87,3 +87,17 @@ Never commit text extracted from them. That includes test fixtures, failure
 messages checked into the repository, documentation examples, and pasted
 pytest output. Numeric thresholds, ratios, and page counts are fine; the
 characters on the page are not.
+
+Gate F is built around that rule. Its query bank is derived from the
+oracle's own words every time the suite runs, is held in memory only, and
+is never written to disk, cached, or printed. Its failure messages carry
+counts, ratios, and length histograms, never a query. Do not add a
+`--dump-bank` flag, do not persist the bank to speed the suite up, and do
+not widen a failure message to quote the query that missed; the reason the
+gate is allowed to grade those four documents at all is that nothing it
+derives from them survives the process.
+
+The one exception is the handful of pinned queries at the bottom of
+`test_search_parity.py`. Each is either the repository owner's own name or
+a public brand, they are reviewed as public strings, and the list is not to
+grow with anything read off those pages.

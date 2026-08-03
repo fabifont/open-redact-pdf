@@ -55,7 +55,7 @@ def devtool_bin():
     return _devtool_path()
 
 
-def _corpus_files(config):
+def corpus_files(config):
     choice = config.getoption("--corpus")
     files = []
     if choice in ("fixtures", "all"):
@@ -74,7 +74,7 @@ def pytest_generate_tests(metafunc):
     if "pdf_page" not in metafunc.fixturenames:
         return
     binary = _devtool_path()
-    corpus = _corpus_files(metafunc.config)
+    corpus = corpus_files(metafunc.config)
     params, ids = [], []
     for pdf in corpus:
         try:

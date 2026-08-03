@@ -17,6 +17,22 @@ jaccard_min = 0.85
 nonspace_ratio_min = 0.99
 nonspace_ratio_max = 1.01
 
+[gate_f]
+# Search parity. The two rates are hit rates over a query bank derived at
+# runtime from the oracle's own words, so 1.0 means "every word poppler
+# reads on this page is findable through search".
+single_word_hit_rate_min = 1.0
+multi_word_hit_rate_min = 0.98
+# Bank shape. Short queries are dropped because they match everywhere and
+# grade nothing; the pair gap factor keeps a pair in the bank only when the
+# two words are close enough for one space to be the whole story between
+# them. Measured: 0.4 scores 0.9787 on the local corpus where naive
+# same-line bigrams score 0.9467 and a factor of 1.0 scores 0.9613.
+min_single_word_len = 4
+min_pair_len = 7
+pair_gap_factor = 0.4
+max_queries_per_page = 60
+
 [gate_g]
 token_count_ratio_min = 0.90
 token_count_ratio_max = 1.10

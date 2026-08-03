@@ -40,3 +40,20 @@ def test_fffd_count():
 def test_normalize_applies_nfkc():
     # U+FB01 LATIN SMALL LIGATURE FI normalizes to "fi".
     assert metrics.normalize("ﬁne") == "fine"
+
+
+def test_fold_query_collapses_whitespace_and_lowercases():
+    assert metrics.fold_query("  Ciao\n\tMONDO  ") == "ciao mondo"
+
+
+def test_fold_query_does_not_apply_nfkc():
+    # The engine keeps the ligature codepoint, so the fold must too:
+    # folding it away here would hide gate F's one oracle divergence
+    # instead of grading it.
+    assert metrics.fold_query("ﬁne") == "ﬁne"
+
+
+def test_fold_query_lowercases_rather_than_casefolds():
+    # str.casefold maps U+00DF to "ss"; Rust's char::to_lowercase does not,
+    # so neither may this.
+    assert metrics.fold_query("Straße") == "straße"
