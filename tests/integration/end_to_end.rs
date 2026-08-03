@@ -5725,13 +5725,14 @@ fn flate_fixture_bytes(raw: &[u8]) -> Vec<u8> {
 }
 
 /// An image object body wrapping already encoded bytes, ready to be
-/// handed to [`build_partial_image_pdf_with_objects`] as object 7. The
-/// caller supplies the entries that say what the samples mean, so the
-/// same helper builds an 8 bpc gray `/SMask` and a 1 bpc stencil.
+/// handed to [`build_partial_image_pdf_with_objects`] as a trailing
+/// object. The caller supplies every entry that says what the samples
+/// mean, the filter included, so the same helper builds an 8 bpc gray
+/// `/SMask`, a 1 bpc stencil and an alpha wearing a codec nothing reads.
 fn alpha_object_with_entries(width: u32, height: u32, entries: &str, data: &[u8]) -> Vec<u8> {
     let mut object = format!(
         "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} \
-         {entries} /Filter /FlateDecode /Length {} >>\nstream\n",
+         {entries} /Length {} >>\nstream\n",
         data.len()
     )
     .into_bytes();
@@ -5745,8 +5746,44 @@ fn alpha_image_object(width: u32, height: u32, samples: &[u8]) -> Vec<u8> {
     alpha_object_with_entries(
         width,
         height,
-        "/ColorSpace /DeviceGray /BitsPerComponent 8",
+        "/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
         &flate_fixture_bytes(samples),
+    )
+}
+
+/// A 1 bpc stencil `/Mask` object body carrying the 8x8 shape. A stencil
+/// sample of 0 marks the area that is painted, so the square is the only
+/// part of the base image a reader ever sees.
+fn stencil_mask_object() -> Vec<u8> {
+    let mut samples = Vec::with_capacity(32 * 32);
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            samples.push(stencil_mask_sample(x, y));
+        }
+    }
+    alpha_object_with_entries(
+        32,
+        32,
+        "/ImageMask true /Filter /FlateDecode",
+        &flate_fixture_bytes(&pack_image_samples(&samples, 32, 32, 1, 1)),
+    )
+}
+
+/// The stored stencil sample at `(x, y)`: 0 paints, so the 8x8 square is
+/// the shape the stencil carries.
+fn stencil_mask_sample(x: u32, y: u32) -> u16 {
+    u16::from(!((18..26).contains(&x) && (4..12).contains(&y)))
+}
+
+/// An alpha object wearing `/JPXDecode`. The bytes are a placeholder
+/// because nothing ever decodes them: the filter name is rejected before
+/// any decode, which is what makes the placeholder honest.
+fn jpx_alpha_object() -> Vec<u8> {
+    alpha_object_with_entries(
+        32,
+        32,
+        "/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /JPXDecode",
+        &[0u8; 8],
     )
 }
 
@@ -5850,58 +5887,67 @@ fn build_partial_image_smask_inverted_pdf() -> Vec<u8> {
         &[alpha_object_with_entries(
             32,
             32,
-            "/ColorSpace /DeviceGray /BitsPerComponent 8 /Decode [1 0]",
+            "/ColorSpace /DeviceGray /BitsPerComponent 8 /Decode [1 0] /Filter /FlateDecode",
             &flate_fixture_bytes(&inverted),
         )],
     )
 }
 
-/// The gradient with a stencil `/Mask`. A stencil sample of 0 marks the
-/// area that is painted, so the 8x8 square of zeroes is the only part of
-/// the base image a reader ever sees: the shape lives in the stencil,
+/// The gradient with a stencil `/Mask`: the shape lives in the stencil,
 /// not in the colour channels.
 fn build_partial_image_stencil_mask_pdf() -> Vec<u8> {
-    let mut samples = Vec::with_capacity(32 * 32);
-    for y in 0..32u32 {
-        for x in 0..32u32 {
-            let painted = (18..26).contains(&x) && (4..12).contains(&y);
-            samples.push(u16::from(!painted));
-        }
-    }
     build_partial_image_pdf_with_objects(
         32,
         32,
         "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Mask 7 0 R",
         &flate_fixture_bytes(&image_gradient_rgb(32, 32)),
-        &[alpha_object_with_entries(
-            32,
-            32,
-            "/ImageMask true",
-            &flate_fixture_bytes(&pack_image_samples(&samples, 32, 32, 1, 1)),
-        )],
+        &[stencil_mask_object()],
     )
 }
 
-/// A maskable base whose `/SMask` wears `/JPXDecode`. The alpha bytes are
-/// a placeholder because nothing ever decodes them: the filter name is
-/// rejected before any decode, which is what makes the placeholder an
-/// honest stand-in for a codec the engine cannot read.
-fn build_partial_image_smask_jpx_pdf() -> Vec<u8> {
-    let placeholder = [0u8; 8];
-    let mut alpha_object = format!(
-        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 \
-         /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /JPXDecode /Length {} >>\nstream\n",
-        placeholder.len()
+/// The gradient carrying BOTH alpha channels at once: an 8 bpc gray
+/// `/SMask` and a 1 bpc stencil `/Mask`. Legal, and the case where the
+/// masker has two rewrites to compute before it may insert either.
+fn build_partial_image_both_alphas_pdf() -> Vec<u8> {
+    build_partial_image_pdf_with_objects(
+        32,
+        32,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode \
+         /SMask 7 0 R /Mask 8 0 R",
+        &flate_fixture_bytes(&image_gradient_rgb(32, 32)),
+        &[
+            alpha_image_object(32, 32, &alpha_checkerboard(32, 32)),
+            stencil_mask_object(),
+        ],
     )
-    .into_bytes();
-    alpha_object.extend_from_slice(&placeholder);
-    alpha_object.extend_from_slice(b"\nendstream");
+}
+
+/// The same pair with the SECOND alpha undecodable: the `/SMask` masks
+/// cleanly and the stencil `/Mask` wears `/JPXDecode`, so the group has
+/// to fail after one alpha rewrite is already computed and before any of
+/// it reaches the document.
+fn build_partial_image_both_alphas_jpx_stencil_pdf() -> Vec<u8> {
+    build_partial_image_pdf_with_objects(
+        32,
+        32,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode \
+         /SMask 7 0 R /Mask 8 0 R",
+        &flate_fixture_bytes(&image_gradient_rgb(32, 32)),
+        &[
+            alpha_image_object(32, 32, &alpha_checkerboard(32, 32)),
+            jpx_alpha_object(),
+        ],
+    )
+}
+
+/// A maskable base whose `/SMask` wears `/JPXDecode`.
+fn build_partial_image_smask_jpx_pdf() -> Vec<u8> {
     build_partial_image_pdf_with_objects(
         32,
         32,
         "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /SMask 7 0 R",
         &flate_fixture_bytes(&image_gradient_rgb(32, 32)),
-        &[alpha_object],
+        &[jpx_alpha_object()],
     )
 }
 
@@ -6331,4 +6377,86 @@ fn shared_image_keeps_its_alpha_on_the_page_that_was_not_redacted() {
     }
     // The original pair still serves page 1, and page 0 has its own pair.
     assert_eq!(saved_image_count(&saved), 4);
+}
+
+#[test]
+fn partial_image_masks_both_alpha_channels_at_once() {
+    // An image may carry a soft mask and a stencil mask at the same time.
+    // Both are alpha, so both have to be copy-on-written and rewritten,
+    // and neither original may survive.
+    let pdf = build_partial_image_both_alphas_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    let (_, _, smask_bpc, smask) = decode_alpha_samples(&saved, "Im1", "SMask");
+    let (_, _, stencil_bpc, stencil) = decode_alpha_samples(&saved, "Im1", "Mask");
+    assert_eq!((smask_bpc, stencil_bpc), (8, 1));
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let index = (y * 32 + x) as usize;
+            let inside = (16..32).contains(&x) && (0..16).contains(&y);
+            // Opaque soft mask, painted stencil.
+            assert_eq!(
+                smask[index],
+                if inside {
+                    255
+                } else {
+                    alpha_checkerboard_sample(x, y)
+                },
+                "smask ({x},{y})"
+            );
+            assert_eq!(
+                stencil[index],
+                if inside { 0 } else { stencil_mask_sample(x, y) },
+                "stencil ({x},{y})"
+            );
+        }
+    }
+    // Base, soft mask and stencil copies, and none of the three
+    // originals.
+    assert_eq!(
+        saved_image_count(&saved),
+        3,
+        "one copy each, and no surviving original"
+    );
+    assert_rgb_gradient_masked_top_right(&decode_flate_image(&saved).2);
+}
+
+#[test]
+fn partial_image_undecodable_second_alpha_leaves_the_group_untouched() {
+    // The soft mask masks cleanly; the stencil behind it wears a codec
+    // nothing reads. Every fallible step runs before the first insertion,
+    // so the group falls back with NOTHING of it in the saved bytes: not
+    // the base copy, and not the soft mask copy that was already
+    // computed when the stencil failed.
+    let pdf = build_partial_image_both_alphas_jpx_stencil_pdf();
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(upper_right_quarter_plan())
+        .expect("apply should succeed");
+    assert_eq!(report.image_draws_removed_unsupported, 1);
+    assert_eq!(report.image_draws_masked, 0, "nothing may be masked");
+    assert_eq!(report.image_draws_removed, 0);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("alpha") && warning.contains("JPXDecode")),
+        "the warning must name the alpha and the codec, got: {:?}",
+        report.warnings
+    );
+
+    let saved = document.save().expect("save");
+    assert_eq!(
+        saved_image_count(&saved),
+        0,
+        "a half-applied group must leave no image stream at all"
+    );
 }
