@@ -261,7 +261,22 @@ impl PdfDocument {
     ///
     /// The haystack is one line: whitespace runs and line breaks are
     /// already collapsed to single spaces, so `\s` only ever matches a
-    /// single space and a pattern mentioning a newline is rejected.
+    /// single space. Page text therefore contains no newline at all, and
+    /// a pattern that can *only* match text containing one is rejected
+    /// rather than silently finding nothing. The test reads what the
+    /// pattern compiled to, so it refuses `\n`, `\x0a`, `[\n]` and
+    /// `foo\nbar`, while everything with a newline-free match is
+    /// accepted, `[^\n]+`, `.`, `(?s).`, `\s`, `\d`, `\D`, `\w` and `\W`
+    /// included. Should a construct evade the analysis, the only
+    /// consequence is that it finds nothing, which is also what happens
+    /// to a pattern spelling a tab, a carriage return or a no-break
+    /// space: those collapse to a plain space too, and are not refused.
+    ///
+    /// Backreferences and lookaround do not compile, and neither do the
+    /// Unicode property classes `\p{...}` and `\P{...}` in the shipped
+    /// browser bundle, whose regex build omits those tables. All of them
+    /// say so rather than matching nothing.
+    ///
     /// [`SearchOptions::word_boundary`] filters the matches the pattern
     /// found, and is defined over [`char::is_alphanumeric`] rather than
     /// the regex crate's `\b`, which counts `_` as a word character.
@@ -270,8 +285,9 @@ impl PdfDocument {
     ///
     /// # Errors
     ///
-    /// [`pdf_objects::PdfError::UnsupportedOption`] when the pattern fails to compile
-    /// or mentions a newline.
+    /// [`pdf_objects::PdfError::UnsupportedOption`] when the pattern fails to compile,
+    /// when its compiled form is too large, or when every match it could
+    /// have would contain a newline.
     pub fn search_regex(
         &self,
         page_index: usize,

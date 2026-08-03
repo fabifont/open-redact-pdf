@@ -6,7 +6,7 @@ use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue, decode_stream,
     document::get_stream,
 };
-use regex::Regex;
+use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
 /// Maximum Form XObject recursion depth. Prevents pathological or adversarial
@@ -392,14 +392,41 @@ pub fn search_page_text_with_options(
 /// What the haystack cannot contain:
 ///
 /// - **No newlines.** Every line break collapses into a single `' '`
-///   before the pattern ever sees it. A pattern that mentions one is
-///   rejected with [`PdfError::UnsupportedOption`] rather than silently
-///   never matching, because a silent no-match on a redaction query is a
-///   sentence left on the page. `\s` therefore only ever matches one
-///   space, `\s+` only ever a run of one, and `.` (which excludes `\n`)
-///   is unrestricted here.
-/// - **No runs of whitespace.** Two spaces on the page are one space in
-///   the index, so ` {2,}` finds nothing.
+///   before the pattern ever sees it, so `\s` only ever matches one
+///   space and `\s+` only ever a run of one. A pattern that can *only*
+///   match text containing a newline is rejected with
+///   [`PdfError::UnsupportedOption`] rather than silently never
+///   matching, because a silent no-match on a redaction query is a
+///   sentence left on the page.
+///
+///   Only patterns with no newline-free match at all are refused, and
+///   the test is on what the pattern compiled to rather than on how it
+///   was spelled, so every spelling of the codepoint is caught and
+///   nothing else is. Rejected: `\n`, `\x0a`, `\u{000a}`, `[\n]`,
+///   `foo\nbar`, `\n+`. Accepted, because each of them has matches that
+///   are not newlines: `[^\n]+` (the rest-of-line idiom, which takes the
+///   whole page), `.`, `(?s).`, `\s`, `\S`, `\d`, `\D`, `\w`, `\W`,
+///   `[[:space:]]`, and `\n*` or `\n?`, which match the empty string.
+///
+///   Should some construct evade the analysis, the only consequence is
+///   that it finds nothing.
+/// - **No whitespace other than `' '`.** The collapsing pass rewrites
+///   every whitespace character, not just the line break, so a tab, a
+///   carriage return, a form feed, a vertical tab and a no-break space
+///   are all a plain space by the time a pattern runs. A pattern
+///   spelling one of them literally compiles and then finds nothing;
+///   only `\n` is refused outright. Two spaces on the page are also one
+///   space in the index, so ` {2,}` finds nothing.
+///
+/// Not every construct compiles. Backreferences and lookaround are
+/// absent from the regex crate's syntax and always fail. The Unicode
+/// property classes `\p{...}` and `\P{...}` fail too wherever this
+/// crate's own feature selection holds, which includes the shipped
+/// browser bundle: it asks for regex without `unicode-gencat`,
+/// `unicode-script` and `unicode-bool` to keep the bundle down. Cargo
+/// unifies features across a build, so a graph that pulls those tables
+/// in for some other reason gets the classes back; do not depend on
+/// either answer. Every one of these failures is loud.
 ///
 /// `word_boundary` composes with the pattern: it filters the matches the
 /// pattern found, testing the matched text's own edges exactly as it does
@@ -418,21 +445,33 @@ pub fn search_page_text_with_options(
 ///
 /// [`PdfError::UnsupportedOption`] when the pattern does not compile (the
 /// regex crate's own message is included, so an unsupported construct
-/// such as a backreference says so) or when it mentions a newline.
+/// says which one it was, and so does a pattern whose compiled form
+/// exceeds [`PATTERN_SIZE_LIMIT`]) or when every match it could have
+/// would contain a newline. Compilation is attempted first, so a pattern
+/// that is both malformed and newline-only reports the syntax error.
 pub fn search_page_regex(
     page: &ExtractedPageText,
     pattern: &str,
     options: &SearchOptions,
 ) -> PdfResult<Vec<TextMatch>> {
-    if mentions_newline(pattern) {
+    // Compile first, so a pattern that is both malformed and
+    // newline-matching reports the syntax error, which is the more
+    // actionable of the two, and so the newline analysis never walks a
+    // pattern the engine already refused.
+    let compiled = RegexBuilder::new(pattern)
+        .size_limit(PATTERN_SIZE_LIMIT)
+        .dfa_size_limit(PATTERN_DFA_SIZE_LIMIT)
+        .build()
+        .map_err(|error| {
+            PdfError::UnsupportedOption(format!("invalid search pattern {pattern:?}: {error}"))
+        })?;
+    if !pattern_can_match_without_newline(pattern) {
         return Err(PdfError::UnsupportedOption(format!(
-            "search pattern {pattern:?} matches a newline, which page text never contains: \
-             every line break is collapsed to a single space before the pattern runs"
+            "search pattern {pattern:?} can only match text containing a newline, which page \
+             text never contains: every line break is collapsed to a single space before the \
+             pattern runs. Match that space instead, with a literal space or `[ ]`"
         )));
     }
-    let compiled = Regex::new(pattern).map_err(|error| {
-        PdfError::UnsupportedOption(format!("invalid search pattern {pattern:?}: {error}"))
-    })?;
 
     let index = build_search_index(page, false);
     let mut matches = Vec::new();
@@ -462,30 +501,100 @@ pub fn search_page_regex(
     Ok(matches)
 }
 
-/// Whether a pattern asks for a newline, in either spelling a user is
-/// likely to reach for: a real newline typed into the pattern, or the
-/// `\n` escape.
+/// Ceiling on the compiled size of one search pattern, in bytes.
 ///
-/// The scan tracks escaping so a pattern matching a literal backslash
-/// followed by `n` (written `\\n`) is not mistaken for one: the first
-/// backslash consumes the second, and the `n` that follows is a plain
-/// character. Exotic spellings of the same codepoint (`\x0a`,
-/// `\u{000a}`, `\p{Zl}`) are not detected and simply never match, which
-/// is why the doc comment states the property rather than relying on
-/// this check alone.
-fn mentions_newline(pattern: &str) -> bool {
-    let mut characters = pattern.chars();
-    while let Some(character) = characters.next() {
-        if character == '\n' {
-            return true;
+/// A pattern is user input arriving in a browser tab, and a short one can
+/// compile to an arbitrarily large program: `(?:ab){65535}` is thirteen
+/// characters. Every real pattern measured compiles in single-digit
+/// milliseconds and a small fraction of this, so the cap costs nothing
+/// and turns a tab-killing allocation into the ordinary rejected-pattern
+/// path.
+const PATTERN_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Ceiling on the lazy DFA cache one search may build, in bytes.
+///
+/// Distinct from [`PATTERN_SIZE_LIMIT`]: that bounds the compiled
+/// program, this bounds the state cache the search fills while running
+/// it. Exceeding it makes the engine fall back to a slower engine rather
+/// than fail, so this is a memory bound, not a correctness one.
+const PATTERN_DFA_SIZE_LIMIT: usize = 1024 * 1024;
+
+/// Whether a pattern has any match at all that contains no newline,
+/// decided from what it compiled to rather than from how it was written.
+///
+/// This is the question worth asking, and it is narrower than "can it
+/// match a newline". Page text contains no newline, so a pattern whose
+/// every possible match runs through one can never match anything here,
+/// and reporting zero matches for it would be a silent wrong answer on a
+/// redaction query. But a pattern that can match a newline *among other
+/// things* is fine: the newline branch simply never occurs, and the rest
+/// of the pattern works. `\s` matches the space, `(?s).` matches every
+/// character on the page, `\D` matches every non-digit there is. Refusing
+/// those would refuse patterns that work, which is the worse error of the
+/// two: a caller can recover from a wrong answer they were told about,
+/// not from a tool that will not run their query.
+///
+/// Deciding it textually cannot work at all. A scan for `\n` refuses
+/// `[^\n]+`, the ordinary rest-of-line idiom, whose whole meaning is that
+/// it does *not* match a newline, and it misses `\x0a` and `\u{000a}`.
+/// Walking the HIR gets every case right at once, because the translator
+/// has already folded every spelling of the codepoint into the same
+/// shape: a literal is a fixed byte string, and a class is a set of
+/// ranges.
+///
+/// The analysis over-approximates toward *accepting*. A pattern that
+/// fails to parse returns `true`, leaving the compile step, which has
+/// already run, to report the real error. Anything else that slips
+/// through can only find nothing, which the public documentation states.
+fn pattern_can_match_without_newline(pattern: &str) -> bool {
+    // Parser defaults match `Regex::new`'s: unicode on, utf8 on, and
+    // every inline flag read from the pattern itself.
+    let Ok(hir) = regex_syntax::Parser::new().parse(pattern) else {
+        return true;
+    };
+    hir_can_match_without_newline(&hir)
+}
+
+/// Recursive half of [`pattern_can_match_without_newline`].
+///
+/// Recursion depth is bounded by the parser's own nest limit, so this
+/// cannot be driven into a stack overflow by a crafted pattern.
+fn hir_can_match_without_newline(hir: &regex_syntax::hir::Hir) -> bool {
+    use regex_syntax::hir::{Class, HirKind};
+
+    match hir.kind() {
+        // Matches the empty string, which contains no newline. A
+        // look-around consumes nothing at all, so the same holds.
+        HirKind::Empty | HirKind::Look(_) => true,
+        // A literal is one fixed string, so it avoids the newline
+        // exactly when it does not contain one. Its bytes are UTF-8 and
+        // 0x0A never appears as a continuation byte, so the byte scan is
+        // exact.
+        HirKind::Literal(literal) => !literal.0.contains(&b'\n'),
+        // A class matches one character out of a set, so it avoids the
+        // newline as soon as the set holds anything else. A range holds
+        // something else unless it is the newline alone.
+        HirKind::Class(Class::Unicode(class)) => class
+            .ranges()
+            .iter()
+            .any(|range| range.start() != '\n' || range.end() != '\n'),
+        HirKind::Class(Class::Bytes(class)) => class
+            .ranges()
+            .iter()
+            .any(|range| range.start() != b'\n' || range.end() != b'\n'),
+        // Repeating something zero times matches the empty string, so a
+        // repetition that may be skipped avoids the newline whatever it
+        // repeats.
+        HirKind::Repetition(repetition) => {
+            repetition.min == 0 || hir_can_match_without_newline(&repetition.sub)
         }
-        // Consume whatever the backslash escapes, so that the second half
-        // of a `\\` is not read as escaping the character after it.
-        if character == '\\' && characters.next() == Some('n') {
-            return true;
-        }
+        HirKind::Capture(capture) => hir_can_match_without_newline(&capture.sub),
+        // Every element of a concatenation has to be matched, so all of
+        // them must be able to avoid the newline; one branch of an
+        // alternation is enough.
+        HirKind::Concat(parts) => parts.iter().all(hir_can_match_without_newline),
+        HirKind::Alternation(parts) => parts.iter().any(hir_can_match_without_newline),
     }
-    false
 }
 
 /// Whether the occurrence of `query` at `start..end` of `haystack` stands
@@ -4214,7 +4323,8 @@ mod tests {
         // An IBAN-shaped pattern, with the identifier split over two rows
         // so the match has to run through the collapsed line break. The
         // pattern spells that break as the single space the index
-        // guarantees, which is the whole reason `\s` needs no quantifier.
+        // guarantees, which is the whole reason `\s` needs no quantifier
+        // here: a run of whitespace is never more than one character.
         let page = page_of_lines(&["Iban IT60X05428", "11101000000123456 fine"]);
         let found = regex_matches(&page, r"IT\d{2}[A-Z]\d{5} ?\d{10,}");
         assert_eq!(
@@ -4242,19 +4352,156 @@ mod tests {
         );
         assert!(search_page_regex(&page, "[unclosed", &options).is_err());
 
-        // A newline can never appear in the index, so a pattern asking
-        // for one is an unanswerable question, not an empty result.
-        for pattern in [r"alpha\nbeta", "alpha\nbeta", r"[\n]", r"a{1,2}\n"] {
+        // Not asserted here: whether `\p{Lu}` compiles. This crate asks
+        // for regex without `unicode-gencat`, so it does not in the
+        // shipped browser bundle, but cargo unifies features across a
+        // build and proptest pulls the full Unicode tables into the
+        // workspace test graph, where the same call succeeds. Pinning
+        // either answer would pin the dependency graph rather than this
+        // engine. Whichever way a build lands, the failure is an
+        // UnsupportedOption carrying the regex crate's own message, and
+        // that is what the two assertions above cover.
+    }
+
+    #[test]
+    fn regex_rejects_only_the_patterns_with_no_newline_free_match() {
+        let page = page_of_lines(&["alpha", "beta"]);
+        let options = SearchOptions::default();
+
+        // A newline can never appear in the index, so a pattern whose
+        // every match would run through one can never match anything: an
+        // unanswerable question rather than an empty result. Every
+        // spelling of the codepoint has to be caught, which is why the
+        // test reads the compiled pattern rather than its text.
+        for pattern in [
+            r"alpha\nbeta",
+            "alpha\nbeta",
+            r"[\n]",
+            r"\n",
+            r"\n+",
+            r"a{1,2}\n",
+            r"\x0a",
+            r"\u{000a}",
+            r"[\n][\n]",
+            r"(\n)",
+        ] {
             let error = search_page_regex(&page, pattern, &options)
-                .expect_err("a newline pattern must be rejected");
+                .expect_err("a newline-only pattern must be rejected");
             assert!(
                 matches!(&error, PdfError::UnsupportedOption(message) if message.contains("newline")),
                 "unexpected error for {pattern:?}: {error}"
             );
         }
-        // An escaped backslash followed by `n` is a literal backslash and
-        // a letter, not a newline, and must still compile.
-        assert!(search_page_regex(&page, r"\\n", &options).is_ok());
+
+        // The other half of the contract, and the reason neither a
+        // textual scan nor a "can it match a newline" test will do. Some
+        // of these mention the newline and some hold it inside a wider
+        // set, and every one of them has matches that are not newlines,
+        // so every one of them is a query this page can answer.
+        for pattern in [
+            r"[^\n]+",
+            r"\\n",
+            r"[^\n]",
+            r"(?-s).",
+            r".",
+            r"(?s).",
+            r"[\x00-\x20]",
+            r"\s",
+            r"\s+",
+            r"alpha\sbeta",
+            r"\S+",
+            r"\d",
+            r"\D",
+            r"\w+",
+            r"\W",
+            r"[[:space:]]",
+            r"[^a]",
+            r"alpha beta",
+            r"alpha ?beta",
+            r"alpha[ ]beta",
+            // A repetition that may be skipped matches the empty string,
+            // which contains no newline.
+            r"\n*",
+            r"\n?",
+            // One branch with a newline-free match is enough.
+            r"\n|alpha",
+        ] {
+            assert!(
+                search_page_regex(&page, pattern, &options).is_ok(),
+                "{pattern:?} has a newline-free match and must be accepted"
+            );
+        }
+
+        // The whole point of the narrower rule: `\s` is a class that
+        // holds the newline, but what it matches on this page is the
+        // collapsed row break, and refusing it would refuse a query that
+        // works.
+        assert_eq!(
+            regex_matches(&page, r"alpha\sbeta")
+                .iter()
+                .map(|found| found.text.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha beta"],
+            "`\\s` matches the single space a line break collapses to"
+        );
+        assert_eq!(regex_matches(&page, "alpha beta").len(), 1);
+        // `(?s)` widens the dot to take in a newline the page does not
+        // have, which makes it a no-op here rather than a problem.
+        assert_eq!(
+            regex_matches(&page, r"(?s).+")
+                .iter()
+                .map(|found| found.text.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha beta"],
+        );
+
+        // `[^\n]+` is the rest-of-line idiom, and on a haystack that is
+        // one line it takes the whole page.
+        assert_eq!(
+            regex_matches(&page, r"[^\n]+")
+                .iter()
+                .map(|found| found.text.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha beta"],
+        );
+    }
+
+    #[test]
+    fn regex_reports_a_syntax_error_ahead_of_the_newline_refusal() {
+        // `[\n` is both malformed and, read as far as it goes,
+        // newline-only. Compilation runs first so the caller is told the
+        // thing they can act on: the class is unclosed.
+        let page = page_of_lines(&["alpha"]);
+        let error = search_page_regex(&page, r"[\n", &SearchOptions::default())
+            .expect_err("an unclosed class must be rejected");
+        let PdfError::UnsupportedOption(message) = &error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(
+            message.contains("invalid search pattern"),
+            "the syntax error is the actionable one: {message}"
+        );
+        assert!(
+            !message.contains("collapsed to a single space"),
+            "the newline refusal must not shadow a syntax error: {message}"
+        );
+    }
+
+    #[test]
+    fn regex_refuses_a_pattern_that_compiles_to_an_oversized_program() {
+        let page = page_of_lines(&["alpha"]);
+        let options = SearchOptions::default();
+        // Thirteen characters of input, and without the cap a program
+        // far past it. A browser tab is the wrong place to find that out.
+        let error = search_page_regex(&page, "(?:ab){65535}", &options)
+            .expect_err("an oversized program must be rejected");
+        assert!(
+            matches!(&error, PdfError::UnsupportedOption(message) if message.contains("limit")),
+            "unexpected error: {error}"
+        );
+        // The cap is generous enough that an ordinary pattern with a
+        // bounded repetition is unaffected.
+        assert!(search_page_regex(&page, "(?:ab){64}", &options).is_ok());
     }
 
     #[test]
@@ -4274,6 +4521,23 @@ mod tests {
         // must return nothing rather than a match per word edge.
         assert!(regex_matches(&page, r"\b").is_empty());
         assert!(regex_matches(&page, "").is_empty());
+
+        // The empty matches a zero-width pattern reports land between
+        // UTF-8 code units as readily as between characters, and the
+        // recovery path indexes `normalized_to_display` by byte. A page
+        // of multi-byte characters is where a dropped match would turn
+        // into a panic instead of an empty result.
+        let multibyte = page_of_lines(&["Æther Ærø", "Ärger"]);
+        assert!(regex_matches(&multibyte, "x*").is_empty());
+        assert!(regex_matches(&multibyte, r"\b").is_empty());
+        assert_eq!(
+            regex_matches(&multibyte, "Æ+")
+                .iter()
+                .map(|found| found.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Æ", "Æ"],
+            "a real match on the same page still recovers its geometry"
+        );
     }
 
     #[test]

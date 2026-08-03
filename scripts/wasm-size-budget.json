@@ -1,6 +1,6 @@
 {
   "gzipBytes": 578000,
-  "measuredGzipBytes": 540133,
+  "measuredGzipBytes": 541244,
   "measuredOn": "2026-08-03",
-  "note": "Budget on packages/ts-sdk/vendor/pdf-wasm/pdf_wasm_bg.wasm compressed with node zlib gzip level 9, the only compressor this number is expressed in. Measured with [profile.release] opt-level z, lto, codegen-units 1 on rustc 1.94.0 and wasm-pack 0.15.0. Headroom is 7.0%. Raised from 440,000 by the regex search engine, which costs 133,648 gzip bytes for regex 1.12.3 with std, unicode-case and unicode-perl; the ceiling this must never cross is 599,414, the gzip size before the size-tuned release profile landed, so the branch stays a net transfer reduction. Raising this number is a deliberate act: put the new measurement and the reason for the growth in the same commit."
+  "note": "Budget on packages/ts-sdk/vendor/pdf-wasm/pdf_wasm_bg.wasm compressed with node zlib gzip level 9, the only compressor this number is expressed in. Measured with [profile.release] opt-level z, lto, codegen-units 1 on rustc 1.94.0 and wasm-pack 0.15.0. Headroom is 6.8%. Raised from 440,000 by the regex search engine, which costs 133,648 gzip bytes for regex 1.12.3 with std, unicode-case and unicode-perl; the ceiling this must never cross is 599,414, the gzip size before the size-tuned release profile landed, so the branch stays a net transfer reduction. Raising this number is a deliberate act: put the new measurement and the reason for the growth in the same commit."
 }

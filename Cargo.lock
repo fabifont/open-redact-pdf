@@ -714,6 +714,7 @@ dependencies = [
  "open-redact-pdf-graphics",
  "open-redact-pdf-objects",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
 ]

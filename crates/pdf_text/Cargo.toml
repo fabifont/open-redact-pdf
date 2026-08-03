@@ -15,6 +15,7 @@ pdf_content = { package = "open-redact-pdf-content", path = "../pdf_content", ve
 pdf_graphics = { package = "open-redact-pdf-graphics", path = "../pdf_graphics", version = "0.8.0" }
 pdf_objects = { package = "open-redact-pdf-objects", path = "../pdf_objects", version = "0.8.0" }
 regex.workspace = true
+regex-syntax.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

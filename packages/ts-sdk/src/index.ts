@@ -220,8 +220,11 @@ export function searchText(
  * match quads.
  *
  * The pattern is Rust `regex` syntax, not JavaScript's: no
- * backreferences and no lookaround, and an unsupported construct throws
- * rather than matching nothing.
+ * backreferences, no lookaround, and no Unicode property classes
+ * (`\p{...}` and `\P{...}`, whose tables are compiled out of the wasm
+ * bundle to keep it down). An unsupported construct throws rather than
+ * matching nothing, and so does a pattern whose compiled form is
+ * oversized, such as a huge bounded repetition.
  *
  * Unlike {@link searchText}, which folds case on both sides, the pattern
  * runs against the page's text in its own case, so `[A-Z]` matches the
@@ -230,15 +233,27 @@ export function searchText(
  *
  * The page is one line by the time the pattern sees it: line breaks and
  * whitespace runs are collapsed to single spaces, so `\s` only ever
- * matches one space, and a pattern mentioning a newline throws instead of
- * silently finding nothing.
+ * matches one space. Page text therefore contains no newline at all, and
+ * a pattern that can *only* match text containing one throws instead of
+ * silently finding nothing. That is decided from what the pattern
+ * compiled to, not from how it was typed, so `\n`, `\x0a`, `[\n]` and
+ * `foo\nbar` throw, while everything that has a newline-free match is
+ * accepted: `[^\n]+` (which takes the whole page), `.`, `(?s).`, `\s`,
+ * `\S`, `\d`, `\D`, `\w` and `\W`.
+ *
+ * The collapsing pass rewrites every whitespace character, not only the
+ * line break, so a tab, a carriage return, a form feed or a no-break
+ * space spelled literally in a pattern compiles and then finds nothing.
+ * Only the newline is refused outright. Should a construct evade the
+ * analysis, the only consequence is likewise that it finds nothing.
  *
  * {@link SearchOptions.wordBoundary} filters the matches the pattern
  * found. It is defined over alphanumeric characters rather than the regex
  * crate's `\b`, which counts `_` as a word character, so the two disagree
  * on underscored text.
  *
- * @throws when the pattern does not compile or mentions a newline.
+ * @throws when the pattern does not compile, compiles to an oversized
+ * program, or has no match that is free of newlines.
  */
 export function searchRegex(
   handle: PdfHandle,

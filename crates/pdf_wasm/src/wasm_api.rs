@@ -104,9 +104,16 @@ pub fn search_text(
 /// `SearchOptions`.
 ///
 /// `options` is optional in the same way `searchText`'s is, and for the
-/// same reason. A pattern that does not compile, or that mentions a
-/// newline, throws: the engine refuses to answer "no matches" to a
-/// question it cannot ask.
+/// same reason.
+///
+/// Three things throw rather than returning no matches, because the
+/// engine refuses to answer "no matches" to a question it cannot ask: a
+/// pattern that does not compile, a pattern whose compiled form exceeds
+/// the size cap, and a pattern that can *only* match text containing a
+/// newline. That last test is on what the pattern compiled to, not on
+/// how it was typed, and only patterns with no newline-free match at all
+/// are refused: `\n`, `\x0a` and `[\n]` throw, while `[^\n]+`, `.`,
+/// `(?s).`, `\s` and `\D` are all accepted and search normally.
 #[wasm_bindgen(js_name = searchRegex)]
 pub fn search_regex(
     handle: &PdfHandle,

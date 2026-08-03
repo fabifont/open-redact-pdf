@@ -208,15 +208,48 @@ fn regex_search_refuses_a_question_the_page_text_cannot_answer() {
         matches!(&error, PdfError::UnsupportedOption(message) if message.contains("newline")),
         "unexpected error: {error}"
     );
-    // Spelled as the single space it really is, the same query works.
+    // Spelled as the single space it really is, the same query works,
+    // and so does `\s`: the class holds a newline the page does not
+    // have, and what it matches here is the collapsed row break.
+    for spelled in ["Alpha Beta", r"Alpha\sBeta", r"(?s)Alpha.Beta"] {
+        assert_eq!(
+            document
+                .search_regex(0, spelled, &defaults)
+                .expect("pattern should compile")
+                .len(),
+            1,
+            "{spelled} should span the rows through the collapsed line break"
+        );
+    }
+
+    // Only a pattern with no newline-free match at all is refused, and
+    // the test is on what the pattern compiled to rather than on how it
+    // was spelled. So the negated class is accepted and takes the page,
+    // while every spelling of a newline-only pattern is refused.
     assert_eq!(
         document
-            .search_regex(0, r"Alpha\sBeta", &defaults)
-            .expect("pattern should compile")
+            .search_regex(0, r"[^\n]+", &defaults)
+            .expect("a negated newline class must be accepted")
             .len(),
         1,
-        "a line break reads as one space, so `\\s` spans the rows"
+        "the rest-of-line idiom matches a page that is one line"
     );
+    for spelled in [r"Alpha\x0aBeta", r"[\n]", r"\u{000a}", r"\n+"] {
+        assert!(
+            matches!(
+                document.search_regex(0, spelled, &defaults),
+                Err(PdfError::UnsupportedOption(_))
+            ),
+            "{spelled} has no newline-free match and must be rejected"
+        );
+    }
+
+    // A short pattern can compile to an arbitrarily large program, which
+    // in a browser tab is a page nobody can close.
+    assert!(matches!(
+        document.search_regex(0, "(?:ab){65535}", &defaults),
+        Err(PdfError::UnsupportedOption(_))
+    ));
 
     let error = document
         .search_regex(0, "(?P<unclosed", &defaults)
