@@ -49,7 +49,7 @@ The mapping from byte values in a string operand to glyph codes. Simple fonts us
 A named graphics state parameter dictionary stored in the page's `/Resources/ExtGState` subdictionary. Applied with the `gs` operator. Can carry a `Font` array that sets the current font and size; the engine pre-loads these fonts at page initialization. See `06-text-system.md §1`.
 
 ### Filter
-A compression or encoding algorithm applied to a **stream**'s raw bytes. Multiple filters can be chained (e.g. `[/ASCII85Decode /FlateDecode]`). The engine supports `FlateDecode`, `ASCII85Decode`, `ASCIIHexDecode`, `LZWDecode` (with `DecodeParms /EarlyChange`), and `RunLengthDecode`; any other filter causes `decode_stream` to return an explicit `PdfError::Unsupported`.
+A compression or encoding algorithm applied to a **stream**'s raw bytes. Multiple filters can be chained (e.g. `[/ASCII85Decode /FlateDecode]`). The engine supports `FlateDecode`, `ASCII85Decode`, `ASCIIHexDecode`, `LZWDecode` (with `DecodeParms /EarlyChange`), and `RunLengthDecode` in any order, plus `CCITTFaxDecode` as the last filter of such a chain; any other filter causes `decode_stream` to return an explicit `PdfError::Unsupported`. `DCTDecode` is the one codec read outside `decode_stream`, by the image mask path over the raw stream bytes.
 
 ### Font descriptor
 A dictionary associated with a font object that describes global font metrics and properties: `FontBBox`, `Ascent`, `Descent`, `CapHeight`, `Flags`, and a reference to the embedded font program. This engine does not parse font descriptor metrics; glyph height is estimated by heuristic. The only entry it follows is `/FontFile3`, and only to read a Type1C program's **built-in encoding**. See `06-text-system.md §3`.
@@ -67,7 +67,7 @@ The visual representation of a character. In this engine, each glyph has a decod
 The coordinate system internal to a font, typically in 1/1000 em units. A glyph's local rectangle is expressed in glyph space and is transformed to **text space** by the font size scaling, then to **user space** by the **text matrix**, then to **normalized page space** by the **CTM** and **page transform**.
 
 ### Image XObject
-A stream containing raster pixel data. Placed on the page by setting the **CTM** before calling `Do`; the image maps to a 1×1 unit square in user space. An image whose page-space footprint is fully covered by targets has its `Do` replaced with `n`; a partial overlap has the targeted pixel region masked inside a copy-on-write copy of the stream, or, when the raster format is outside the supported subset, falls back to the same whole-invocation removal with a warning. See `09-redaction-pipeline.md §6`.
+A stream containing raster pixel data. Placed on the page by setting the **CTM** before calling `Do`; the image maps to a 1×1 unit square in user space. An image whose page-space footprint is fully covered by targets has its `Do` replaced with `n`; a partial overlap has the targeted pixel region masked inside a copy-on-write copy of the stream, together with any `/SMask` alpha or stencil `/Mask` it carries. When the raster format is outside the supported subset the plan's `unsupportedImageFallback` decides: the default refuses the apply, and `"remove"` falls back to the same whole-invocation removal with a warning. An overlap whose pixel geometry cannot be computed removes the invocation under either policy. See `09-redaction-pipeline.md §6`.
 
 ### Incremental update
 A revision appended to an existing PDF file without rewriting earlier content. A new xref table and trailer are appended; the trailer's `/Prev` key chains back to the previous xref. This engine reads the full `Prev` chain and flattens it into a single object map; the output is always a single-revision file. See `02-pdf-primer.md §5`.
@@ -178,6 +178,9 @@ A guard applied in page tree traversal, `Prev` chain following, and reachable-re
 ### Deferred removal
 The technique of collecting object references to be deleted (old content streams, neutralized image XObjects) during per-page processing and executing the actual removal in a single post-loop pass. Required because PDF objects are shared by reference; removing a shared XObject during one page's processing would corrupt references from other pages. See `09-redaction-pipeline.md §7`.
 
+### Displaced original
+Any object a copy-on-write rewrite replaced: an Image XObject, an `/SMask` or stencil `/Mask` stream, a Form XObject (outer or nested), or a resource dictionary a rewrite cloned past. Each is registered as a sweep candidate and dropped after the page loop by a fixpoint reachability pass, so an unmasked original cannot ship alongside its masked copy. One that shared or inherited `/Resources` still reach is kept and reported as a warning instead, because dropping it would break a page that was never redacted. See `09-redaction-pipeline.md §7`.
+
 ### Erase mode
 A **redaction mode** in which targeted glyphs are removed with kern compensation so surrounding text does not shift, but no colored overlay is painted. The visual result is blank space where the text was. Compare **Redact mode** and **Strip mode**.
 
@@ -230,7 +233,10 @@ The default **redaction mode**. Targeted glyphs are removed with **kern compensa
 One of three choices controlling how text glyphs are removed: **Strip**, **Redact** (default), or **Erase**. The mode is set in the **redaction plan** and stored in the **normalized redaction plan**. See `crates/pdf_targets/src/targets.rs`.
 
 ### Redaction plan
-The caller-supplied JSON-serializable input that specifies targets, mode, fill color, and optional global operations (strip metadata, strip attachments). Validated and converted to a **normalized redaction plan** by `normalize_plan`. Represented as **`RedactionPlan`**.
+The caller-supplied JSON-serializable input that specifies targets, mode, fill color, and optional global operations (strip metadata, strip attachments, sanitize hidden OCGs, **unsupported image fallback**). Validated and converted to a **normalized redaction plan** by `normalize_plan`. Represented as **`RedactionPlan`**.
+
+### Unsupported image fallback
+The plan option (`unsupportedImageFallback` / `unsupported_image_fallback`) deciding what happens when a target partially overlaps an image whose format the mask path cannot rewrite. `Error` is the default and refuses the apply, backed by a read-only dict-level pre-flight that runs before any page is modified; `Remove` drops each such invocation and records a warning. It governs the codec question only: a full cover reads no samples, and a partial overlap whose pixel geometry could not be computed has no format to opt into, so both remove regardless. See `09-redaction-pipeline.md §2`.
 
 ### Row-vector convention
 The mathematical convention chosen to match the PDF specification directly: points are represented as row vectors `[x, y, 1]` and transformed by right-multiplying by the matrix. Applied consistently in **`Matrix::transform_point`** and all matrix composition in the engine. See `05-graphics-state.md §3`.
@@ -271,7 +277,7 @@ The rule that inserts a synthetic space between two glyphs on the same visual li
 ## Rust Types
 
 ### `ApplyReport`
-A summary of the operations performed by one successful call to `apply_redactions`. Fields: `pages_touched`, `text_glyphs_removed`, `path_paints_removed`, `image_draws_removed`, `image_draws_masked`, `image_draws_removed_unsupported`, `annotations_removed`, `form_xobjects_rewritten`, `overlay_labels_applied`, `overlay_labels_clipped`, `warnings`. The three page-level image counters are disjoint: full-coverage removals, partial overlaps masked pixel-wise, and partial overlaps that could not be masked and were dropped whole. Intersecting images inside Forms fail the apply instead of producing a report. Defined in `crates/pdf_redact/src/redact.rs`.
+A summary of the operations performed by one successful call to `apply_redactions`. Fields: `pages_touched`, `text_glyphs_removed`, `path_paints_removed`, `image_draws_removed`, `image_draws_masked`, `image_draws_removed_unsupported`, `annotations_removed`, `form_xobjects_rewritten`, `overlay_labels_applied`, `overlay_labels_clipped`, `warnings`. The three page-level image counters are disjoint: full-coverage removals, partial overlaps masked pixel-wise, and partial overlaps that could not be masked and were dropped whole. The third has two sources, and only the codec one is governed by the **unsupported image fallback**; under its `Error` default there is no report at all, because the apply returns. Intersecting images inside Forms fail the apply instead of producing a report. Defined in `crates/pdf_redact/src/redact.rs`.
 
 ### `Color`
 An RGB triple (`r: u8, g: u8, b: u8`) used for the fill color of the **overlay stream**. `Color::BLACK` is the default redaction color. Defined in `crates/pdf_graphics/src/geometry.rs`.

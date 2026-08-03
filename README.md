@@ -13,6 +13,9 @@ A browser-first PDF redaction engine built in Rust and compiled to WebAssembly. 
 - Text extraction and search work in visual reading order: word gaps expressed only by glyph positioning are recovered, and rotated or angled lines cluster along their own baseline at any angle
 - Search covers literal queries, regular expressions, and whole-word matching, and reads a word back together across a line break that hyphenated it
 - Per-glyph geometry is available on demand, with quads that keep rotation and skew and a flag for invisible OCR text
+- Scanned pages redact pixel-wise: a target covering part of an image rewrites that part of the raster inside a copy-on-write copy, across raw, Flate, LZW, RunLength, ASCII85, ASCIIHex, CCITT G3/G4 and JPEG rasters, at 1 to 8 bits per component, in the device, `CalGray`/`CalRGB`, `ICCBased` and `Indexed` colour spaces, honouring `/Decode`
+- An image's `/SMask` alpha and stencil `/Mask` are rewritten over the same region, so a signature composited as a flat colour plus a shape-carrying alpha is actually redacted rather than left legible
+- An image the masker cannot read is a decision, not a default: `unsupportedImageFallback` refuses the apply up front unless the caller opts into dropping the image
 - Unredacted text stays searchable and selectable where the supported subset allows
 - Unsupported features return an explicit error rather than silently corrupting output
 - Deterministic full-document rewrite on every save
@@ -34,7 +37,7 @@ A literal query folds case on both sides and collapses whitespace on both sides,
 
 ## Bundle size
 
-The browser bundle is measured as gzipped bytes and gated by `scripts/wasm-size-budget.json`. Adding the regex engine cost 133,648 gzip bytes; a size-tuned `[profile.release]` landed first and saved more than that, so the current bundle is **9.1% smaller gzipped than the 0.8.0 release** (545,110 against 599,414) despite carrying a search engine 0.8.0 did not have. The budget is a blocking step in CI, in the demo deploy, and in the release build immediately before the npm publish, so it cannot drift unnoticed. Check it locally with:
+The browser bundle is measured as gzipped bytes and gated by `scripts/wasm-size-budget.json`. Adding the regex engine cost 133,648 gzip bytes and the CCITT fax decoder 4,394; a size-tuned `[profile.release]` landed before either and saved more than both, so the current bundle is **6.3% smaller gzipped than the 0.8.0 release** (561,909 against 599,414) despite carrying a search engine and a fax codec that 0.8.0 did not have. The budget is a blocking step in CI, in the demo deploy, and in the release build immediately before the npm publish, so it cannot drift unnoticed. Check it locally with:
 
 ```bash
 just check-wasm-size

@@ -247,8 +247,8 @@ Important counters:
 - `text_glyphs_removed`
 - `path_paints_removed`
 - `image_draws_removed`: Image XObject draws removed whole because the targets covered the entire image. This counts intended full-coverage removals only and is disjoint from `image_draws_removed_unsupported`
-- `image_draws_masked`: Image XObject draws whose stream was rewritten in place to mask only the targeted pixel region, via copy-on-write so images shared across pages are unaffected
-- `image_draws_removed_unsupported`: Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Always accompanied by a warning naming the XObject
+- `image_draws_masked`: Image XObject draws whose stream was rewritten in place to mask only the targeted pixel region, via copy-on-write so images shared across pages are unaffected. An image's `/SMask` alpha and stencil `/Mask` are copy-on-written and rewritten over the same region as part of the same masked draw
+- `image_draws_removed_unsupported`: Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Always accompanied by a warning naming the XObject. Only the first source is governed by `unsupported_image_fallback`, and only its `Remove` setting ever produces a report at all
 - `annotations_removed`
 - `form_xobjects_rewritten` — Form XObject per-page copies produced by copy-on-write redaction
 - `overlay_labels_applied`: overlay labels painted, counting both per-target `label` values and the plan-level `overlay_text` fallback
@@ -256,6 +256,8 @@ Important counters:
 - `warnings`
 
 The three `image_draws_*` counters cover page-level image work. If a target intersects an Image XObject inside a Form XObject, apply returns `PdfError::Unsupported` instead of retaining an unreported raster stream.
+
+Four warning kinds are worth reading rather than logging. An `Indexed` image whose palette was already full is masked with its nearest existing entry, so the covered pixels are gone but the block renders in a colour the plan did not ask for. A colour-key `/Mask` array is dropped from the masked copy, because a range covering the fill would turn the painted block itself invisible. An original that a copy-on-write rewrite displaced but that shared or inherited resources still reach is kept in the file rather than swept, with distinct wordings for an image, a Form, and a nested Form; the unmasked bytes are still in the output. And every unsupported-format removal under `UnsupportedImageFallback::Remove` names the image and the blocker.
 
 ### `OverlayLabelClip`
 
@@ -302,13 +304,10 @@ let targets = matches
 document.apply_redactions(RedactionPlan {
     targets,
     mode: Some(RedactionMode::Redact),
-    fill_color: None,
-    overlay_text: None,
     remove_intersecting_annotations: Some(true),
     strip_metadata: Some(true),
     strip_attachments: Some(true),
-    sanitize_hidden_ocgs: None,
-    unsupported_image_fallback: None,
+    ..Default::default()
 })?;
 
 let output = document.save()?;

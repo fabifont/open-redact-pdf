@@ -266,9 +266,11 @@ type ApplyReport = {
 
 `imageDrawsRemoved` counts the Image XObject draws removed whole because the targets covered the entire image. It counts intended full-coverage removals only and is disjoint from `imageDrawsRemovedUnsupported`.
 
-`imageDrawsMasked` counts the Image XObject draws whose stream was rewritten in place to mask only the targeted pixel region, via copy-on-write so images shared across pages are unaffected.
+`imageDrawsMasked` counts the Image XObject draws whose stream was rewritten in place to mask only the targeted pixel region, via copy-on-write so images shared across pages are unaffected. An image's `/SMask` alpha and stencil `/Mask` are copy-on-written and rewritten over the same region as part of the same masked draw, so an image whose information lives in its alpha is redacted rather than left legible.
 
-`imageDrawsRemovedUnsupported` counts the Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Every one of them is accompanied by a warning naming the XObject.
+`imageDrawsRemovedUnsupported` counts the Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Every one of them is accompanied by a warning naming the XObject. Only the first source is governed by `unsupportedImageFallback`, and only its `"remove"` setting ever produces a report at all, since `"error"` throws instead.
+
+Four kinds of `warnings` entry are worth reading rather than logging: an `Indexed` image masked with the nearest palette entry because its palette was full (the pixels are gone, but the block renders in a colour the plan did not ask for), a colour-key `/Mask` dropped from the masked copy, an original that shared or inherited resources still reach and that was therefore kept in the file rather than swept out, and each unsupported-format removal under `"remove"`, which names the image and the blocker.
 
 All three `imageDraws*` counters cover page-level image work. If a target intersects an Image XObject inside a Form XObject, apply throws an explicit unsupported error instead of retaining an unreported raster stream.
 

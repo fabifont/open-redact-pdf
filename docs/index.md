@@ -63,13 +63,14 @@ Deep technical documentation covering PDF spec concepts, implementation decision
 ## Current MVP scope
 
 - Unencrypted PDFs, plus Standard Security Handler decryption at V = 1/2 (RC4), V = 4 (AES-128), and V = 5 (AES-256 / R = 5 or R = 6) under either the user or owner password — classic xref tables, PDF 1.5+ cross-reference streams, object streams, and the hybrid `XRefStm` form are all handled
-- Unfiltered or `FlateDecode` streams, including PNG and TIFF `DecodeParms` predictors
+- Unfiltered, `FlateDecode`, `LZWDecode`, `RunLengthDecode`, `ASCII85Decode`, and `ASCIIHexDecode` streams, including chains and the PNG and TIFF `DecodeParms` predictors, plus `CCITTFaxDecode` (G4, G3 1D, G3 2D) as the last filter of a chain
 - Deterministic full-document rewrites with FlateDecode-compressed content streams
 - Form XObjects traversed for text extraction, search, and copy-on-write redaction of text/vector content, with nested Forms handled recursively and unsafe inner-image intersections rejected explicitly
 - `Type1`, `TrueType`, and `Type0` / `Identity-H` text with `ToUnicode`, `WinAnsiEncoding`, `MacRomanEncoding`, `StandardEncoding`, and `/Encoding /Differences` decoding
 - Rectangle, quad, and quad-group redaction targets in canonical page space
 - Three redaction modes: `strip`, `redact` (default), and `erase`, with optional labels in `redact` mode set per target or via the plan-level `overlayText` fallback
-- Image redaction with pixel-wise masking for partial overlaps in the supported raster subset, falling back to whole-invocation removal otherwise
+- Image redaction with pixel-wise masking for partial overlaps across the scanned-document raster subset: raw and packed-filter chains plus `CCITTFaxDecode` at 1, 2, 4, or 8 bits per component, `DCTDecode` at 8, in the device, `CalGray` / `CalRGB`, `ICCBased`, and `Indexed` colour spaces, honouring `/Decode`, with `/SMask` and stencil `/Mask` alpha rewritten over the same region
+- An image the masker cannot rewrite is governed by `unsupportedImageFallback`: the default refuses the apply up front rather than costing the caller an image, and `"remove"` drops the invocation with a warning
 - Hidden-by-default Optional Content Groups are refused by default; callers can opt in via `sanitizeHiddenOcgs: true` to strip `BDC /OC /<name> ... EMC` content gated by hidden layers before redaction
 
 !!! warning "Fail-explicit design"

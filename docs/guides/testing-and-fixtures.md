@@ -35,7 +35,7 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 - **rotated-text.pdf** — page rotation + rotated CTMs
 - **vector-heavy.pdf** — path painting and vector bounds
 - **vector-vy-curves.pdf** — `v`/`y` Bezier shorthand coverage
-- **image-xobject.pdf** — Image XObject invocation redaction
+- **image-xobject.pdf** — Image XObject invocation redaction at the full-cover level; partial masking is covered by the in-test builders described below
 - **inline-image.pdf** — inline `BI`/`ID`/`EI` + `BDC` with dictionary operand
 - **annotations.pdf** — annotation dict removal
 - **metadata-attachments.pdf** — `/Info`, `/Metadata`, and embedded-files stripping
@@ -63,6 +63,12 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 - **positional-word-gaps.pdf** — word gaps expressed purely by `Td` positioning, with no space glyph anywhere in the content stream
 - **tj-kerned-words.pdf** — the same gaps expressed as `TJ` array adjustments, plus an intra-word kern that must not split
 - **hyphen-join.pdf** — prose whose line breaks carry a word-internal hyphen, a spaced line-end dash, and a soft hyphen, plus a mid-line spaced dash that must never be elided. Pins the search index's joining rules while extraction keeps every mark the page prints
+
+### Image fixtures are built in-test, not committed
+
+The partial-image-masking corpus lives in `tests/integration/end_to_end.rs` as parameterized `build_partial_image_*` functions rather than in `tests/fixtures/`. Each one is a one-line variation on the same page (a 32x32 gradient drawn 160pt square at (72, 600) with a text run above it), most of them routed through a shared `build_partial_image_pdf(width, height, image_entries, data)` assembler, so committing forty near-identical binaries would hide the single dictionary entry or byte that distinguishes them. `tests/fixtures/README.md` lists the families in full; the short version is codec chains (Flate, LZW with and without a predictor, RunLength, chained ASCIIHex plus Flate), bit depths (1 bpc gray, 4 bpc RGB under a PNG predictor), colour spaces (named through page resources, `ICCBased`, `Indexed` with and without a free palette slot), `/Decode` inversion, CCITT G4 and G3 2D, JPEG, the alpha set (`/SMask` including a coarser grid, an inverted one, a flat base whose whole shape lives in the alpha, a stencil `/Mask`, both at once, a colour-key range covering the fill, and a shared image across two pages), geometry that cannot be inverted, originals kept alive by shared or inherited resources, and the two refused-codec builders.
+
+**The JBIG2 and JPX fixtures carry placeholder bytes, not real coded data.** `check_mask_support` rejects on the filter name before any decode is attempted, so there is nothing for real bytes to exercise, and a placeholder is the honest stand-in for a codec the engine cannot read. Nobody should mistake them for real-codec fixtures, and encoding real JBIG2 or JPX data into them would not strengthen anything: the assertion would be the same rejection, while implying a decode that never happens.
 
 ## Differential extraction harness
 

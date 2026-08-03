@@ -54,14 +54,10 @@ let report = document.apply_redactions(RedactionPlan {
         height: 18.0,
         label: Some("[FULLNAME_1]".to_string()),
     }],
-    mode: None,
-    fill_color: None,
-    overlay_text: None,
     remove_intersecting_annotations: Some(true),
     strip_metadata: Some(true),
     strip_attachments: Some(true),
-    sanitize_hidden_ocgs: None,
-    unsupported_image_fallback: None,
+    ..Default::default()
 })?;
 
 let sanitized = document.save()?;

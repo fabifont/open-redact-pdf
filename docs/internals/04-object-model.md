@@ -137,9 +137,13 @@ Applies the filters listed in the stream dictionary to decode `stream.data` into
 
 ### Supported filters
 
-`decode_stream` handles `FlateDecode` (zlib/deflate, with TIFF `/Predictor 2` and PNG predictors 10–15), `ASCII85Decode`, `ASCIIHexDecode`, `LZWDecode` (with `DecodeParms /EarlyChange` 0 or 1, default 1), and `RunLengthDecode`. These cover every text-oriented filter encountered in practice and can be chained (e.g. `[/ASCII85Decode /FlateDecode]`). Any other filter — `CCITTFaxDecode`, `DCTDecode` (JPEG), `JBIG2Decode`, `JPXDecode`, and so on — causes `decode_stream` to return `Err(PdfError::Unsupported)`.
+`decode_stream` handles `FlateDecode` (zlib/deflate, with TIFF `/Predictor 2` and PNG predictors 10–15), `ASCII85Decode`, `ASCIIHexDecode`, `LZWDecode` (with `DecodeParms /EarlyChange` 0 or 1, default 1), and `RunLengthDecode`. These cover every text-oriented filter encountered in practice and can be chained (e.g. `[/ASCII85Decode /FlateDecode]`).
 
-Image filters (JPEG, JBIG2, JPX) remain unsupported by design: redaction operates at the content-stream and font-program level rather than modifying image data, so carrying decoders for those formats would expand the attack surface and maintenance burden without unlocking any new redaction capability.
+`CCITTFaxDecode` is handled too, through `hayro-ccitt`, in Group 4, Group 3 1D, and Group 3 2D modes, and it must terminate the chain because it turns coded runs into pixels rather than into bytes another filter could read. It is the one filter whose failures are reported as `Unsupported` rather than `Corrupt`, so a bad fax stream routes into the image fallback policy instead of aborting the apply. An array-valued (per-filter) `/DecodeParms` is rejected with `Unsupported` on every filter.
+
+Any other filter, `JBIG2Decode` and `JPXDecode` in particular, causes `decode_stream` to return `Err(PdfError::Unsupported)`. Both need a decoder the wasm bundle does not carry, and the bundle has a gzip budget, so adding one is a size decision as much as an engineering one.
+
+`DCTDecode` (JPEG) is the deliberate exception to the "one decoder entry point" rule: it is never decoded here, because the image mask path needs the decoder's own component space and drives `jpeg-decoder` over the raw stream bytes itself. Nothing else in the engine reads a JPEG, so no other caller can be surprised by `decode_stream` refusing one.
 
 ### Decompression bomb protection
 

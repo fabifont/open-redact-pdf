@@ -8,11 +8,25 @@ Accepts the parsed PDF file, the extracted page representations, and a `Normaliz
 
 ## 2. Phase 1: Global operations
 
-Global operations run once before any per-page work.
+Global operations run once before any per-page work, in the order below.
+
+### `validate_overlay_labels`
+
+Encodes every label the plan carries and derives each labelled target's concrete text frame. Both can fail, and both are asked before the document is touched, so a plan rejected for an unencodable character or unusable geometry leaves the file exactly as it was.
+
+### `preflight_image_support`
+
+Runs only under `UnsupportedImageFallback::Error`, which is the default. `apply_redactions` mutates in place, so by the time the per-page mask loop reaches an image whose codec the mask path cannot rewrite, earlier pages, the Form rewrites, and the metadata strip have already run, and a refusal there would hand the caller a half-redacted document. The pre-flight walks the same image invocations the neutralizer will walk, and for each partial overlap runs `check_partial_mask_support`: the base image's resolved `ImageSpec` through `check_mask_support`, then the same question for an `/SMask` target and for a stencil `/Mask` stream. Nothing is decoded and nothing is written.
+
+It shares one gate with the apply path (`image_spec::check_mask_support`) precisely so the two cannot answer differently. Any support decision a dictionary alone can settle belongs on both sides; a check only the apply path knows about is drift the promise cannot survive.
+
+Two non-codec conditions are refused here as well, for the same transactional reason rather than as codec fallbacks: an unknown XObject name, and an inline image intersecting a target. The inline case is not a policy question at all, since under `Remove` the neutralizer refuses the identical image mid-loop.
+
+The residue the pre-flight cannot see, and which therefore still surfaces mid-apply, is everything that needs a decode or a deeper walk: a `DCTDecode` image that fails once decoded, an intersecting image inside a Form XObject, an unsupported operator (`ensure_supported_operators` runs per page inside the loop), and an unreadable font (`analyze_page_text`). Pre-flighting the operator check is a one-line change and is deliberately not made: the pre-flight is scoped to the question the fallback option governs.
 
 ### `reject_hidden_optional_content` / `sanitize_hidden_optional_content`
 
-Before anything else, the catalog's `/OCProperties` is inspected. If it declares Optional Content Groups that are off in the default configuration — either via a non-empty `/OFF` array or via `/BaseState /OFF` / `/Unchanged` — the engine's default behaviour is to refuse the document with `PdfError::Unsupported`. Hidden-layer content that the user never saw cannot be targeted through the visible glyph list, so silently redacting only the visible portion would be a correctness hole.
+Once the two read-only checks above have passed, the catalog's `/OCProperties` is inspected, still before any page is modified. If it declares Optional Content Groups that are off in the default configuration — either via a non-empty `/OFF` array or via `/BaseState /OFF` / `/Unchanged` — the engine's default behaviour is to refuse the document with `PdfError::Unsupported`. Hidden-layer content that the user never saw cannot be targeted through the visible glyph list, so silently redacting only the visible portion would be a correctness hole.
 
 Setting `sanitize_hidden_ocgs: true` on the plan replaces the rejection with an in-place sanitization pass:
 
@@ -22,6 +36,8 @@ Setting `sanitize_hidden_ocgs: true` on the plan replaces the rejection with an 
 4. Rewrite the catalog's `/OCProperties /D` to clear `/OFF` and set `/BaseState /ON`, so the saved output no longer advertises the hidden state.
 
 Form XObject content is not rewritten yet — a warning is emitted on any sanitized page that also has XObjects so callers can audit.
+
+The sanitization pass re-serializes the page from its parsed operations, so it carries inline images through the same way the redaction rewrite does: a `BI ... ID ... EI` run outside a hidden block survives the pass verbatim.
 
 ### `strip_metadata`
 
@@ -47,6 +63,8 @@ Parses the page content stream into a structured list of PDF operators and their
 
 Checks every operator in the content stream against a whitelist of operators the engine understands. Any unknown operator causes an explicit error rather than silent pass-through. This prevents an attacker or a malformed PDF from smuggling content through an unrecognized operator.
 
+The check takes a `ContentScope` (`Page` or `Form`) because one operator is legal in exactly one of them: `BI` (an inline image) is admitted on a page and refused inside a Form XObject, where the rewrite would have to reproduce the run inside a copied stream. On a page the run is re-emitted verbatim by `serialize_operations`, which is what makes a redaction elsewhere on the page leave the image intact instead of destroying it.
+
 ### Step 4: `load_xobjects`
 
 Identifies all XObjects referenced by `Do` operators in the content stream and classifies each as an Image XObject or a Form XObject.
@@ -71,14 +89,19 @@ For each `Do` operator referencing an Image XObject, transforms the unit square 
 2. **Full cover** — the union of intersecting target AABBs (mapped back to image-unit-square space) contains the entire `[0,1] × [0,1]`. The `Do` is replaced with `n` and the XObject is marked for deferred removal (current behaviour, unchanged).
 3. **Partial overlap** — the targeted region maps to a strict sub-rectangle of the image. The pass records a `PendingImageMask` with the original `ObjectRef`, the image-space pixel rectangle, and the redaction's `fill_color`.
 
-After the per-page neutralization completes, each pending mask is applied via `apply_partial_mask`:
+A fourth case sits outside that split: an inline image (`BI`/`ID`/`EI`). Its samples live in the content stream rather than in an XObject, so neither partial masking nor invocation-level removal can reach them. One that does not intersect a target is re-emitted verbatim; one that does refuses the apply under both fallback policies.
 
-1. Clone the original image stream.
-2. Pass through `image_mask::mask_image_region` which detects the format (raw / `FlateDecode` / `DCTDecode`), decodes pixels (via `decode_stream` or `jpeg_decoder`), paints the rectangular pixel region with the plan's `fill_color`, and re-encodes (Flate-compressed for raw / Flate input, DCT-encoded at quality 85 for JPEG input).
-3. Allocate a fresh `ObjectRef` for the masked stream; insert it into `file.objects`.
-4. Repoint the page's `Resources.XObject[name]` at the new ref via copy-on-write of any indirect XObject dictionary, so other pages that share the same image stream are unaffected.
+After the per-page neutralization completes, pending masks are grouped by their original `ObjectRef` (one page can invoke the same image several times with different targets, and one masked copy has to carry every rectangle) and each group is applied via `apply_partial_masks_for_image`:
 
-Unsupported image formats (`Indexed`, `ICCBased`, `JBIG2Decode`, `JPXDecode`, `CCITTFaxDecode`, non-8-bpc) and any decode error make `mask_image_region` return `PdfError::Unsupported`; in that case the pending mask falls back to whole-invocation neutralization (the `Do` is rewritten to `n` and the original stream is queued for removal), the invocation is subtracted from the masked count, and a warning naming the XObjects and the reason is pushed onto the report.
+1. Resolve the image's `ImageSpec` against the file: colour space through `/Resources /ColorSpace`, indirect references, `[/ICCBased ...]` and `[/Indexed ...]` arrays included.
+2. Pass the stream and the spec through `image_mask::mask_image_region_multi`, which routes on the filter chain. The packed path decodes through `decode_stream` (any chain of the text-safe filters, predictors included, plus `CCITTFaxDecode` terminating the chain), paints every pixel rectangle at the image's native bit depth (1, 2, 4, or 8), inverse-maps the fill through `/Decode`, and re-encodes as predictor-free `FlateDecode` with `/DecodeParms` dropped. The JPEG path decodes via `jpeg_decoder` and re-encodes via `jpeg_encoder` at quality 85, keeping `/Filter /DCTDecode`. An `Indexed` image is masked in index space: the fill joins the palette when the depth leaves a free code point, and otherwise the nearest entry is written and a `palette_note` comes back for the report.
+3. Compute the alpha rewrites, still against an untouched document. An `/SMask` is rewritten fully opaque and a stencil `/Mask` fully painted over the same region, rescaled outward onto the alpha's own grid so no fringe survives; a colour-key `/Mask` array is instead dropped from the copy with a warning. Every fallible step runs before the first insertion, so an alpha the engine cannot read leaves the document exactly as it found it.
+4. Allocate fresh `ObjectRef`s for the masked stream and each rewritten alpha; insert them into `file.objects` and point the copy's `/SMask` and `/Mask` at the new alphas.
+5. Repoint every page `Resources.XObject` name that reached the original at the new ref, cloning any intermediate indirect dictionary so other pages keep the original. Each ref the rewrite displaced (the original image, its alphas, and every dictionary cloned past) is registered as a sweep candidate.
+
+`check_mask_support` returning `PdfError::Unsupported` (`JBIG2Decode`, `JPXDecode`, `Lab` / `Separation` / `DeviceN`, `/ImageMask true` as a base image, 16 bpc, an array-valued `/DecodeParms`, `/Decode` on a JPEG or `Indexed` image, a fax stream that is not 1-bit `DeviceGray`), or the same verdict on an alpha, is where the plan's `unsupported_image_fallback` applies. Under `Error`, the default, the apply returns; the dict-level pre-flight has normally already refused, so what reaches here is the residue only a decode can see. Under `Remove` the group falls back to whole-invocation neutralization (each `Do` is rewritten to `n` and the original stream is queued for removal), the invocations are subtracted from the masked count, and a warning naming the XObjects and the reason is pushed onto the report.
+
+A `PdfError::Corrupt` is not routed through the policy at all and aborts the apply, by design: a codec the engine declines is a policy question, a file that contradicts itself is not.
 
 Three counters keep the three page-level outcomes apart, so a caller can never mistake a fallback for an intended removal:
 
@@ -88,7 +111,12 @@ Three counters keep the three page-level outcomes apart, so a caller can never m
 | `image_draws_masked` | Partial overlap masked pixel-wise in a copy-on-write copy of the image stream |
 | `image_draws_removed_unsupported` | Partial overlap that could not be masked, so the whole invocation was dropped. Always paired with a warning naming the XObject |
 
-`ImageOverlap::Unsupported` (the geometry could not be computed) feeds the third counter directly at neutralization time; a `mask_image_region` failure moves an already-counted invocation from the second counter to the third.
+The third counter has two sources, and only one of them is governed by `unsupported_image_fallback`:
+
+- `ImageOverlap::Unsupported`, meaning the pixel geometry could not be computed (a non-invertible CTM, a dimension outside the `u32` pixel grid, a NaN span), feeds it directly at neutralization time under either policy. There is no image format to opt into or out of here, so the option says nothing about it. An overlap too small to fill a pixel is deliberately not in this bucket: it is widened to a single pixel and masked, because over-redacting by less than a pixel is safe and losing a whole scan to a grazing target is not.
+- A `mask_image_region_multi` failure, meaning the codec is outside the masking subset, moves an already-counted invocation from the second counter to the third, and only under `Remove`. Under the default `Error` there is no report at all, because the apply returns.
+
+Full-coverage removal is codec-blind for the same reason: covering an image entirely reads none of its samples, so the first counter never consults the option either.
 
 Inside Form XObject content streams the geometry pass still detects image intersections, but apply returns `PdfError::Unsupported` as soon as it finds one. Per-Form image masking/removal needs a deeper copy-on-write rewrite of the Form's nested `Resources.XObject`; rewriting only the `Do` would stop rendering while retaining recoverable raster bytes. The three counters above therefore describe successful page-level image work only: Form-contained image work produces no report because the apply does not succeed.
 
@@ -142,7 +170,7 @@ For a `Do` operator referencing an Image XObject, the engine:
 2. Applies the current CTM to transform them to page space (images are placed by setting the CTM before calling `Do`).
 3. Computes the axis-aligned bounding box of the transformed corners.
 4. Tests against all targets.
-5. If any intersection is found: replaces the `Do` with `n`, adds the XObject reference to the deferred-removal set.
+5. Maps every hit back into the image's unit square through the inverse transform and classifies the overlap as full, partial, or ungeometrable, which is the three-way split Step 8 above describes. A full cover replaces the `Do` with `n` and adds the XObject reference to the deferred-removal set; a partial overlap becomes a pending pixel rectangle; an unreadable geometry falls back to the removal path loudly.
 
 Form XObjects are handled intersection-aware. Each Form carries a `BBox` and an optional `Matrix`. At neutralization time the Form's rectangle is transformed through `Matrix × current CTM × page transform` and compared against the redaction targets.
 
@@ -159,6 +187,14 @@ Old content streams and neutralized Image XObjects are not removed during per-pa
 This is necessary because PDF objects are shared by reference. A logo image used on every page of a document is stored as one XObject referenced from every page. If that XObject is removed when the first page is processed, all subsequent pages will reference a missing object and the output PDF will be corrupt.
 
 Deferring to a post-loop cleanup also makes the page loop idempotent: each page sees a consistent object graph.
+
+### The copy-on-write sweep
+
+Copy-on-write leaves originals behind, and the writer emits every object the file holds whether or not anything still reaches it. An unmasked image, an untouched alpha, an unredacted Form, or a stale `/Resources` dictionary that still names one of them would therefore ship inside the "sanitized" output. So every ref a rewrite displaced, on any rewiring path, is registered as a sweep candidate: original images, their `/SMask` and stencil `/Mask` streams, original Forms both outer and nested, and every resource or `/XObject` dictionary a rewrite cloned past.
+
+`prune_unreferenced_images` then drops each candidate that no live object reaches. It runs to a fixpoint rather than in one pass, because a candidate can be reachable only through another: an alpha is reached through its image's dictionary, and whether that reference is live depends on whether the image itself survives. Counting a reference from a dead image would keep a replaced alpha alive; ignoring a reference from a live one would drop the alpha of an image another page still draws.
+
+What the sweep deliberately does not do is rewrite or drop resources it cannot prove are private to the redacted page. A `/Resources` dictionary shared with, or inherited from, an ancestor `/Pages` node keeps the original reachable, and breaking it would break a page that was never redacted. `report_surviving_originals` therefore checks, after the sweep, which displaced originals are still in `file.objects` and pushes a warning for each, worded per kind: an image discloses unmasked pixels, a Form unredacted operations, and a nested Form is named by object number because it answers to no page resource name of its own.
 
 ## 8. Overlay generation
 
