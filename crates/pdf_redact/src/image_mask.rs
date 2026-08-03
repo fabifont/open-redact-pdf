@@ -30,7 +30,9 @@ use pdf_objects::{
     PdfDictionary, PdfError, PdfResult, PdfStream, PdfValue, decode_stream, flate_encode,
 };
 
-use crate::image_spec::{ImageSpec, MaskPath, check_mask_support, classify_mask_path};
+use crate::image_spec::{
+    DeviceFamily, ImageColorSpace, ImageSpec, MaskPath, check_mask_support, classify_mask_path,
+};
 
 /// Pixel-space rectangle. `(x, y)` is the top-left corner; `w` and `h`
 /// are the inclusive width and height in pixels. Always clipped to the
@@ -111,9 +113,10 @@ fn mask_raw_or_flate(
     let width = spec.width;
     let height = spec.height;
     let mut pixels = decode_stream(stream)?;
-    let expected_len = (width as usize)
+    // Rows are packed and padded to a byte boundary, which is the same
+    // width * components byte count at 8 bpc.
+    let expected_len = packed_row_stride(width, components, spec.bpc)
         .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(components as usize))
         .ok_or_else(|| PdfError::Corrupt("Image XObject pixel count overflow".to_string()))?;
     if pixels.len() < expected_len {
         return Err(PdfError::Corrupt(format!(
@@ -122,8 +125,16 @@ fn mask_raw_or_flate(
         )));
     }
     pixels.truncate(expected_len);
+    let samples = fill_samples(spec, fill_color)?;
     for pixel_rect in pixel_rects {
-        paint_mask_rect(&mut pixels, width, components, *pixel_rect, fill_color);
+        paint_mask_rect_packed(
+            &mut pixels,
+            width,
+            components,
+            spec.bpc,
+            *pixel_rect,
+            &samples,
+        );
     }
     let encoded = flate_encode(&pixels)?;
     let mut new_dict = stream.dict.clone();
@@ -185,8 +196,22 @@ fn mask_jpeg(
         )));
     }
     pixels.truncate(expected_len);
+    // The decoded buffer carries the JPEG's own component count at 8 bpc,
+    // which is what the re-encoder reads back. Express the fill in that
+    // space so every component of a masked pixel is written even if the
+    // dictionary disagrees with the stream.
+    let sample_spec = ImageSpec {
+        bpc: 8,
+        color_space: match components {
+            1 => ImageColorSpace::DeviceGray,
+            3 => ImageColorSpace::DeviceRgb,
+            _ => ImageColorSpace::DeviceCmyk,
+        },
+        ..spec.clone()
+    };
+    let samples = fill_samples(&sample_spec, fill_color)?;
     for pixel_rect in pixel_rects {
-        paint_mask_rect(&mut pixels, width, components, *pixel_rect, fill_color);
+        paint_mask_rect_packed(&mut pixels, width, components, 8, *pixel_rect, &samples);
     }
 
     let mut encoded: Vec<u8> = Vec::new();
@@ -221,44 +246,95 @@ fn color_type_for_encoder(decoder_type: JpegColorType) -> jpeg_encoder::ColorTyp
     }
 }
 
-fn paint_mask_rect(
-    pixels: &mut [u8],
-    width: u32,
-    components: u8,
-    rect: ImagePixelRect,
-    fill_color: Color,
-) {
-    let template = pixel_template(components, fill_color);
-    let row_stride = width as usize * components as usize;
-    let pix_size = components as usize;
-    let x_end = rect.x.saturating_add(rect.w) as usize;
-    let y_end = rect.y.saturating_add(rect.h) as usize;
-    for y in (rect.y as usize)..y_end {
-        let row_base = y * row_stride;
-        for x in (rect.x as usize)..x_end {
-            let off = row_base + x * pix_size;
-            if off + pix_size > pixels.len() {
-                continue;
-            }
-            pixels[off..off + pix_size].copy_from_slice(&template[..pix_size]);
+/// Padded row stride in bytes for packed sample data. Each row starts on
+/// a byte boundary, so a row that does not fill its last byte keeps
+/// padding bits nobody may write.
+fn packed_row_stride(width: u32, components: u8, bpc: u8) -> usize {
+    // Computed in u64 so a hostile /Width cannot wrap the product on a
+    // 32-bit target (wasm32). A saturated stride fails the later length
+    // check instead of silently addressing the wrong bytes.
+    let bits = u64::from(width) * u64::from(components) * u64::from(bpc);
+    usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX)
+}
+
+/// Write `bit_count` bits of `value`, MSB first, at `bit_offset`. Bits
+/// past the end of `buf` are dropped rather than panicking.
+fn write_bits(buf: &mut [u8], bit_offset: usize, bit_count: u8, value: u16) {
+    for i in 0..bit_count {
+        let bit = (value >> (bit_count - 1 - i)) & 1;
+        let pos = bit_offset + i as usize;
+        let (byte, shift) = (pos / 8, 7 - (pos % 8));
+        if byte >= buf.len() {
+            return;
+        }
+        if bit == 1 {
+            buf[byte] |= 1 << shift;
+        } else {
+            buf[byte] &= !(1 << shift);
         }
     }
 }
 
-fn pixel_template(components: u8, fill_color: Color) -> [u8; 4] {
+/// Write `samples` (one per component, already in the image's own sample
+/// space, each < 2^bpc) into every pixel of `rect`. Rows are MSB-first
+/// packed and padded to a byte boundary, so 8 bpc is the degenerate case
+/// where every sample lands on its own byte.
+fn paint_mask_rect_packed(
+    pixels: &mut [u8],
+    width: u32,
+    components: u8,
+    bpc: u8,
+    rect: ImagePixelRect,
+    samples: &[u16],
+) {
+    let stride = packed_row_stride(width, components, bpc);
+    let bits_per_pixel = components as usize * bpc as usize;
+    let x_end = rect.x.saturating_add(rect.w).min(width) as usize;
+    let y_end = rect.y.saturating_add(rect.h) as usize;
+    for y in (rect.y as usize)..y_end {
+        // Stop at the first row the buffer does not fully contain; a
+        // short buffer never turns into a partially written row.
+        let row_fits = y
+            .checked_add(1)
+            .and_then(|rows| rows.checked_mul(stride))
+            .is_some_and(|row_end| row_end <= pixels.len());
+        if !row_fits {
+            break;
+        }
+        for x in (rect.x as usize)..x_end {
+            let mut bit_off = y * stride * 8 + x * bits_per_pixel;
+            for &sample in samples.iter().take(components as usize) {
+                write_bits(pixels, bit_off, bpc, sample);
+                bit_off += bpc as usize;
+            }
+        }
+    }
+}
+
+/// Map the plan fill colour into the image's sample space via the
+/// resolved colour space. Errors on colour spaces without a device
+/// family, which cannot happen for specs that passed
+/// [`check_mask_support`].
+pub(crate) fn fill_samples(spec: &ImageSpec, fill_color: Color) -> PdfResult<Vec<u16>> {
+    let family = spec.color_space.device_family().ok_or_else(|| {
+        PdfError::Unsupported(format!(
+            "fill colour cannot be expressed in image colour space {:?}",
+            spec.color_space
+        ))
+    })?;
     let r = fill_color.r;
     let g = fill_color.g;
     let b = fill_color.b;
-    match components {
-        1 => {
+    let bytes: Vec<u8> = match family {
+        DeviceFamily::Gray => {
             // ITU-R BT.601 luminance.
             let y =
                 (0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b)).round() as u8;
-            [y, 0, 0, 0]
+            vec![y]
         }
-        3 => [r, g, b, 0],
-        4 => {
-            // Naive RGB → CMYK (no ICC). For default black fill (0,0,0)
+        DeviceFamily::Rgb => vec![r, g, b],
+        DeviceFamily::Cmyk => {
+            // Naive RGB to CMYK (no ICC). For default black fill (0,0,0)
             // this gives C=M=Y=0, K=255, which renders as ink black.
             let rf = f64::from(r) / 255.0;
             let gf = f64::from(g) / 255.0;
@@ -268,45 +344,130 @@ fn pixel_template(components: u8, fill_color: Color) -> [u8; 4] {
             let c = (1.0 - rf - k) / denom;
             let m = (1.0 - gf - k) / denom;
             let yy = (1.0 - bf - k) / denom;
-            [
+            vec![
                 (c.clamp(0.0, 1.0) * 255.0).round() as u8,
                 (m.clamp(0.0, 1.0) * 255.0).round() as u8,
                 (yy.clamp(0.0, 1.0) * 255.0).round() as u8,
                 (k.clamp(0.0, 1.0) * 255.0).round() as u8,
             ]
         }
-        _ => [0, 0, 0, 0],
+    };
+    Ok(bytes
+        .into_iter()
+        .map(|value| scale_sample(value, spec.bpc))
+        .collect())
+}
+
+/// Rescale an 8-bit colour component into a `bpc`-deep sample. Identity
+/// at 8 bpc, so existing output stays byte-identical.
+fn scale_sample(value: u8, bpc: u8) -> u16 {
+    if bpc == 8 {
+        return u16::from(value);
     }
+    let max = f64::from((1u32 << bpc) - 1);
+    (f64::from(value) / 255.0 * max).round() as u16
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image_spec::ImageColorSpace;
+
+    fn spec_for_test(cs: ImageColorSpace, bpc: u8) -> ImageSpec {
+        ImageSpec {
+            width: 8,
+            height: 8,
+            bpc,
+            color_space: cs,
+            decode: None,
+            filters: Vec::new(),
+            smask: None,
+            mask: None,
+            image_mask: false,
+        }
+    }
 
     #[test]
-    fn paint_mask_rect_writes_only_within_rect() {
-        // 8x8 RGB image initialized to (255, 255, 255). Mask the rect
-        // (2, 2, 4, 4) → bytes inside that rect become (0, 0, 0); bytes
-        // outside stay (255, 255, 255).
+    fn packed_writer_1bpc_partial_bytes() {
+        // 16x4 single-component 1 bpc, all ones (0xff). Mask rect
+        // x=3 w=7 y=1 h=2 with sample 0: bits 3..10 of rows 1 and 2 clear.
+        let mut pixels = vec![0xffu8; 2 * 4];
+        paint_mask_rect_packed(
+            &mut pixels,
+            16,
+            1,
+            1,
+            ImagePixelRect {
+                x: 3,
+                y: 1,
+                w: 7,
+                h: 2,
+            },
+            &[0],
+        );
+        assert_eq!(
+            pixels,
+            vec![
+                0xff,
+                0xff, // row 0 untouched
+                0b1110_0000,
+                0b0011_1111, // row 1: bits 3..=9 cleared
+                0b1110_0000,
+                0b0011_1111, // row 2
+                0xff,
+                0xff, // row 3 untouched
+            ]
+        );
+    }
+
+    #[test]
+    fn packed_writer_4bpc_three_components_straddles_bytes() {
+        // 3x2 RGB at 4 bpc: 12 bits per pixel, stride ceil(3*3*4/8) = 5.
+        // Fill pixel (1, 0) with samples (0xA, 0xB, 0xC): bits 12..24 of
+        // row 0 become 1010 1011 1100.
+        let mut pixels = vec![0u8; 5 * 2];
+        paint_mask_rect_packed(
+            &mut pixels,
+            3,
+            3,
+            4,
+            ImagePixelRect {
+                x: 1,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            &[0xA, 0xB, 0xC],
+        );
+        assert_eq!(
+            pixels,
+            vec![0x00, 0x0A, 0xBC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn packed_writer_8bpc_matches_old_byte_writer() {
+        // The existing byte-writer test, expressed through the packed path.
         let mut pixels = vec![255u8; 8 * 8 * 3];
-        paint_mask_rect(
+        paint_mask_rect_packed(
             &mut pixels,
             8,
             3,
+            8,
             ImagePixelRect {
                 x: 2,
                 y: 2,
                 w: 4,
                 h: 4,
             },
-            Color { r: 0, g: 0, b: 0 },
+            &[0, 0, 0],
         );
         for y in 0..8 {
             for x in 0..8 {
                 let off = (y * 8 + x) * 3;
                 let inside = (2..6).contains(&x) && (2..6).contains(&y);
                 let expected = if inside { 0u8 } else { 255u8 };
-                assert_eq!(pixels[off], expected, "pixel ({x}, {y}) R channel");
+                assert_eq!(pixels[off], expected, "pixel ({x}, {y})");
                 assert_eq!(pixels[off + 1], expected);
                 assert_eq!(pixels[off + 2], expected);
             }
@@ -314,13 +475,49 @@ mod tests {
     }
 
     #[test]
-    fn pixel_template_default_black_for_each_color_space() {
-        let black = Color::BLACK;
-        // Gray: luminance 0.
-        assert_eq!(pixel_template(1, black), [0, 0, 0, 0]);
-        // RGB: (0, 0, 0).
-        assert_eq!(pixel_template(3, black), [0, 0, 0, 0]);
-        // CMYK: (0, 0, 0, 255) — pure ink black.
-        assert_eq!(pixel_template(4, black), [0, 0, 0, 255]);
+    fn packed_writer_clamps_rect_to_image_bounds() {
+        // Rect extending past the right and bottom edges must not touch
+        // padding bits or panic.
+        let mut pixels = vec![0xffu8; 2]; // 6x2 at 1 bpc, stride 1
+        paint_mask_rect_packed(
+            &mut pixels,
+            6,
+            1,
+            1,
+            ImagePixelRect {
+                x: 4,
+                y: 1,
+                w: 10,
+                h: 9,
+            },
+            &[0],
+        );
+        assert_eq!(pixels, vec![0xff, 0b1111_0011]);
+    }
+
+    #[test]
+    fn fill_samples_scales_to_bit_depth() {
+        // DeviceGray at 8 bpc, black fill: sample 0. Same at 1 bpc: 0.
+        // White fill at 4 bpc: 15.
+        let gray8 = spec_for_test(ImageColorSpace::DeviceGray, 8);
+        assert_eq!(fill_samples(&gray8, Color::BLACK).unwrap(), vec![0]);
+        let gray4 = spec_for_test(ImageColorSpace::DeviceGray, 4);
+        assert_eq!(
+            fill_samples(
+                &gray4,
+                Color {
+                    r: 255,
+                    g: 255,
+                    b: 255
+                }
+            )
+            .unwrap(),
+            vec![15]
+        );
+        let cmyk8 = spec_for_test(ImageColorSpace::DeviceCmyk, 8);
+        assert_eq!(
+            fill_samples(&cmyk8, Color::BLACK).unwrap(),
+            vec![0, 0, 0, 255]
+        );
     }
 }
