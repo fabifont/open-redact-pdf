@@ -19,11 +19,20 @@ use crate::types::{PdfDictionary, PdfValue};
 /// standard fax page.
 const DEFAULT_COLUMNS: i64 = 1728;
 
+/// Ceiling on the output buffer reserved before decoding proves the data
+/// exists (1 MiB, which already holds a 1728 x 4800 fax page). The size
+/// the dictionary announces is untrusted; `MAX_DECOMPRESSED_SIZE` still
+/// bounds what the decode may actually produce.
+const MAX_EAGER_ALLOCATION: usize = 1024 * 1024;
+
 /// Decode a CCITT G4 / G3 1D / G3 2D stream to packed 1 bpc samples,
 /// MSB first, each row padded to a byte boundary. Row count comes from
-/// DecodeParms /Rows when positive, else from the stream dict /Height.
-/// All failures are Unsupported, never Corrupt: a truncated fax stream
-/// must route into the image fallback policy, not abort the apply.
+/// DecodeParms /Rows when positive, else from the stream dict /Height,
+/// and both dimensions must agree with the /Width and /Height the image
+/// dictionary announces when it has them. All failures are Unsupported,
+/// never Corrupt: a fax stream this module cannot decode into the image
+/// it belongs to must route into the image fallback policy, not abort
+/// the apply.
 pub(crate) fn ccitt_decode(
     data: &[u8],
     decode_parms: Option<&PdfValue>,
@@ -38,8 +47,11 @@ pub(crate) fn ccitt_decode(
             ));
         }
         Some(_) => {
-            return Err(PdfError::Corrupt(
-                "DecodeParms is not a dictionary".to_string(),
+            // Unsupported rather than Corrupt like the other filters: an
+            // unreadable parameter here must send this one image into the
+            // fallback, not fail the whole apply.
+            return Err(PdfError::Unsupported(
+                "CCITTFaxDecode DecodeParms is not a dictionary".to_string(),
             ));
         }
     };
@@ -67,26 +79,50 @@ pub(crate) fn ccitt_decode(
             ))
         })?;
 
+    // An Image XObject states its own geometry, and the mask path reads
+    // the decoded bytes back through it. A stream whose /Width or
+    // /Height disagrees is not decodable into that image: a wider stream
+    // would be truncated row by row into pixels that belong somewhere
+    // else, and a narrower one is short. Both are refused here, where
+    // the disagreement is still visible, rather than downstream where
+    // only the byte count is left. Non-image callers carry neither key,
+    // and for them /Columns and /Rows stand alone.
+    let width = dimension(stream_dict, "Width")?;
+    let height = dimension(stream_dict, "Height")?;
+
     // /Rows is optional and defaults to 0, which would decode nothing:
     // the decoder stops as soon as the decoded row count reaches it. The
     // image dictionary's /Height is the real row count in that case, and
     // an image carrying neither cannot be decoded at all.
     let rows = integer(parms, "Rows")
         .filter(|rows| *rows > 0)
-        .or_else(|| stream_dict.get("Height").and_then(PdfValue::as_integer))
-        .filter(|rows| *rows > 0)
         .and_then(|rows| u32::try_from(rows).ok())
+        .or(height)
         .ok_or_else(|| {
             PdfError::Unsupported(
                 "CCITTFaxDecode stream has neither /Rows nor a usable /Height".to_string(),
             )
         })?;
 
+    if let Some(width) = width
+        && width != columns
+    {
+        return Err(PdfError::Unsupported(format!(
+            "CCITTFaxDecode /Columns {columns} does not match the image /Width {width}"
+        )));
+    }
+    if let Some(height) = height
+        && height != rows
+    {
+        return Err(PdfError::Unsupported(format!(
+            "CCITTFaxDecode row count {rows} does not match the image /Height {height}"
+        )));
+    }
+
     // Rows are padded to a byte boundary, so the output size follows from
     // the dictionary alone. Bounding it before decoding keeps a hostile
     // /Columns x /Height from asking for an allocation the browser cannot
     // serve, and the product below cannot wrap: both sides are u32.
-    let stride = (columns as usize).div_ceil(8);
     let expected_len = u64::from(columns.div_ceil(8)) * u64::from(rows);
     if expected_len > MAX_DECOMPRESSED_SIZE {
         return Err(PdfError::Unsupported(
@@ -109,9 +145,14 @@ pub(crate) fn ccitt_decode(
     };
 
     let mut sink = PackedSink {
-        rows: Vec::with_capacity(expected_len),
-        row_bits: Vec::with_capacity(columns as usize),
-        columns: columns as usize,
+        // Reserved against the announced size, but only up to a bound the
+        // browser can always serve: the dictionary is untrusted, so a
+        // ten-byte stream claiming a 250 MiB image must not reserve that
+        // much before the decoder has produced a single row. The vector
+        // grows into a real image from there.
+        rows: Vec::with_capacity(expected_len.min(MAX_EAGER_ALLOCATION)),
+        row_bits: Vec::new(),
+        columns: usize::try_from(columns).unwrap_or(usize::MAX),
         black_is_1: flag(parms, "BlackIs1", false)?,
     };
     let mut context = DecoderContext::new(settings);
@@ -122,12 +163,35 @@ pub(crate) fn ccitt_decode(
     // the end of the data, so a stream that ran out early returns Ok with
     // fewer rows than the dictionary promised. Short output is a
     // truncated image, and half an image is not something to mask.
-    if sink.rows.len() != stride * rows as usize {
+    if sink.rows.len() != expected_len {
         return Err(PdfError::Unsupported(
             "CCITTFaxDecode stream is truncated".to_string(),
         ));
     }
     Ok(sink.rows)
+}
+
+/// Read one of the stream dictionary's pixel dimensions. `None` means
+/// the key is absent, which is how every non-image caller reads and the
+/// only case where the CCITT geometry is allowed to stand alone. A key
+/// that is present but not a direct positive integer (an indirect
+/// reference, a real, a negative) is refused rather than treated as
+/// absent: the mask path resolves it through the file and would then
+/// reconcile the decoded bytes against a number this module never saw.
+fn dimension(stream_dict: &PdfDictionary, key: &str) -> PdfResult<Option<u32>> {
+    match stream_dict.get(key) {
+        None | Some(PdfValue::Null) => Ok(None),
+        Some(value) => value
+            .as_integer()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                PdfError::Unsupported(format!(
+                    "CCITTFaxDecode image /{key} is not a direct positive integer"
+                ))
+            }),
+    }
 }
 
 /// Read an integer DecodeParms entry, or None when the parameters are
@@ -238,6 +302,21 @@ mod tests {
         dict
     }
 
+    /// The image dictionary an Image XObject actually carries.
+    fn image_dict(width: i64, height: i64) -> PdfDictionary {
+        let mut dict = dict_with_height(height);
+        dict.insert("Width".to_string(), PdfValue::Integer(width));
+        dict
+    }
+
+    fn square_parms(columns: i64, rows: i64) -> PdfValue {
+        parms(&[
+            ("K", PdfValue::Integer(-1)),
+            ("Columns", PdfValue::Integer(columns)),
+            ("Rows", PdfValue::Integer(rows)),
+        ])
+    }
+
     #[test]
     fn decodes_group4() {
         let p = parms(&[
@@ -320,6 +399,101 @@ mod tests {
         ]);
         let err = ccitt_decode(CCITT_G4_SQUARE, Some(&p), &PdfDictionary::default()).unwrap_err();
         assert!(matches!(err, PdfError::Unsupported(_)), "{err:?}");
+    }
+
+    #[test]
+    fn geometry_matching_the_image_dictionary_decodes() {
+        // The reconciliation below must not reject the ordinary case: a
+        // stream whose /Columns and /Rows are the image's own geometry.
+        let p = square_parms(16, 16);
+        let out = ccitt_decode(CCITT_G4_SQUARE, Some(&p), &image_dict(16, 16)).unwrap();
+        assert_eq!(out, EXPECTED_SQUARE);
+    }
+
+    #[test]
+    fn columns_wider_than_the_image_width_is_unsupported() {
+        // The dangerous direction: a 16-column stream in an image that
+        // says it is 8 wide decodes cleanly, and the mask path would
+        // truncate every row to 1 byte, reading the second half of each
+        // row as the next row. Those are real pixels at the wrong
+        // coordinates, so the redaction rect would land somewhere else.
+        let p = square_parms(16, 16);
+        let err = ccitt_decode(CCITT_G4_SQUARE, Some(&p), &image_dict(8, 16)).unwrap_err();
+        match err {
+            PdfError::Unsupported(message) => {
+                assert!(message.contains("/Columns 16"), "{message}");
+                assert!(message.contains("/Width 8"), "{message}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn columns_narrower_than_the_image_width_is_unsupported_not_corrupt() {
+        // The other direction is short rather than misaligned, and the
+        // mask path answers a short buffer with Corrupt, which aborts the
+        // whole apply. Refusing here keeps it a per-image fallback.
+        let p = square_parms(16, 16);
+        let err = ccitt_decode(CCITT_G4_SQUARE, Some(&p), &image_dict(32, 16)).unwrap_err();
+        match err {
+            PdfError::Unsupported(message) => {
+                assert!(message.contains("/Columns 16"), "{message}");
+                assert!(message.contains("/Width 32"), "{message}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rows_disagreeing_with_the_image_height_is_unsupported() {
+        let p = square_parms(16, 16);
+        let err = ccitt_decode(CCITT_G4_SQUARE, Some(&p), &image_dict(16, 32)).unwrap_err();
+        match err {
+            PdfError::Unsupported(message) => {
+                assert!(message.contains("row count 16"), "{message}");
+                assert!(message.contains("/Height 32"), "{message}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unreadable_image_dimensions_are_unsupported() {
+        // /Width reachable only through the file is a number this module
+        // cannot see, while the mask path resolves it and reconciles
+        // against it. Refusing beats decoding against a guess.
+        let p = square_parms(16, 16);
+        let mut dict = dict_with_height(16);
+        dict.insert(
+            "Width".to_string(),
+            PdfValue::Reference(crate::types::ObjectRef {
+                object_number: 9,
+                generation: 0,
+            }),
+        );
+        let err = ccitt_decode(CCITT_G4_SQUARE, Some(&p), &dict).unwrap_err();
+        match err {
+            PdfError::Unsupported(message) => assert!(message.contains("/Width"), "{message}"),
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_dictionary_decode_parms_is_unsupported() {
+        // Every failure in this arm falls back on one image; none of them
+        // may abort the apply, which is what Corrupt does here.
+        let err = ccitt_decode(
+            CCITT_G4_SQUARE,
+            Some(&PdfValue::Integer(5)),
+            &image_dict(16, 16),
+        )
+        .unwrap_err();
+        match err {
+            PdfError::Unsupported(message) => {
+                assert!(message.contains("DecodeParms"), "{message}")
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
     }
 
     #[test]
