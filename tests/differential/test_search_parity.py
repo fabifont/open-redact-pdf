@@ -135,13 +135,15 @@ KNOWN_LINE_CLUSTER_GAP = {"Buddy.pdf"}
 # of this comment claimed.
 #
 # Six are superscripts. A 5.33 pt glyph sits 3.34 pt above the baseline of
-# the 8.00 pt word beside it, poppler keeps them on one line, and the
-# engine splits the raised glyph onto its own visual line. That is the
-# documented line-detection limitation in docs/internals/13-limitations.md,
-# where a glyph offset by more than 10% of the surrounding dominant height
-# leaves the line. sanitized-4.pdf page 0 misses its two pairs the same way
-# (an 18.08 pt box beside an 11.30 pt one, offset 5.52 pt) and is in band
-# anyway. It is a different defect from Buddy.pdf's merged table rows.
+# the 8.00 pt word beside it (a yMax delta; the box tops differ by 0.67 pt),
+# poppler keeps them on one line, and the engine splits the raised glyph
+# onto its own visual line. That is the documented line-detection limitation
+# in docs/internals/13-limitations.md, where a glyph offset by more than 10%
+# of the surrounding dominant height leaves the line. sanitized-4.pdf page 0
+# misses its two pairs in the same family, though with a milder offset: an
+# 18.08 pt box beside an 11.30 pt one, box tops 5.52 pt apart but baselines
+# only 1.26 pt apart. It is in band anyway, and it is a different defect
+# from Buddy.pdf's merged table rows.
 #
 # This is NOT the hyphenation gap the research synthesis predicted here. The
 # line-end dash elision landed and works: the synthetic phrase pin below is
@@ -223,9 +225,12 @@ def multi_word_bank(pdf, page):
     The filter also decides what this half does *not* grade. A word gap
     wide enough to be a positional layout gap is out of the bank by
     construction: on the three fixtures built to reproduce lost word gaps
-    the gaps run from 0.65 to 0.97 of glyph height against a 0.4 ceiling,
-    so none of them contributes a single query. Lost word gaps are covered
-    by the Rust integration suite, not here.
+    the word gaps measure 0.65, 0.90 and 0.97 of glyph height against a 0.4
+    ceiling. None of the three contributes a single query, though the gap
+    filter is not the only reason: two tc-spread-items.pdf pairs do pass the
+    geometry test at 0.07 and 0.36 and are then dropped by min_pair_len. The
+    conclusion is the same either way. Lost word gaps are covered by the
+    Rust integration suite, not here.
     """
     queries = []
     for line in poppler.page_words(pdf, page):
