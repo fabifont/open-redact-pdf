@@ -97,9 +97,9 @@ pub(crate) struct ImageSpec {
     pub height: u32,
     pub bpc: u8,
     pub color_space: ImageColorSpace,
-    // Resolved here so the codec paths never re-read the dictionary;
-    // the sample-space rules that consume them land in later work.
-    #[allow(dead_code)]
+    // Resolved here so the codec paths never re-read the dictionary.
+    // The mask paths invert this map when they compute stored samples,
+    // so a `[1 0]` image still masks to the colour the plan asked for.
     pub decode: Option<Vec<f64>>,
     pub filters: Vec<String>,
     #[allow(dead_code)]
@@ -223,7 +223,7 @@ pub(crate) fn resolve_image_spec(
 /// Dict-only support check, never decodes. Single gate shared by the
 /// mask path and any pre-flight pass, so the two cannot drift. Checks in
 /// blocker-first order: /ImageMask, filter chain, colour space, bit
-/// depth.
+/// depth, /Decode.
 pub(crate) fn check_mask_support(spec: &ImageSpec) -> PdfResult<()> {
     if spec.image_mask {
         return Err(PdfError::Unsupported(
@@ -250,6 +250,43 @@ pub(crate) fn check_mask_support(spec: &ImageSpec) -> PdfResult<()> {
             "Image XObject /BitsPerComponent {} is not supported (only 8)",
             spec.bpc
         )));
+    }
+    check_decode_support(spec)?;
+    Ok(())
+}
+
+/// The mask path writes samples, not colours, so it can only honour a
+/// `/Decode` map it can invert: one pair per component, finite, and wide
+/// enough that some sample renders the fill colour.
+fn check_decode_support(spec: &ImageSpec) -> PdfResult<()> {
+    let Some(decode) = &spec.decode else {
+        return Ok(());
+    };
+    if matches!(classify_mask_path(spec), Some(MaskPath::Jpeg)) {
+        // The DCTDecode path re-encodes through the decoder's own sample
+        // space, which carries no way to express the map.
+        return Err(PdfError::Unsupported(
+            "Image XObject /Decode on a DCTDecode image is not supported".to_string(),
+        ));
+    }
+    // Reached only after the colour space check above, which admits
+    // device spaces alone, so the component count is always known.
+    let components = usize::from(spec.color_space.components().unwrap_or(0));
+    let expected = 2 * components;
+    if decode.len() != expected {
+        return Err(PdfError::Unsupported(format!(
+            "Image XObject /Decode with {} entries instead of {expected} is not supported",
+            decode.len()
+        )));
+    }
+    for component in 0..components {
+        let dmin = decode[2 * component];
+        let dmax = decode[2 * component + 1];
+        if !dmin.is_finite() || !dmax.is_finite() || (dmax - dmin).abs() <= 1e-9 {
+            return Err(PdfError::Unsupported(format!(
+                "Image XObject /Decode range [{dmin} {dmax}] for component {component} is not supported"
+            )));
+        }
     }
     Ok(())
 }
@@ -704,8 +741,97 @@ mod tests {
         assert_eq!(spec.decode, Some(vec![1.0, 0.0]));
         assert_eq!(spec.smask, Some(smask_ref));
         assert_eq!(spec.filters, vec!["FlateDecode".to_string()]);
-        // /Decode is not consulted by the support gate yet.
+        // [1 0] is a legal one-component inversion, so the gate accepts
+        // it and the mask path stores the inverse sample.
         assert!(check_mask_support(&spec).is_ok());
+    }
+
+    #[test]
+    fn identity_decode_is_accepted() {
+        let file = empty_file();
+        let mut dict = image_dict(PdfValue::Name("DeviceRGB".to_string()), 8);
+        dict.insert(
+            "Decode".to_string(),
+            PdfValue::Array(vec![
+                PdfValue::Integer(0),
+                PdfValue::Integer(1),
+                PdfValue::Integer(0),
+                PdfValue::Integer(1),
+                PdfValue::Integer(0),
+                PdfValue::Integer(1),
+            ]),
+        );
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        assert!(check_mask_support(&spec).is_ok());
+    }
+
+    #[test]
+    fn decode_array_of_the_wrong_length_is_rejected() {
+        // Two entries for a three-component space says nothing about
+        // components 1 and 2, so the image falls back instead of being
+        // masked through a guessed range.
+        let file = empty_file();
+        let mut dict = image_dict(PdfValue::Name("DeviceRGB".to_string()), 8);
+        dict.insert(
+            "Decode".to_string(),
+            PdfValue::Array(vec![PdfValue::Integer(0), PdfValue::Integer(1)]),
+        );
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(matches!(err, PdfError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("/Decode"), "{err}");
+    }
+
+    #[test]
+    fn degenerate_decode_range_is_rejected() {
+        // [0.5 0.5] collapses every sample onto one value, so no stored
+        // sample renders the fill colour: the map cannot be inverted.
+        let file = empty_file();
+        let mut dict = image_dict(PdfValue::Name("DeviceGray".to_string()), 8);
+        dict.insert(
+            "Decode".to_string(),
+            PdfValue::Array(vec![PdfValue::Number(0.5), PdfValue::Number(0.5)]),
+        );
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(matches!(err, PdfError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("/Decode"), "{err}");
+    }
+
+    #[test]
+    fn decode_on_the_jpeg_path_is_rejected() {
+        // The DCTDecode path re-encodes through the decoder's own sample
+        // space, which cannot carry a decode map.
+        let file = empty_file();
+        let mut dict = image_dict(PdfValue::Name("DeviceGray".to_string()), 8);
+        dict.insert(
+            "Filter".to_string(),
+            PdfValue::Name("DCTDecode".to_string()),
+        );
+        dict.insert(
+            "Decode".to_string(),
+            PdfValue::Array(vec![PdfValue::Integer(1), PdfValue::Integer(0)]),
+        );
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(matches!(err, PdfError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("/Decode"), "{err}");
+    }
+
+    #[test]
+    fn blocker_order_names_the_colour_space_before_the_decode_array() {
+        // An unsupported colour space and an unusable /Decode at once
+        // must report the colour space: /Decode is the last check.
+        let file = empty_file();
+        let mut dict = image_dict(PdfValue::Name("CS7".to_string()), 8);
+        dict.insert(
+            "Decode".to_string(),
+            PdfValue::Array(vec![PdfValue::Number(0.5), PdfValue::Number(0.5)]),
+        );
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &dict).unwrap();
+        let err = check_mask_support(&spec).unwrap_err();
+        assert!(err.to_string().contains("colour space"), "{err}");
+        assert!(!err.to_string().contains("/Decode"), "{err}");
     }
 
     #[test]

@@ -3286,6 +3286,82 @@ fn build_partial_image_named_cs_pdf(width: u32, height: u32) -> Vec<u8> {
     pdf
 }
 
+fn build_partial_image_decode_inverted_pdf(width: u32, height: u32) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write as _;
+
+    // Same gradient and placement as build_partial_image_flate_pdf, but
+    // every stored byte is inverted and the image carries a /Decode that
+    // inverts each component back. The rendered appearance is identical
+    // to the plain fixture, so a mask that ignores /Decode paints white
+    // where it promised black.
+    let mut raw: Vec<u8> = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            raw.push(!((x * 8) as u8));
+            raw.push(!((y * 8) as u8));
+            raw.push(!((x as u8) ^ (y as u8)));
+        }
+    }
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&raw).unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    let content =
+        "q\n160 0 0 160 72 600 cm\n/Im1 Do\nQ\nBT\n/F1 14 Tf\n72 760 Td\n(Above image) Tj\nET\n"
+            .to_string();
+
+    let mut pdf: Vec<u8> = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+    let catalog_offset = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let pages_offset = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n");
+    let page_offset = pdf.len();
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+    );
+    let content_offset = pdf.len();
+    pdf.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes());
+    pdf.extend_from_slice(content.as_bytes());
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    let font_offset = pdf.len();
+    pdf.extend_from_slice(
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+    let image_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} \
+         /ColorSpace /DeviceRGB /BitsPerComponent 8 /Decode [1 0 1 0 1 0] \
+         /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&compressed);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 7\n");
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in [
+        catalog_offset,
+        pages_offset,
+        page_offset,
+        content_offset,
+        font_offset,
+        image_offset,
+    ] {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(b"trailer\n<< /Size 7 /Root 1 0 R >>\n");
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
 fn build_form_image_pdf() -> Vec<u8> {
     // A page invokes a unit-square Form through a 160pt placement CTM; the
     // Form in turn invokes a 2x2 RGB Image XObject. Intersecting image work
@@ -3686,6 +3762,77 @@ fn named_colorspace_image_partial_redaction_is_masked() {
             }
         }
     }
+}
+
+#[test]
+fn decode_inverted_image_partial_redaction_masks_black() {
+    // The image stores the inverse of what it renders and says so with
+    // /Decode [1 0 1 0 1 0]. Masking with sample 0 would render white,
+    // so the stored sample has to be the inverse image of black.
+    let pdf = build_partial_image_decode_inverted_pdf(32, 32);
+    let mut document = PdfDocument::open(&pdf).expect("fixture should open");
+
+    let report = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x: 152.0,
+                y: 680.0,
+                width: 80.0,
+                height: 80.0,
+                label: None,
+            }],
+            remove_intersecting_annotations: Some(false),
+            strip_metadata: Some(false),
+            strip_attachments: Some(false),
+            ..Default::default()
+        })
+        .expect("redaction should succeed");
+    assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
+    assert_eq!(report.image_draws_removed, 0, "no whole-image drops");
+    assert_eq!(report.image_draws_removed_unsupported, 0);
+
+    let saved = document.save().expect("save");
+    let (width, height, pixels) = decode_flate_image(&saved);
+    assert_eq!(width, 32);
+    assert_eq!(height, 32);
+    assert_eq!(pixels.len(), 32 * 32 * 3);
+
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let off = ((y * 32 + x) * 3) as usize;
+            let inside = (16..32).contains(&x) && (0..16).contains(&y);
+            if inside {
+                // 255 through /Decode [1 0] renders 0.0: black.
+                assert_eq!(pixels[off], 255, "pixel ({x},{y}) R should be 255");
+                assert_eq!(pixels[off + 1], 255, "pixel ({x},{y}) G should be 255");
+                assert_eq!(pixels[off + 2], 255, "pixel ({x},{y}) B should be 255");
+            } else {
+                let expected_r = !((x * 8) as u8);
+                let expected_g = !((y * 8) as u8);
+                let expected_b = !((x as u8) ^ (y as u8));
+                assert_eq!(pixels[off], expected_r, "unmasked pixel ({x},{y}) R drift");
+                assert_eq!(pixels[off + 1], expected_g);
+                assert_eq!(pixels[off + 2], expected_b);
+            }
+        }
+    }
+
+    // The rewrite re-encodes the samples in place, so the decode array
+    // that gives them their meaning has to survive untouched.
+    let parsed = parse_pdf(&saved).expect("saved PDF should reopen");
+    let decode = page_image_stream(&parsed)
+        .dict
+        .get("Decode")
+        .expect("/Decode survives the rewrite");
+    let entries = match decode {
+        pdf_objects::PdfValue::Array(items) => items
+            .iter()
+            .map(|item| item.as_number().expect("/Decode entry is a number"))
+            .collect::<Vec<_>>(),
+        other => panic!("/Decode should still be an array, got {other:?}"),
+    };
+    assert_eq!(entries, vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
 }
 
 #[test]

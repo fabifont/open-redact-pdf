@@ -19,6 +19,11 @@
 //! - `DCTDecode` (JPEG) at 8 bits per component, decoded via
 //!   `jpeg-decoder` and re-emitted via `jpeg-encoder` at quality 85.
 //!
+//! Samples are written through the image's `/Decode` map on the packed
+//! path, so an inverted image masks to the colour the plan asked for
+//! rather than its complement. A decode array that cannot be inverted,
+//! and any decode array at all on the JPEG path, is `Unsupported`.
+//!
 //! Anything else (`/Indexed`, `/ICCBased`, `BitsPerComponent != 8`,
 //! `JBIG2Decode`, `JPXDecode`, `CCITTFaxDecode`, etc.) returns
 //! `Unsupported`.
@@ -343,9 +348,15 @@ fn paint_mask_rect_packed(
 }
 
 /// Map the plan fill colour into the image's sample space via the
-/// resolved colour space. Errors on colour spaces without a device
-/// family, which cannot happen for specs that passed
+/// resolved colour space and its `/Decode` map. Errors on colour spaces
+/// without a device family, which cannot happen for specs that passed
 /// [`check_mask_support`].
+///
+/// A stored sample is not a colour: a viewer runs it through `/Decode`
+/// before it means anything. So the wanted colour value is turned into a
+/// fraction of the component's range and then pushed back through the
+/// inverse of that map, which is the identity only for the default
+/// `[0 1]` per component.
 pub(crate) fn fill_samples(spec: &ImageSpec, fill_color: Color) -> PdfResult<Vec<u16>> {
     let family = spec.color_space.device_family().ok_or_else(|| {
         PdfError::Unsupported(format!(
@@ -385,18 +396,41 @@ pub(crate) fn fill_samples(spec: &ImageSpec, fill_color: Color) -> PdfResult<Vec
     };
     Ok(bytes
         .into_iter()
-        .map(|value| scale_sample(value, spec.bpc))
+        .enumerate()
+        .map(|(component, value)| {
+            store_sample(
+                value,
+                decode_range(spec.decode.as_deref(), component),
+                spec.bpc,
+            )
+        })
         .collect())
 }
 
-/// Rescale an 8-bit colour component into a `bpc`-deep sample. Identity
-/// at 8 bpc, so existing output stays byte-identical.
-fn scale_sample(value: u8, bpc: u8) -> u16 {
-    if bpc == 8 {
-        return u16::from(value);
+/// The `/Decode` interval for one component: the pair the array names,
+/// or the default `[0 1]` when the image carries no decode array. An
+/// array too short to name this component reads as the default too;
+/// [`check_mask_support`] has already rejected those, so this is only a
+/// guard against indexing past the end.
+fn decode_range(decode: Option<&[f64]>, component: usize) -> (f64, f64) {
+    match decode {
+        Some(values) => match (values.get(2 * component), values.get(2 * component + 1)) {
+            (Some(dmin), Some(dmax)) => (*dmin, *dmax),
+            _ => (0.0, 1.0),
+        },
+        None => (0.0, 1.0),
     }
-    let max = f64::from((1u32 << bpc) - 1);
-    (f64::from(value) / 255.0 * max).round() as u16
+}
+
+/// Turn an 8-bit colour component into the `bpc`-deep sample that
+/// renders it through `[dmin dmax]`. With the default range this is the
+/// plain rescale, identity at 8 bpc.
+fn store_sample(value: u8, (dmin, dmax): (f64, f64), bpc: u8) -> u16 {
+    let max_val = f64::from((1u32 << bpc) - 1);
+    let target = f64::from(value) / 255.0;
+    // check_mask_support rejects a degenerate range, so the divisor is
+    // non-zero for every spec that reaches the mask paths.
+    (((target - dmin) / (dmax - dmin)).clamp(0.0, 1.0) * max_val).round() as u16
 }
 
 #[cfg(test)]
@@ -609,5 +643,65 @@ mod tests {
             fill_samples(&cmyk8, Color::BLACK).unwrap(),
             vec![0, 0, 0, 255]
         );
+    }
+
+    #[test]
+    fn fill_samples_inverts_the_decode_map() {
+        // /Decode [1 0] on 8 bpc DeviceGray: to render black (value 0.0)
+        // the stored sample must be 255.
+        let mut spec = spec_for_test(ImageColorSpace::DeviceGray, 8);
+        spec.decode = Some(vec![1.0, 0.0]);
+        assert_eq!(fill_samples(&spec, Color::BLACK).unwrap(), vec![255]);
+        // And white fill stores 0.
+        assert_eq!(
+            fill_samples(
+                &spec,
+                Color {
+                    r: 255,
+                    g: 255,
+                    b: 255
+                }
+            )
+            .unwrap(),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn fill_samples_partial_range_decode() {
+        // /Decode [0 0.5] on 8 bpc gray: black (0.0) stores 0, and a
+        // mid-gray fill of value 0.5 stores 255 (the range's top).
+        let mut spec = spec_for_test(ImageColorSpace::DeviceGray, 8);
+        spec.decode = Some(vec![0.0, 0.5]);
+        assert_eq!(fill_samples(&spec, Color::BLACK).unwrap(), vec![0]);
+        assert_eq!(
+            fill_samples(
+                &spec,
+                Color {
+                    r: 128,
+                    g: 128,
+                    b: 128
+                }
+            )
+            .unwrap(),
+            vec![255]
+        );
+    }
+
+    #[test]
+    fn fill_samples_inverts_each_component_separately() {
+        // Only the green channel is inverted, so a black fill stores 0
+        // for red and blue and 255 for green.
+        let mut spec = spec_for_test(ImageColorSpace::DeviceRgb, 8);
+        spec.decode = Some(vec![0.0, 1.0, 1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(fill_samples(&spec, Color::BLACK).unwrap(), vec![0, 255, 0]);
+    }
+
+    #[test]
+    fn fill_samples_inverts_at_reduced_bit_depth() {
+        // /Decode [1 0] at 4 bpc: black stores the top of the range, 15.
+        let mut spec = spec_for_test(ImageColorSpace::DeviceGray, 4);
+        spec.decode = Some(vec![1.0, 0.0]);
+        assert_eq!(fill_samples(&spec, Color::BLACK).unwrap(), vec![15]);
     }
 }
