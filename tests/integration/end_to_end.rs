@@ -34,12 +34,10 @@ fn strip_plan(targets: Vec<RedactionTarget>) -> RedactionPlan {
     RedactionPlan {
         targets,
         mode: Some(RedactionMode::Strip),
-        fill_color: None,
-        overlay_text: None,
         remove_intersecting_annotations: Some(false),
         strip_metadata: Some(false),
         strip_attachments: Some(false),
-        sanitize_hidden_ocgs: None,
+        ..Default::default()
     }
 }
 
@@ -947,13 +945,10 @@ fn rectangle_redaction_removes_target_text_but_preserves_other_text() {
                 height: 30.0,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -994,13 +989,10 @@ fn search_derived_quads_can_drive_redaction() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("quad redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -1037,13 +1029,10 @@ fn type0_fonts_with_tounicode_are_searchable_and_redactable() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -1085,13 +1074,10 @@ fn type0_ucs2_h_extracts_searches_redacts_cjk_text() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -1137,13 +1123,10 @@ fn type0_utf16_h_handles_surrogate_pair_redaction() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert!(
@@ -1169,14 +1152,10 @@ fn can_strip_metadata_and_attachments() {
         PdfDocument::open(&fixture("metadata-attachments.pdf")).expect("fixture should open");
     document
         .apply_redactions(RedactionPlan {
-            targets: Vec::new(),
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(true),
             strip_attachments: Some(true),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("stripping should succeed");
     let saved = document.save().expect("save should succeed");
@@ -1238,13 +1217,10 @@ fn incremental_update_reads_latest_revision_and_redacts() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -1289,13 +1265,10 @@ fn extgstate_font_text_is_extractable_and_redactable() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -1343,13 +1316,10 @@ fn inline_image_and_dictionary_operand_pages_are_parseable() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -1389,13 +1359,10 @@ fn ocg_hidden_layer_refuses_redaction() {
                 height: 30.0,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect_err("redaction must refuse documents with hidden OCGs");
     let message = err.to_string();
@@ -1427,14 +1394,11 @@ fn sanitize_hidden_ocgs_strips_hidden_content_and_allows_redaction() {
         PdfDocument::open(&fixture("ocg-hidden-content.pdf")).expect("fixture should open");
     let report = document
         .apply_redactions(RedactionPlan {
-            targets: vec![],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
             sanitize_hidden_ocgs: Some(true),
+            ..Default::default()
         })
         .expect("sanitization should allow redaction to run");
     assert_eq!(report.text_glyphs_removed, 0);
@@ -1466,14 +1430,11 @@ fn sanitize_hidden_ocgs_handles_base_state_off() {
         PdfDocument::open(&fixture("ocg-base-state-off.pdf")).expect("fixture should open");
     document
         .apply_redactions(RedactionPlan {
-            targets: vec![],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
             sanitize_hidden_ocgs: Some(true),
+            ..Default::default()
         })
         .expect("sanitization should accept /BaseState /OFF");
     let saved = document.save().expect("save should succeed");
@@ -1506,7 +1467,7 @@ fn overlay_text_is_stamped_over_redacted_regions() {
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction with overlay text should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -1546,7 +1507,7 @@ fn overlay_apply_supports_in_memory_extraction_and_reapply() {
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         }
     }
 
@@ -1592,12 +1553,11 @@ fn overlay_text_rejected_for_strip_mode() {
                 label: None,
             }],
             mode: Some(RedactionMode::Strip),
-            fill_color: None,
             overlay_text: Some("REDACTED".to_string()),
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect_err("strip mode must refuse overlay_text");
     let message = err.to_string();
@@ -1628,7 +1588,7 @@ fn accented_overlay_label_round_trips_through_winansi() {
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("apply should succeed");
     let saved = document.save().expect("save should succeed");
@@ -1661,12 +1621,11 @@ fn unencodable_overlay_label_fails_before_any_mutation() {
                 label: None,
             }],
             mode: Some(RedactionMode::Redact),
-            fill_color: None,
             overlay_text: Some("機密".to_string()),
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect_err("non WinAnsi label must be rejected");
     assert!(err.to_string().contains("WinAnsiEncoding"));
@@ -1697,11 +1656,10 @@ fn label_plan(targets: Vec<RedactionTarget>) -> RedactionPlan {
         targets,
         mode: Some(RedactionMode::Redact),
         fill_color: Some(FillColor { r: 0, g: 0, b: 0 }),
-        overlay_text: None,
         remove_intersecting_annotations: Some(false),
         strip_metadata: Some(false),
         strip_attachments: Some(false),
-        sanitize_hidden_ocgs: None,
+        ..Default::default()
     }
 }
 
@@ -1971,7 +1929,7 @@ fn plan_overlay_text_is_the_fallback_for_unlabeled_targets() {
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("apply should succeed");
     assert_eq!(report.overlay_labels_applied, 2);
@@ -2108,13 +2066,10 @@ fn vector_v_and_y_curve_segments_are_included_in_path_bounds() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -2189,13 +2144,10 @@ fn form_xobject_does_not_block_redaction_when_target_is_on_page_content() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction of outer text should succeed even with a Form present");
     assert!(report.text_glyphs_removed > 0);
@@ -2244,13 +2196,10 @@ fn nested_form_xobject_redaction_recurses_into_inner_forms() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("nested Form redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -2302,13 +2251,10 @@ fn form_xobject_redaction_rewrites_the_form_content_stream() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction inside a Form XObject should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -2380,13 +2326,10 @@ fn winansi_encoded_simple_font_decodes_non_ascii_bytes() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -2433,13 +2376,10 @@ fn xref_stream_and_object_stream_fixture_is_parseable_and_redactable() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed on an ObjStm-backed page tree");
     assert!(report.text_glyphs_removed > 0);
@@ -2572,13 +2512,10 @@ fn nested_cm_operators_produce_page_space_quads() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -2650,13 +2587,10 @@ fn mac_roman_encoded_simple_font_decodes_mac_specific_bytes() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("MacRoman redaction should succeed");
     let saved = document.save().expect("save should succeed");
@@ -3034,13 +2968,10 @@ fn bx_ex_compat_section_lets_redaction_proceed() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed inside BX/EX fixture");
 
@@ -3075,13 +3006,10 @@ fn apply_redactions_invalidates_cached_page_text() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
 
@@ -3130,13 +3058,10 @@ fn run_length_compressed_content_stream_is_readable_and_redactable() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("RunLength-stream redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -3184,13 +3109,10 @@ fn lzw_compressed_content_stream_is_readable_and_redactable() {
                 quads,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("LZW-stream redaction should succeed");
     assert!(report.text_glyphs_removed > 0);
@@ -3432,13 +3354,8 @@ fn unsupported_image_partial_redaction_is_counted_and_warned() {
                 height: 40.0,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
-            strip_metadata: None,
-            strip_attachments: None,
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("apply should succeed");
     // The 40x40 rect covers only part of the 160x160 drawn image, the
@@ -3605,13 +3522,10 @@ fn partial_image_flate_masks_pixels() {
                 height: 80.0,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
@@ -3710,13 +3624,10 @@ fn image_redaction_inside_a_form_fails_explicitly() {
                 height: 80.0,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect_err("recoverable raster bytes inside a Form must not pass silently");
     assert!(
@@ -3741,13 +3652,10 @@ fn partial_image_jpeg_masks_pixels() {
                 height: 80.0,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert_eq!(report.image_draws_masked, 1, "expected one partial mask");
@@ -3807,13 +3715,10 @@ fn full_cover_image_drops_to_n() {
                 height: 200.0,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert_eq!(report.image_draws_masked, 0);
@@ -3842,13 +3747,10 @@ fn partial_image_drops_original_ref_when_unreferenced() {
                 height: 80.0,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert_eq!(report.image_draws_masked, 1);
@@ -3985,13 +3887,10 @@ fn partial_image_two_invocations_mask_both_rects() {
                     label: None,
                 },
             ],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert_eq!(
@@ -4169,13 +4068,10 @@ fn form_xobject_redaction_and_partial_image_mask_compose_on_one_page() {
                     label: None,
                 },
             ],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     assert!(
@@ -4291,11 +4187,10 @@ fn overlay_isolated_from_unbalanced_clipping_path() {
             }],
             mode: Some(RedactionMode::Redact),
             fill_color: Some(FillColor { r: 255, g: 0, b: 0 }),
-            overlay_text: None,
             remove_intersecting_annotations: Some(false),
             strip_metadata: Some(false),
             strip_attachments: Some(false),
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         })
         .expect("redaction should succeed");
     let _ = report;

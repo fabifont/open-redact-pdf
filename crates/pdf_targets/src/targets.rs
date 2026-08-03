@@ -112,7 +112,7 @@ pub enum RedactionTarget {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RedactionPlan {
     pub targets: Vec<RedactionTarget>,
     pub mode: Option<RedactionMode>,
@@ -360,13 +360,7 @@ mod tests {
                 height: 40.0,
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
-            remove_intersecting_annotations: None,
-            strip_metadata: None,
-            strip_attachments: None,
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         };
         let normalized = normalize_plan(
             plan,
@@ -387,13 +381,7 @@ mod tests {
                 quads: Vec::<[Point; 4]>::new(),
                 label: None,
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
-            remove_intersecting_annotations: None,
-            strip_metadata: None,
-            strip_attachments: None,
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         };
         assert!(
             normalize_plan(
@@ -438,13 +426,7 @@ mod tests {
                     label: Some("[FULLNAME_1]".to_string()),
                 },
             ],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
-            remove_intersecting_annotations: None,
-            strip_metadata: None,
-            strip_attachments: None,
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         };
         let normalized = normalize_plan(
             plan,
@@ -471,13 +453,7 @@ mod tests {
                 height: 40.0,
                 label: Some(String::new()),
             }],
-            mode: None,
-            fill_color: None,
-            overlay_text: None,
-            remove_intersecting_annotations: None,
-            strip_metadata: None,
-            strip_attachments: None,
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         };
         assert!(
             normalize_plan(
@@ -504,12 +480,7 @@ mod tests {
                 label: Some("[X]".to_string()),
             }],
             mode: Some(RedactionMode::Strip),
-            fill_color: None,
-            overlay_text: None,
-            remove_intersecting_annotations: None,
-            strip_metadata: None,
-            strip_attachments: None,
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         };
         let message = normalize_plan(
             plan,
@@ -539,12 +510,7 @@ mod tests {
                 label: Some("[X]".to_string()),
             }],
             mode: Some(RedactionMode::Erase),
-            fill_color: None,
-            overlay_text: None,
-            remove_intersecting_annotations: None,
-            strip_metadata: None,
-            strip_attachments: None,
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         };
         let message = normalize_plan(
             plan,
@@ -578,12 +544,8 @@ mod tests {
                 label: None,
             }],
             mode: Some(RedactionMode::Erase),
-            fill_color: None,
             overlay_text: Some("[X]".to_string()),
-            remove_intersecting_annotations: None,
-            strip_metadata: None,
-            strip_attachments: None,
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         };
         let message = normalize_plan(
             plan,
@@ -617,12 +579,8 @@ mod tests {
                 label: None,
             }],
             mode: Some(RedactionMode::Strip),
-            fill_color: None,
             overlay_text: Some("[X]".to_string()),
-            remove_intersecting_annotations: None,
-            strip_metadata: None,
-            strip_attachments: None,
-            sanitize_hidden_ocgs: None,
+            ..Default::default()
         };
         let message = normalize_plan(
             plan,
