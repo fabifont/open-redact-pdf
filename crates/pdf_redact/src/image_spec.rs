@@ -149,6 +149,20 @@ pub(crate) fn resolve_image_spec(
             "Image XObject /Width or /Height is zero".to_string(),
         ));
     }
+    // The sample grid is indexed in `u32` while `/Width` arrives as an
+    // unbounded `i64`, so the conversion is checked: a positive multiple
+    // of 2^32 would otherwise truncate to zero and hand the mask path an
+    // empty grid. The geometry pass refuses such a dimension on the base
+    // image, but an `/SMask` or stencil `/Mask` dictionary reaches this
+    // resolver without passing through it, so this is the only place its
+    // own dimensions are judged. Unsupported rather than Corrupt, so an
+    // absurd alpha routes the whole image group to the loud fallback the
+    // plan's policy governs.
+    let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+        return Err(PdfError::Unsupported(format!(
+            "Image XObject dimensions {width}x{height} are outside the supported pixel grid"
+        )));
+    };
 
     // A stencil mask carries no colour space entry and is 1 bit per
     // sample by definition, so neither is read from the dictionary.
@@ -215,8 +229,8 @@ pub(crate) fn resolve_image_spec(
     };
 
     Ok(ImageSpec {
-        width: width as u32,
-        height: height as u32,
+        width,
+        height,
         bpc,
         color_space,
         decode,
@@ -1083,6 +1097,44 @@ mod tests {
             spec.color_space,
             ImageColorSpace::Other(MISSING_COLOR_SPACE.to_string())
         );
+    }
+
+    #[test]
+    fn dimensions_outside_the_pixel_grid_are_refused_on_both_paths() {
+        // `/Width` is an unbounded i64 from the parser and the sample
+        // grid is indexed in u32, so a positive multiple of 2^32 would
+        // truncate to an empty grid. The colour image is also caught by
+        // the geometry pass, but an alpha dictionary never goes through
+        // it: this resolver is the only judge of an /SMask's or stencil
+        // /Mask's own dimensions.
+        let file = empty_file();
+        for (width, height) in [(4_294_967_296, 4), (4, 4_294_967_296), (1 << 33, 1 << 33)] {
+            let mut dict = image_dict(PdfValue::Name("DeviceGray".to_string()), 8);
+            dict.insert("Width".to_string(), PdfValue::Integer(width));
+            dict.insert("Height".to_string(), PdfValue::Integer(height));
+
+            let error = resolve_image_spec(&file, &PdfDictionary::default(), &dict)
+                .expect_err("an oversized dimension must not resolve to a truncated grid");
+            assert!(
+                matches!(error, PdfError::Unsupported(_)),
+                "{width}x{height}: expected Unsupported so the group falls back, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains("pixel grid"),
+                "{width}x{height}: {error}"
+            );
+
+            let error = resolve_alpha_spec(&file, &dict)
+                .expect_err("an alpha reaches no other dimension guard");
+            assert!(matches!(error, PdfError::Unsupported(_)), "{error:?}");
+        }
+
+        // The same dictionary at a representable size still resolves, so
+        // the refusal is about the grid and nothing else.
+        let sane = image_dict(PdfValue::Name("DeviceGray".to_string()), 8);
+        let spec = resolve_image_spec(&file, &PdfDictionary::default(), &sane)
+            .expect("a representable size resolves");
+        assert_eq!((spec.width, spec.height), (4, 4));
     }
 
     #[test]
