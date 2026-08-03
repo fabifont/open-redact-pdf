@@ -1846,3 +1846,75 @@ writeFixture("metadata-attachments.pdf", {
   ],
   trailer: { Root: { ref: [1, 0] }, Info: { ref: [6, 0] } },
 });
+
+// Flowing prose whose line breaks carry every shape the search index has
+// to join, plus the one shape it must leave alone. Reading down the page:
+// `Over-` / `flow` is a word-internal hyphen split across a line break;
+// `synthetic -` / `synthetic` is a dash that ends a line after a space, the
+// shape Italian court headings use, where the dash is elided but the word
+// break survives; `alpha - beta` is the same spaced dash in the middle of
+// a line, which must never be elided; `so<AD>ft` hides a soft hyphen
+// (U+00AD, byte 0xAD under WinAnsi) inside a word; and `Redac<AD>` /
+// `tion` puts that soft hyphen at the end of a line.
+//
+// The surrounding paragraph is not filler. Extraction stays faithful to
+// the printed page, so the joins live in the search index alone and ORP's
+// extracted text keeps the three marks poppler drops during its own
+// layout analysis. Enough graded text around them keeps every differential
+// gate in band on this page (measured: A 0.983, C recall 0.970 / jaccard
+// 0.924, D 1.005, G 1.023) instead of buying an oracle exemption.
+//
+// Every code is 600/1000 em wide, including the space and the soft
+// hyphen, so this engine and pdftotext place the glyphs identically and
+// grade one layout rather than two. Lines sit 30pt apart at 12pt, far
+// wider than any line grouper tolerance.
+writeFixture("hyphen-join.pdf", {
+  objects: [
+    { id: 1, value: { Type: "/Catalog", Pages: { ref: [2, 0] } } },
+    { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
+    basePageObjects({
+      pageId: 3,
+      pagesId: 2,
+      contentId: 4,
+      resources: { Font: { F1: { ref: [5, 0] } } },
+    }),
+    {
+      id: 4,
+      stream: {
+        dict: {},
+        data:
+          "BT\n/F1 12 Tf\n" +
+          [
+            "This page exercises the joining rules of the search index Over-",
+            "flow is one word split by a hyphen at the end of a printed line,",
+            "and extraction keeps every character that the page really shows.",
+            "A second pattern puts a spaced dash where a clause ends, as in",
+            "the heading of an Italian court per la synthetic -",
+            "synthetic synthetic, whose second half opens the following row.",
+            "The third case is a mid line pair alpha - beta which must never",
+            "be glued together, because no break follows its dash.",
+            "A so\xADft hyphen hides inside a word without any visible mark,",
+            "yet it still divides two halves that belong to a single token.",
+            "The last case splits Redac\xAD",
+            "tion where such an invisible mark sits at the very end of a row.",
+          ]
+            .map((line, row) => `1 0 0 1 72 ${700 - row * 30} Tm\n(${line}) Tj\n`)
+            .join("") +
+          "ET\n",
+      },
+    },
+    {
+      id: 5,
+      value: {
+        Type: "/Font",
+        Subtype: "/Type1",
+        BaseFont: "/Helvetica",
+        Encoding: "/WinAnsiEncoding",
+        FirstChar: 32,
+        LastChar: 173,
+        Widths: Array.from({ length: 142 }, () => 600),
+      },
+    },
+  ],
+  trailer: { Root: { ref: [1, 0] } },
+});

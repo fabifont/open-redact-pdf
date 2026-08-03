@@ -59,6 +59,7 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 - **word-spacing-tw.pdf** — two lines under `20 Tw`, one simple and one composite, pinning that word spacing reaches the single-byte code 32 and nothing else
 - **positional-word-gaps.pdf** — word gaps expressed purely by `Td` positioning, with no space glyph anywhere in the content stream
 - **tj-kerned-words.pdf** — the same gaps expressed as `TJ` array adjustments, plus an intra-word kern that must not split
+- **hyphen-join.pdf** — prose whose line breaks carry a word-internal hyphen, a spaced line-end dash, and a soft hyphen, plus a mid-line spaced dash that must never be elided. Pins the search index's joining rules while extraction keeps every mark the page prints
 
 ## Differential extraction harness
 

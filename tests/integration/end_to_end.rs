@@ -2487,6 +2487,137 @@ fn multi_row_match_quads_coalesce_without_panicking() {
 }
 
 #[test]
+fn line_end_hyphens_and_dashes_join_in_the_search_index() {
+    // hyphen-join.pdf is flowing prose whose line breaks carry each shape
+    // the search index joins, and one it must leave alone. Extraction
+    // stays faithful to the printed page, so every mark is still in the
+    // extracted text; only the index reads across the break.
+    let document = PdfDocument::open(&fixture("hyphen-join.pdf")).expect("fixture should open");
+    let extracted = document.extract_text(0).expect("extraction should succeed");
+    assert!(
+        extracted.text.contains("Over-\nflow"),
+        "extraction must keep the hyphen and the line break: {:?}",
+        extracted.text
+    );
+
+    // A word-internal hyphen before a line break joins both halves and
+    // emits no space between them.
+    let matches = document
+        .search_text(0, "overflow")
+        .expect("search should succeed");
+    assert_eq!(
+        matches.len(),
+        1,
+        "a hyphenated word should match once, got {matches:?}"
+    );
+    assert_eq!(
+        matches[0].text, "Overflow",
+        "the match text drops the join marks and keeps the page's case"
+    );
+    assert_eq!(
+        matches[0].quads.len(),
+        2,
+        "one quad per line the match crosses, got {:?}",
+        matches[0].quads
+    );
+
+    // A dash that ends a line after a space is elided, not joined: the
+    // word break survives, so the two halves stay two words.
+    let spaced = document
+        .search_text(0, "synthetic phrase")
+        .expect("search should succeed");
+    assert_eq!(
+        spaced.len(),
+        1,
+        "a spaced line-end dash should be elided, got {spaced:?}"
+    );
+    assert_eq!(spaced[0].text, "synthetic phrase");
+    assert_eq!(spaced[0].quads.len(), 2);
+
+    // The same spaced dash in the middle of a line is a real dash and
+    // must never be elided.
+    assert!(
+        document
+            .search_text(0, "alpha beta")
+            .expect("search should succeed")
+            .is_empty(),
+        "a mid-line spaced dash must not be elided"
+    );
+    assert_eq!(
+        document
+            .search_text(0, "alpha - beta")
+            .expect("search should succeed")
+            .len(),
+        1,
+        "the mid-line pair is still on the page"
+    );
+
+    // A soft hyphen is invisible by definition, so it is skipped wherever
+    // it sits, mid-line and at the end of a line alike.
+    let soft = document
+        .search_text(0, "soft")
+        .expect("search should succeed");
+    assert_eq!(soft.len(), 1, "a soft hyphen should join, got {soft:?}");
+    assert_eq!(soft[0].text, "soft");
+    assert_eq!(
+        soft[0].quads.len(),
+        1,
+        "one line, so one quad, got {:?}",
+        soft[0].quads
+    );
+
+    let split = document
+        .search_text(0, "redaction")
+        .expect("search should succeed");
+    assert_eq!(
+        split.len(),
+        1,
+        "a soft hyphen at a line end should join, got {split:?}"
+    );
+    assert_eq!(split[0].text, "Redaction");
+    assert_eq!(split[0].quads.len(), 2);
+}
+
+#[test]
+fn a_joined_match_covers_the_hyphen_it_read_through() {
+    // Recovery walks the contiguous display range the match spans, so the
+    // hyphen the index skipped is still inside it and still contributes
+    // its quad. Every code in hyphen-join.pdf is 600/1000 em, so at 12pt
+    // each advances 7.2pt: "Over-" starts 58 characters into the first
+    // line at x = 72 + 58 * 7.2 = 489.6 and its five glyphs reach 525.6.
+    // Ending at 518.4 would mean the dash was dropped from the geometry
+    // and a redaction built on this match would leave it on the page.
+    let document = PdfDocument::open(&fixture("hyphen-join.pdf")).expect("fixture should open");
+    let matches = document
+        .search_text(0, "overflow")
+        .expect("search should succeed");
+    assert_eq!(matches.len(), 1);
+    assert_quad_corners(
+        matches[0].quads[0],
+        [
+            (489.6, 698.56),
+            (525.6, 698.56),
+            (525.6, 708.16),
+            (489.6, 708.16),
+        ],
+        "the first line of a joined match",
+    );
+    // The second line contributes only the four glyphs of "flow", from
+    // the left margin to 72 + 4 * 7.2, and the line break itself carries
+    // no glyph at all.
+    assert_quad_corners(
+        matches[0].quads[1],
+        [
+            (72.0, 668.56),
+            (100.8, 668.56),
+            (100.8, 678.16),
+            (72.0, 678.16),
+        ],
+        "the second line of a joined match",
+    );
+}
+
+#[test]
 fn dense_layout_rows_are_not_merged_into_one_line() {
     // The fixture stacks four rows only 2pt apart in y at 6pt Helvetica,
     // the kind of layout that previously tripped up `line_height × 0.3`

@@ -274,6 +274,12 @@ pub struct PageSearchIndex<'a> {
     normalized_to_display: Vec<usize>,
     display_chars: &'a [char],
     display_to_glyph: &'a [Option<usize>],
+    /// One flag per display character, `true` where the joining pass
+    /// decided the character is a line-break artefact rather than text.
+    /// Skipped characters are absent from `normalized_text` and from a
+    /// match's own text, but they are still inside the display range a
+    /// match spans, so their glyphs still carry the match's geometry.
+    joined: Vec<bool>,
 }
 
 pub fn analyze_page_text(
@@ -319,14 +325,7 @@ pub fn search_page_text(page: &ExtractedPageText, query: &str) -> Vec<TextMatch>
         let quads = coalesce_match_quads(page, &glyph_indices);
         if !quads.is_empty() {
             matches.push(TextMatch {
-                text: index
-                    .display_chars
-                    .iter()
-                    .skip(display_start)
-                    .take(display_end.saturating_sub(display_start))
-                    .collect::<String>()
-                    .trim()
-                    .to_string(),
+                text: index.match_text(display_start, display_end),
                 page_index: page.page_index,
                 quads,
             });
@@ -485,14 +484,90 @@ fn coalesce_match_quads(page: &ExtractedPageText, glyph_indices: &[usize]) -> Ve
     quads
 }
 
+/// U+00AD SOFT HYPHEN. A producer emits it where a word *may* be broken;
+/// a renderer draws a hyphen there only when it actually breaks the line.
+/// It is never part of the word, so the index never reads it.
+const SOFT_HYPHEN: char = '\u{00AD}';
+
+/// Marks the display characters that are line-break artefacts rather than
+/// text, so the index can read a word that a line break split.
+///
+/// Three rules, all keyed on the display arrays and all decided before a
+/// single character is emitted, which is what keeps the emit loop's
+/// byte-alignment logic untouched:
+///
+/// - **Soft hyphen.** Always skipped, wherever it sits. A following line
+///   break is skipped with it, because a soft hyphen at a line end is
+///   exactly the case where the break really did split a word.
+/// - **Word-internal hyphen.** A `-` between an alphabetic character and
+///   a line break whose next line starts alphabetic is a hyphenation
+///   mark: the dash and the break are both skipped and no space is
+///   emitted, so `Over-` / `flow` reads as `overflow`. Requiring the next
+///   character to be alphabetic is what rejects a next line that starts
+///   with a real space glyph, which is a page that did not hyphenate.
+/// - **Spaced line-end dash.** A `-` preceded by whitespace and followed
+///   by a line break is *elided*, not joined: only the dash is skipped,
+///   the break still collapses into the space already emitted, and
+///   `synthetic -` / `synthetic` reads as `synthetic phrase`. This is the
+///   shape a heading or a clause uses at a line end, where the two halves
+///   are separate words and joining them would invent one.
+///
+/// A dash next to a digit, or one that no line break follows, is a real
+/// dash on the page and is left alone. So is a mid-line spaced dash:
+/// `alpha - beta` keeps its dash, because nothing broke there.
+///
+/// Only U+002D HYPHEN-MINUS counts as a dash here. U+2010 HYPHEN and the
+/// wider typographic dashes wait for a fixture that shows a producer
+/// breaking a line on one, because reading a dash that is really
+/// punctuation as a break mark would join two words the page keeps apart.
+fn build_join_mask(display_chars: &[char]) -> Vec<bool> {
+    let mut joined = vec![false; display_chars.len()];
+    let at = |index: usize| display_chars.get(index).copied();
+    for index in 0..display_chars.len() {
+        match display_chars[index] {
+            SOFT_HYPHEN => {
+                joined[index] = true;
+                if at(index + 1) == Some('\n') {
+                    joined[index + 1] = true;
+                }
+            }
+            '-' => {
+                if at(index + 1) != Some('\n') {
+                    continue;
+                }
+                let Some(previous) = index.checked_sub(1).and_then(at) else {
+                    continue;
+                };
+                if previous.is_alphabetic() && at(index + 2).is_some_and(char::is_alphabetic) {
+                    joined[index] = true;
+                    joined[index + 1] = true;
+                } else if previous.is_whitespace() {
+                    joined[index] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    joined
+}
+
 /// Folds the page's stored display characters into the normalized form
 /// queries are matched against. The display artefacts themselves are not
 /// rebuilt here: they were computed once when the page was assembled.
 fn build_search_index(page: &ExtractedPageText) -> PageSearchIndex<'_> {
+    let joined = build_join_mask(&page.display_chars);
     let mut normalized_text = String::new();
     let mut normalized_to_display = Vec::new();
     let mut previous_was_whitespace = false;
     for (display_index, character) in page.display_chars.iter().copied().enumerate() {
+        // A skipped character leaves `previous_was_whitespace` exactly as
+        // it found it. That is what makes the elision rule work without a
+        // rule of its own: the space before an elided dash is already
+        // emitted, so the line break behind it collapses into that space
+        // rather than adding a second one.
+        if joined[display_index] {
+            continue;
+        }
         if character.is_whitespace() {
             if !previous_was_whitespace {
                 normalized_text.push(' ');
@@ -517,12 +592,43 @@ fn build_search_index(page: &ExtractedPageText) -> PageSearchIndex<'_> {
         normalized_to_display,
         display_chars: &page.display_chars,
         display_to_glyph: &page.display_to_glyph,
+        joined,
     }
 }
 
 impl PageSearchIndex<'_> {
     fn normalized_to_glyph(&self, display_index: usize) -> Option<usize> {
         self.display_to_glyph.get(display_index).copied().flatten()
+    }
+
+    /// The text of a match spanning `display_start..display_end`.
+    ///
+    /// The page's own characters, in the page's own case, minus the marks
+    /// the joining pass skipped and with whitespace collapsed the way the
+    /// index collapses it. A caller therefore reads back `Overflow` and
+    /// `synthetic phrase` rather than the raw slice's `Over-\nflow` and
+    /// `synthetic -\nsynthetic`: what it searched for, spelled as the page
+    /// spells it, and never carrying a line break into a field that is
+    /// rendered inline.
+    fn match_text(&self, display_start: usize, display_end: usize) -> String {
+        let mut text = String::new();
+        let mut previous_was_whitespace = false;
+        for display_index in display_start..display_end.min(self.display_chars.len()) {
+            if self.joined[display_index] {
+                continue;
+            }
+            let character = self.display_chars[display_index];
+            if character.is_whitespace() {
+                if !previous_was_whitespace {
+                    text.push(' ');
+                    previous_was_whitespace = true;
+                }
+            } else {
+                text.push(character);
+                previous_was_whitespace = false;
+            }
+        }
+        text.trim().to_string()
     }
 }
 
@@ -3622,6 +3728,176 @@ mod tests {
             index.normalized_to_display.len(),
             index.normalized_text.len(),
             "normalized_to_display should have one entry per byte of normalized_text"
+        );
+    }
+
+    /// A page of stacked lines, 20pt apart so the line grouper never
+    /// merges two of them, with each line's glyphs on a 10pt pitch so no
+    /// gap reaches the synthetic-space threshold. The display string is
+    /// therefore the lines joined by exactly one `'\n'`, which is the
+    /// input the joining rules are written against.
+    fn page_of_lines(lines: &[&str]) -> ExtractedPageText {
+        let mut glyphs = Vec::new();
+        for (row, line) in lines.iter().enumerate() {
+            for (column, character) in line.chars().enumerate() {
+                glyphs.push(make_glyph(
+                    character,
+                    column as f64 * 10.0,
+                    100.0 - row as f64 * 20.0,
+                ));
+            }
+        }
+        page_of(&lines.join("\n"), glyphs)
+    }
+
+    #[test]
+    fn join_mask_marks_only_line_break_artefacts() {
+        for (display, expected, what) in [
+            (
+                "Over-\nflow",
+                "....##....",
+                "a word-internal hyphen takes the line break with it",
+            ),
+            (
+                "synthetic -\nsynthetic",
+                "..........#........",
+                "a spaced line-end dash is elided, the break is not",
+            ),
+            (
+                "alpha - beta",
+                "............",
+                "a mid-line spaced dash is a real dash",
+            ),
+            (
+                "over-\n flow",
+                "...........",
+                "a next line starting with a space did not hyphenate",
+            ),
+            (
+                "2024-\n2025",
+                "..........",
+                "a dash between digits is a range, not a hyphenation",
+            ),
+            (
+                "trailing-",
+                ".........",
+                "a dash with no line break after it stays",
+            ),
+            (
+                "so\u{00AD}ft",
+                "..#..",
+                "a soft hyphen is invisible wherever it sits",
+            ),
+            (
+                "Redac\u{00AD}\ntion",
+                ".....##....",
+                "a soft hyphen at a line end takes the break with it",
+            ),
+            (
+                "a \u{00AD} b",
+                "..#..",
+                "a lone soft hyphen leaves both spaces to the collapse rule",
+            ),
+        ] {
+            let chars = display.chars().collect::<Vec<_>>();
+            let got = super::build_join_mask(&chars)
+                .into_iter()
+                .map(|skipped| if skipped { '#' } else { '.' })
+                .collect::<String>();
+            assert_eq!(got, expected, "{what} ({display:?})");
+        }
+    }
+
+    #[test]
+    fn hyphenated_and_dash_split_words_join_in_the_index() {
+        for (lines, normalized, query, text, quads, what) in [
+            (
+                vec!["Over-", "flow"],
+                "overflow",
+                "overflow",
+                "Overflow",
+                2,
+                "a hyphenated word reads as one word",
+            ),
+            (
+                vec!["synthetic -", "synthetic"],
+                "synthetic phrase",
+                "synthetic phrase",
+                "synthetic phrase",
+                2,
+                "an elided dash leaves exactly one space behind",
+            ),
+            (
+                vec!["so\u{00AD}ft"],
+                "soft",
+                "soft",
+                "soft",
+                1,
+                "a soft hyphen never reaches the index",
+            ),
+            (
+                vec!["Redac\u{00AD}", "tion"],
+                "redaction",
+                "redaction",
+                "Redaction",
+                2,
+                "a soft hyphen at a line end joins both halves",
+            ),
+            (
+                vec!["a \u{00AD} b"],
+                "a b",
+                "a b",
+                "a b",
+                1,
+                "skipping a soft hyphen must not double the space around it",
+            ),
+        ] {
+            let page = page_of_lines(&lines);
+            let index = build_search_index(&page);
+            assert_eq!(index.normalized_text, normalized, "{what}");
+            let matches = search_page_text(&page, query);
+            assert_eq!(matches.len(), 1, "{what}: {matches:?}");
+            assert_eq!(matches[0].text, text, "{what}");
+            assert_eq!(matches[0].quads.len(), quads, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_mid_line_spaced_dash_is_never_elided() {
+        // The elision rule exists for a dash a line break follows. The
+        // same dash inside a line separates two words on purpose, and
+        // eliding it would invent an adjacency the page does not have.
+        let page = page_of_lines(&["alpha - beta"]);
+        assert_eq!(build_search_index(&page).normalized_text, "alpha - beta");
+        assert!(
+            search_page_text(&page, "alpha beta").is_empty(),
+            "a mid-line dash must keep the two words apart"
+        );
+    }
+
+    #[test]
+    fn search_index_byte_alignment_survives_joining() {
+        // The joining pass is the one thing that can break the invariant
+        // the whole recovery path rests on, and a multi-byte character
+        // next to a join is where an off-by-one would land.
+        let page = page_of_lines(&["Caf\u{00E9} over-", "flo\u{00AD}w \u{00E8}"]);
+        let index = build_search_index(&page);
+        assert_eq!(
+            index.normalized_text, "café overflow è",
+            "the page should join into one word and keep its accents"
+        );
+        assert_eq!(
+            index.normalized_to_display.len(),
+            index.normalized_text.len(),
+            "one entry per byte of normalized_text, joins included"
+        );
+        assert!(
+            index
+                .normalized_to_display
+                .windows(2)
+                .all(|pair| pair[0] <= pair[1]),
+            "skipping display characters must leave the mapping monotonic: {:?}",
+            index.normalized_to_display
         );
     }
 

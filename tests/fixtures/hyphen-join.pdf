@@ -1,0 +1,59 @@
+%PDF-1.4
+%ÿÿÿÿ
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 996 >>
+stream
+BT
+/F1 12 Tf
+1 0 0 1 72 700 Tm
+(This page exercises the joining rules of the search index Over-) Tj
+1 0 0 1 72 670 Tm
+(flow is one word split by a hyphen at the end of a printed line,) Tj
+1 0 0 1 72 640 Tm
+(and extraction keeps every character that the page really shows.) Tj
+1 0 0 1 72 610 Tm
+(A second pattern puts a spaced dash where a clause ends, as in) Tj
+1 0 0 1 72 580 Tm
+(the heading of an Italian court per la synthetic -) Tj
+1 0 0 1 72 550 Tm
+(synthetic synthetic, whose second half opens the following row.) Tj
+1 0 0 1 72 520 Tm
+(The third case is a mid line pair alpha - beta which must never) Tj
+1 0 0 1 72 490 Tm
+(be glued together, because no break follows its dash.) Tj
+1 0 0 1 72 460 Tm
+(A so­ft hyphen hides inside a word without any visible mark,) Tj
+1 0 0 1 72 430 Tm
+(yet it still divides two halves that belong to a single token.) Tj
+1 0 0 1 72 400 Tm
+(The last case splits Redac­) Tj
+1 0 0 1 72 370 Tm
+(tion where such an invisible mark sits at the very end of a row.) Tj
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 173 /Widths [600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600] >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000247 00000 n 
+0000001293 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1996
+%%EOF
