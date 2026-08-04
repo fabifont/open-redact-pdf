@@ -370,7 +370,7 @@ What was removed is listed rather than counted because a bare count could not te
 
 Every entry is a structure that is gone from the saved bytes, not merely unlinked: the field, its signature dictionary and PKCS#7 blob, its widgets and their appearance streams, and the catalog-level `/Perms` and `/DSS` entries are all swept, because the writer emits every object the file holds and an unlinked one would still ship.
 
-That is checked rather than assumed. If anything the engine does not rewrite still reaches a signature, a tagged document's `/StructTreeRoot` pointing at the widget through an `/OBJR` being the ordinary case, the apply fails with `Unsupported` naming the survivor instead of producing a `RemovedSignature` for it. The check runs after mutation has begun, so a document refused this way may already be partly rewritten; see `supported-subset.md` for the failure model.
+The signature's own field, value dictionary, and widget objects are then checked absent rather than assumed. If anything the engine does not rewrite still reaches one of them, a tagged document's `/StructTreeRoot` pointing at the widget through an `/OBJR` being the ordinary case, the apply fails with `Unsupported` naming the survivor instead of producing a `RemovedSignature` for it. The appearance streams, `/Perms`, and `/DSS` are swept by the same pass but not each re-verified individually. The check runs after mutation has begun, so a document refused this way may already be partly rewritten; see `supported-subset.md` for the failure model.
 
 ### `PdfError`
 

@@ -72,10 +72,12 @@ pub struct OverlayLabelClip {
 /// from an approval, which is the difference a caller auditing what the
 /// opt-in cost them needs to see.
 ///
-/// Every entry here is a structure that is gone from the saved bytes,
-/// not merely unlinked, and that is checked rather than assumed: if
-/// anything still reaches the signature the apply fails instead of
-/// producing this record.
+/// Every entry here is a structure that is unlinked and then swept from
+/// the saved bytes, not left in place. The signature's own field, value
+/// dictionary, and widget objects are checked absent afterwards rather
+/// than assumed: if anything still reaches one of them the apply fails
+/// instead of producing this record. The appearance streams, `/Perms`,
+/// and `/DSS` are swept by the same pass but not each re-verified.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovedSignature {
     /// The fully-qualified `/T` chain, `None` for a field with no `/T`
