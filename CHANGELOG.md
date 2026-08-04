@@ -6,6 +6,49 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 and this project adheres to pre-1.0 [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 under `0.x.y`, every minor bump may include behavioural changes that callers should review.
 
+## [0.10.0] — 2026-08-04
+
+### Added
+
+- **redact**: Mask LZW, RunLength, ASCII85 and ASCIIHex image streams
+- **redact**: Mask 1, 2 and 4 bit per component images
+- **redact**: Mask Indexed and ICCBased images
+- **objects**: Decode CCITTFaxDecode image streams
+- **targets**: Add unsupportedImageFallback plan option defaulting to error
+- **demo**: Expose the unsupported image fallback toggle
+
+### Fixed
+
+- **redact**: Resolve image colour space references before deciding mask support
+- **redact**: Treat null colour space entries as absent when resolving images
+- **redact**: Keep packed mask offsets from wrapping on 32-bit targets
+- **redact**: Honour /Decode when computing image mask samples
+- **redact**: Do not report an exact palette hit as approximated
+- **objects**: Reject CCITT streams whose geometry disagrees with the image dict
+- **redact**: Mask the alpha channel of partially redacted images
+- **redact**: Prune the stale resources dict left by an indirect XObject rewire
+- **redact**: Stop stranded resource rewrites from shipping unmasked originals
+- **redact**: Prune the original of a copy-on-write redacted Form
+- **redact**: Report retained inner Form originals individually
+- **text**: Resolve indirect XObject maps during extraction
+- **redact**: Resolve indirect Form attributes on the apply path
+- **text**: Resolve indirect elements in font and form attribute arrays
+- **redact**: Pin the geometry fallback and state the preflight residuals honestly
+- **redact**: Clamp degenerate image overlaps to a single pixel
+- **redact**: Reject image dimensions that overflow the pixel grid
+- **redact**: Reject oversized dimensions when resolving image specs
+- **content**: Round-trip inline images on redacted pages
+- **redact**: Pre-flight the remaining dictionary readable blockers
+
+### Changed
+
+- **targets**: Derive Default for RedactionPlan
+- **redact**: Mask image samples at native bit depth
+
+### Build
+
+- Fail the differential harness when oracles are missing
+
 ## [0.9.0] — 2026-08-03
 
 ### Added
