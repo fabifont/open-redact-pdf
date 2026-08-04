@@ -6,6 +6,26 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 and this project adheres to pre-1.0 [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 under `0.x.y`, every minor bump may include behavioural changes that callers should review.
 
+## [0.11.0] — 2026-08-04
+
+### Added
+
+- **objects**: Scan the signature field tree
+- **api**: Expose document signature inspection
+- **redact**: Refuse signed documents unless invalidation is allowed
+- **sdk**: Surface signature removal in the report and demo
+
+### Fixed
+
+- **writer**: Keep signature dictionaries out of object streams
+- **writer**: Keep nested signature dictionaries direct and tighten the guard tests
+- **objects**: Refuse a signature blob with no byte range and pin the predicate edges
+- **redact**: Refuse when a signature survives the strip through a live back-reference
+
+### Changed
+
+- **redact**: Rename the reachability sweep to its real scope
+
 ## [0.10.0] — 2026-08-04
 
 ### Added
