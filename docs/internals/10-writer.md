@@ -48,7 +48,11 @@ Per ISO 32000-1 §7.5.7, object streams cannot contain:
 
 The writer's partition step enforces all of these by inspection: `PdfObject::Stream` always falls into the direct bucket, generation > 0 always falls into direct, and the parser-side cleanup guarantees the Encrypt dict and source ObjStm containers are gone before the writer runs.
 
-One further class stays direct: `must_stay_direct()` (`serializer.rs`) keeps any dictionary carrying `/ByteRange`, `/Type /Sig`, or `/Type /DocTimeStamp` out of the compressible bucket, because a signature dictionary's `/ByteRange` must bracket the literal file bytes of its own `/Contents` and a compressed object stream makes that impossible. The guard is unconditional and independent of redaction policy: it does not make a signature valid (a full-save rewrite breaks every digest regardless), it only stops the writer from emitting a structurally illegal file.
+One further class stays direct: `must_stay_direct()` (`serializer.rs`) keeps any dictionary carrying `/ByteRange`, `/Type /Sig`, or `/Type /DocTimeStamp` out of the compressible bucket, because a signature dictionary's `/ByteRange` must bracket the literal file bytes of its own `/Contents` and a compressed object stream makes that impossible.
+
+The check walks nested dictionaries and arrays to a depth cap of 32, so a value stays direct when it merely *contains* a signature dictionary inline (an AcroForm field with a direct `/V << /Type /Sig … >>` rather than a reference); it does not follow `PdfValue::Reference`, since a referenced signature dictionary is its own object and is caught on its own pass. The predicate is deliberately over-inclusive and resolves every ambiguous case, including depth exhaustion, toward "direct": a false positive costs a few bytes of file size, while a false negative costs a structurally illegal file.
+
+The guard is unconditional and independent of redaction policy: it does not make a signature valid (a full-save rewrite breaks every digest regardless), it only stops the writer from emitting a structurally illegal file.
 
 ## 6. Value serialization (shared)
 

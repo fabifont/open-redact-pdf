@@ -98,6 +98,14 @@ struct PackedObjStm {
     members: Vec<(ObjectRef, u32)>,
 }
 
+/// Nesting depth `must_stay_direct` will descend before giving up and
+/// answering "keep it direct". `PdfValue` is a tree (an indirect
+/// reference is a leaf `PdfValue::Reference`, not an owned child), so
+/// recursion always terminates; this cap only bounds stack use against a
+/// pathologically nested hostile document. Real dictionaries nest a
+/// handful of levels.
+const MUST_STAY_DIRECT_MAX_DEPTH: u32 = 32;
+
 /// True for a value that must be emitted as its own direct indirect
 /// object rather than packed into a `/Type /ObjStm` container: a
 /// signature dictionary's `/ByteRange` has to bracket the literal bytes
@@ -105,21 +113,52 @@ struct PackedObjStm {
 /// impossible (ISO 32000-1 §7.5.7).
 ///
 /// Matches a dictionary carrying `/ByteRange`, or `/Type /Sig`, or
-/// `/Type /DocTimeStamp`. The guard is unconditional and independent of
-/// any redaction policy: it never makes a document worse, and it keeps a
-/// document that is merely saved (no plan applied) structurally legal
-/// even though its signature digests are broken regardless.
+/// `/Type /DocTimeStamp`, **at any nesting depth** within the value. The
+/// search descends into dictionary values and array elements because a
+/// signature dictionary can appear inline inside its parent (an AcroForm
+/// field with a direct `/V << /Type /Sig /ByteRange [...] >>` rather than
+/// a reference); packing that parent would bury the `/ByteRange` inside
+/// an ObjStm just the same. It does not follow `PdfValue::Reference`: a
+/// referenced signature dictionary is its own object and is caught on its
+/// own pass through the partition loop.
+///
+/// The guard is unconditional and independent of any redaction policy: it
+/// never makes a document worse, and it keeps a document that is merely
+/// saved (no plan applied) structurally legal even though its signature
+/// digests are broken regardless. It is deliberately over-inclusive. A
+/// false positive costs a few bytes (the object is emitted directly,
+/// which is always legal); a false negative costs a structurally illegal
+/// file. Every ambiguous case therefore answers true, including depth
+/// exhaustion.
 fn must_stay_direct(value: &PdfValue) -> bool {
-    let PdfValue::Dictionary(dictionary) = value else {
-        return false;
-    };
-    if dictionary.contains_key("ByteRange") {
+    must_stay_direct_within(value, MUST_STAY_DIRECT_MAX_DEPTH)
+}
+
+fn must_stay_direct_within(value: &PdfValue, depth_budget: u32) -> bool {
+    let Some(remaining) = depth_budget.checked_sub(1) else {
+        // Out of budget: fail toward "direct", which is always legal.
         return true;
+    };
+    match value {
+        PdfValue::Dictionary(dictionary) => {
+            if dictionary.contains_key("ByteRange") {
+                return true;
+            }
+            if matches!(
+                dictionary.get("Type"),
+                Some(PdfValue::Name(name)) if name == "Sig" || name == "DocTimeStamp"
+            ) {
+                return true;
+            }
+            dictionary
+                .values()
+                .any(|nested| must_stay_direct_within(nested, remaining))
+        }
+        PdfValue::Array(values) => values
+            .iter()
+            .any(|nested| must_stay_direct_within(nested, remaining)),
+        _ => false,
     }
-    matches!(
-        dictionary.get("Type"),
-        Some(PdfValue::Name(name)) if name == "Sig" || name == "DocTimeStamp"
-    )
 }
 
 fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
@@ -535,16 +574,35 @@ mod tests {
     }
 
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
         haystack
             .windows(needle.len())
             .any(|window| window == needle)
     }
 
-    /// True when object `number` was emitted as its own indirect object.
-    /// Direct objects are always written as a whole `"\nN 0 obj\n"` line,
-    /// so this distinguishes a direct emission from an ObjStm member.
-    /// Absence of the dictionary's keys from the plaintext is *not* a
-    /// usable proxy for "packed": deflate stores tiny inputs verbatim.
+    /// The one assertion in this module that discriminates a direct
+    /// emission from an ObjStm member. A direct object is written by
+    /// `write_indirect_object` as a whole `"\nN 0 obj\n"` line; a packed
+    /// member appears in the ObjStm body only as the header pair
+    /// `"N offset "` plus its serialized value, so the `obj` keyword is
+    /// never present for it.
+    ///
+    /// Searching the output plaintext for a dictionary's *keys* is not a
+    /// substitute in either direction. `flate2` resolves to the pure-Rust
+    /// `miniz_oxide` backend here, whose raw-block fallback emits a
+    /// **stored** (uncompressed) deflate block for small inputs, so a
+    /// packed ObjStm body of a few dozen bytes lands in the output
+    /// verbatim. Key presence therefore does not prove "direct" and key
+    /// absence does not prove "packed". This is a property of that
+    /// backend, not of DEFLATE in general.
+    ///
+    /// Assumes generation 0, and would also match a freshly-allocated
+    /// ObjStm container or the xref-stream object if a tested object
+    /// number collided with one. Container numbers start at
+    /// `max_object_number + 1`, so every number a test asserts on must
+    /// stay at or below the file's `max_object_number`.
     fn emitted_directly(output: &[u8], number: u32) -> bool {
         contains_bytes(output, format!("\n{number} 0 obj\n").as_bytes())
     }
@@ -609,16 +667,21 @@ mod tests {
             "signature dictionary must be emitted as its own indirect object"
         );
         assert!(
-            contains_bytes(&output, b"/ByteRange"),
-            "/ByteRange must survive as literal plaintext, not compressed into an ObjStm"
+            !emitted_directly(&output, 6),
+            "a dictionary without signature keys must still be packed into the ObjStm"
         );
         assert!(
             contains_bytes(&output, b"/ObjStm"),
             "the control object should still produce an object stream container"
         );
+        // Smoke check only, NOT the discriminating assertion: see
+        // `emitted_directly`. A packed sig dict's bytes could reach the
+        // output verbatim too, so this would pass in the broken world.
+        // It records the brief's stated requirement that /ByteRange be
+        // readable in the saved plaintext.
         assert!(
-            !emitted_directly(&output, 6),
-            "a dictionary without signature keys must still be packed into the ObjStm"
+            contains_bytes(&output, b"/ByteRange"),
+            "/ByteRange should be readable in the saved plaintext"
         );
     }
 
@@ -647,12 +710,71 @@ mod tests {
         objects.insert(ObjectRef::new(5, 0), PdfObject::Value(control_dictionary()));
         let output = serialize_pdf(&xref_stream_file(objects));
 
-        assert!(emitted_directly(&output, 3));
-        assert!(contains_bytes(&output, b"/DocTimeStamp"));
-        assert!(emitted_directly(&output, 4));
-        assert!(contains_bytes(&output, b"/ByteRange"));
+        assert!(
+            emitted_directly(&output, 3),
+            "a /Type /DocTimeStamp dictionary must be emitted directly"
+        );
+        assert!(
+            emitted_directly(&output, 4),
+            "a bare /ByteRange dictionary must be emitted directly"
+        );
         assert!(
             !emitted_directly(&output, 5),
+            "the control dictionary must still be packed"
+        );
+        // Smoke checks only, NOT the discriminating assertions: see
+        // `emitted_directly`.
+        assert!(contains_bytes(&output, b"/DocTimeStamp"));
+        assert!(contains_bytes(&output, b"/ByteRange"));
+    }
+
+    #[test]
+    fn inline_nested_signature_dictionary_keeps_its_container_direct() {
+        // An AcroForm field whose /V is a direct signature dictionary
+        // rather than a reference. Packing the field would bury the
+        // /ByteRange inside the ObjStm exactly as if the signature had
+        // been packed itself.
+        let mut field = PdfDictionary::new();
+        field.insert("FT".to_string(), PdfValue::Name("Sig".to_string()));
+        field.insert(
+            "T".to_string(),
+            PdfValue::String(PdfString(b"Sig1".to_vec())),
+        );
+        field.insert("V".to_string(), signature_dictionary());
+
+        // And one level deeper, reached through an array, to prove the
+        // walk covers both container kinds.
+        let mut kids_holder = PdfDictionary::new();
+        kids_holder.insert(
+            "Kids".to_string(),
+            PdfValue::Array(vec![PdfValue::Dictionary(BTreeMap::from([(
+                "V".to_string(),
+                signature_dictionary(),
+            )]))]),
+        );
+
+        let mut objects = BTreeMap::new();
+        objects.insert(
+            ObjectRef::new(4, 0),
+            PdfObject::Value(PdfValue::Dictionary(field)),
+        );
+        objects.insert(
+            ObjectRef::new(5, 0),
+            PdfObject::Value(PdfValue::Dictionary(kids_holder)),
+        );
+        objects.insert(ObjectRef::new(6, 0), PdfObject::Value(control_dictionary()));
+        let output = serialize_pdf(&xref_stream_file(objects));
+
+        assert!(
+            emitted_directly(&output, 4),
+            "a field carrying an inline signature dictionary must stay direct"
+        );
+        assert!(
+            emitted_directly(&output, 5),
+            "an inline signature dictionary nested through an array must keep its container direct"
+        );
+        assert!(
+            !emitted_directly(&output, 6),
             "the control dictionary must still be packed"
         );
     }
@@ -672,6 +794,55 @@ mod tests {
         assert!(
             !must_stay_direct(&PdfValue::Dictionary(annotation)),
             "a signature widget carries no ByteRange and may still be packed"
+        );
+
+        // A reference to a signature dictionary is a leaf: the referenced
+        // object is caught on its own pass, so the referrer may pack.
+        let mut referring = PdfDictionary::new();
+        referring.insert("V".to_string(), PdfValue::Reference(ObjectRef::new(9, 0)));
+        assert!(
+            !must_stay_direct(&PdfValue::Dictionary(referring)),
+            "an indirect reference must not drag its referrer out of the ObjStm"
+        );
+    }
+
+    #[test]
+    fn must_stay_direct_finds_signature_dictionaries_nested_inline() {
+        let mut field = PdfDictionary::new();
+        field.insert("FT".to_string(), PdfValue::Name("Sig".to_string()));
+        field.insert("V".to_string(), signature_dictionary());
+        assert!(must_stay_direct(&PdfValue::Dictionary(field)));
+
+        assert!(must_stay_direct(&PdfValue::Array(vec![
+            PdfValue::Integer(1),
+            signature_dictionary(),
+        ])));
+
+        // Nested well inside the depth budget.
+        let mut nested = signature_dictionary();
+        for _ in 0..10 {
+            nested = PdfValue::Dictionary(BTreeMap::from([("Wrap".to_string(), nested)]));
+        }
+        assert!(must_stay_direct(&nested));
+
+        // A deep chain with no signature anywhere still packs, as long as
+        // it stays inside the budget.
+        let mut plain = PdfValue::Integer(0);
+        for _ in 0..10 {
+            plain = PdfValue::Dictionary(BTreeMap::from([("Wrap".to_string(), plain)]));
+        }
+        assert!(!must_stay_direct(&plain));
+    }
+
+    #[test]
+    fn must_stay_direct_fails_toward_direct_when_the_depth_budget_runs_out() {
+        let mut too_deep = PdfValue::Integer(0);
+        for _ in 0..(MUST_STAY_DIRECT_MAX_DEPTH + 1) {
+            too_deep = PdfValue::Dictionary(BTreeMap::from([("Wrap".to_string(), too_deep)]));
+        }
+        assert!(
+            must_stay_direct(&too_deep),
+            "exhausting the depth budget must answer 'keep it direct', the always-legal side"
         );
     }
 
