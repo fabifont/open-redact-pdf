@@ -889,12 +889,62 @@ mod tests {
     /// `/Contents` at all, which is what separates "the range decides"
     /// from "the blob decides".
     fn signature_without_contents(byte_range: PdfValue) -> PdfValue {
-        dict_value(vec![
+        signature_with(Some(byte_range), None)
+    }
+
+    /// A signature dictionary carrying whichever of the two keys the
+    /// caller supplies, so a test can build any cell of the
+    /// `/ByteRange` by `/Contents` table, including the cells where one
+    /// or both are missing.
+    fn signature_with(byte_range: Option<PdfValue>, contents: Option<PdfValue>) -> PdfValue {
+        let mut signature = dictionary(vec![
             ("Type", name("Sig")),
             ("SubFilter", name("adbe.pkcs7.detached")),
-            ("ByteRange", byte_range),
-        ])
+        ]);
+        if let Some(byte_range) = byte_range {
+            signature.insert("ByteRange".to_string(), byte_range);
+        }
+        if let Some(contents) = contents {
+            signature.insert("Contents".to_string(), contents);
+        }
+        PdfValue::Dictionary(signature)
     }
+
+    /// The four `/ByteRange` shapes, in the row order of the table in
+    /// `classify_value`'s doc comment.
+    fn matrix_ranges() -> [(&'static str, Option<PdfValue>); 4] {
+        [
+            ("malformed", Some(integers(&[0, 100, 50, 10]))),
+            ("all-zero", Some(integers(&[0, 0, 0, 0]))),
+            ("well-formed", Some(integers(&[0, 1234, 5678, 910]))),
+            ("absent", None),
+        ]
+    }
+
+    /// The three `/Contents` shapes, in that table's column order.
+    fn matrix_contents() -> [(&'static str, Option<PdfValue>); 3] {
+        [
+            (
+                "a real blob",
+                Some(PdfValue::String(PdfString(vec![0xAB; 64]))),
+            ),
+            (
+                "an all-zero",
+                Some(PdfValue::String(PdfString(vec![0x00; 64]))),
+            ),
+            ("no", None),
+        ]
+    }
+
+    /// Table cells: the `(signed, kind)` pair each combination must
+    /// produce. `RESERVATION` and `UNVERIFIABLE_*` are both unsigned and
+    /// differ only in the label, which is the distinction finding 2 is
+    /// about: a placeholder is an affirmative shape, not the residue of
+    /// "not signed".
+    const SIGNED_APPROVAL: (bool, SignatureKind) = (true, SignatureKind::Approval);
+    const UNVERIFIABLE_APPROVAL: (bool, SignatureKind) = (false, SignatureKind::Approval);
+    const SIGNED_USAGE_RIGHTS: (bool, SignatureKind) = (true, SignatureKind::UsageRights);
+    const RESERVATION: (bool, SignatureKind) = (false, SignatureKind::Placeholder);
 
     /// The page-side half of `page_index`: a `PageInfo` whose
     /// `annotation_refs` name the given widget objects.
@@ -1852,6 +1902,111 @@ mod tests {
              so Placeholder must not be the fallthrough for not-signed"
         );
         assert!(!scan.is_signed());
+    }
+
+    #[test]
+    fn field_value_matrix_is_pinned_cell_by_cell() {
+        // `/ByteRange` and `/Contents` are read together, so any single
+        // test of one of them can be routed around by the other. This
+        // walks all twelve combinations and pins each outcome, which is
+        // what keeps a future reader from restoring one cell's old rule
+        // and finding the suite still agrees.
+        //
+        // The cell that most needs it is all-zero range beside a real
+        // blob: D4 names an all-zero `/ByteRange` as *the* reservation
+        // marker, and the coordinator ruling overrides it there, because
+        // a PKCS#7 blob sitting next to a zero-coverage claim is a
+        // contradiction and not a signing-in-progress reservation.
+        let expected = [
+            // signed regardless of the blob: the range contradicts itself
+            (
+                "malformed",
+                [SIGNED_APPROVAL, SIGNED_APPROVAL, SIGNED_APPROVAL],
+            ),
+            // the ruling cell, then D4's reservation shapes
+            ("all-zero", [SIGNED_APPROVAL, RESERVATION, RESERVATION]),
+            // a blob signs; an empty blob reserves; no blob is unverifiable
+            (
+                "well-formed",
+                [SIGNED_APPROVAL, RESERVATION, UNVERIFIABLE_APPROVAL],
+            ),
+            ("absent", [SIGNED_APPROVAL, RESERVATION, RESERVATION]),
+        ];
+
+        for ((range_label, row), (_, byte_range)) in expected.iter().zip(matrix_ranges()) {
+            for (cell, (contents_label, contents)) in row.iter().zip(matrix_contents()) {
+                let file = build_file(vec![
+                    (1, acroform_catalog(&[6], vec![], vec![])),
+                    (6, merged_signature_field(vec![])),
+                    (7, signature_with(byte_range.clone(), contents)),
+                ]);
+
+                let scan = scan_signatures(&file, &[]).unwrap_or_else(|error| {
+                    panic!("{range_label} range with {contents_label} should scan: {error:?}")
+                });
+
+                let entry = only_entry(&scan);
+                let (signed, kind) = *cell;
+                assert_eq!(
+                    (entry.signed, entry.kind),
+                    (signed, kind),
+                    "a {range_label} /ByteRange with {contents_label} /Contents"
+                );
+                assert_eq!(scan.is_signed(), signed, "and the predicate agrees");
+            }
+        }
+    }
+
+    #[test]
+    fn perms_value_matrix_is_pinned_cell_by_cell() {
+        // The same twelve cells on the /Perms path, which differs in
+        // exactly one: D3 makes a `/ByteRange` the whole test there, so
+        // a well-formed range with no blob is signed rather than
+        // unverifiable. Every other cell must match the field table, and
+        // this is what would catch a change that widened the difference.
+        let expected = [
+            (
+                "malformed",
+                [
+                    SIGNED_USAGE_RIGHTS,
+                    SIGNED_USAGE_RIGHTS,
+                    SIGNED_USAGE_RIGHTS,
+                ],
+            ),
+            ("all-zero", [SIGNED_USAGE_RIGHTS, RESERVATION, RESERVATION]),
+            // the one cell where `require_contents` shows
+            (
+                "well-formed",
+                [SIGNED_USAGE_RIGHTS, RESERVATION, SIGNED_USAGE_RIGHTS],
+            ),
+            ("absent", [SIGNED_USAGE_RIGHTS, RESERVATION, RESERVATION]),
+        ];
+
+        for ((range_label, row), (_, byte_range)) in expected.iter().zip(matrix_ranges()) {
+            for (cell, (contents_label, contents)) in row.iter().zip(matrix_contents()) {
+                let file = build_file(vec![
+                    (
+                        1,
+                        plain_catalog(vec![("Perms", dict_value(vec![("UR3", reference(6))]))]),
+                    ),
+                    (6, signature_with(byte_range.clone(), contents)),
+                ]);
+
+                let scan = scan_signatures(&file, &[]).unwrap_or_else(|error| {
+                    panic!("{range_label} range with {contents_label} should scan: {error:?}")
+                });
+
+                let entry = only_entry(&scan);
+                let (signed, kind) = *cell;
+                assert_eq!(
+                    (entry.signed, entry.kind),
+                    (signed, kind),
+                    "a /Perms /UR3 dictionary with a {range_label} /ByteRange \
+                     and {contents_label} /Contents"
+                );
+                assert_eq!(scan.is_signed(), signed, "and the predicate agrees");
+            }
+        }
     }
 
     #[test]
