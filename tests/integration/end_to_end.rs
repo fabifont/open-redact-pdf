@@ -8554,19 +8554,39 @@ fn extraction_ignores_inline_images() {
 /// Builds a signed-shaped PDF as raw bytes. No cryptography: a
 /// `/ByteRange` array and a hex `/Contents` are everything the engine
 /// reads, and the hex is 128 digits of a repeated `AB` pattern rather
-/// than a PKCS#7 blob. The four entry strings are spliced verbatim, each
-/// at the end of its dictionary, so one helper covers merged, split,
-/// nested, invisible, timestamp, placeholder, certification, DSS, and XFA
-/// shapes: `field_entries` goes into the widget field (object 6),
-/// `sig_entries` into the signature dictionary (object 7), and
-/// `catalog_extra` / `acroform_extra` into the catalog and its
-/// `/AcroForm`. Because each spliced fragment lands last and dictionary
-/// parsing is last-wins, a fragment can also override a key the base
-/// shape already sets, `/SigFlags`, `/SubFilter` and `/Type` included.
-/// The object set is fixed at seven, so a shape that needs an extra
-/// object or none at all (a split field pointing at its own `/Kids`
-/// widget, a timestamp with no field anywhere) wants its own assembler
-/// rather than a fifth parameter here.
+/// than a PKCS#7 blob.
+///
+/// The base shape is one merged widget field: catalog with `/AcroForm`
+/// (object 1), page tree (2, 3), page content (4), font (5), the widget
+/// field (6), the signature dictionary (7), and the widget's `/AP /N`
+/// appearance stream (8). The four entry strings are spliced verbatim at
+/// the end of their dictionary: `field_entries` into object 6,
+/// `sig_entries` into object 7, `catalog_extra` into the catalog, and
+/// `acroform_extra` into its `/AcroForm`.
+///
+/// **What the four parameters can express**, since a fragment lands last
+/// and dictionary parsing is last-wins, so it can also override a key the
+/// base shape already sets: the merged widget shape as built, an
+/// invisible `/Rect [0 0 0 0]`, a `/Type /DocTimeStamp` timestamp *in the
+/// field*, a signing-in-progress placeholder (`/ByteRange [0 0 0 0]` with
+/// all-zero `/Contents`), a `/DocMDP` certification (`catalog_extra`
+/// `/Perms`, `sig_entries` `/Reference`), a catalog `/DSS`, and an
+/// `/AcroForm /XFA`. These compose freely in one call.
+///
+/// **What they cannot express**, because the object set is fixed at eight
+/// and splicing can neither add an object nor unlink a reference: a split
+/// field pointing at its own `/Kids` widget, a nested field tree with
+/// `/FT` inherited from a parent field, a timestamp with no field
+/// anywhere, and the xref-stream form (`assemble_numbered_pdf` always
+/// writes a classic `xref` table). Each of those needs a sibling
+/// assembler, which the task that first consumes one should add then: an
+/// unused builder here would be `dead_code` under `clippy -D warnings`
+/// and, worse, an unverified one.
+///
+/// One consequence of overriding by splice: the base key stays in the
+/// bytes and the file carries the key twice, so **an assertion about an
+/// overridden key must parse, never grep**. A byte search finds the base
+/// value too.
 ///
 /// The page carries ordinary text at (72, 600), well clear of the
 /// widget's `/Rect`, so a redaction target can hit the text without
@@ -8586,6 +8606,28 @@ fn build_signed_pdf(
     content_object.extend_from_slice(content.as_bytes());
     content_object.extend_from_slice(b"\nendstream");
 
+    // The widget's appearance: what a viewer draws over the signature's
+    // /Rect. It draws a stamp outline and carries the signer's name as a
+    // /PieceInfo string (PDF 32000-1 § 14.5) rather than as glyphs,
+    // matching signed-approval.pdf and for the reason recorded there:
+    // drawn appearance text is text pdftotext reads and this engine never
+    // will. The marker exists so a strip test can prove the appearance
+    // object itself is gone, which a string in the dictionary does as
+    // well as a Tj would.
+    let appearance = "q\n0.6 w\n4 4 192 32 re\nS\n4 4 m\n196 36 l\nS\nQ\n";
+    let mut appearance_object: Vec<u8> = Vec::new();
+    appearance_object.extend_from_slice(
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 200 40] \
+             /PieceInfo << /ORPFixture << /LastModified (D:20260804120000Z) \
+             /Private (Signed by Test Signer) >> >> /Length {} >>\nstream\n",
+            appearance.len()
+        )
+        .as_bytes(),
+    );
+    appearance_object.extend_from_slice(appearance.as_bytes());
+    appearance_object.extend_from_slice(b"\nendstream");
+
     assemble_numbered_pdf(&[
         format!(
             "<< /Type /Catalog /Pages 2 0 R \
@@ -8601,7 +8643,7 @@ fn build_signed_pdf(
             .to_vec(),
         format!(
             "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /V 7 0 R \
-             /Rect [100 700 300 740] /P 3 0 R /F 4 {field_entries} >>"
+             /Rect [100 700 300 740] /P 3 0 R /F 4 /AP << /N 8 0 R >> {field_entries} >>"
         )
         .into_bytes(),
         format!(
@@ -8610,6 +8652,7 @@ fn build_signed_pdf(
              {sig_entries} >>"
         )
         .into_bytes(),
+        appearance_object,
     ])
 }
 
@@ -8652,6 +8695,10 @@ fn signed_corpus_fixtures_carry_the_expected_signature_shapes() {
         b"/Type /Sig",
         b"/ByteRange",
         b"(Test Signer)",
+        // The widget's appearance and its marker: what a strip has to
+        // remove for the signature to stop being drawn.
+        b"/AP << /N 8 0 R >>",
+        b"(Signed by Test Signer)",
     ] {
         assert!(
             contains_subslice(&approval, marker),
@@ -8679,6 +8726,11 @@ fn signed_corpus_fixtures_carry_the_expected_signature_shapes() {
         !contains_subslice(&usage_rights, b"/AcroForm"),
         "usage-rights-ur3.pdf must have no form field, which is the point of it"
     );
+    assert!(
+        contains_subslice(&usage_rights, b"/TransformMethod /UR3"),
+        "usage-rights-ur3.pdf should carry the UR transform a real \
+         Reader-enabled document hangs off its signature"
+    );
 }
 
 #[test]
@@ -8690,6 +8742,12 @@ fn built_signed_pdf_opens_and_splices_entries() {
         extracted.text.contains("Signed Secret"),
         "the built page should carry redactable text, got: {:?}",
         extracted.text
+    );
+    assert!(
+        contains_subslice(&merged, b"/AP << /N 8 0 R >>")
+            && contains_subslice(&merged, b"(Signed by Test Signer)"),
+        "the default build should draw an appearance over the signature, \
+         so a strip test has one to remove"
     );
 
     // A certification shape through the same builder: the catalog gains

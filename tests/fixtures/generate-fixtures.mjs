@@ -2161,6 +2161,22 @@ function signatureDictionary(extra = {}) {
 // (SignaturesExist | AppendOnly), and a /V pointing at the signature
 // dictionary. The page carries ordinary text well below the widget, so a
 // redaction test has something to target that the signature does not cover.
+// The widget also carries the /AP /N appearance stream a viewer actually
+// draws over its /Rect: stripping a signature has to remove the appearance
+// too, and without one in the corpus that clause has nothing to bite on.
+//
+// The appearance draws a stamp outline rather than the signer's name, and
+// carries the name as a string in its /PieceInfo instead (PDF 32000-1
+// § 14.5, the standard slot for application-private data on a form). That
+// is not squeamishness about glyphs: pdftotext renders widget appearance
+// streams and this engine extracts page content only, so drawn appearance
+// text is text the oracle reads and ORP never will, and five differential
+// gates go out of band on this page (measured: gate C recall 0.5000,
+// gate G 0.6667, gate F-multi 0.4000). Silencing five gates on the fixture
+// later redaction tests target most, to carry a string, is a bad trade.
+// The marker's job is to be bytes that live only in object 8, so a strip
+// that leaves the appearance behind is caught, and a /PieceInfo string
+// does that exactly as well as a Tj would.
 writeFixture("signed-approval.pdf", {
   objects: [
     {
@@ -2198,6 +2214,7 @@ writeFixture("signed-approval.pdf", {
         Rect: [100, 700, 300, 740],
         P: { ref: [3, 0] },
         F: 4,
+        AP: { N: { ref: [8, 0] } },
       },
     },
     {
@@ -2208,6 +2225,23 @@ writeFixture("signed-approval.pdf", {
         Reason: "Approval",
         Location: "Synthetic Corpus",
       }),
+    },
+    {
+      id: 8,
+      stream: {
+        dict: {
+          Type: "/XObject",
+          Subtype: "/Form",
+          BBox: [0, 0, 200, 40],
+          PieceInfo: {
+            ORPFixture: {
+              LastModified: "D:20260804120000Z",
+              Private: "Signed by Test Signer",
+            },
+          },
+        },
+        data: "q\n0.6 w\n4 4 192 32 re\nS\n4 4 m\n196 36 l\nS\nQ\n",
+      },
     },
   ],
   trailer: { Root: { ref: [1, 0] } },
@@ -2262,7 +2296,10 @@ writeFixture("unsigned-sig-field.pdf", {
 // Usage rights (UR3): the signature hangs off the catalog's /Perms and
 // there is no AcroForm and no signature field anywhere. A scan that only
 // walks /AcroForm /Fields sees an unsigned document here, which is what
-// makes this the third fixture rather than a variant of the first.
+// makes this the third fixture rather than a variant of the first. The
+// signature carries the /Reference with /TransformMethod /UR3 that a real
+// Reader-enabled document hangs off it, so a classifier that reads the
+// transform method rather than the /Perms key has something to read.
 writeFixture("usage-rights-ur3.pdf", {
   objects: [
     {
@@ -2291,6 +2328,17 @@ writeFixture("usage-rights-ur3.pdf", {
     {
       id: 6,
       value: signatureDictionary({
+        Reference: [
+          {
+            Type: "/SigRef",
+            TransformMethod: "/UR3",
+            TransformParams: {
+              Type: "/TransformParams",
+              V: "/2.2",
+              Document: ["/FullSave"],
+            },
+          },
+        ],
         Name: "Test Signer",
         M: "D:20260804120000Z",
         Reason: "Usage Rights",
