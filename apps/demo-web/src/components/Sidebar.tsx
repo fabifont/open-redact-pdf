@@ -24,6 +24,8 @@ type SidebarProps = {
   onSanitizeHiddenOcgsChange: (value: boolean) => void;
   removeUnsupportedImages: boolean;
   onRemoveUnsupportedImagesChange: (value: boolean) => void;
+  allowInvalidatingSignatures: boolean;
+  onAllowInvalidatingSignaturesChange: (value: boolean) => void;
   onApply: () => void;
   onClear: () => void;
   onDownload: () => void;
@@ -47,6 +49,8 @@ export function Sidebar({
   onSanitizeHiddenOcgsChange,
   removeUnsupportedImages,
   onRemoveUnsupportedImagesChange,
+  allowInvalidatingSignatures,
+  onAllowInvalidatingSignaturesChange,
   onApply,
   onClear,
   onDownload,
@@ -125,6 +129,14 @@ export function Sidebar({
           />
           <span>Remove unsupported images instead of failing</span>
         </label>
+        <label className="field field-checkbox">
+          <input
+            type="checkbox"
+            checked={allowInvalidatingSignatures}
+            onChange={(event) => onAllowInvalidatingSignaturesChange(event.target.checked)}
+          />
+          <span>Allow invalidating signatures (removes them)</span>
+        </label>
         <div className="button-row">
           <button
             type="button"
@@ -174,6 +186,23 @@ export function Sidebar({
             <span className="report-label">Annotations</span>
             <span className="report-value">{applyReport.annotationsRemoved}</span>
           </div>
+          <div className="report-row">
+            <span className="report-label">Signatures removed</span>
+            <span className="report-value">{applyReport.signaturesRemoved.length}</span>
+          </div>
+          {applyReport.signaturesRemoved.length > 0 ? (
+            <ul className="report-detail-list">
+              {applyReport.signaturesRemoved.map((removed, index) => (
+                <li key={index}>
+                  {removed.kind}
+                  {removed.fieldName ? ` (${removed.fieldName})` : ", unnamed"}
+                  {removed.widgetsRemoved > 0
+                    ? `, ${removed.widgetsRemoved} widget${removed.widgetsRemoved === 1 ? "" : "s"}`
+                    : ""}
+                </li>
+              ))}
+            </ul>
+          ) : null}
           {applyReport.warnings.length > 0 ? (
             <div className="report-warnings">
               {applyReport.warnings.map((warning, index) => (

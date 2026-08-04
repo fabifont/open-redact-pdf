@@ -6,6 +6,7 @@ import type {
   PageText,
   RedactionPlan,
   SearchOptions,
+  SignatureKind,
   TextMatch,
 } from "./types";
 
@@ -18,6 +19,7 @@ export type {
   RedactionMode,
   RedactionPlan,
   RedactionTarget,
+  RemovedSignature,
   SearchOptions,
   SignatureField,
   SignatureKind,
@@ -307,10 +309,45 @@ type RawApplyReport = {
   form_xobjects_rewritten?: number;
   overlay_labels_applied?: number;
   overlay_labels_clipped?: { page_index: number; target_index: number }[];
+  signatures_removed?: {
+    field_name: string | null;
+    kind: SignatureKind;
+    sub_filter: string | null;
+    widgets_removed: number;
+  }[];
   warnings: string[];
 };
 
-/** Applies a redaction plan to the opened handle in place. */
+/**
+ * Compile-time guard on the report's backward compatibility, in the two
+ * halves that together force the `?? []` default in
+ * `normalizeApplyReport`.
+ *
+ * A vendored wasm bundle older than the field omits the key entirely, so
+ * every added report field stays optional on the wire; `ApplyReport` in
+ * turn promises callers an array they can iterate without a null check.
+ * Drop the default and the normalizer stops compiling, because
+ * `RemovedSignature[] | undefined` is not assignable to
+ * `RemovedSignature[]`.
+ */
+type Assert<T extends true> = T;
+type LegacyRawApplyReport = Omit<RawApplyReport, "signatures_removed">;
+type _LegacyReportStillParses = Assert<LegacyRawApplyReport extends RawApplyReport ? true : false>;
+type _NormalizedReportIsNeverUndefined = Assert<
+  undefined extends ApplyReport["signaturesRemoved"] ? false : true
+>;
+
+/**
+ * Applies a redaction plan to the opened handle in place.
+ *
+ * A document carrying a signature that still protects bytes is refused
+ * before anything is modified, because a full-save rewrite moves every
+ * byte the signature covers. Set
+ * {@link RedactionPlan.allowInvalidatingSignatures} to redact it anyway;
+ * the signatures the apply then destroyed are listed in
+ * {@link ApplyReport.signaturesRemoved}. Check {@link getSignatures}
+ * first to know which of the two a document needs.
+ */
 export function applyRedactions(handle: PdfHandle, plan: RedactionPlan): ApplyReport {
   return normalizeApplyReport(requireWasm().applyRedactions(handle, plan));
 }
@@ -380,6 +417,12 @@ function normalizeApplyReport(raw: RawApplyReport): ApplyReport {
     overlayLabelsClipped: (raw.overlay_labels_clipped ?? []).map((clip) => ({
       pageIndex: clip.page_index,
       targetIndex: clip.target_index,
+    })),
+    signaturesRemoved: (raw.signatures_removed ?? []).map((entry) => ({
+      fieldName: entry.field_name ?? undefined,
+      kind: entry.kind,
+      subFilter: entry.sub_filter ?? undefined,
+      widgetsRemoved: entry.widgets_removed,
     })),
     warnings: raw.warnings,
   };

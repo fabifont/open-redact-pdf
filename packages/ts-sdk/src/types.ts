@@ -97,6 +97,21 @@ export type RedactionPlan = {
    * warning.
    */
   unsupportedImageFallback?: "error" | "remove";
+  /**
+   * When `true`, opt in to redacting a document that carries digital
+   * signatures, destroying them in the process. By default such a document
+   * is rejected before anything is modified.
+   *
+   * A full-save rewrite relocates every byte the signatures' `/ByteRange`
+   * digests cover, so no signature can survive redaction: the only choice
+   * is between refusing and removing, and there is no third outcome in
+   * which the document comes back both redacted and signed. Setting this on
+   * a document that carries no signature is a no-op rather than an error,
+   * and it does not reach an unsigned signature field or a
+   * signing-in-progress placeholder, because neither protects anything.
+   * What it destroyed is listed in {@link ApplyReport.signaturesRemoved}.
+   */
+  allowInvalidatingSignatures?: boolean;
 };
 
 /** Concrete fill color type derived from the plan shape. */
@@ -296,6 +311,39 @@ export type DocumentSignatures = {
   hasXfa: boolean;
 };
 
+/**
+ * One signature structure destroyed by an apply that ran under
+ * {@link RedactionPlan.allowInvalidatingSignatures}.
+ *
+ * What was removed is listed rather than counted because a bare number
+ * could not tell a destroyed certification from an approval, nor an
+ * unnamed field from a `/Perms` signature that has no field at all.
+ */
+export type RemovedSignature = {
+  /**
+   * Fully-qualified field name, the `/T` chain joined with `.`. Absent
+   * for a field carrying no name, which is legal, and for a signature
+   * reached only through the catalog's `/Perms`.
+   */
+  fieldName?: string;
+  /**
+   * The same {@link SignatureKind} {@link getSignatures} reports, so a
+   * caller can line up what the document carried against what the apply
+   * destroyed. `"placeholder"` and `"unsigned"` never appear here:
+   * neither protects anything, so neither is stripped.
+   */
+  kind: SignatureKind;
+  /** The signature's `/SubFilter`, naming the format of the removed blob. */
+  subFilter?: string;
+  /**
+   * Widget annotations unlinked with it. Zero for a document timestamp
+   * and for any other signature that never had a widget. Disjoint from
+   * {@link ApplyReport.annotationsRemoved}: signature widgets are gone
+   * before the per-page annotation sweep runs, so it never sees them.
+   */
+  widgetsRemoved: number;
+};
+
 /** Summary of work performed by a redaction apply pass. */
 export type ApplyReport = {
   pagesTouched: number;
@@ -331,5 +379,13 @@ export type ApplyReport = {
    * position in the plan's `targets` array.
    */
   overlayLabelsClipped: { pageIndex: number; targetIndex: number }[];
+  /**
+   * Signature structures destroyed under
+   * {@link RedactionPlan.allowInvalidatingSignatures}. Empty on every
+   * other apply, including on a document whose only signature fields were
+   * never signed, so an empty array is never evidence that a signature
+   * survived: a signed document without the opt-in is refused instead.
+   */
+  signaturesRemoved: RemovedSignature[];
   warnings: string[];
 };

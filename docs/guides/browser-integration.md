@@ -16,10 +16,22 @@ title: Browser Integration
 2. Call `initWasm()`
 3. Open the document with `openPdf(bytes)`
 4. Read page sizes and render the preview with a viewer
-5. Convert pointer or search results into `RectTarget`, `QuadTarget`, or `QuadGroupTarget`
-6. Call `applyRedactions`
-7. Call `savePdf`
-8. Offer the returned bytes as a download
+5. Call `getSignatures(handle)` and tell the user what saving will cost them
+6. Convert pointer or search results into `RectTarget`, `QuadTarget`, or `QuadGroupTarget`
+7. Call `applyRedactions`
+8. Call `savePdf`
+9. Offer the returned bytes as a download
+
+## Signed documents
+
+`applyRedactions` throws on a document whose signatures still protect bytes, before anything is modified. That is the engine refusing to hand back a file that looks signed and is not, and it is the default because a full-save rewrite moves every byte the signatures cover: the choice is between refusing and removing, never between removing and preserving.
+
+Two things follow for a browser UI:
+
+- Call `getSignatures` once after opening and drive a banner from `signedCount`. That count, not `sigFlags`, is what says a document is signed: a document can declare `/SigFlags 3` and carry no signature, and carry a real signature with no `/AcroForm` to declare it in. `sigFlags` is evidence to show, never the trigger.
+- Offer the opt-in as an explicit control rather than a constant. The demo sends `allowInvalidatingSignatures: true` only when its checkbox is checked, so an unchecked box carries the engine's own default instead of restating it, and reports `report.signaturesRemoved` back to the user afterwards. Wiring the flag on unconditionally would turn the refusal off for every document and give the option nothing left to mean.
+
+The refusal arrives as a thrown error like any other unsupported condition, so a UI that already surfaces `applyRedactions` failures needs no new error path, only a message the user can act on.
 
 ## Coordinate conversion
 

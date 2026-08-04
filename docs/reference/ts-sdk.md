@@ -86,6 +86,8 @@ Zero-width matches are dropped, so `a*` returns nothing rather than one empty ma
 
 Applies redactions in place to the opened handle. The per-page text cache is cleared before the call returns so later `extractText` / `searchText` calls reflect the rewritten content streams.
 
+A document carrying a signature that still protects bytes throws before anything is modified. Set `allowInvalidatingSignatures: true` on the plan to redact it anyway, destroying the signatures; what was destroyed comes back in `signaturesRemoved`. `getSignatures` answers which of the two a document needs.
+
 ### `savePdf(handle: PdfHandle): Uint8Array`
 
 Serializes the sanitized PDF as a new byte array.
@@ -164,10 +166,13 @@ type RedactionPlan = {
   stripAttachments?: boolean
   sanitizeHiddenOcgs?: boolean
   unsupportedImageFallback?: "error" | "remove"
+  allowInvalidatingSignatures?: boolean
 }
 ```
 
 Setting `sanitizeHiddenOcgs: true` lets redaction run on documents whose catalog declares Optional Content Groups that are off in the default configuration. The engine strips `BDC /OC /<name> ... EMC` content referenced by any hidden OCG from every page before redaction, then clears the catalog's hidden-layer state on save.
+
+`allowInvalidatingSignatures: true` opts in to redacting a document that carries digital signatures, destroying them in the process. Without it such a document is rejected before anything is modified. A full-save rewrite relocates every byte the signatures' `/ByteRange` digests cover, so no signature can survive redaction: the choice is between refusing and removing, and there is no third outcome in which the document comes back both redacted and signed. Setting it on a document that carries no signature is a no-op rather than an error, it does not reach an unsigned signature field or a signing-in-progress placeholder, because neither protects anything, and it does not get an XFA form past the refusal. What it destroyed is listed in `signaturesRemoved`. Call `getSignatures` before the apply to know whether a document needs it.
 
 `unsupportedImageFallback` decides what happens when a target partially overlaps an image whose format the mask path cannot rewrite. `"error"` (the default) refuses the apply with an `Unsupported` error. The blockers readable from the image dictionaries (filter chain, colour space, bit depth, `/Decode`, the `/DecodeParms` shape, and the same checks on an `/SMask` or stencil `/Mask`) are caught before any page is modified, so a plan rejected for one of those leaves the document untouched and the handle is safe to reuse. A `DCTDecode` image that only fails once decoded (corrupt bytes, 16-bit samples), an alpha whose samples cannot be written exactly, a fax stream whose `/DecodeParms` geometry contradicts the image's own `/Width` or `/Height`, and an intersecting image inside a Form XObject are still reported mid-apply, as are other malformed-content errors such as an unsupported operator or an unreadable font, so an error is not by itself a promise that nothing changed. `"remove"` drops each such image invocation entirely, counting it in `imageDrawsRemovedUnsupported` and recording a warning that names the image and the blocker. Full-coverage removals never depend on this option, because covering an image entirely reads none of its samples, and neither does an overlap whose pixel geometry could not be computed.
 
@@ -335,6 +340,7 @@ type ApplyReport = {
   formXObjectsRewritten: number
   overlayLabelsApplied: number
   overlayLabelsClipped: { pageIndex: number; targetIndex: number }[]
+  signaturesRemoved: RemovedSignature[]
   warnings: string[]
 }
 ```
@@ -354,6 +360,26 @@ All three `imageDraws*` counters cover page-level image work. If a target inters
 `overlayLabelsApplied` counts the overlay labels painted, including both per-target `label` values and the plan-level `overlayText` fallback.
 
 `overlayLabelsClipped` lists the targets whose label did not fit inside its selected concrete quad even at the smallest allowed font size. `targetIndex` is the position of the target in the plan's `targets` array, not its position within the page. The clip is visual only: the label is painted inside that quad, while the full label text still lands in the page's text layer, so a clipped label extracts and searches in full. A labelled target must contain a non-degenerate parallelogram quad; quad groups use the largest such member, and unsupported geometry is rejected before mutation.
+
+`signaturesRemoved` lists the signature structures destroyed under `allowInvalidatingSignatures`, one entry per structure. It is empty on every other apply, including on a document whose only signature fields were never signed, so an empty array is never evidence that a signature survived: without the opt-in a signed document is refused instead. Older vendored wasm bundles omit the field on the wire, and the SDK normalizes that to an empty array, so callers can iterate it without a null check.
+
+### `RemovedSignature`
+
+```ts
+type RemovedSignature = {
+  fieldName?: string
+  kind: SignatureKind
+  subFilter?: string
+  widgetsRemoved: number
+}
+```
+
+- `fieldName`: fully-qualified field name, the `/T` chain joined with `.`. Absent for a field carrying no name, which is legal, and for a signature reached only through the catalog's `/Perms`, which has no field to be named by.
+- `kind`: the same `SignatureKind` `getSignatures` reports, so a caller can line up what the document carried against what the apply destroyed. `"placeholder"` and `"unsigned"` never appear here, because neither protects anything and neither is stripped.
+- `subFilter`: the removed signature's `/SubFilter`.
+- `widgetsRemoved`: widget annotations unlinked with it, zero for a document timestamp and for any other signature that never had a widget. Disjoint from `annotationsRemoved`: signature widgets are gone before the per-page annotation sweep runs, so it never sees them and never counts them twice.
+
+What was removed is listed rather than counted because a bare number could not tell a destroyed certification from an approval, nor an unnamed field from a `/Perms` signature with no field at all. There is no companion counter; `signaturesRemoved.length` is the count, matching `overlayLabelsClipped`. Every entry is a structure that is gone from the saved bytes rather than merely unlinked, and that is checked rather than assumed: if anything the engine does not rewrite still reaches a signature, the apply throws naming the survivor instead of reporting it as removed.
 
 ## Example
 

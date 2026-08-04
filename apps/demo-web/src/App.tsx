@@ -5,6 +5,7 @@ import {
   freePdf,
   getPageCount,
   getPageSize,
+  getSignatures,
   initWasm,
   openPdf,
   openPdfWithPassword,
@@ -17,6 +18,7 @@ import {
   type RedactionMode,
   type RedactionPlan,
   type ApplyReport,
+  type DocumentSignatures,
 } from "@fabifont/open-redact-pdf";
 import { GlobalWorkerOptions, getDocument, type PDFDocumentProxy } from "pdfjs-dist";
 import { Toolbar } from "./components/Toolbar";
@@ -64,6 +66,12 @@ export function App() {
   const [collapsedPages, setCollapsedPages] = useState<Set<number>>(new Set());
   const [sanitizeHiddenOcgs, setSanitizeHiddenOcgs] = useState(false);
   const [removeUnsupportedImages, setRemoveUnsupportedImages] = useState(false);
+  const [allowInvalidatingSignatures, setAllowInvalidatingSignatures] = useState(false);
+  const [signatures, setSignatures] = useState<DocumentSignatures | null>(null);
+  // A signature scan can fail on its own (a malformed /ByteRange, say)
+  // without the document being unreadable, so the failure is shown in the
+  // banner instead of aborting the open.
+  const [signatureScanError, setSignatureScanError] = useState<string | null>(null);
   // When opening an encrypted PDF fails with PdfError::InvalidPassword we
   // stash the bytes here so the user can enter a password and retry.
   const [pendingEncryptedBytes, setPendingEncryptedBytes] = useState<Uint8Array | null>(null);
@@ -125,6 +133,13 @@ export function App() {
     setApplyReport(null);
     setDownloadBytes(null);
     setCollapsedPages(new Set());
+    try {
+      setSignatures(getSignatures(nextHandle));
+      setSignatureScanError(null);
+    } catch (caught) {
+      setSignatures(null);
+      setSignatureScanError(caught instanceof Error ? caught.message : String(caught));
+    }
     const texts = Array.from({ length: pageCount }, (_, pageIndex) => {
       try {
         return { text: extractText(nextHandle, pageIndex).text, error: null };
@@ -273,6 +288,10 @@ export function App() {
       // Omitted rather than sent as "error" when the box is unchecked, so
       // the plan carries the engine's own default instead of restating it.
       ...(removeUnsupportedImages ? { unsupportedImageFallback: "remove" as const } : {}),
+      // Same reasoning: an unchecked box sends nothing, so the refusal that
+      // protects a signed document is the engine's default and not a value
+      // this demo happens to pass.
+      ...(allowInvalidatingSignatures ? { allowInvalidatingSignatures: true } : {}),
     };
     try {
       const report = applyRedactions(handle, plan);
@@ -344,6 +363,28 @@ export function App() {
           </button>
         </form>
       )}
+      {signatureScanError !== null ? (
+        <div className="signature-banner">
+          <strong>Signature scan failed.</strong> {signatureScanError} Treat this document as signed
+          until that is understood.
+        </div>
+      ) : signatures !== null && signatures.signedCount > 0 ? (
+        <div className="signature-banner">
+          <strong>
+            {signatures.signedCount} signature{signatures.signedCount === 1 ? "" : "s"} still
+            protect{signatures.signedCount === 1 ? "s" : ""} this document.
+          </strong>{" "}
+          Saving rewrites every byte the digests cover, so redaction destroys the signatures rather
+          than preserving them. Apply refuses until "Allow invalidating signatures" is checked.
+          <div className="signature-banner-detail">{describeSignatures(signatures)}</div>
+          {signatures.hasXfa ? (
+            <div className="signature-banner-detail">
+              This form also carries XFA, which the engine cannot rewrite: the apply refuses even
+              with the box checked.
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       <div className="main-layout">
         <Sidebar
           hasHandle={handle !== null}
@@ -362,6 +403,8 @@ export function App() {
           onSanitizeHiddenOcgsChange={setSanitizeHiddenOcgs}
           removeUnsupportedImages={removeUnsupportedImages}
           onRemoveUnsupportedImagesChange={setRemoveUnsupportedImages}
+          allowInvalidatingSignatures={allowInvalidatingSignatures}
+          onAllowInvalidatingSignaturesChange={setAllowInvalidatingSignatures}
           onApply={applyPlan}
           onClear={clearTargets}
           onDownload={downloadSanitizedPdf}
@@ -395,6 +438,33 @@ export function App() {
       </div>
     </div>
   );
+}
+
+// --- Signature banner ---
+
+/**
+ * Names what the scan found, for a document the banner has already
+ * decided is signed.
+ *
+ * `signedCount` is the only thing that decides that. `/SigFlags` reads
+ * here as evidence and nothing more: a document can declare it and carry
+ * no signature at all, and carry a real signature with no `/AcroForm` to
+ * declare it in.
+ */
+function describeSignatures(signatures: DocumentSignatures): string {
+  const signed = signatures.fields
+    .filter((field) => field.signed)
+    .map((field) => (field.name ? `${field.kind} (${field.name})` : `${field.kind}, unnamed`));
+  const parts = [signed.length > 0 ? signed.join("; ") : "no named field"];
+  if (signatures.unsignedFieldCount > 0) {
+    parts.push(
+      `${signatures.unsignedFieldCount} unsigned field${signatures.unsignedFieldCount === 1 ? "" : "s"} left alone, since an unsigned field protects nothing`
+    );
+  }
+  if (signatures.sigFlags !== undefined) {
+    parts.push(`/SigFlags ${signatures.sigFlags} (evidence only)`);
+  }
+  return parts.join(". ");
 }
 
 // --- Search match normalization ---
