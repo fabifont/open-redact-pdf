@@ -8893,3 +8893,104 @@ fn unsigned_corpus_fixture_scans_empty() {
     assert!(!scan.has_xfa);
     assert_eq!(scan.dss_ref, None);
 }
+
+/// The facade projection for a fixture: what a caller of the public API
+/// reads, as opposed to the internal scan the tests above read. The two
+/// are deliberately different types, so each fixture is asserted through
+/// both.
+fn signatures_of(name: &str) -> open_redact_pdf::DocumentSignatures {
+    let document = PdfDocument::open(&fixture(name))
+        .unwrap_or_else(|error| panic!("{name} should open, got: {error:?}"));
+    document
+        .signatures()
+        .unwrap_or_else(|error| panic!("{name} should report signatures, got: {error:?}"))
+}
+
+#[test]
+fn signed_approval_document_projects_its_signature_field() {
+    let signatures = signatures_of("signed-approval.pdf");
+
+    assert_eq!(signatures.signed_count, 1);
+    assert_eq!(signatures.unsigned_field_count, 0);
+    assert_eq!(signatures.fields.len(), 1, "got {:?}", signatures.fields);
+    let field = &signatures.fields[0];
+    assert_eq!(field.name.as_deref(), Some("Signature1"));
+    assert!(field.signed);
+    assert_eq!(field.kind, open_redact_pdf::SignatureKind::Approval);
+    assert_eq!(field.sub_filter.as_deref(), Some("adbe.pkcs7.detached"));
+    assert_eq!(field.doc_mdp_permissions, None);
+    assert_eq!(field.page_index, Some(0));
+    let bbox = field.bbox.expect("the merged widget carries a /Rect");
+    assert!(
+        (bbox.x - 100.0).abs() < 0.01
+            && (bbox.y - 700.0).abs() < 0.01
+            && (bbox.width - 200.0).abs() < 0.01
+            && (bbox.height - 40.0).abs() < 0.01,
+        "the bbox should be the widget /Rect in normalized page space, got {bbox:?}"
+    );
+    assert_eq!(signatures.sig_flags, Some(3));
+    assert!(!signatures.has_perms_doc_mdp);
+    assert!(!signatures.has_perms_ur3);
+    assert!(!signatures.has_dss);
+    assert!(!signatures.has_xfa);
+}
+
+#[test]
+fn unsigned_sig_field_document_projects_an_unsigned_field() {
+    let signatures = signatures_of("unsigned-sig-field.pdf");
+
+    assert_eq!(
+        signatures.signed_count, 0,
+        "a field that was never signed protects nothing"
+    );
+    assert_eq!(signatures.unsigned_field_count, 1);
+    assert_eq!(signatures.fields.len(), 1, "got {:?}", signatures.fields);
+    let field = &signatures.fields[0];
+    assert_eq!(field.kind, open_redact_pdf::SignatureKind::Unsigned);
+    assert!(!field.signed);
+    assert_eq!(field.sub_filter, None, "there is no /V to read one from");
+    assert_eq!(
+        field.page_index,
+        Some(0),
+        "an unsigned field still has a widget on the page"
+    );
+    assert_eq!(signatures.sig_flags, Some(1));
+}
+
+#[test]
+fn usage_rights_document_projects_a_fieldless_signature() {
+    let signatures = signatures_of("usage-rights-ur3.pdf");
+
+    assert_eq!(signatures.signed_count, 1);
+    assert_eq!(signatures.unsigned_field_count, 0);
+    assert_eq!(signatures.fields.len(), 1, "got {:?}", signatures.fields);
+    let field = &signatures.fields[0];
+    assert_eq!(field.kind, open_redact_pdf::SignatureKind::UsageRights);
+    assert!(field.signed);
+    assert_eq!(
+        field.name, None,
+        "this signature hangs off /Perms and has no field to be named by"
+    );
+    assert_eq!(field.page_index, None);
+    assert_eq!(field.bbox, None, "there is no widget to locate");
+    assert!(signatures.has_perms_ur3);
+    assert!(!signatures.has_perms_doc_mdp);
+    assert_eq!(
+        signatures.sig_flags, None,
+        "this document has no /AcroForm at all"
+    );
+}
+
+#[test]
+fn unsigned_document_projects_no_signatures() {
+    let signatures = signatures_of("simple-text.pdf");
+
+    assert_eq!(signatures.signed_count, 0);
+    assert_eq!(signatures.unsigned_field_count, 0);
+    assert!(signatures.fields.is_empty(), "got {:?}", signatures.fields);
+    assert_eq!(signatures.sig_flags, None);
+    assert!(!signatures.has_perms_doc_mdp);
+    assert!(!signatures.has_perms_ur3);
+    assert!(!signatures.has_dss);
+    assert!(!signatures.has_xfa);
+}

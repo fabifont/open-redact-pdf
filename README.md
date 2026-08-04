@@ -37,7 +37,7 @@ A literal query folds case on both sides and collapses whitespace on both sides,
 
 ## Bundle size
 
-The browser bundle is measured as gzipped bytes and gated by `scripts/wasm-size-budget.json`. Adding the regex engine cost 133,648 gzip bytes and the CCITT fax decoder 4,394; a size-tuned `[profile.release]` landed before either and saved more than both, so the current bundle is **6.3% smaller gzipped than the 0.8.0 release** (561,909 against 599,414) despite carrying a search engine and a fax codec that 0.8.0 did not have. The budget is a blocking step in CI, in the demo deploy, and in the release build immediately before the npm publish, so it cannot drift unnoticed. Check it locally with:
+The browser bundle is measured as gzipped bytes and gated by `scripts/wasm-size-budget.json`. Adding the regex engine cost 133,648 gzip bytes and the CCITT fax decoder 4,394; a size-tuned `[profile.release]` landed before either and saved more than both, so the current bundle is **5.2% smaller gzipped than the 0.8.0 release** (568,358 against 599,414) despite carrying a search engine and a fax codec that 0.8.0 did not have. The budget is a blocking step in CI, in the demo deploy, and in the release build immediately before the npm publish, so it cannot drift unnoticed. Check it locally with:
 
 ```bash
 just check-wasm-size

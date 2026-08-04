@@ -202,6 +202,100 @@ export type TextMatch = {
   quads: Array<[Point, Point, Point, Point]>;
 };
 
+/**
+ * What a signature-bearing structure is.
+ *
+ * - `"approval"` — an ordinary signature over the document.
+ * - `"certification"` — the author signature named by the catalog's
+ *   `/Perms /DocMDP`, which also declares how much later change is allowed.
+ * - `"docTimeStamp"` — an RFC 3161 document timestamp.
+ * - `"usageRights"` — a Reader-enabling signature, usually reached through
+ *   `/Perms /UR3` rather than through a form field.
+ * - `"placeholder"` — a signing-in-progress reservation: a value is present
+ *   but it covers no bytes, so nothing is protected.
+ * - `"unsigned"` — a signature field carrying no value at all.
+ */
+export type SignatureKind =
+  | "approval"
+  | "certification"
+  | "docTimeStamp"
+  | "usageRights"
+  | "placeholder"
+  | "unsigned";
+
+/**
+ * One signature-bearing structure of a document.
+ *
+ * Every optional field is absent (`undefined`) rather than `null` when the
+ * document does not carry it, because the wasm boundary serializes a
+ * missing Rust value as `undefined`.
+ */
+export type SignatureField = {
+  /**
+   * Fully-qualified field name, the `/T` chain joined with `.`. Absent when
+   * the field carries no name, which is legal, and for a signature reached
+   * only through the catalog's `/Perms`, which has no field at all.
+   */
+  name?: string;
+  /** True when this structure covers bytes a save would relocate. */
+  signed: boolean;
+  kind: SignatureKind;
+  /**
+   * The signature's `/SubFilter`, which names the format of the blob rather
+   * than anything about its validity.
+   */
+  subFilter?: string;
+  /**
+   * A certification signature's `/DocMDP` permission level: 1, 2 or 3,
+   * saying how much change the certifier permitted.
+   */
+  docMdpPermissions?: number;
+  /**
+   * The page the signature's first widget is on. Absent when it has no
+   * widget or when no page lists it.
+   */
+  pageIndex?: number;
+  /**
+   * The widget's rectangle in normalized page space, the same frame
+   * {@link Glyph.bbox} and {@link TextMatch} quads use. Present only when
+   * `pageIndex` is: a widget no page lists has no page box to normalize
+   * against.
+   *
+   * Never treat its absence as "not signed". A signature with a zero-sized
+   * widget, or with no widget at all, protects exactly as much as one that
+   * draws a stamp.
+   */
+  bbox?: { x: number; y: number; width: number; height: number };
+};
+
+/** What a document carries in the way of digital signatures. */
+export type DocumentSignatures = {
+  /**
+   * Signature structures a save would invalidate. Zero means nothing in the
+   * document is currently protected.
+   */
+  signedCount: number;
+  /**
+   * Signature fields that have never been signed. A `"placeholder"` is not
+   * counted here: it has a value, it is simply a reservation.
+   */
+  unsignedFieldCount: number;
+  /**
+   * One entry per signature structure, signed or not, including the ones
+   * reachable only through the catalog's `/Perms`.
+   */
+  fields: SignatureField[];
+  /**
+   * Raw `/AcroForm /SigFlags`. Evidence only: never the reason a document is
+   * refused.
+   */
+  sigFlags?: number;
+  hasPermsDocMdp: boolean;
+  hasPermsUr3: boolean;
+  hasDss: boolean;
+  hasXfa: boolean;
+};
+
 /** Summary of work performed by a redaction apply pass. */
 export type ApplyReport = {
   pagesTouched: number;

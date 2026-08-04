@@ -34,6 +34,14 @@ Returns the page count for the parsed PDF.
 
 Returns the normalized page-space size.
 
+### `getSignatures(handle: PdfHandle): DocumentSignatures`
+
+Returns the digital signatures the document carries. Computed on demand, not cached: `applyRedactions` can remove signatures, so an answer kept from before it ran would be stale.
+
+`signedCount` is what a caller checks before saving. A full-save rewrite renumbers every object and moves every byte offset, so no signature survives a round trip through this engine, whether or not anything was redacted.
+
+Detection is structural and independent of geometry. A signature with a zero-sized widget, one with no widget at all, and one reachable only through the catalog's `/Perms` with no form field anywhere are all reported, and all three protect the file exactly as much as one that draws a visible stamp. Do not treat a missing `bbox` as a missing signature.
+
 ## Text inspection
 
 ### `extractText(handle: PdfHandle, pageIndex: number): PageText`
@@ -212,6 +220,73 @@ type Glyph = {
 - `widthUnits`: raw advance width in 1/1000 em font units, before the text matrix, font size, and horizontal scaling are applied.
 
 Unlike the other payloads the engine serializes, glyph geometry is already camelCase on the wire, so `widthUnits` crosses the wasm boundary under that name. `TextItem` is not: the engine emits `byte_start` / `byte_end` and the SDK normalizes them to `byteStart` / `byteEnd`, the same way it normalizes `page_index` to `pageIndex`.
+
+### `DocumentSignatures`
+
+Returned by `getSignatures`.
+
+```ts
+type DocumentSignatures = {
+  signedCount: number
+  unsignedFieldCount: number
+  fields: SignatureField[]
+  sigFlags?: number
+  hasPermsDocMdp: boolean
+  hasPermsUr3: boolean
+  hasDss: boolean
+  hasXfa: boolean
+}
+```
+
+- `signedCount`: signature structures a save would invalidate. Zero means nothing in the document is currently protected.
+- `unsignedFieldCount`: signature fields that have never been signed. A `"placeholder"` is not counted here: it has a value, it is simply a reservation.
+- `fields`: one entry per signature structure, signed or not, including the ones reachable only through the catalog's `/Perms` rather than through a form field.
+- `sigFlags`: raw `/AcroForm /SigFlags`. Evidence only, never the reason a document is refused: a document can carry `/SigFlags 3` with no signature, and a real signature with no `/AcroForm` at all. Read `signedCount` instead.
+- `hasPermsDocMdp` / `hasPermsUr3`: whether the catalog's `/Perms` names a certification or a usage-rights signature.
+- `hasDss`: whether the catalog carries a `/DSS` document security store, which holds signer certificates and revocation data.
+- `hasXfa`: whether the form carries XFA, form state living in XML that this engine cannot rewrite.
+
+Like every payload the engine serializes, this one crosses the boundary as plain data. Unlike most of them it needs no renaming: the Rust type is already camelCase, so the SDK hands it through untouched. An absent optional therefore arrives as `undefined`, not as `null`.
+
+### `SignatureField`
+
+```ts
+type SignatureField = {
+  name?: string
+  signed: boolean
+  kind: SignatureKind
+  subFilter?: string
+  docMdpPermissions?: number
+  pageIndex?: number
+  bbox?: { x: number; y: number; width: number; height: number }
+}
+```
+
+- `name`: fully-qualified field name, the `/T` chain joined with `.`. Absent when the field carries no name, which is legal, and for a signature reached only through `/Perms`, which has no field at all.
+- `signed`: true when this structure covers bytes a save would relocate.
+- `subFilter`: the signature's `/SubFilter`, which names the format of the blob rather than anything about its validity.
+- `docMdpPermissions`: a certification signature's `/DocMDP` permission level (1, 2 or 3), saying how much later change the certifier permitted.
+- `pageIndex`: the page the signature's first widget is on. Absent when the signature has no widget or when no page lists it.
+- `bbox`: the widget's rectangle in normalized page space, the same frame `Glyph.bbox` and `TextMatch` quads use. Present only when `pageIndex` is: a widget no page lists has no page box to normalize against.
+
+### `SignatureKind`
+
+```ts
+type SignatureKind =
+  | "approval"
+  | "certification"
+  | "docTimeStamp"
+  | "usageRights"
+  | "placeholder"
+  | "unsigned"
+```
+
+- `"approval"`: an ordinary signature over the document.
+- `"certification"`: the author signature named by `/Perms /DocMDP` or carrying a `/DocMDP` transform, which also declares how much later change is allowed.
+- `"docTimeStamp"`: an RFC 3161 document timestamp.
+- `"usageRights"`: a Reader-enabling signature, usually reached through `/Perms /UR3`.
+- `"placeholder"`: a signing-in-progress reservation. The value is present but covers nothing, so nothing is protected. This is an affirmative shape and never a fallthrough for "not signed": it requires a signature blob that is absent or all-zero, so a real one is never labelled a placeholder.
+- `"unsigned"`: a signature field carrying no value.
 
 ### `SearchOptions`
 

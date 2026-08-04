@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use pdf_graphics::Size;
 use pdf_objects::{
     PageInfo, ParsedDocument, PdfResult, parse_pdf, parse_pdf_with_certificate,
-    parse_pdf_with_password,
+    parse_pdf_with_password, scan_signatures,
 };
 use pdf_redact::{ApplyReport, apply_redactions};
 use pdf_targets::{NormalizedRedactionPlan, normalize_plan};
@@ -83,6 +83,66 @@ pub struct GlyphInfo {
     /// Raw advance width in 1/1000 em font units, before the text matrix,
     /// font size, and horizontal scaling are applied.
     pub width_units: f64,
+}
+
+/// What a document carries in the way of digital signatures.
+///
+/// A stable projection of the engine's internal signature scan, not the
+/// scan itself: that one also carries the object references the strip
+/// pass needs, which are implementation detail that must stay free to
+/// change. Retrieved through [`PdfDocument::signatures`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSignatures {
+    /// Signature structures a save would invalidate. Zero means no
+    /// signature in the document currently protects anything.
+    pub signed_count: usize,
+    /// Signature fields that have never been signed. A placeholder left
+    /// by an interrupted signing is not counted here: it has a value, it
+    /// is simply a reservation.
+    pub unsigned_field_count: usize,
+    /// One entry per signature structure, signed or not, including the
+    /// ones reachable only through the catalog's `/Perms`.
+    pub fields: Vec<SignatureField>,
+    /// Raw `/AcroForm /SigFlags`, `None` when absent. Evidence only:
+    /// never the reason a document is refused.
+    pub sig_flags: Option<i64>,
+    pub has_perms_doc_mdp: bool,
+    pub has_perms_ur3: bool,
+    pub has_dss: bool,
+    pub has_xfa: bool,
+}
+
+/// One signature-bearing structure of a document.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureField {
+    /// Fully-qualified `/T` chain joined with `.`; `None` when the field
+    /// carries no `/T`, which is legal, and for a signature reached only
+    /// through the catalog's `/Perms`, which has no field at all.
+    pub name: Option<String>,
+    /// True when this structure covers bytes a save would relocate.
+    pub signed: bool,
+    pub kind: SignatureKind,
+    /// The signature dictionary's `/SubFilter`, which names the format of
+    /// the blob rather than anything about its validity.
+    pub sub_filter: Option<String>,
+    /// A certification signature's `/DocMDP` `/TransformParams` `/P`: 1,
+    /// 2 or 3, saying how much change the certifier permitted.
+    pub doc_mdp_permissions: Option<i64>,
+    /// The page the signature's first widget is on, `None` when it has no
+    /// widget or when no page lists it.
+    pub page_index: Option<usize>,
+    /// The widget's rectangle in normalized page space, the same frame
+    /// [`GlyphInfo::bbox`] and match quads use. `Some` only when
+    /// [`SignatureField::page_index`] is: a widget no page lists has no
+    /// page box to normalize against, and reporting its raw rectangle
+    /// would put two coordinate systems in one field.
+    ///
+    /// Geometry is never what detection depends on. A signature with a
+    /// zero-sized widget, or with no widget at all, protects exactly as
+    /// much as one that draws a stamp.
+    pub bbox: Option<Rect>,
 }
 
 /// Parsed PDF document handle used for inspection, redaction, and save.
@@ -227,6 +287,46 @@ impl PdfDocument {
             .collect())
     }
 
+    /// Reports the document's signature structures: how many of them a
+    /// save would invalidate, how many signature fields are still blank,
+    /// and one [`SignatureField`] per structure.
+    ///
+    /// Computed on demand and never cached, unlike page text.
+    /// [`PdfDocument::apply_redactions`] can remove signatures, so a
+    /// cached answer would go stale exactly the way a cached extraction
+    /// does, which is why that call clears `text_cache`. The walk is
+    /// read-only and touches the field tree rather than any page, so
+    /// recomputing it costs a fraction of one page extraction.
+    ///
+    /// This is the pre-check for [`PdfDocument::save`]: a full-save
+    /// rewrite renumbers every object and moves every offset, so no
+    /// signature in the document survives a round trip.
+    pub fn signatures(&self) -> PdfResult<DocumentSignatures> {
+        let scan = scan_signatures(&self.parsed.file, &self.parsed.pages)?;
+        Ok(DocumentSignatures {
+            signed_count: scan.signed_count(),
+            unsigned_field_count: scan.unsigned_field_count(),
+            fields: scan
+                .entries
+                .iter()
+                .map(|entry| SignatureField {
+                    name: entry.name.clone(),
+                    signed: entry.signed,
+                    kind: entry.kind,
+                    sub_filter: entry.sub_filter.clone(),
+                    doc_mdp_permissions: entry.doc_mdp_permissions,
+                    page_index: entry.page_index,
+                    bbox: entry.bbox,
+                })
+                .collect(),
+            sig_flags: scan.sig_flags,
+            has_perms_doc_mdp: scan.perms_doc_mdp.is_some(),
+            has_perms_ur3: scan.perms_ur3.is_some(),
+            has_dss: scan.dss_ref.is_some(),
+            has_xfa: scan.has_xfa,
+        })
+    }
+
     /// Searches page text in visual glyph order and returns page-space match geometry.
     ///
     /// Matching is case-insensitive, and whitespace-insensitive in both
@@ -356,6 +456,7 @@ impl PdfDocument {
 
 pub use pdf_graphics::{Point, Quad, Rect};
 pub use pdf_objects::PdfError;
+pub use pdf_objects::signatures::SignatureKind;
 pub use pdf_redact::OverlayLabelClip;
 pub use pdf_targets::{
     FillColor, RedactionMode, RedactionPlan, RedactionTarget, UnsupportedImageFallback,

@@ -29,6 +29,7 @@ Methods:
 - `PdfDocument::search_text(&self, page_index: usize, query: &str) -> PdfResult<Vec<TextMatch>>`: literal substring search, case-insensitive and whitespace-insensitive. Reuses the same per-page cache as `extract_text`
 - `PdfDocument::search_text_with_options(&self, page_index: usize, query: &str, options: &SearchOptions) -> PdfResult<Vec<TextMatch>>`: the same search under caller-chosen options. `search_text` is this call with `SearchOptions::default()`
 - `PdfDocument::search_regex(&self, page_index: usize, pattern: &str, options: &SearchOptions) -> PdfResult<Vec<TextMatch>>`: regular-expression search against a case-preserving index (see `SearchOptions` and the regex constraints below)
+- `PdfDocument::signatures(&self) -> PdfResult<DocumentSignatures>`: reports the digital signatures the document carries. Computed on demand and never cached, because `apply_redactions` can remove signatures and a cached answer would go stale
 - `PdfDocument::apply_redactions(&mut self, plan: RedactionPlan) -> PdfResult<ApplyReport>` — clears the per-page text cache before returning so later extractions reflect the rewritten content streams
 - `PdfDocument::save(&self) -> PdfResult<Vec<u8>>`
 
@@ -164,6 +165,80 @@ pub struct GlyphInfo {
 Glyphs come back in content-stream draw order, not in the visual reading order `extract_text` returns. Draw order is the order the glyphs exist in, so it can carry every glyph including the invisible ones that visual ordering has no row for.
 
 This is a separate call from `extract_text` on purpose: a dense page yields one `GlyphInfo` per glyph, so paying for them is opt-in.
+
+### `DocumentSignatures`
+
+Returned by `PdfDocument::signatures`. Serialized in camelCase, so `signed_count` crosses the wasm boundary as `signedCount`.
+
+```rust
+pub struct DocumentSignatures {
+    pub signed_count: usize,
+    pub unsigned_field_count: usize,
+    pub fields: Vec<SignatureField>,
+    pub sig_flags: Option<i64>,
+    pub has_perms_doc_mdp: bool,
+    pub has_perms_ur3: bool,
+    pub has_dss: bool,
+    pub has_xfa: bool,
+}
+```
+
+- `signed_count`: signature structures a save would invalidate. Zero means nothing in the document is currently protected.
+- `unsigned_field_count`: signature fields that have never been signed. A `SignatureKind::Placeholder` is not counted here: it has a value, it is simply a reservation.
+- `fields`: one entry per signature structure, signed or not, including the ones reachable only through the catalog's `/Perms` rather than through a form field.
+- `sig_flags`: raw `/AcroForm /SigFlags`, `None` when absent. Evidence only, never the reason a document is refused: a document can carry `/SigFlags 3` with no signature, and a real signature with no `/AcroForm` at all.
+- `has_perms_doc_mdp` / `has_perms_ur3`: whether the catalog's `/Perms` names a certification or a usage-rights signature.
+- `has_dss`: whether the catalog carries a `/DSS` document security store, which holds signer certificates and revocation data and is unreachable from `/AcroForm`.
+- `has_xfa`: whether the form carries XFA, form state living in XML that this engine cannot rewrite.
+
+This is a stable projection of the engine's internal signature scan, not the scan itself: that one also carries the object references the redaction pipeline needs, which are implementation detail.
+
+A full-save rewrite renumbers every object and moves every byte offset, so no signature survives a round trip through this engine, whether or not anything was redacted. `signatures()` is the pre-check for that.
+
+### `SignatureField`
+
+```rust
+pub struct SignatureField {
+    pub name: Option<String>,
+    pub signed: bool,
+    pub kind: SignatureKind,
+    pub sub_filter: Option<String>,
+    pub doc_mdp_permissions: Option<i64>,
+    pub page_index: Option<usize>,
+    pub bbox: Option<Rect>,
+}
+```
+
+- `name`: fully-qualified `/T` chain joined with `.`. `None` when the field carries no `/T`, which is legal, and for a signature reached only through `/Perms`, which has no field at all.
+- `signed`: true when this structure covers bytes a save would relocate.
+- `sub_filter`: the signature dictionary's `/SubFilter`, which names the format of the blob rather than anything about its validity.
+- `doc_mdp_permissions`: a certification signature's `/DocMDP` `/TransformParams` `/P` (1, 2 or 3), saying how much later change the certifier permitted.
+- `page_index`: the page the signature's first widget is on. `None` when the signature has no widget or when no page lists it in its `/Annots`.
+- `bbox`: the widget's rectangle in normalized page space, the same frame `GlyphInfo::bbox` and match quads use. `Some` only when `page_index` is: a widget no page lists has no page box to normalize against, and reporting its raw `/Rect` would put two coordinate systems in one field.
+
+Geometry is never what detection depends on. A signature with a zero-sized widget, one with no widget at all, and one reachable only through `/Perms` are all reported, and all three protect the file exactly as much as one that draws a visible stamp.
+
+### `SignatureKind`
+
+Re-exported from `pdf_objects`. Serialized in camelCase, so `DocTimeStamp` crosses the wasm boundary as `"docTimeStamp"`.
+
+```rust
+pub enum SignatureKind {
+    Approval,
+    Certification,
+    DocTimeStamp,
+    UsageRights,
+    Placeholder,
+    Unsigned,
+}
+```
+
+- `Approval`: an ordinary signature over the document.
+- `Certification`: the author signature named by `/Perms /DocMDP` or carrying a `/DocMDP` transform, which also declares how much later change is allowed.
+- `DocTimeStamp`: an RFC 3161 document timestamp.
+- `UsageRights`: a Reader-enabling signature, usually reached through `/Perms /UR3`.
+- `Placeholder`: a signing-in-progress reservation. The value is present but its `/ByteRange` or `/Contents` covers nothing, so nothing is protected. This is an affirmative shape and never a fallthrough for "not signed": it requires a `/Contents` that is absent or all-zero, so a real signature blob can never be labelled one.
+- `Unsigned`: a `/FT /Sig` field carrying no value.
 
 ### `Point`, `Quad`, `Rect`
 

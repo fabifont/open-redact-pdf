@@ -1,5 +1,6 @@
 import type {
   ApplyReport,
+  DocumentSignatures,
   Glyph,
   PageSize,
   PageText,
@@ -10,6 +11,7 @@ import type {
 
 export type {
   ApplyReport,
+  DocumentSignatures,
   Glyph,
   PageSize,
   PageText,
@@ -17,6 +19,8 @@ export type {
   RedactionPlan,
   RedactionTarget,
   SearchOptions,
+  SignatureField,
+  SignatureKind,
   TextItem,
   TextMatch,
 } from "./types";
@@ -38,6 +42,8 @@ type WasmModule = {
   getPageSize(handle: PdfHandle, pageIndex: number): PageSize;
   extractText(handle: PdfHandle, pageIndex: number): RawPageText;
   getPageGlyphs(handle: PdfHandle, pageIndex: number): RawGlyph[];
+  // Already camelCase on the wire, so this one payload needs no Raw shape.
+  getSignatures(handle: PdfHandle): DocumentSignatures;
   searchText(
     handle: PdfHandle,
     pageIndex: number,
@@ -193,6 +199,26 @@ export function extractText(handle: PdfHandle, pageIndex: number): PageText {
  */
 export function getPageGlyphs(handle: PdfHandle, pageIndex: number): Glyph[] {
   return requireWasm().getPageGlyphs(handle, pageIndex).map(normalizeGlyph);
+}
+
+/**
+ * Reports the digital signatures the document carries.
+ *
+ * Computed on demand, not cached: {@link applyRedactions} can remove
+ * signatures, so an answer kept from before it ran would be stale.
+ *
+ * `signedCount` is what a caller checks before saving. A full-save rewrite
+ * renumbers every object and moves every byte offset, so no signature
+ * survives a round trip through this engine, whether or not anything was
+ * redacted.
+ *
+ * Detection is structural and independent of geometry: a signature with a
+ * zero-sized widget, one with no widget at all, and one reachable only
+ * through the catalog's `/Perms` are all reported, and all three protect
+ * the file exactly as much as one that draws a visible stamp.
+ */
+export function getSignatures(handle: PdfHandle): DocumentSignatures {
+  return requireWasm().getSignatures(handle);
 }
 
 /**

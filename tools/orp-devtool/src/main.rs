@@ -3,7 +3,7 @@
 
 use std::process::ExitCode;
 
-use open_redact_pdf::{PdfDocument, RedactionPlan};
+use open_redact_pdf::{DocumentSignatures, PdfDocument, RedactionPlan};
 use serde::Serialize;
 
 /// Error carried out of every fallible path in this tool.
@@ -91,6 +91,10 @@ struct PageSummary {
 struct InfoOutput {
     page_count: usize,
     pages: Vec<PageSummary>,
+    /// What the document carries in the way of digital signatures. Always
+    /// emitted, so a harness reading this can tell "no signatures" from
+    /// "this build does not report them".
+    signatures: DocumentSignatures,
 }
 
 #[derive(Serialize)]
@@ -236,10 +240,14 @@ fn run(command: Command, globals: &Globals) -> Result<(), CliError> {
                     height: size.height,
                 });
             }
+            let signatures = document
+                .signatures()
+                .map_err(|e| CliError::engine(format!("{e}")))?;
             emit(
                 &InfoOutput {
                     page_count: document.page_count(),
                     pages,
+                    signatures,
                 },
                 globals.pretty,
             )

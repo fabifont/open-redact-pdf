@@ -73,6 +73,16 @@ pub fn get_page_glyphs(handle: &PdfHandle, page_index: usize) -> Result<JsValue,
     serde_wasm_bindgen::to_value(&glyphs).map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
+/// Reports the document's digital signatures.
+///
+/// Computed on demand rather than cached, because `applyRedactions` can
+/// remove signatures and a cached answer would go stale.
+#[wasm_bindgen(js_name = getSignatures)]
+pub fn get_signatures(handle: &PdfHandle) -> Result<JsValue, JsValue> {
+    let signatures = handle.document.borrow().signatures().map_err(to_js_error)?;
+    serde_wasm_bindgen::to_value(&signatures).map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
 /// Searches a page, optionally under `SearchOptions`.
 ///
 /// `options` is optional on the JS side: `undefined` and `null` both mean
