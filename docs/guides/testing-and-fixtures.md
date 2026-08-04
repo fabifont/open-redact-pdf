@@ -63,9 +63,9 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 - **positional-word-gaps.pdf** — word gaps expressed purely by `Td` positioning, with no space glyph anywhere in the content stream
 - **tj-kerned-words.pdf** — the same gaps expressed as `TJ` array adjustments, plus an intra-word kern that must not split
 - **hyphen-join.pdf** — prose whose line breaks carry a word-internal hyphen, a spaced line-end dash, and a soft hyphen, plus a mid-line spaced dash that must never be elided. Pins the search index's joining rules while extraction keeps every mark the page prints
-- **signed-approval.pdf** — an approval signature in its commonest shape: `/SigFlags 3`, a widget merged into the signature field (`/FT /Sig /V 7 0 R`) with the `/AP /N` appearance stream a strip has to remove, a `/Type /Sig` dictionary with `/SubFilter /adbe.pkcs7.detached` and a `/ByteRange`, and page text well clear of the widget for a redaction target to hit
-- **unsigned-sig-field.pdf** — the same field with no `/V` and `/SigFlags 1`: a signature field that was never signed, so nothing in the file is protected. The control against which a refusal keyed on "there is a signature field" reads as too broad
-- **usage-rights-ur3.pdf** — a usage-rights signature reached only through the catalog's `/Perms /UR3`, carrying the `/Reference` with `/TransformMethod /UR3` a real Reader-enabled document hangs off it, with no `/AcroForm` and no field anywhere, so a scan that walks `/AcroForm /Fields` alone sees an unsigned document
+- **signed-approval.pdf**: an approval signature in its commonest shape: `/SigFlags 3`, a widget merged into the signature field (`/FT /Sig /V 7 0 R`) with the `/AP /N` appearance stream a strip has to remove, a `/Type /Sig` dictionary with `/SubFilter /adbe.pkcs7.detached` and a `/ByteRange`, and page text well clear of the widget for a redaction target to hit
+- **unsigned-sig-field.pdf**: the same field with no `/V` and `/SigFlags 1`: a signature field that was never signed, so nothing in the file is protected. The control against which a refusal keyed on "there is a signature field" reads as too broad
+- **usage-rights-ur3.pdf**: a usage-rights signature reached only through the catalog's `/Perms /UR3`, carrying the `/Reference` with `/TransformMethod /UR3` a real Reader-enabled document hangs off it, with no `/AcroForm` and no field anywhere, so a scan that walks `/AcroForm /Fields` alone sees an unsigned document
 
 ### The signature fixtures carry no cryptography
 

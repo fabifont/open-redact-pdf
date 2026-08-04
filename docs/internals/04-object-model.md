@@ -250,7 +250,7 @@ pub fn scan_signatures(file: &PdfFile, pages: &[PageInfo])
     -> PdfResult<SignatureScan>
 ```
 
-The scan is read-only. It returns a `SignatureScan`: a `Vec<SignatureEntry>` plus the document-level evidence (`acroform_ref`, `sig_flags`, `has_xfa`, `perms_doc_mdp`, `perms_ur3`, `dss_ref`) and three queries — `signed_count()`, `unsigned_field_count()`, and `is_signed()`, which is the refusal predicate.
+The scan is read-only. It returns a `SignatureScan`: a `Vec<SignatureEntry>` plus the document-level evidence (`acroform_ref`, `sig_flags`, `has_xfa`, `perms_doc_mdp`, `perms_ur3`, `dss_ref`) and three queries (`signed_count()`, `unsigned_field_count()`, and `is_signed()`, which is the refusal predicate).
 
 ### The walk
 
@@ -262,7 +262,7 @@ Recursive over `/Kids`, cycle-guarded with a `BTreeSet<ObjectRef>` and depth-cap
 
 **The name** is the `/T` chain joined with `.`, so a field `Alice` under a parent `Sigs` is `Sigs.Alice`. `/T` is optional at every level, so the name is `Option<String>`.
 
-**`page_index` and `bbox`** come from matching the entry's widget refs against `PageInfo.annotation_refs`. The first widget a page lists decides both, and its `/Rect` is pushed through that page's `normalized_transform`, so `bbox` is in **normalized page space** — the same frame as `GlyphInfo::bbox`, match quads, and redaction targets. A widget no page lists has no page box to normalize against, so it reports neither rather than mixing two coordinate systems in one field.
+**`page_index` and `bbox`** come from matching the entry's widget refs against `PageInfo.annotation_refs`. The first widget a page lists decides both, and its `/Rect` is pushed through that page's `normalized_transform`, so `bbox` is in **normalized page space** (the same frame as `GlyphInfo::bbox`, match quads, and redaction targets). A widget no page lists has no page box to normalize against, so it reports neither rather than mixing two coordinate systems in one field.
 
 Both are decoration: detection is field-tree driven and geometry-independent. A widget with `/Rect [0 0 0 0]`, one detached from the page tree, or a `/DocTimeStamp` with no widget at all, is detected exactly like one that draws a visible stamp.
 
@@ -283,9 +283,9 @@ Covering bytes is decided by reading `/ByteRange` and `/Contents` **together**, 
 
 The reasoning behind the three regions:
 
-- **The whole first column is signed.** A present, non-zero `/Contents` is a real PKCS#7 blob — affirmative evidence of a signature, and PII in its own right, since it carries the signer's certificate chain. A `/ByteRange` that is missing or self-contradicting beside it is the same "claims to be signed and contradicts itself" case that makes a **malformed** `/ByteRange` (wrong arity, negative, `c <= b`) signed on its own. Refusing is what explicit failure is for.
+- **The whole first column is signed.** A present, non-zero `/Contents` is a real PKCS#7 blob: affirmative evidence of a signature, and PII in its own right, since it carries the signer's certificate chain. A `/ByteRange` that is missing or self-contradicting beside it is the same "claims to be signed and contradicts itself" case that makes a **malformed** `/ByteRange` (wrong arity, negative, `c <= b`) signed on its own. Refusing is what explicit failure is for.
 - **A placeholder is an affirmative shape, never a fallthrough for "not signed".** It requires a `/Contents` that is absent or all-zero, so a real blob can never be labelled a reservation and slip through the gate. A signing-in-progress reservation protects nothing, so refusing on it would be a false positive.
-- **Unverifiable** is the one cell that is neither: a well-formed coverage map with no blob under it. D3 asks a field's `/V` for a present `/Contents`, so it is not signed — but it is not a reservation either, so it keeps its real kind and reports `signed: false`. On the `/Perms` path, where a `/ByteRange` is the whole test, that same cell is signed.
+- **Unverifiable** is the one cell that is neither: a well-formed coverage map with no blob under it. D3 asks a field's `/V` for a present `/Contents`, so it is not signed, but it is not a reservation either, so it keeps its real kind and reports `signed: false`. On the `/Perms` path, where a `/ByteRange` is the whole test, that same cell is signed.
 
 `/SigFlags` is recorded as evidence and is never the trigger: `/SigFlags 3` with an empty `/Fields` is a real producer artifact, and a genuinely signed document may omit the key entirely.
 
@@ -305,13 +305,13 @@ The reasoning behind the three regions:
 
 Any of the resolving rows becomes `MissingObject` instead when the entry is a reference to an object that is not in the file: `/AcroForm`, `/Perms /DocMDP`, `/Perms /UR3`, and a field's `/V` all go through `resolve`, which fails on a dangling reference rather than skipping it.
 
-The evidence-only reads — `/SigFlags`, `/XFA`, `/DSS`, a widget `/Rect` — are the exception and stay lenient, because none of them can turn a signature into a non-signature.
+The evidence-only reads (`/SigFlags`, `/XFA`, `/DSS`, a widget `/Rect`) are the exception and stay lenient, because none of them can turn a signature into a non-signature.
 
 ### Kinds
 
 `SignatureKind` serializes as camelCase (`approval`, `certification`, `docTimeStamp`, `usageRights`, `placeholder`, `unsigned`). A `/Type /DocTimeStamp` or `/SubFilter /ETSI.RFC3161` value is a `DocTimeStamp`; a value carrying a `/Reference` with `/TransformMethod /DocMDP`, or named by catalog `/Perms /DocMDP`, is a `Certification` and reports its `/TransformParams /P` in `doc_mdp_permissions`; `/UR` or `/UR3` is `UsageRights`; anything else signed is an `Approval`.
 
-A `/Perms` signature and a field's `/V` routinely name the same object — that is the normal shape of a certification signature — so a `/Perms` entry is only added when no field entry already reports that object. A `/Perms` signature with no field anywhere (the Reader-enabling `/UR3` case) yields an entry with `field_ref: None`, which is why walking `/AcroForm /Fields` alone is not sufficient.
+A `/Perms` signature and a field's `/V` routinely name the same object (that is the normal shape of a certification signature), so a `/Perms` entry is only added when no field entry already reports that object. A `/Perms` signature with no field anywhere (the Reader-enabling `/UR3` case) yields an entry with `field_ref: None`, which is why walking `/AcroForm /Fields` alone is not sufficient.
 
 ---
 

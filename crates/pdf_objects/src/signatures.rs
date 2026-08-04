@@ -11,7 +11,7 @@
 //! would invalidate?* A full-file rewrite renumbers objects and moves
 //! every offset, so every `/ByteRange` a signature covers stops
 //! describing the file it lives in. Detection therefore has to be
-//! structural and geometry-independent — a signature with a zero-sized
+//! structural and geometry-independent: a signature with a zero-sized
 //! widget, or with no widget at all, protects exactly as much as one
 //! that draws a stamp.
 
@@ -74,7 +74,7 @@ pub struct SignatureEntry {
     /// `Some` only when `page_index` is `Some`: a widget no page lists
     /// in its `/Annots` has no page box to normalize against, and
     /// reporting its raw rectangle would put two coordinate systems in
-    /// one field. Detection never depends on this — a signature with no
+    /// one field. Detection never depends on this: a signature with no
     /// widget, or one detached from the page tree, is detected exactly
     /// like a visible one.
     pub bbox: Option<Rect>,
@@ -127,8 +127,8 @@ impl SignatureScan {
 /// the other hand, genuinely means there is no field tree, and scans
 /// clean.
 ///
-/// The exceptions are the evidence-only entries — `/SigFlags`, `/XFA`,
-/// `/DSS`, and a widget's `/Rect` — which are read leniently and left
+/// The exceptions are the evidence-only entries (`/SigFlags`, `/XFA`,
+/// `/DSS`, and a widget's `/Rect`), which are read leniently and left
 /// empty when unreadable. None of them can turn a signature into a
 /// non-signature, so failing the whole scan on one would trade a real
 /// answer for a malformed detail.
@@ -240,8 +240,8 @@ fn read_permissions<'a>(
 }
 
 /// Adds one entry per `/Perms` signature that no field already reported.
-/// A certification signature is normally reachable both ways — the
-/// field's `/V` and catalog `/Perms /DocMDP` name the same object — and
+/// A certification signature is normally reachable both ways (the
+/// field's `/V` and catalog `/Perms /DocMDP` name the same object), and
 /// counting it twice would double every downstream number.
 fn append_permission_entries(
     file: &PdfFile,
@@ -702,7 +702,7 @@ fn contents_state(file: &PdfFile, signature: &PdfDictionary) -> ContentsState {
 /// box, and its `/Rect` is normalized into that page's space so the
 /// result shares the frame with every other geometry the engine
 /// exposes. A widget no page lists has no page box to normalize
-/// against, so it reports neither — see [`SignatureEntry::bbox`].
+/// against, so it reports neither (see [`SignatureEntry::bbox`]).
 fn locate_widget(
     file: &PdfFile,
     pages: &[PageInfo],
@@ -841,7 +841,7 @@ mod tests {
 
     /// A signature dictionary in the corpus fixtures' shape: a
     /// well-formed `/ByteRange` (four non-negative integers, `b > 0`,
-    /// `c > b`) and a non-zero `/Contents`. No cryptography — the scan
+    /// `c > b`) and a non-zero `/Contents`. No cryptography: the scan
     /// reads structure and never the blob.
     fn signature_dictionary(extra: Vec<(&str, PdfValue)>) -> PdfValue {
         let mut entries = vec![

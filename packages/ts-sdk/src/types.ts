@@ -220,15 +220,15 @@ export type TextMatch = {
 /**
  * What a signature-bearing structure is.
  *
- * - `"approval"` — an ordinary signature over the document.
- * - `"certification"` — the author signature named by the catalog's
+ * - `"approval"`: an ordinary signature over the document.
+ * - `"certification"`: the author signature named by the catalog's
  *   `/Perms /DocMDP`, which also declares how much later change is allowed.
- * - `"docTimeStamp"` — an RFC 3161 document timestamp.
- * - `"usageRights"` — a Reader-enabling signature, usually reached through
+ * - `"docTimeStamp"`: an RFC 3161 document timestamp.
+ * - `"usageRights"`: a Reader-enabling signature, usually reached through
  *   `/Perms /UR3` rather than through a form field.
- * - `"placeholder"` — a signing-in-progress reservation: a value is present
+ * - `"placeholder"`: a signing-in-progress reservation. A value is present
  *   but it covers no bytes, so nothing is protected.
- * - `"unsigned"` — a signature field carrying no value at all.
+ * - `"unsigned"`: a signature field carrying no value at all.
  */
 export type SignatureKind =
   | "approval"

@@ -23,7 +23,7 @@ Both paths write the same `%PDF-<version>\n%\xFF\xFF\xFF\xFF\n` header and seria
 
 ## 4. Modern xref-stream path (`serialize_with_xref_stream`)
 
-1. **Partition.** Split `file.objects` into "compressible" (`PdfObject::Value` with generation 0 that is not signature-shaped, see §5) and "direct" (everything else: streams, generation > 0, signature dictionaries). The Encrypt dict and the original ObjStm containers are already gone — the parser drops both at parse time so their bytes never reach the writer.
+1. **Partition.** Split `file.objects` into "compressible" (`PdfObject::Value` with generation 0 that is not signature-shaped, see §5) and "direct" (everything else: streams, generation > 0, signature dictionaries). The Encrypt dict and the original ObjStm containers are already gone: the parser drops both at parse time so their bytes never reach the writer.
 2. **Pack into ObjStms.** Group compressible objects into chunks of up to 100 members. For each chunk, build an ObjStm body: a header `objnum_1 offset_1 objnum_2 offset_2 …` followed by the serialized values back-to-back, Flate-compressed. Allocate fresh container object numbers from `file.max_object_number + 1`.
 3. **Emit objects.** Write the header, then every direct object, then every freshly-built ObjStm container. Capture each emitted object's byte offset.
 4. **Build xref rows.** One row per object number `0..xref_size`:
