@@ -31,7 +31,7 @@ endobj
 << /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 1234 5678 910] /Contents <ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB> /Name (Test Signer) /M (D:20260804120000Z) /Reason (Approval) /Location (Synthetic Corpus) >>
 endobj
 8 0 obj
-<< /Type /XObject /Subtype /Form /BBox [0 0 200 40] /PieceInfo << /ORPFixture << /LastModified (D:20260804120000Z) /Private (Signed by Test Signer) >> >> /Length 43 >>
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 40] /LastModified (D:20260804120000Z) /PieceInfo << /ORPFixture << /LastModified (D:20260804120000Z) /Private (Signed by Test Signer) >> >> /Length 43 >>
 stream
 q
 0.6 w
@@ -57,5 +57,5 @@ xref
 trailer
 << /Size 9 /Root 1 0 R >>
 startxref
-1256
+1290
 %%EOF

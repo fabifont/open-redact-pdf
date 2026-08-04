@@ -2233,6 +2233,7 @@ writeFixture("signed-approval.pdf", {
           Type: "/XObject",
           Subtype: "/Form",
           BBox: [0, 0, 200, 40],
+          LastModified: "D:20260804120000Z",
           PieceInfo: {
             ORPFixture: {
               LastModified: "D:20260804120000Z",
