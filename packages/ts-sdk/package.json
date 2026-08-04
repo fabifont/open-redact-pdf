@@ -1,6 +1,6 @@
 {
   "name": "@fabifont/open-redact-pdf",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "private": false,
   "description": "Browser-first PDF redaction SDK for open-redact-pdf.",
   "keywords": ["pdf", "redaction", "wasm", "typescript", "browser", "privacy"],
