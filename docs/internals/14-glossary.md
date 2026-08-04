@@ -172,8 +172,11 @@ A fixed-width table near the end of a PDF revision that maps **object numbers** 
 ### 80%/12% heuristic
 The approximation used for glyph bounding box height when no font metric data is parsed: the box spans 80% of the font size, starting 12% below the baseline. Keeps bounding boxes clear of adjacent lines for normal body text without requiring font file parsing. See `06-text-system.md §7`.
 
+### Allow invalidating signatures
+The plan option (`allowInvalidatingSignatures` / `allow_invalidating_signatures`) that turns the **signature gate** from a refusal into a removal. Default false. It does not preserve anything: a full-save rewrite destroys every signature either way, so the only choice is between refusing and removing. It does not reach an unsigned `/FT /Sig` field or a `Placeholder`, because neither protects anything, and it does not get an XFA document with a signature past the gate. Setting it on an unsigned document is a no-op rather than an error. See `09-redaction-pipeline.md §2`.
+
 ### Apply pipeline
-The sequence of operations performed by `apply_redactions` to produce a redacted PDF from a parsed document and a **normalized redaction plan**. Phases: global operations (metadata, attachments), then per-page processing (glyph removal, vector neutralization, image neutralization, annotation removal, overlay generation). See `09-redaction-pipeline.md`.
+The sequence of operations performed by `apply_redactions` to produce a redacted PDF from a parsed document and a **normalized redaction plan**. Phases: read-only gates (overlay labels, the **signature gate**, the image pre-flight, optional content), then global mutations (the signature strip, metadata, attachments), then per-page processing (glyph removal, vector neutralization, image neutralization, annotation removal, overlay generation). Every gate precedes every mutation, so a plan refused by one of them leaves the document byte-identical. See `09-redaction-pipeline.md`.
 
 ### Byte offset (vs. char offset)
 The engine stores `byte_start`/`byte_end` on `TextItem` as byte offsets into the UTF-8 visual-order page text, not as character counts, and the search index indexes its position map by UTF-8 byte of the normalized text for the same reason. This is necessary because Rust string indexing is byte-based. Using character offsets caused a real bug (commit `fc85fcf`) where matches on non-ASCII text pointed to the wrong glyphs.
@@ -245,7 +248,7 @@ The default **redaction mode**. Targeted glyphs are removed with **kern compensa
 One of three choices controlling how text glyphs are removed: **Strip**, **Redact** (default), or **Erase**. The mode is set in the **redaction plan** and stored in the **normalized redaction plan**. See `crates/pdf_targets/src/targets.rs`.
 
 ### Redaction plan
-The caller-supplied JSON-serializable input that specifies targets, mode, fill color, and optional global operations (strip metadata, strip attachments, sanitize hidden OCGs, **unsupported image fallback**). Validated and converted to a **normalized redaction plan** by `normalize_plan`. Represented as **`RedactionPlan`**.
+The caller-supplied JSON-serializable input that specifies targets, mode, fill color, and optional global operations (strip metadata, strip attachments, sanitize hidden OCGs, **unsupported image fallback**, **allow invalidating signatures**). Validated and converted to a **normalized redaction plan** by `normalize_plan`. Represented as **`RedactionPlan`**.
 
 ### Unsupported image fallback
 The plan option (`unsupportedImageFallback` / `unsupported_image_fallback`) deciding what happens when a target partially overlaps an image whose format the mask path cannot rewrite. `Error` is the default and refuses the apply, backed by a read-only dict-level pre-flight that runs before any page is modified; `Remove` drops each such invocation and records a warning. It governs the codec question only: a full cover reads no samples, and a partial overlap whose pixel geometry could not be computed has no format to opt into, so both remove regardless. See `09-redaction-pipeline.md §2`.
@@ -265,6 +268,9 @@ The per-display-character flags the search index computes before emitting text, 
 
 ### `SearchOptions`
 Caller-facing knobs for one search call, accepted by both `search_page_text_with_options` and `search_page_regex`. One field: `word_boundary`, which keeps a match only where the characters immediately around it are not alphanumeric, so `eta` stops matching inside `Beta`. Each side is tested only when the matched text's own edge on that side is alphanumeric, so a query that already ends in punctuation carries its own separator. Defined over `char::is_alphanumeric` and therefore deliberately different from the regex crate's `\b`, which counts `_` as a word character. Meaningless for unspaced scripts: CJK ideographs are alphanumeric, so the option yields zero matches there. Serialized in camelCase, so the wire name is `wordBoundary`. Defined in `crates/pdf_text/src/text.rs`.
+
+### Signature gate
+The read-only refusal that runs before any mutation in `apply_redactions`: `scan_signatures` walks the field tree once, `reject_signed_document` fails with `PdfError::Unsupported` when the scan found at least one signed structure and the plan did not set **allow invalidating signatures**, and `reject_signed_xfa_document` fails whatever the plan says. It fires on the *presence* of a signature, never on whether a target overlaps its appearance: an invisible widget and a fieldless `/Perms` signature are no less signed for being ungeometrable. Because it precedes every mutation, a document it refuses is byte-identical afterwards. See `09-redaction-pipeline.md §2`.
 
 ### Strip mode
 A **redaction mode** in which targeted glyph bytes are physically removed from the content stream with no kern compensation and no overlay. Surrounding text shifts left to fill the gap. Use only when layout preservation is not required.
@@ -289,13 +295,16 @@ The rule that inserts a synthetic space between two glyphs on the same visual li
 ## Rust Types
 
 ### `ApplyReport`
-A summary of the operations performed by one successful call to `apply_redactions`. Fields: `pages_touched`, `text_glyphs_removed`, `path_paints_removed`, `image_draws_removed`, `image_draws_masked`, `image_draws_removed_unsupported`, `annotations_removed`, `form_xobjects_rewritten`, `overlay_labels_applied`, `overlay_labels_clipped`, `warnings`. The three page-level image counters are disjoint: full-coverage removals, partial overlaps masked pixel-wise, and partial overlaps that could not be masked and were dropped whole. The third has two sources, and only the codec one is governed by the **unsupported image fallback**; under its `Error` default there is no report at all, because the apply returns. Intersecting images inside Forms fail the apply instead of producing a report. Defined in `crates/pdf_redact/src/redact.rs`.
+A summary of the operations performed by one successful call to `apply_redactions`. Fields: `pages_touched`, `text_glyphs_removed`, `path_paints_removed`, `image_draws_removed`, `image_draws_masked`, `image_draws_removed_unsupported`, `annotations_removed`, `form_xobjects_rewritten`, `overlay_labels_applied`, `overlay_labels_clipped`, `signatures_removed`, `warnings`. The three page-level image counters are disjoint: full-coverage removals, partial overlaps masked pixel-wise, and partial overlaps that could not be masked and were dropped whole. The third has two sources, and only the codec one is governed by the **unsupported image fallback**; under its `Error` default there is no report at all, because the apply returns. Intersecting images inside Forms fail the apply instead of producing a report. `signatures_removed` is a `Vec<`**`RemovedSignature`**`>` rather than a counter, and is disjoint from `annotations_removed` by construction: the strip runs before the per-page loop, so the annotation sweep never sees a signature widget. Defined in `crates/pdf_redact/src/redact.rs`.
 
 ### `Color`
 An RGB triple (`r: u8, g: u8, b: u8`) used for the fill color of the **overlay stream**. `Color::BLACK` is the default redaction color. Defined in `crates/pdf_graphics/src/geometry.rs`.
 
 ### `DocumentCatalog`
 A pair of `ObjectRef` values — the catalog object and the pages tree root — extracted during document parsing. Stored inside **`ParsedDocument`**. Defined in `crates/pdf_objects/src/document.rs`.
+
+### `DocumentSignatures`
+The public, stable projection of a **`SignatureScan`**, returned by `PdfDocument::signatures` and by `getSignatures`. Fields: `signed_count`, `unsigned_field_count`, `fields` (a `Vec<`**`SignatureField`**`>`), `sig_flags`, `has_perms_doc_mdp`, `has_perms_ur3`, `has_dss`, `has_xfa`. Computed on demand and never cached, because `apply_redactions` can remove signatures and a cached answer would go stale exactly as the text cache would. `sig_flags` is evidence only and never the reason a document is refused. Serialized in camelCase. Defined in `crates/open_redact_pdf/src/api.rs`.
 
 ### `ExtractOptions`
 The caller-facing knobs for a single extraction call. One field today, `order: TextOrder`, defaulting to `TextOrder::Visual`. Serialized in camelCase. Defined in `crates/pdf_text/src/text.rs`, re-exported from the facade crate.
@@ -322,7 +331,7 @@ A 3×3 affine matrix in six-element row-major form `[a, b, c, d, e, f]`. Used fo
 A validated, page-space redaction target for a single page. Contains `page_index`, a `Vec<Quad>` of page-space quads, a pre-computed bounding `Rect`, the optional **overlay label**, and `plan_index` (the target's position in the caller's original `targets` vector, carried so per-target outcomes such as a clipped label can be reported against the input). Used by all intersection tests in the apply pipeline. Defined in `crates/pdf_targets/src/targets.rs`.
 
 ### `NormalizedRedactionPlan`
-The validated, engine-ready form of a **`RedactionPlan`**. Contains a `Vec<NormalizedPageTarget>`, resolved **`RedactionMode`**, `Color`, and boolean flags for annotation removal, metadata stripping, and attachment stripping. Defined in `crates/pdf_targets/src/targets.rs`.
+The validated, engine-ready form of a **`RedactionPlan`**. Contains a `Vec<NormalizedPageTarget>`, resolved **`RedactionMode`**, `Color`, and boolean flags for annotation removal, metadata stripping, attachment stripping, hidden-OCG sanitization, and signature invalidation, each resolved from its `Option` with an explicit default. Defined in `crates/pdf_targets/src/targets.rs`.
 
 ### `ObjectRef`
 A pair `(object_number: u32, generation: u16)` that uniquely identifies an **indirect object**. Used as the key type in `PdfFile::objects`. Defined in `crates/pdf_objects/src/types.rs`.
@@ -393,8 +402,23 @@ The caller-supplied redaction request. Carries a `Vec<RedactionTarget>`, optiona
 ### `RedactionTarget`
 An enum of caller-supplied target shapes: `Rect` (axis-aligned rectangle), `Quad` (arbitrary four-point polygon), `QuadGroup` (multiple quads on one page). All coordinates are in **normalized page space**. Defined in `crates/pdf_targets/src/targets.rs`.
 
+### `RemovedSignature`
+One entry of `ApplyReport.signatures_removed`: `field_name` (the fully-qualified `/T` chain, `None` for an unnamed field and for a `/Perms` signature that has no field at all), `kind`, `sub_filter`, and `widgets_removed`. Listed rather than counted, following **`OverlayLabelClip`**, because a bare string or a bare number could not distinguish a destroyed certification from an approval, nor an unnamed field from a fieldless one. There is no companion counter: `.len()` is the count. Every entry is a structure verified absent from `file.objects`, not merely unlinked. `Placeholder` and `Unsigned` never appear, because neither is stripped. Serialized snake_case, matching its snake_case `ApplyReport` container. Defined in `crates/pdf_redact/src/redact.rs`.
+
 ### `RuntimeTextState`
 The full text state tracked during content stream interpretation in `pdf_text`. Extends the minimal `TextState` with `font: Option<String>` and `text_render_mode: i64`. Saved and restored on each `q`/`Q`. See `06-text-system.md §2`.
+
+### `SignatureEntry`
+The internal record for one signature-bearing structure, produced by `scan_signatures`. Carries the object references the strip pass needs (`field_ref`, `parent_ref`, `value_ref`, `widget_refs`) alongside the descriptive fields the facade projects (`name`, `kind`, `signed`, `sub_filter`, `doc_mdp_permissions`, `page_index`, `bbox`). `field_ref` is `None` for a signature reached only through the catalog's `/Perms`; `bbox` is in **normalized page space** and is `Some` only when `page_index` is. Defined in `crates/pdf_objects/src/signatures.rs`.
+
+### `SignatureField`
+The public, stable projection of a **`SignatureEntry`**, one element of `DocumentSignatures.fields`. Fields: `name`, `signed`, `kind`, `sub_filter`, `doc_mdp_permissions`, `page_index`, `bbox`. It deliberately omits every object reference, which is engine detail the strip pass needs and a caller cannot act on. Serialized in camelCase. Defined in `crates/open_redact_pdf/src/api.rs`.
+
+### `SignatureKind`
+What a detected signature structure is: `Approval` (an ordinary signature), `Certification` (the one `/DocMDP` signature that declares which later changes are permitted), `DocTimeStamp` (an RFC 3161 document timestamp, often with no widget at all), `UsageRights` (a `/Perms /UR3` entry enabling Reader features), `Placeholder` (a `/V` whose `/ByteRange` and `/Contents` are a signing-in-progress reservation, so nothing is protected), and `Unsigned` (a `/FT /Sig` field carrying no `/V`). The last two are reported and never refused or stripped: there is nothing about them to invalidate. Serialized in camelCase, so the wire values are `"approval"`, `"certification"`, `"docTimeStamp"`, `"usageRights"`, `"placeholder"`, `"unsigned"`. Defined in `crates/pdf_objects/src/signatures.rs` and re-exported from the facade.
+
+### `SignatureScan`
+The whole result of one read-only pass over a document's signature structures: `entries` (a `Vec<`**`SignatureEntry`**`>`), `acroform_ref`, `sig_flags`, `has_xfa`, `perms_doc_mdp`, `perms_ur3`, and `dss_ref`, with `signed_count()`, `unsigned_field_count()`, and `is_signed()` on top. Produced once per apply by `scan_signatures` and consumed by both the refusal gate and the strip pass, so the field-tree walk happens exactly once. Defined in `crates/pdf_objects/src/signatures.rs`.
 
 ### `TextItem`
 The output of a single text-showing operation. Fields: `text` (coalesced Unicode string), `bbox` (bounding rect in page space), `quad`, `byte_start`, and `byte_end` (byte offsets into the **visual reading order** page text, resolved at page assembly). Items stay in **content-stream order**; only their offsets carry the visual order, and because visual ordering can move a run's glyphs apart, a range is the smallest span containing the item's characters and may be wider than the item's own `text`. Defined in `crates/pdf_text/src/text.rs`.

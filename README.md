@@ -16,6 +16,7 @@ A browser-first PDF redaction engine built in Rust and compiled to WebAssembly. 
 - Scanned pages redact pixel-wise: a target covering part of an image rewrites that part of the raster inside a copy-on-write copy, across raw, Flate, LZW, RunLength, ASCII85 and ASCIIHex rasters at 1, 2, 4 or 8 bits per component, CCITT G3/G4 at 1 bit per component in a gray device space, and JPEG at 8 bits per component as the sole filter, in the device, `CalGray`/`CalRGB`, `ICCBased` and `Indexed` colour spaces, honouring `/Decode`
 - An image's `/SMask` alpha and stencil `/Mask` are rewritten over the same region, so a signature composited as a flat colour plus a shape-carrying alpha is actually redacted rather than left legible
 - An image the masker cannot read is a decision, not a default: `unsupportedImageFallback` refuses the apply up front unless the caller opts into dropping the image
+- A digitally signed document is refused before anything is modified rather than quietly rewritten around its signature; `allowInvalidatingSignatures` removes the signature structures instead, and `getSignatures` reports what a document carries beforehand. No path preserves a signature, because a full save moves every byte the `/ByteRange` covers
 - Unredacted text stays searchable and selectable where the supported subset allows
 - Unsupported features return an explicit error rather than silently corrupting output
 - Deterministic full-document rewrite on every save

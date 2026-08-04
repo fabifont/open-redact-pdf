@@ -8,12 +8,34 @@ title: Redaction Workflow
 
 1. Parse the PDF structure
 2. Traverse the page tree and normalize page boxes
-3. Parse page content streams into operations
-4. Extract glyph geometry and searchable text
-5. Normalize authoring input into canonical page-space targets
-6. Remove or neutralize intersecting text, vectors, images, and annotations
-7. Paint visible redaction fills
-8. Save a new deterministic PDF
+3. Check for digital signatures before deciding what the plan should say
+4. Parse page content streams into operations
+5. Extract glyph geometry and searchable text
+6. Normalize authoring input into canonical page-space targets
+7. Remove or neutralize intersecting text, vectors, images, and annotations
+8. Paint visible redaction fills
+9. Save a new deterministic PDF
+
+## Signature pre-check
+
+Call `signatures()` / `getSignatures` on the freshly opened document, before building the plan. It is the one question whose answer changes the plan rather than the targets, and it is read-only: it never modifies the document and never costs a content-stream walk.
+
+```ts
+const signatures = getSignatures(handle)
+if (signatures.signedCount > 0) {
+  // The apply will throw unless the plan opts in. Decide here, not in a catch.
+}
+```
+
+Read `signedCount`, not `sigFlags` and not `fields.length`. A document can carry `/SigFlags 3` with nothing signed, a producer artefact that is common enough to be worth ignoring deliberately, and `fields` includes the signature fields that were never signed and the signing-in-progress reservations, neither of which is refused or stripped because neither protects anything.
+
+What `signedCount > 0` means for the apply:
+
+- Doing nothing: `apply_redactions` fails with an explicit error naming each signed field, before the document is modified. The handle is unchanged and can be saved, extracted from, or searched exactly as before.
+- Setting `allowInvalidatingSignatures: true`: the apply proceeds and destroys the signature structures, listing them in `signaturesRemoved`. There is no third outcome. A full-save rewrite relocates every byte a `/ByteRange` covers, so no plan produces a document that is both redacted and signed.
+- If `hasXfa` is also true, neither of the above applies: the apply is refused whatever the plan says, because XFA keeps form and signature state in XML this engine cannot rewrite.
+
+`signatures()` reports structure, never validity. Nothing here checks a digest, a certificate chain, or a revocation status, so a document it calls signed is one whose structure claims byte coverage. Verifying a signature is a job for a tool that does that, run against the original bytes before they reach this engine.
 
 ## Manual rectangles
 
@@ -45,6 +67,7 @@ The `mode` field on `RedactionPlan` controls the visual and structural output:
 - inline images (`BI`/`ID`/`EI`) survive a redaction elsewhere on the page unchanged; one that intersects a target fails the apply under both policies, because its samples are in the content stream rather than in a rewritable object
 - Form XObjects whose bounding quad intersects a target are redacted via per-page copy-on-write for text and vector paint, with nested Forms recursing up to depth 8. Exceeding that depth, or intersecting an Image XObject inside a Form, fails explicitly because the nested raster stream cannot yet be removed or masked safely
 - documents with hidden-by-default Optional Content Groups are refused by default so hidden-layer content cannot slip through; `sanitizeHiddenOcgs: true` opts into stripping the gated content instead
+- documents carrying a signed structure are refused before any mutation; `allowInvalidatingSignatures: true` strips the field, its signature dictionary and PKCS#7 blob, its widgets and appearance streams, and the catalog's `/Perms` and `/DSS` instead, reporting each in `signaturesRemoved`. A signature the strip cannot fully remove, because something this engine does not rewrite still reaches it, fails the apply naming the survivor rather than reporting a removal that did not happen; unlike the gates above, that one fires after mutation has begun, so reopen from the original bytes rather than saving the handle
 - optional annotation removal can strip intersecting annotation objects from touched pages
 - in `redact` mode a Helvetica label is oriented inside one concrete target quad, auto-sized from exact WinAnsi advances and AFM-derived vertical ink metrics, and coloured for contrast against the fill. Each target's own `label` wins over the plan-level `overlayText`; a label that still overflows at the smallest allowed size is clipped to that quad and reported in `overlayLabelsClipped`, while its full text stays in the text layer. Quad groups use their largest usable member instead of the union bounds; labelled arbitrary quads that are not parallelograms fail explicitly
 - label text must be encodable in `WinAnsiEncoding`; anything outside it fails the apply with `UnsupportedOption` before the document is modified
@@ -52,3 +75,5 @@ The `mode` field on `RedactionPlan` controls the visual and structural output:
 ## Save semantics
 
 The writer emits a new PDF with a full save. Rewritten content streams are FlateDecode-compressed. The output does not rely on hidden references back to the original file, and xref streams + object streams from the input are flattened into a single classic xref table with inline indirect objects.
+
+Saving is what makes a digital signature unrecoverable, and it does so on its own: `open` then `save`, with no plan and no redaction, already relocates every byte a `/ByteRange` covers. `save()` / `savePdf` is permitted on a signed document rather than refused, because refusing would make the engine unable to round-trip one for inspection, but it returns bytes and no report, so nothing warns at that point. The pre-check above is the warning.

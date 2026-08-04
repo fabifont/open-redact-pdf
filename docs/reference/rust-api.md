@@ -31,7 +31,7 @@ Methods:
 - `PdfDocument::search_regex(&self, page_index: usize, pattern: &str, options: &SearchOptions) -> PdfResult<Vec<TextMatch>>`: regular-expression search against a case-preserving index (see `SearchOptions` and the regex constraints below)
 - `PdfDocument::signatures(&self) -> PdfResult<DocumentSignatures>`: reports the digital signatures the document carries. Computed on demand and never cached, because `apply_redactions` can remove signatures and a cached answer would go stale
 - `PdfDocument::apply_redactions(&mut self, plan: RedactionPlan) -> PdfResult<ApplyReport>` — clears the per-page text cache before returning so later extractions reflect the rewritten content streams
-- `PdfDocument::save(&self) -> PdfResult<Vec<u8>>`
+- `PdfDocument::save(&self) -> PdfResult<Vec<u8>>`: emits a deterministic full-save rewrite. It invalidates every digital signature the document carries even when nothing was redacted, and it is permitted rather than refused so a signed document can still be round-tripped for inspection. There is no report to warn through, so `signatures()` is the pre-check
 
 ### `PageSize`
 

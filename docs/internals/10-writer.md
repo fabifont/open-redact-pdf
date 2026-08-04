@@ -69,6 +69,14 @@ The writer always produces a single-revision document. This is critical for secu
 - A redacted document with old revisions would leak the unredacted content to any reader that walks the chain.
 - Single revision = simpler output, no revision history, no need to preserve cross-revision invariants.
 
+**The corollary: every save invalidates every digital signature.** Not "a redaction invalidates them", every save. `PdfDocument::save` / `savePdf` on a document opened and not otherwise touched already does it, because the writer is a full rewrite and three separate mechanisms each suffice on their own:
+
+- Objects are re-emitted in `BTreeMap` order at fresh offsets, so the absolute file offsets in a `/ByteRange` stop describing the file.
+- A hex `/Contents` token is re-emitted as a literal string with octal escapes, because `PdfString` carries no hex flag (§6, "Strings"). A measured 130-byte hex token came back as 258 bytes, so the gap the `/ByteRange` brackets is the wrong width even before the offsets are considered.
+- Flattening the `Prev` chain destroys the signed byte image of an incrementally-signed document outright.
+
+None of this is fixable inside a full-save writer. Preserving a signature needs an appending writer that leaves every earlier byte alone, which is the opposite of the property this section exists to guarantee. So the engine does not try: `apply_redactions` refuses a signed document by default and strips signatures under `allow_invalidating_signatures`, and `save()` stays permitted and documented as an invalidator, with `PdfDocument::signatures()` / `getSignatures` as the pre-check. The guard in §5 is orthogonal to all of it: it stops the writer emitting a *structurally illegal* file, it never makes a signature survive.
+
 ## 8. Parse-time cleanup of dangling objects
 
 To support both the leak-prevention property and the writer's mirror-input-shape goal, the parser drops two classes of objects after their content has been consumed:
@@ -106,3 +114,4 @@ Still a one-function passthrough (`save_document` → `serialize_pdf`). It exist
 | Not dropping ObjStm containers on parse | Pre-redaction state of structural dictionaries leaks via the original compressed bytes |
 | Mismatching `W` widths in xref stream | Readers misalign rows and decode wrong offsets |
 | Forgetting to compress ObjStm bodies | Saved file is bigger than input; some readers reject uncompressed ObjStm |
+| Packing a signature dictionary into an ObjStm | Structurally illegal per ISO 32000-1 §7.5.7: a `/ByteRange` cannot bracket bytes that only exist compressed inside a container |

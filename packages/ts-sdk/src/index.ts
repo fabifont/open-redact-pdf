@@ -352,7 +352,18 @@ export function applyRedactions(handle: PdfHandle, plan: RedactionPlan): ApplyRe
   return normalizeApplyReport(requireWasm().applyRedactions(handle, plan));
 }
 
-/** Saves the current document state as a new PDF byte array. */
+/**
+ * Saves the current document state as a new PDF byte array.
+ *
+ * This invalidates every digital signature the document carries, even
+ * when nothing was redacted: the writer is a full save, so every byte a
+ * signature's `/ByteRange` covers moves. It is permitted rather than
+ * refused so a signed document can still be round-tripped for
+ * inspection, but it returns bytes and no report, so nothing warns here.
+ * Call {@link getSignatures} before saving to know whether that matters.
+ * {@link applyRedactions} does refuse, because it has a plan to opt into
+ * and a report to speak through.
+ */
 export function savePdf(handle: PdfHandle): Uint8Array {
   return requireWasm().savePdf(handle);
 }

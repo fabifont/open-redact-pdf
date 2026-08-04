@@ -429,6 +429,25 @@ impl PdfDocument {
     }
 
     /// Saves the current document state as a new deterministic full-save PDF.
+    ///
+    /// **This invalidates every digital signature the document carries**,
+    /// whether or not anything was redacted. A full save re-emits every
+    /// object at a fresh byte offset, so the absolute offsets a
+    /// `/ByteRange` names stop describing the file; a hex `/Contents`
+    /// token also comes back as a literal string of a different length,
+    /// and any `Prev` chain is flattened away. Saving is therefore
+    /// destructive to a signature in three independent ways, and an
+    /// incremental-update writer is the only shape that could preserve
+    /// one.
+    ///
+    /// It is permitted rather than refused on purpose: refusing here
+    /// would make the engine unable to round-trip a signed document for
+    /// inspection, and this call returns bytes rather than a report, so
+    /// there is no channel through which it could warn. Call
+    /// [`PdfDocument::signatures`] before saving to know whether that
+    /// matters for a given document. [`PdfDocument::apply_redactions`]
+    /// does refuse, because it has a plan to opt into and a report to
+    /// speak through.
     pub fn save(&self) -> PdfResult<Vec<u8>> {
         Ok(save_document(&self.parsed.file))
     }

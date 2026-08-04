@@ -14,6 +14,8 @@ A visible black rectangle is not a redaction unless the underlying content is re
 - Metadata and attachments can be stripped
 - Output is a single-revision PDF — no old content is accessible via a `Prev` chain
 - `FileAttachment` annotations are always removed regardless of their position
+- A document carrying a digital signature that still protects bytes is refused before any mutation, so no apply silently emits a file whose signature markers survive a rewrite that destroyed what they cover
+- Under `allow_invalidating_signatures`, every structure listed in `ApplyReport.signatures_removed` is verified absent from `file.objects` before the apply returns. A signature the strip could not fully remove fails the apply naming the surviving object, rather than reporting a removal that did not happen
 
 ## 3. What this engine does NOT guarantee
 
@@ -22,14 +24,36 @@ A visible black rectangle is not a redaction unless the underlying content is re
 - Image redaction inside a Form XObject: an intersecting inner image is rejected explicitly because nested-resource copy-on-write masking/removal is not implemented
 - Protection against PDF recovery or forensics on the original file
 
+### Digital signatures survive nothing
+
+A full-save rewrite invalidates **every** signature in the document, unconditionally, for every `/SubFilter`, whether or not anything was redacted. This is not a gap to be closed later: it is what a full-save writer is.
+
+Three independent mechanisms each destroy a signature on their own, so closing any one of them changes nothing:
+
+- **Offsets move.** A `/ByteRange` names absolute file offsets. The writer re-emits every object in `BTreeMap` order with fresh offsets, so the spans stop describing the file they live in.
+- **The gap width changes.** `PdfString` (`types.rs`) carries no hex flag and `serialize_string` always emits `(...)` with octal escapes, so a hex `/Contents` token is re-emitted as a literal string of a different length. The gap the `/ByteRange` brackets is therefore wrong independently of the offsets. See `13-limitations.md`.
+- **Revisions are flattened.** `/Prev` and `/XRefStm` are always stripped, which is a security requirement in its own right (§9). The signed byte image of an incrementally-signed document ceases to exist as a consequence.
+
+Preserving a signature would need an incremental-update writer that appends a revision and touches nothing before it, which is the opposite of the leak-prevention property this writer exists to provide. There is no reconciliation, only a choice, and the engine makes the caller make it: refuse by default, or remove under `allow_invalidating_signatures`.
+
+`save()` is the one hole left open on purpose. It is permitted on a signed document and invalidates it exactly as an apply would, with no plan to opt into and no report to warn through. Refusing there would make the engine unable to round-trip a signed document for inspection and would break the save-before / save-after byte-identity idiom the refusal tests rest on. `signatures()` is the documented pre-check; `signed_document_save_without_a_plan_is_permitted` locks the behaviour so a future change to it is deliberate.
+
+Two further limits of the policy:
+
+- Signature *validity* is never assessed. A document this engine calls signed is one whose structure says so. Nothing verifies a digest, a certificate chain, or a revocation status, and nothing is planned to.
+- An `/AcroForm /XFA` document carrying a signature is refused even under the opt-in, because XFA keeps form and signature state in XML this engine does not rewrite. Stripping its field tree would emit a document still presenting as signed at the XFA layer.
+
 ## 4. Defensive design choices
 
 - **Operator whitelist**: unknown operators on redacted pages cause hard errors rather than silently passing through
 - **Explicit unsupported errors**: unsupported stream filters or predictors, nested object streams (`parser.rs`), composite font encodings outside `Identity-H` and the four Unicode-keyed CJK CMaps, Type3 fonts, over-depth Form recursion, Form-contained images that intersect targets, and documents with off-by-default Optional Content Groups all fail explicitly. The last of these fails explicitly unless the caller opts in with `sanitizeHiddenOcgs`, which strips the hidden runs instead of refusing the document. Encrypted documents are decrypted at parse time for the handlers listed in §6 and rejected explicitly otherwise; supported text/vector Form content is redacted via per-page copy-on-write
 - **Decompression bomb protection**: 256 MiB limit on decoded stream size
 - **Page tree depth limit**: `MAX_PAGE_TREE_DEPTH = 64` prevents stack overflow from malformed trees
-- **Cycle detection**: applied in page tree traversal, `Prev` chain following, and reachable-ref collection
+- **Field tree depth limit**: `MAX_FIELD_TREE_DEPTH = 64` bounds the signature scan's `/Kids` recursion the same way
+- **Cycle detection**: applied in page tree traversal, `Prev` chain following, reachable-ref collection, and the signature field tree
 - **Conservative annotation removal**: annotations without a `Rect` are removed (except Links)
+- **Read-only gates before mutation**: the overlay-label check, the signature scan and its two refusals, the image pre-flight, and the optional-content check all run before a single byte of the document changes, so a plan rejected by any of them leaves the file byte-identical
+- **A malformed form is not an empty one**: `scan_signatures` returns `Corrupt` on a `/Fields` that is not an array, a `/Kids` entry that is not a reference, a cycle, or an over-deep tree, instead of the `Ok` on an unreadable catalog that the optional-content gate returns. Reading a broken `/AcroForm` as "no signatures" is the one wrong answer that fails silently
 
 ## 5. The "fail explicitly" philosophy
 
@@ -102,6 +126,9 @@ Writing encrypted PDFs is out of scope: the save path always emits a plaintext, 
 - **Quad intersection uses AABB approximation**: for rotated quads, narrow slivers may be missed
 - **Glyph names outside the Adobe Glyph List subset**: a `/Differences` entry naming a glyph the in-tree AGL subset does not carry decodes to `U+FFFD`, so that character cannot be found by text search. Geometry-based targeting still covers it
 - **Text in invisible mode (`Tr=3`)**: included in glyphs for redaction but excluded from search results — this is correct behavior, since you must be able to redact what you cannot see
+- **`save()` invalidates signatures silently**: it is permitted on a signed document, carries no report, and emits a file whose `/ByteRange` spans no longer describe it. Call `signatures()` first; see §3
+- **The signature strip can fail after mutation has begun**: `verify_signatures_removed` runs after the unlink-and-sweep, and a reference from a structure this engine does not rewrite (a tagged document's `/StructTreeRoot` reaching a widget through an `/OBJR` is the ordinary case) keeps the signature alive and fails the apply. That is the safe direction, a refusal rather than a false report, but it is a refusal the caller receives with the handle already partly rewritten. It joins the pre-existing mid-apply class: a `DCTDecode` image that only fails once decoded, an unsupported operator, and an unreadable font. Reopen from the original bytes rather than saving the handle
+- **Signature detection is structural, never cryptographic**: no digest is checked, no certificate chain is built, and no revocation status is consulted. `signed` means the document's structure claims coverage, which is all a full-save writer needs to know and all the engine ever asks
 
 ## 8. Why it was coded this way
 
@@ -118,3 +145,7 @@ Writing encrypted PDFs is out of scope: the save path always emits a plaintext, 
 | Not recursing into a redacted Form's own Form invocations | Content nested one level deeper escapes redaction |
 | Not stripping `Prev` from saved files | Entire pre-redaction document accessible via `Prev` chain |
 | Not removing `FileAttachment` annotations | Attached files survive redaction intact |
+| Letting a signed document through without refusing or stripping | Output carries signature markers over content they no longer describe: the file presents as signed, the signer's certificate chain and name ship inside it, and a reader reports tampering rather than absence |
+| Deleting a signature's `/V` while leaving the field, or unlinking the field without sweeping the objects | The PKCS#7 blob stays in the saved bytes, because the writer emits every entry of `file.objects` with no reachability filter |
+| Reporting `signatures_removed` without verifying the objects are gone | A caller told the certificate was destroyed stops looking for it, while it is still in the file |
+| Refusing on `/SigFlags`, or on an unsigned `/FT /Sig` field | Every ordinary e-signature template is rejected, callers set `allowInvalidatingSignatures` unconditionally, and the option stops meaning anything |

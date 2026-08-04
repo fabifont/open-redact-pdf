@@ -42,6 +42,8 @@ Spec references use ISO 32000-1:2008 section numbers.
 | Inline images | ISO 32000 8.9.7 | `crates/pdf_content/src/content.rs` | `capture_inline_image` |
 | XObjects | ISO 32000 8.8 | `crates/pdf_redact/src/redact.rs` | `load_xobjects`, `XObjectKind` |
 | Annotations | ISO 32000 12.5 | `crates/pdf_redact/src/redact.rs` | `remove_annotations` |
+| Interactive form field tree | ISO 32000 12.7.3 | `crates/pdf_objects/src/signatures.rs` | `scan_signatures` (`/Kids` walk, `/FT` inherited through `/Parent`) |
+| Digital signatures | ISO 32000 12.8 | `crates/pdf_objects/src/signatures.rs`, `crates/pdf_redact/src/redact.rs` | `SignatureScan`, `SignatureEntry`, `reject_signed_document`, `strip_signatures` |
 | Path construction | ISO 32000 8.5.2 | `crates/pdf_content/src/content.rs` | `PathSegment` enum |
 | Path painting | ISO 32000 8.5.3 | `crates/pdf_content/src/content.rs` | `PaintOperator` enum |
 | Marked content | ISO 32000 14.6 | `crates/pdf_content/src/content.rs` | `BMC`/`BDC`/`EMC` passthrough |
@@ -53,10 +55,10 @@ Spec references use ISO 32000-1:2008 section numbers.
 The following PDF features are explicitly out of scope. Encountering any of these in a document will result in an explicit error or silent passthrough, depending on the subsystem. No partial or best-effort support is provided.
 
 - **Encryption** (ISO 32000 7.6) — standard security handler, public-key security handler, and crypt filters are all unsupported. Any `Encrypt` key in the trailer causes rejection.
-- **Digital signatures** (ISO 32000 12.8) — signature fields and signature dictionaries are not validated or preserved in any meaningful way.
+- **Digital signature verification** (ISO 32000 12.8): no signature is ever validated. Nothing here parses a PKCS#7 blob, checks a digest, builds a certificate chain, or consults a revocation list, and no plan option turns that on. What *is* implemented is structural: signature fields, signature dictionaries, catalog `/Perms /DocMDP` and `/UR3`, and `/DSS` are found by `scan_signatures` and reported through `signatures()`; a document carrying at least one signed structure is refused before anything is modified; and `allowInvalidatingSignatures` removes those structures instead. Preservation is impossible rather than unimplemented: the writer is a full-save rewrite, so every `/ByteRange` in the file stops describing the file it lives in. That applies to `save()` on its own as much as to a redaction. See `docs/reference/supported-subset.md` for the exact predicate and `12-security-model.md §3` for what it does and does not promise.
 - **Optional content / layers** (ISO 32000 8.11) — optional content groups (OCGs) are inspected at the catalog level to reject documents with hidden-by-default layers. Callers can opt in via `sanitize_hidden_ocgs` to strip `BDC /OC /<name> ... EMC` content gated by hidden OCGs before redaction. Optional content membership dictionaries (OCMDs) are not yet tracked — pages that rely on them for visibility fall back to the rejection path.
 - **JavaScript actions** (ISO 32000 12.6.4.16) — no JavaScript engine is present. JavaScript actions are passed through unexamined.
-- **Forms / AcroForms** (ISO 32000 12.7) — interactive form fields, widget annotations, and form data are not extracted, filled, or redacted at the field level.
+- **Forms / AcroForms** (ISO 32000 12.7): form fields are not extracted, filled, or redacted at the field level, and field values are not searched. The field tree itself *is* walked, but for one question only: `scan_signatures` descends `/AcroForm /Fields` through `/Kids` with `/FT` inherited through `/Parent`, to find fields whose effective `/FT` is `/Sig`. Every other field type is passed over, and a widget annotation is otherwise handled by the geometric annotation sweep, which reads `/Rect` and `/Subtype` and never `/FT`, `/V`, or `/T`. XFA form state is XML this engine does not rewrite at all; an XFA document carrying a signature is refused outright.
 - **Multimedia** (ISO 32000 13) — sound, video, 3D, and rich media annotations are not interpreted.
 - **Transparency and blending** (ISO 32000 11) — transparency groups, soft masks, and blend modes are parsed as content operators but their effect on rendering is not modeled.
 - **Type3 fonts** (ISO 32000 9.6.5) — glyph procedures defined as content streams are not executed.
