@@ -9148,6 +9148,21 @@ fn strip_and_save(
     (report.signatures_removed, report.annotations_removed, saved)
 }
 
+/// The same document saved without applying anything.
+///
+/// Every absence assertion in these tests is measured against one of
+/// these: a marker that was never in the saved bytes proves nothing by
+/// being gone afterwards, and the markers are spelled the way the
+/// *writer* emits them, not the way the builder wrote them, so a control
+/// is also what catches a marker whose spelling only ever matched the
+/// input.
+fn control_save(bytes: &[u8]) -> Vec<u8> {
+    PdfDocument::open(bytes)
+        .expect("the control document should open")
+        .save()
+        .expect("the control save should succeed")
+}
+
 /// Every marker a stripped signature must take out of the saved bytes.
 /// `\253` is how the serializer spells the `0xAB` bytes of the hex
 /// `/Contents` blob: the parser reads the hex token into a string and
@@ -9305,10 +9320,7 @@ fn stripped_signature_contents_absent_from_saved_bytes() {
     // BYTES, and greps the untouched save first so the absence below
     // cannot pass vacuously.
     let bytes = fixture("signed-approval.pdf");
-    let control = PdfDocument::open(&bytes)
-        .expect("should open")
-        .save()
-        .expect("the control save should succeed");
+    let control = control_save(&bytes);
     let mut markers = SIGNATURE_BYTE_MARKERS.to_vec();
     markers.push(b"Signed by Test Signer");
     assert_markers_present(&control, &markers, "an unstripped save");
@@ -9340,10 +9352,7 @@ fn stripped_certification_clears_catalog_perms() {
         "",
     );
     let markers: [&[u8]; 4] = [b"/Perms", b"/DocMDP", b"/TransformMethod", b"/SigRef"];
-    let control = PdfDocument::open(&bytes)
-        .expect("should open")
-        .save()
-        .expect("the control save should succeed");
+    let control = control_save(&bytes);
     assert_markers_present(&control, &markers, "an unstripped certification save");
 
     let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
@@ -9354,6 +9363,7 @@ fn stripped_certification_clears_catalog_perms() {
     );
     assert_markers_absent(&saved, &markers, "the stripped certification save");
     assert_markers_absent(&saved, &SIGNATURE_BYTE_MARKERS, "the stripped save");
+    assert_signature_objects_swept(&saved, &[6, 7, 8]);
 }
 
 #[test]
@@ -9376,10 +9386,7 @@ fn stripped_signature_removes_dss() {
         ],
     );
     let markers: [&[u8]; 4] = [b"/VRI", b"/Certs", b"ORP FIXTURE CERT BLOB", b"/DSS"];
-    let control = PdfDocument::open(&bytes)
-        .expect("should open")
-        .save()
-        .expect("the control save should succeed");
+    let control = control_save(&bytes);
     assert_markers_present(&control, &markers, "an unstripped DSS save");
 
     let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
@@ -9400,12 +9407,17 @@ fn usage_rights_only_document_refuses_and_strips() {
             && message.contains("allowInvalidatingSignatures"),
         "got: {message}"
     );
+    // This signature has no field, so it has no /T to be named by. The
+    // refusal says what it is instead of leaving a blank slot in the
+    // list, and the wording is a deliberate label rather than a derived
+    // Debug spelling, so it is pinned here rather than left to a report.
+    assert!(
+        message.contains("<unnamed usage rights signature>"),
+        "an unnamed signature should be named by what it is, got: {message}"
+    );
 
     let markers: [&[u8]; 4] = [b"/Perms", b"/UR3", b"/ByteRange", b"Test Signer"];
-    let control = PdfDocument::open(&bytes)
-        .expect("should open")
-        .save()
-        .expect("the control save should succeed");
+    let control = control_save(&bytes);
     assert_markers_present(&control, &markers, "an unstripped UR3 save");
 
     let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
@@ -9429,10 +9441,7 @@ fn invisible_signature_refuses_redaction() {
     let message = refusal_message(&bytes, signed_text_plan());
     assert!(message.contains("Signature1"), "got: {message}");
 
-    let control = PdfDocument::open(&bytes)
-        .expect("should open")
-        .save()
-        .expect("the control save should succeed");
+    let control = control_save(&bytes);
     assert_markers_present(&control, &SIGNATURE_BYTE_MARKERS, "an unstripped save");
 
     let (removed, annotations_removed, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
@@ -9462,6 +9471,13 @@ fn doc_timestamp_refuses_redaction() {
     let message = refusal_message(&bytes, signed_text_plan());
     assert!(message.contains("Timestamp"), "got: {message}");
 
+    let markers: [&[u8]; 4] = [b"/ByteRange", b"/DocTimeStamp", b"/AcroForm", b"/SigFlags"];
+    assert_markers_present(
+        &control_save(&bytes),
+        &markers,
+        "an unstripped timestamp save",
+    );
+
     let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
     assert_eq!(removed.len(), 1, "got {removed:?}");
     assert_eq!(
@@ -9469,11 +9485,7 @@ fn doc_timestamp_refuses_redaction() {
         open_redact_pdf::SignatureKind::DocTimeStamp
     );
     assert_eq!(removed[0].widgets_removed, 0);
-    assert_markers_absent(
-        &saved,
-        &[b"/ByteRange", b"/DocTimeStamp", b"/AcroForm", b"/SigFlags"],
-        "the stripped timestamp save",
-    );
+    assert_markers_absent(&saved, &markers, "the stripped timestamp save");
     assert_signature_objects_swept(&saved, &[6, 7]);
 }
 
@@ -9502,20 +9514,19 @@ fn nested_signature_field_is_detected_and_stripped() {
         "the refusal should name the fully qualified field, got: {message}"
     );
 
+    let markers: [&[u8]; 4] = [b"(Sigs)", b"(Alice)", b"/AcroForm", b"/SigFlags"];
+    assert_markers_present(&control_save(&bytes), &markers, "an unstripped nested save");
+
     let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
     assert_eq!(removed.len(), 1, "got {removed:?}");
     assert_eq!(removed[0].field_name.as_deref(), Some("Sigs.Alice"));
-    assert_markers_absent(
-        &saved,
-        &[
-            b"(Sigs)",
-            b"(Alice)",
-            b"/Kids [7 0 R]",
-            b"/AcroForm",
-            b"/SigFlags",
-        ],
-        "the stripped nested save",
-    );
+    // The parent's /Kids entry is no longer asserted through a literal
+    // "/Kids [7 0 R]": that marker's spacing is a serializer detail, and
+    // a bare "/Kids" cannot be asserted absent at all because the page
+    // tree has one. `assert_signature_objects_swept` covers the same
+    // ground and cannot go stale, since it proves no "7 0 R" is left
+    // anywhere in the file, /Kids included.
+    assert_markers_absent(&saved, &markers, "the stripped nested save");
     assert_signature_objects_swept(&saved, &[6, 7, 8, 9]);
 }
 
@@ -9538,17 +9549,22 @@ fn split_field_and_widget_are_both_removed() {
             signature_appearance_object(),
         ],
     );
+    let extra: [&[u8]; 2] = [b"/Annots", b"Signed by Test Signer"];
+    let control = control_save(&bytes);
+    assert_markers_present(
+        &control,
+        &SIGNATURE_BYTE_MARKERS,
+        "an unstripped split save",
+    );
+    assert_markers_present(&control, &extra, "an unstripped split save");
+
     let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
 
     assert_eq!(removed.len(), 1, "got {removed:?}");
     assert_eq!(removed[0].field_name.as_deref(), Some("Signature1"));
     assert_eq!(removed[0].widgets_removed, 1);
     assert_markers_absent(&saved, &SIGNATURE_BYTE_MARKERS, "the stripped split save");
-    assert_markers_absent(
-        &saved,
-        &[b"/Kids [7 0 R]", b"/Annots", b"Signed by Test Signer"],
-        "the stripped split save",
-    );
+    assert_markers_absent(&saved, &extra, "the stripped split save");
     assert_signature_objects_swept(&saved, &[6, 7, 8, 9]);
 }
 
@@ -9612,10 +9628,7 @@ fn malformed_byte_range_refuses() {
     assert!(message.contains("Signature1"), "got: {message}");
 
     let markers: [&[u8]; 3] = [b"Test Signer", b"/Type /Sig", b"/AcroForm"];
-    let control = PdfDocument::open(&bytes)
-        .expect("should open")
-        .save()
-        .expect("the control save should succeed");
+    let control = control_save(&bytes);
     assert_markers_present(&control, &markers, "an unstripped malformed-range save");
 
     let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
@@ -9668,10 +9681,7 @@ fn signature_widget_is_not_double_counted() {
         allow_invalidating_signatures: Some(true),
         ..Default::default()
     };
-    let control = PdfDocument::open(&bytes)
-        .expect("should open")
-        .save()
-        .expect("the control save should succeed");
+    let control = control_save(&bytes);
     assert_markers_present(&control, &SIGNATURE_BYTE_MARKERS, "an unstripped save");
 
     let (removed, annotations_removed, saved) = strip_and_save(&bytes, plan);
@@ -9738,23 +9748,26 @@ fn stripping_a_signature_leaves_the_rest_of_the_form_alone() {
             b"<< /Font << /Helv 5 0 R >> >>".to_vec(),
         ],
     );
+    let doomed: [&[u8]; 5] = [
+        br"\253\253\253\253",
+        b"Test Signer",
+        b"/ByteRange",
+        b"/Type /Sig",
+        // The flag goes even though the form stays: the document is no
+        // longer signed and must not keep saying it is.
+        b"/SigFlags",
+    ];
+    assert_markers_present(
+        &control_save(&bytes),
+        &doomed,
+        "an unstripped mixed-form save",
+    );
+
     let (removed, annotations_removed, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
 
     assert_eq!(removed.len(), 1, "got {removed:?}");
     assert_eq!(annotations_removed, 0);
-    assert_markers_absent(
-        &saved,
-        &[
-            br"\253\253\253\253",
-            b"Test Signer",
-            b"/ByteRange",
-            b"/Type /Sig",
-            // The flag goes even though the form stays: the document is
-            // no longer signed and must not keep saying it is.
-            b"/SigFlags",
-        ],
-        "the stripped mixed-form save",
-    );
+    assert_markers_absent(&saved, &doomed, "the stripped mixed-form save");
     assert_markers_present(
         &saved,
         &[b"/AcroForm", b"/FT /Tx", b"(Name)", b"/DR", b"/Helv"],
@@ -9849,10 +9862,7 @@ fn tagged_document_without_the_back_reference_still_strips_clean() {
     // rejecting every tagged-shaped document rather than the ones it
     // genuinely cannot clean.
     let bytes = build_tagged_signed_pdf(false);
-    let control = PdfDocument::open(&bytes)
-        .expect("should open")
-        .save()
-        .expect("the control save should succeed");
+    let control = control_save(&bytes);
     assert_markers_present(&control, &SIGNATURE_BYTE_MARKERS, "an unstripped save");
 
     let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
@@ -9955,14 +9965,18 @@ fn perms_carrying_an_unrelated_key_survives_with_the_signature_one_gone() {
         "/Perms << /DocMDP 7 0 R /ORPFixtureUnrelated (keep me) >>",
         "",
     );
+    let doomed: [&[u8]; 3] = [b"/DocMDP", b"/TransformMethod", b"Test Signer"];
+    assert_markers_present(
+        &control_save(&bytes),
+        &doomed,
+        "an unstripped mixed-perms save",
+    );
+
     let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
 
     assert_eq!(removed.len(), 1, "got {removed:?}");
-    assert_markers_absent(
-        &saved,
-        &[b"/DocMDP", b"/TransformMethod", b"Test Signer"],
-        "the stripped mixed-perms save",
-    );
+    assert_markers_absent(&saved, &doomed, "the stripped mixed-perms save");
+    assert_signature_objects_swept(&saved, &[6, 7, 8]);
     assert_markers_present(
         &saved,
         &[b"/Perms", b"/ORPFixtureUnrelated", b"(keep me)"],
