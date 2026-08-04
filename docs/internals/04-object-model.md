@@ -239,7 +239,66 @@ The performance cost of `BTreeMap` (O(log n) vs. O(1) average for `HashMap`) is 
 
 ---
 
-## 6. What breaks if you change this carelessly
+## 6. The signature field tree (`signatures.rs`)
+
+A PDF's interactive form fields live in a second tree, rooted at the catalog's `/AcroForm /Fields` rather than at `/Pages`. `crates/pdf_objects/src/signatures.rs` walks it the way `collect_pages` (see `03-parsing-model.md §5`) walks the page tree, and for a related reason: a signature is the one structure a full-file rewrite necessarily destroys, so the pipeline must be able to find every one of them before it changes a byte.
+
+```rust
+pub const MAX_FIELD_TREE_DEPTH: usize = 64;
+
+pub fn scan_signatures(file: &PdfFile, pages: &[PageInfo])
+    -> PdfResult<SignatureScan>
+```
+
+The scan is read-only. It returns a `SignatureScan`: a `Vec<SignatureEntry>` plus the document-level evidence (`acroform_ref`, `sig_flags`, `has_xfa`, `perms_doc_mdp`, `perms_ur3`, `dss_ref`) and three queries — `signed_count()`, `unsigned_field_count()`, and `is_signed()`, which is the refusal predicate.
+
+### The walk
+
+Recursive over `/Kids`, cycle-guarded with a `BTreeSet<ObjectRef>` and depth-capped at `MAX_FIELD_TREE_DEPTH = 64`, mirroring the page tree exactly.
+
+**`/FT` is inheritable** (ISO 32000-1 § 12.7.3.1). A terminal signature field may carry no `/FT` of its own and take it from an ancestor through `/Parent`, so the walk carries the effective `/FT` downward instead of reading it per node. A walk that only looked at each node's own `/FT` would miss every nested signature.
+
+**Both field/widget shapes** (§ 12.5.6.19). In the *merged* shape one dictionary is both the field and its widget annotation, and its own `ObjectRef` is its widget ref. In the *split* shape the field has `/Kids` holding widget dictionaries that point back with `/Parent`. A kid counts as a widget of its parent when it has `/Subtype /Widget` and none of `/T`, `/FT`, `/Kids`; otherwise it is a field in its own right and the walk recurses into it.
+
+**The name** is the `/T` chain joined with `.`, so a field `Alice` under a parent `Sigs` is `Sigs.Alice`. `/T` is optional at every level, so the name is `Option<String>`.
+
+**`page_index` and `bbox`** come from matching the entry's widget refs against `PageInfo.annotation_refs` and reading that widget's `/Rect`. Both are decoration: detection is field-tree driven and geometry-independent. A widget with `/Rect [0 0 0 0]`, or a `/DocTimeStamp` with no widget at all, is detected exactly like one that draws a visible stamp.
+
+### The predicate
+
+An entry is `signed` when it is a field with an effective `/FT /Sig` whose `/V` resolves to a dictionary with a well-formed `/ByteRange` and a present, non-zero `/Contents`, or when it is a catalog `/Perms /DocMDP` or `/UR3` dictionary carrying a `/ByteRange`. **Well-formed `/ByteRange`** means exactly four non-negative integers with `b > 0` and `c > b`; the natural fifth check, `c + d <= filesize`, is not implementable here because `PdfFile` keeps objects, not the bytes they came from.
+
+Two edges decide the false-positive and false-negative directions deliberately:
+
+- An all-zero `/ByteRange` or an all-zero `/Contents` is a **signing-in-progress reservation**: `SignatureKind::Placeholder`, `signed: false`. It protects nothing, so treating it as a signature would be a false positive.
+- A `/ByteRange` that is present but **malformed** (wrong arity, negative, `c <= b`) counts as **signed**. A document that claims to be signed and contradicts itself is exactly what explicit failure is for.
+
+`/FT /Sig` with no `/V` is `SignatureKind::Unsigned` and never counts as signed. `/SigFlags` is recorded as evidence and is never the trigger: `/SigFlags 3` with an empty `/Fields` is a real producer artifact, and a genuinely signed document may omit the key entirely.
+
+### Leniency, and why it differs from the optional-content gate
+
+`reject_hidden_optional_content` returns `Ok(())` when it cannot read the catalog. That is safe for layers and dangerous for signatures, because a malformed form that reads as "no signatures" silently loses the refusal. So:
+
+| Input | Result |
+|---|---|
+| No `/AcroForm`, or no `/Fields` | Empty scan, no error |
+| `/Fields` present but not an array after resolve | `Corrupt` |
+| A `/Fields` or `/Kids` entry that is not a reference | `Corrupt` |
+| A field reference that does not resolve | `MissingObject` (propagated) |
+| Cycle in `/Kids`, or depth past the cap | `Corrupt` |
+| `/Perms` present but not a dictionary | `Corrupt` |
+
+The evidence-only reads — `/SigFlags`, `/XFA`, `/DSS`, a widget `/Rect` — are the exception and stay lenient, because none of them can turn a signature into a non-signature.
+
+### Kinds
+
+`SignatureKind` serializes as camelCase (`approval`, `certification`, `docTimeStamp`, `usageRights`, `placeholder`, `unsigned`). A `/Type /DocTimeStamp` or `/SubFilter /ETSI.RFC3161` value is a `DocTimeStamp`; a value carrying a `/Reference` with `/TransformMethod /DocMDP`, or named by catalog `/Perms /DocMDP`, is a `Certification` and reports its `/TransformParams /P` in `doc_mdp_permissions`; `/UR` or `/UR3` is `UsageRights`; anything else signed is an `Approval`.
+
+A `/Perms` signature and a field's `/V` routinely name the same object — that is the normal shape of a certification signature — so a `/Perms` entry is only added when no field entry already reports that object. A `/Perms` signature with no field anywhere (the Reader-enabling `/UR3` case) yields an entry with `field_ref: None`, which is why walking `/AcroForm /Fields` alone is not sufficient.
+
+---
+
+## 7. What breaks if you change this carelessly
 
 | Change | Consequence |
 |---|---|
@@ -252,3 +311,7 @@ The performance cost of `BTreeMap` (O(log n) vs. O(1) average for `HashMap`) is 
 | Change `take(limit + 1)` to `take(limit)` | A stream of exactly `limit` bytes returns without error even if the decompressor has more data to produce; the cap becomes silent truncation rather than an error |
 | Not updating `Length` before serializing streams | The serialized `Length` value may be stale (e.g., after redaction shrinks a content stream); readers that trust `Length` exactly will misparse subsequent objects |
 | Eager resolution in `resolve` (follow chains) | Breaks on any compliant PDF where the spec would require a direct reference (e.g., `Length` must resolve to an integer, not to a reference to an integer); also enables infinite loop on adversarial input |
+| Make `scan_signatures` read `/FT` per node instead of inheriting it | Every signature in a nested field tree becomes invisible, and a signed document reads as unsigned |
+| Make a malformed `/AcroForm` return an empty scan instead of `Corrupt` | A document can hide its signatures behind one broken key and pass the refusal gate |
+| Key detection on `/SigFlags`, or on a widget's `/Rect` being non-empty | False positives on the `/SigFlags 3` with empty `/Fields` producer artifact, and false negatives on invisible and widget-less signatures |
+| Drop the `/Perms` half of the scan | `/UR3` and `/DocMDP` documents with no signature field at all read as unsigned |

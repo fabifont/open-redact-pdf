@@ -8797,3 +8797,98 @@ fn built_signed_pdf_opens_and_splices_entries() {
         "the spliced catalog fragment should land in the parsed catalog"
     );
 }
+
+/// Scans a fixture end to end, from bytes through the parser to the
+/// signature scan, so the walk is exercised against real parsed objects
+/// rather than the hand-built dictionaries the unit tests use.
+fn scan_fixture(name: &str) -> pdf_objects::SignatureScan {
+    let bytes = fixture(name);
+    let parsed = parse_pdf(&bytes).unwrap_or_else(|error| panic!("{name} should parse: {error:?}"));
+    pdf_objects::scan_signatures(&parsed.file, &parsed.pages)
+        .unwrap_or_else(|error| panic!("{name} should scan: {error:?}"))
+}
+
+#[test]
+fn signed_approval_fixture_scans_as_a_signed_approval() {
+    let scan = scan_fixture("signed-approval.pdf");
+
+    assert_eq!(scan.entries.len(), 1, "got {:?}", scan.entries);
+    let entry = &scan.entries[0];
+    assert_eq!(entry.kind, pdf_objects::SignatureKind::Approval);
+    assert!(entry.signed, "the fixture's /ByteRange is well formed");
+    assert_eq!(entry.name.as_deref(), Some("Signature1"));
+    assert_eq!(entry.field_ref, Some(pdf_objects::ObjectRef::new(6, 0)));
+    assert_eq!(entry.value_ref, Some(pdf_objects::ObjectRef::new(7, 0)));
+    assert_eq!(
+        entry.widget_refs,
+        vec![pdf_objects::ObjectRef::new(6, 0)],
+        "the fixture merges the widget into the field dictionary"
+    );
+    assert_eq!(
+        entry.page_index,
+        Some(0),
+        "the widget is in the first page's /Annots"
+    );
+    let bbox = entry.bbox.expect("the widget carries a /Rect");
+    assert!(
+        (bbox.x - 100.0).abs() < 0.01 && (bbox.width - 200.0).abs() < 0.01,
+        "the bbox should be the widget /Rect, got {bbox:?}"
+    );
+    assert_eq!(scan.sig_flags, Some(3));
+    assert!(scan.is_signed());
+    assert_eq!(scan.signed_count(), 1);
+}
+
+#[test]
+fn unsigned_sig_field_fixture_scans_as_unsigned() {
+    let scan = scan_fixture("unsigned-sig-field.pdf");
+
+    assert_eq!(scan.entries.len(), 1, "got {:?}", scan.entries);
+    let entry = &scan.entries[0];
+    assert_eq!(entry.kind, pdf_objects::SignatureKind::Unsigned);
+    assert!(!entry.signed);
+    assert_eq!(entry.value_ref, None);
+    assert_eq!(
+        entry.page_index,
+        Some(0),
+        "an unsigned field still has a widget on the page"
+    );
+    assert!(
+        !scan.is_signed(),
+        "a signature field that was never signed protects nothing"
+    );
+    assert_eq!(scan.unsigned_field_count(), 1);
+    assert_eq!(scan.sig_flags, Some(1));
+}
+
+#[test]
+fn usage_rights_fixture_scans_from_the_catalog_perms() {
+    let scan = scan_fixture("usage-rights-ur3.pdf");
+
+    assert_eq!(scan.entries.len(), 1, "got {:?}", scan.entries);
+    let entry = &scan.entries[0];
+    assert_eq!(entry.kind, pdf_objects::SignatureKind::UsageRights);
+    assert!(entry.signed);
+    assert_eq!(
+        entry.field_ref, None,
+        "this document has no form field at all, which is the point of it"
+    );
+    assert_eq!(entry.value_ref, Some(pdf_objects::ObjectRef::new(6, 0)));
+    assert_eq!(scan.perms_ur3, Some(pdf_objects::ObjectRef::new(6, 0)));
+    assert_eq!(scan.acroform_ref, None);
+    assert!(
+        scan.is_signed(),
+        "a scan that only walked /AcroForm /Fields would miss this entirely"
+    );
+}
+
+#[test]
+fn unsigned_corpus_fixture_scans_empty() {
+    let scan = scan_fixture("simple-text.pdf");
+
+    assert!(scan.entries.is_empty(), "got {:?}", scan.entries);
+    assert!(!scan.is_signed());
+    assert_eq!(scan.sig_flags, None);
+    assert!(!scan.has_xfa);
+    assert_eq!(scan.dss_ref, None);
+}

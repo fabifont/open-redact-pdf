@@ -5,6 +5,7 @@ pub mod error;
 pub mod parser;
 pub mod pubsec;
 pub mod serializer;
+pub mod signatures;
 pub mod stream;
 pub mod types;
 
@@ -15,6 +16,9 @@ pub use parser::{
     parse_pdf_with_password,
 };
 pub use serializer::{serialize_dictionary, serialize_pdf, serialize_string, serialize_value};
+pub use signatures::{
+    MAX_FIELD_TREE_DEPTH, SignatureEntry, SignatureKind, SignatureScan, scan_signatures,
+};
 pub use stream::{decode_stream, flate_encode};
 pub use types::{
     ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfStream, PdfString, PdfValue, XrefEntry,

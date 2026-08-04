@@ -12,6 +12,9 @@ A rectangle whose sides are parallel to the x and y axes, used to approximate th
 ### BT / ET (Begin Text / End Text)
 Operator pair that brackets a text object in a **content stream**. `BT` resets the **text matrix** and **line matrix** to the identity matrix but does not reset font, size, or spacing parameters. `ET` is a no-op in this engine. See `06-text-system.md` for why `BT` must not reset the full text state.
 
+### ByteRange
+An array of four integers in a **signature dictionary**, `[a b c d]`, naming the two spans of the file the signature covers: bytes `a`..`a+b` and `c`..`c+d`. The gap between them is the `/Contents` hex string holding the signature blob, which cannot cover itself. Because the spans are absolute file offsets, any full-file rewrite invalidates them. The engine treats a range as well-formed when it is exactly four non-negative integers with `b > 0` and `c > b`; all-zero means a signing-in-progress reservation, and any other malformed shape counts as signed. See `04-object-model.md §6`.
+
 ### CID (Character Identifier)
 A numeric index into a **composite font**'s character set. With `Identity-H` encoding, the CID is the two-byte big-endian integer read directly from the string operand. CIDs are mapped to Unicode via the **ToUnicode** CMap.
 
@@ -35,6 +38,9 @@ The accumulated affine matrix that maps **user space** coordinates to **device s
 
 ### Device space
 The final output coordinate system — pixels on a screen or dots on a printer. In this engine, content is not rendered to device pixels; the engine's equivalent terminal space is **normalized page space**.
+
+### DocMDP
+Document Modification Detection and Prevention: the transform method of a certification signature, the one signature that declares which later changes are permitted. It appears as a `/Reference` entry with `/TransformMethod /DocMDP` inside the **signature dictionary**, and the certified document's catalog names that same dictionary from `/Perms /DocMDP`. Its `/TransformParams /P` is 1 (no changes allowed), 2 (form fill-in and signing) or 3 (also annotations), recorded by the scan as `doc_mdp_permissions`. Compare `/UR3`, the usage-rights entry that enables Reader features rather than restricting changes.
 
 ### Embedded file
 A file attached to a PDF document via the `Names/EmbeddedFiles` name tree. Embedded files exist outside the **content stream** and are invisible to content-stream redaction. The engine always removes them when `strip_attachments` is enabled.
@@ -107,6 +113,12 @@ A dictionary on a page (or inherited from a page tree ancestor) that maps resour
 
 ### Rotate
 An integer page entry (0, 90, 180, or 270) specifying the clockwise rotation to apply when displaying the page. The engine applies this rotation inside **`PageBox::normalized_transform()`** so that all output coordinates are in a consistent frame. See `05-graphics-state.md §6`.
+
+### Signature dictionary
+The value of a **signature field**'s `/V`: the dictionary holding the signature itself. Its `/ByteRange` names the spans of the file covered, `/Contents` holds the PKCS#7 blob (which carries the signer's certificate chain, and usually a name and an email address), and `/SubFilter` names the format — `adbe.pkcs7.detached` for an ordinary signature, `ETSI.RFC3161` for a document timestamp. It may also carry `/Reference` entries declaring a transform method such as **DocMDP** or `/UR3`. A signature dictionary is never packed into an **object stream**, because its `/ByteRange` has to bracket the literal bytes of its own `/Contents`. See `10-writer.md`.
+
+### Signature field
+An interactive form field whose effective `/FT` is `/Sig`, reached from the catalog's `/AcroForm /Fields` and possibly nested under parent fields. `/FT` is inheritable through `/Parent`, so a terminal signature field may carry no `/FT` of its own. The field may be *merged* with its widget annotation into one dictionary or *split* from it through `/Kids`. A field with no `/V` has never been signed and protects nothing. The engine walks these in `crates/pdf_objects/src/signatures.rs`; see `04-object-model.md §6`.
 
 ### Simple font (Type1, TrueType)
 A font that uses one byte per glyph code. Width data comes from the `Widths` array indexed by `code - FirstChar`. This engine decodes simple font text as ASCII; non-ASCII codes without a `ToUnicode` map produce replacement characters.
