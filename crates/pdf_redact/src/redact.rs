@@ -405,7 +405,7 @@ pub fn apply_redactions(
     // its copy, leaving the redacted pixels or the redacted operations
     // recoverable from the saved bytes.
     if !cowed_image_originals.is_empty() {
-        prune_unreferenced_images(file, &cowed_image_originals);
+        prune_unreferenced_objects(file, &cowed_image_originals);
     }
     report_surviving_originals(file, &displaced_originals, &mut report.warnings);
 
@@ -511,7 +511,7 @@ fn validate_overlay_labels(plan: &NormalizedRedactionPlan) -> PdfResult<()> {
 /// a dead image would keep a replaced alpha alive; ignoring a reference
 /// from a live one would drop the alpha of an image another page still
 /// draws.
-fn prune_unreferenced_images(file: &mut PdfFile, candidates: &BTreeSet<ObjectRef>) {
+fn prune_unreferenced_objects(file: &mut PdfFile, candidates: &BTreeSet<ObjectRef>) {
     let mut dead: BTreeSet<ObjectRef> = BTreeSet::new();
     loop {
         let mut still_referenced: BTreeSet<ObjectRef> = BTreeSet::new();
@@ -709,7 +709,7 @@ struct MaskGroup<'a> {
     original_ref: ObjectRef,
     pixel_rects: &'a [crate::image_mask::ImagePixelRect],
     xobject_names: &'a BTreeSet<String>,
-    /// Refs the later [`prune_unreferenced_images`] sweep should
+    /// Refs the later [`prune_unreferenced_objects`] sweep should
     /// consider: the base image, every alpha stream hanging off it, and
     /// the resource dictionaries the rewire cloned past. The alpha refs
     /// are recorded even when the group fails, because the sweep only
