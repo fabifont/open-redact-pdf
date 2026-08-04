@@ -63,6 +63,15 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 - **positional-word-gaps.pdf** — word gaps expressed purely by `Td` positioning, with no space glyph anywhere in the content stream
 - **tj-kerned-words.pdf** — the same gaps expressed as `TJ` array adjustments, plus an intra-word kern that must not split
 - **hyphen-join.pdf** — prose whose line breaks carry a word-internal hyphen, a spaced line-end dash, and a soft hyphen, plus a mid-line spaced dash that must never be elided. Pins the search index's joining rules while extraction keeps every mark the page prints
+- **signed-approval.pdf** — an approval signature in its commonest shape: `/SigFlags 3`, a widget merged into the signature field (`/FT /Sig /V 7 0 R`), a `/Type /Sig` dictionary with `/SubFilter /adbe.pkcs7.detached` and a `/ByteRange`, and page text well clear of the widget for a redaction target to hit
+- **unsigned-sig-field.pdf** — the same field with no `/V` and `/SigFlags 1`: a signature field that was never signed, so nothing in the file is protected. The control against which a refusal keyed on "there is a signature field" reads as too broad
+- **usage-rights-ur3.pdf** — a usage-rights signature reached only through the catalog's `/Perms /UR3`, with no `/AcroForm` and no field anywhere, so a scan that walks `/AcroForm /Fields` alone sees an unsigned document
+
+### The signature fixtures carry no cryptography
+
+`/Contents` in all three is 128 hex digits of a repeated `AB` pattern, not a PKCS#7 blob, and `/ByteRange` is a fixed quadruple backed by no real offset in the file. The engine reads the structure of a signature (which fields exist, whether one carries `/V`, what the catalog's `/Perms` names) and never the signature bytes, so a synthetic placeholder is the honest stand-in and a real signature would only make the fixtures harder to read. Nothing here verifies, and nothing is meant to. The `{ raw: "<...>" }` escape hatch in `generate-fixtures.mjs` is what lets a hex token be written at all: its text goes into the file verbatim, so the caller owns its syntax.
+
+The rest of the signature matrix is built in-test by `build_signed_pdf(field_entries, sig_entries, catalog_extra, acroform_extra)` in `tests/integration/end_to_end.rs`, on the same reasoning as the image builders below: each variant is one dictionary fragment away from the next. The four strings are spliced verbatim at the end of the widget field, the signature dictionary, the catalog, and the `/AcroForm`, and dictionary parsing is last-wins, so a fragment can also override a key the base shape sets.
 
 ### Image fixtures are built in-test, not committed
 

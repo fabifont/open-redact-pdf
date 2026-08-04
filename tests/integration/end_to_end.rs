@@ -8550,3 +8550,191 @@ fn extraction_ignores_inline_images() {
         extracted.text
     );
 }
+
+/// Builds a signed-shaped PDF as raw bytes. No cryptography: a
+/// `/ByteRange` array and a hex `/Contents` are everything the engine
+/// reads, and the hex is 128 digits of a repeated `AB` pattern rather
+/// than a PKCS#7 blob. The four entry strings are spliced verbatim, each
+/// at the end of its dictionary, so one helper covers merged, split,
+/// nested, invisible, timestamp, placeholder, certification, DSS, and XFA
+/// shapes: `field_entries` goes into the widget field (object 6),
+/// `sig_entries` into the signature dictionary (object 7), and
+/// `catalog_extra` / `acroform_extra` into the catalog and its
+/// `/AcroForm`. Because each spliced fragment lands last and dictionary
+/// parsing is last-wins, a fragment can also override a key the base
+/// shape already sets, `/SigFlags`, `/SubFilter` and `/Type` included.
+/// The object set is fixed at seven, so a shape that needs an extra
+/// object or none at all (a split field pointing at its own `/Kids`
+/// widget, a timestamp with no field anywhere) wants its own assembler
+/// rather than a fifth parameter here.
+///
+/// The page carries ordinary text at (72, 600), well clear of the
+/// widget's `/Rect`, so a redaction target can hit the text without
+/// touching the signature.
+fn build_signed_pdf(
+    field_entries: &str,
+    sig_entries: &str,
+    catalog_extra: &str,
+    acroform_extra: &str,
+) -> Vec<u8> {
+    let content = "BT\n/F1 24 Tf\n72 600 Td\n(Signed Secret) Tj\n0 -32 Td\n(Beta Gamma) Tj\nET\n";
+    let hex_contents = "AB".repeat(64);
+
+    let mut content_object: Vec<u8> = Vec::new();
+    content_object
+        .extend_from_slice(format!("<< /Length {} >>\nstream\n", content.len()).as_bytes());
+    content_object.extend_from_slice(content.as_bytes());
+    content_object.extend_from_slice(b"\nendstream");
+
+    assemble_numbered_pdf(&[
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R \
+             /AcroForm << /Fields [6 0 R] /SigFlags 3 {acroform_extra} >> {catalog_extra} >>"
+        )
+        .into_bytes(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R /Annots [6 0 R] >>"
+            .to_vec(),
+        content_object,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+        format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /V 7 0 R \
+             /Rect [100 700 300 740] /P 3 0 R /F 4 {field_entries} >>"
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
+             /ByteRange [0 1234 5678 910] /Contents <{hex_contents}> /Name (Test Signer) \
+             {sig_entries} >>"
+        )
+        .into_bytes(),
+    ])
+}
+
+#[test]
+fn signed_corpus_fixtures_open() {
+    // The signed shapes must be readable before anything can decide what
+    // to do about them: a fixture the parser rejects would make every
+    // later signature test pass for the wrong reason.
+    for (name, expected_text) in [
+        ("signed-approval.pdf", "Signed Secret"),
+        ("unsigned-sig-field.pdf", "Unsigned Secret"),
+        ("usage-rights-ur3.pdf", "Usage Rights Secret"),
+    ] {
+        let bytes = fixture(name);
+        let document = PdfDocument::open(&bytes).unwrap_or_else(|error| {
+            panic!("{name} should open, got: {error:?}");
+        });
+        assert_eq!(document.page_count(), 1, "{name} should have one page");
+        let extracted = document
+            .extract_text(0)
+            .unwrap_or_else(|error| panic!("{name} should extract, got: {error:?}"));
+        assert!(
+            extracted.text.contains(expected_text),
+            "{name} should carry redactable page text, got: {:?}",
+            extracted.text
+        );
+    }
+}
+
+#[test]
+fn signed_corpus_fixtures_carry_the_expected_signature_shapes() {
+    // Pins what each fixture is for, so a regenerated corpus that quietly
+    // lost a signature entry fails here rather than in whichever later
+    // test happened to depend on it.
+    let approval = fixture("signed-approval.pdf");
+    for marker in [
+        &b"/SigFlags 3"[..],
+        b"/FT /Sig",
+        b"/V 7 0 R",
+        b"/Type /Sig",
+        b"/ByteRange",
+        b"(Test Signer)",
+    ] {
+        assert!(
+            contains_subslice(&approval, marker),
+            "signed-approval.pdf should carry {:?}",
+            String::from_utf8_lossy(marker)
+        );
+    }
+
+    let unsigned = fixture("unsigned-sig-field.pdf");
+    assert!(
+        contains_subslice(&unsigned, b"/FT /Sig") && contains_subslice(&unsigned, b"/SigFlags 1"),
+        "unsigned-sig-field.pdf should carry an unsigned /Sig field"
+    );
+    assert!(
+        !contains_subslice(&unsigned, b"/Type /Sig"),
+        "unsigned-sig-field.pdf must have no signature dictionary at all"
+    );
+
+    let usage_rights = fixture("usage-rights-ur3.pdf");
+    assert!(
+        contains_subslice(&usage_rights, b"/Perms << /UR3 6 0 R >>"),
+        "usage-rights-ur3.pdf should hang its signature off the catalog /Perms"
+    );
+    assert!(
+        !contains_subslice(&usage_rights, b"/AcroForm"),
+        "usage-rights-ur3.pdf must have no form field, which is the point of it"
+    );
+}
+
+#[test]
+fn built_signed_pdf_opens_and_splices_entries() {
+    let merged = build_signed_pdf("", "", "", "");
+    let document = PdfDocument::open(&merged).expect("the merged-widget shape should open");
+    let extracted = document.extract_text(0).expect("extraction should succeed");
+    assert!(
+        extracted.text.contains("Signed Secret"),
+        "the built page should carry redactable text, got: {:?}",
+        extracted.text
+    );
+
+    // A certification shape through the same builder: the catalog gains
+    // /Perms /DocMDP, the signature gains its /Reference, and /SigFlags is
+    // overridden by the spliced fragment rather than duplicated in effect.
+    let certified = build_signed_pdf(
+        "",
+        "/Reference [<< /Type /SigRef /TransformMethod /DocMDP \
+         /TransformParams << /Type /TransformParams /P 2 /V /1.2 >> >>]",
+        "/Perms << /DocMDP 7 0 R >>",
+        "/SigFlags 1",
+    );
+    PdfDocument::open(&certified).expect("the certification shape should open");
+    assert!(
+        contains_subslice(&certified, b"/TransformMethod /DocMDP")
+            && contains_subslice(&certified, b"/Perms << /DocMDP 7 0 R >>"),
+        "the spliced fragments should reach the bytes verbatim"
+    );
+
+    let parsed = parse_pdf(&certified).expect("the certification shape should parse");
+    let catalog_ref = match parsed.file.trailer.get("Root") {
+        Some(pdf_objects::PdfValue::Reference(reference)) => *reference,
+        other => panic!("the trailer should name a Root, got: {other:?}"),
+    };
+    let catalog = parsed
+        .file
+        .get_dictionary(catalog_ref)
+        .expect("catalog should resolve");
+    let acroform = parsed
+        .file
+        .resolve_dict(
+            catalog
+                .get("AcroForm")
+                .expect("catalog should have /AcroForm"),
+        )
+        .expect("/AcroForm should be a dictionary");
+    assert_eq!(
+        acroform
+            .get("SigFlags")
+            .and_then(|value| value.as_integer()),
+        Some(1),
+        "the spliced /SigFlags should win over the base shape's"
+    );
+    assert!(
+        catalog.contains_key("Perms"),
+        "the spliced catalog fragment should land in the parsed catalog"
+    );
+}

@@ -79,6 +79,11 @@ function serializeValue(value) {
   if (typeof value === "number") return Number.isInteger(value) ? String(value) : String(value);
   if (typeof value === "string") return value.startsWith("/") ? value : pdfString(value);
   if (value && value.ref) return `${value.ref[0]} ${value.ref[1]} R`;
+  // Escape hatch for tokens this serializer has no shape for, above all the
+  // hex string a signature's /Contents has to be: the text is written out
+  // verbatim, so the caller owns its syntax. Same caveat as `ref`: a
+  // dictionary needing a literal `/raw` key cannot be spelled through here.
+  if (value && value.raw) return value.raw;
   if (Array.isArray(value)) return `[${value.map(serializeValue).join(" ")}]`;
   if (value && value.stream) {
     throw new Error("stream objects must be serialized at the object level");
@@ -2126,3 +2131,171 @@ writeFixture(
   "cff-truncated-program.pdf",
   builtinEncodingDocument({ program: buildBuiltinEncodingCff({ truncate: true }) }),
 );
+
+// --- Signature-shaped fixtures ---
+//
+// None of the three carries cryptography. In a real document a signature
+// dictionary's /Contents holds a PKCS#7 blob and /ByteRange gives the two
+// spans of the file it covers; here /Contents is 128 hex digits of a
+// repeated AB pattern and /ByteRange is a fixed quadruple that no offset in
+// the file backs. That is deliberate and sufficient: the engine reads the
+// structure (which fields exist, whether a field carries /V, what the
+// catalog's /Perms names) and never the bytes, so a synthetic placeholder
+// is an honest stand-in and a real signature would only make the fixtures
+// harder to read. Nothing here verifies, and nothing is meant to.
+const signaturePlaceholderContents = { raw: `<${"AB".repeat(64)}>` };
+
+function signatureDictionary(extra = {}) {
+  return {
+    Type: "/Sig",
+    Filter: "/Adobe.PPKLite",
+    SubFilter: "/adbe.pkcs7.detached",
+    ByteRange: [0, 1234, 5678, 910],
+    Contents: signaturePlaceholderContents,
+    ...extra,
+  };
+}
+
+// An approval signature in its most common shape: one AcroForm field whose
+// widget annotation is merged into the field dictionary itself, /SigFlags 3
+// (SignaturesExist | AppendOnly), and a /V pointing at the signature
+// dictionary. The page carries ordinary text well below the widget, so a
+// redaction test has something to target that the signature does not cover.
+writeFixture("signed-approval.pdf", {
+  objects: [
+    {
+      id: 1,
+      value: {
+        Type: "/Catalog",
+        Pages: { ref: [2, 0] },
+        AcroForm: { Fields: [{ ref: [6, 0] }], SigFlags: 3 },
+      },
+    },
+    { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
+    basePageObjects({
+      pageId: 3,
+      pagesId: 2,
+      contentId: 4,
+      resources: { Font: { F1: { ref: [5, 0] } } },
+      extraPage: { Annots: [{ ref: [6, 0] }] },
+    }),
+    {
+      id: 4,
+      stream: {
+        dict: {},
+        data: "BT\n/F1 24 Tf\n72 600 Td\n(Signed Secret) Tj\n0 -32 Td\n(Beta Gamma) Tj\nET\n",
+      },
+    },
+    fontObject,
+    {
+      id: 6,
+      value: {
+        Type: "/Annot",
+        Subtype: "/Widget",
+        FT: "/Sig",
+        T: "Signature1",
+        V: { ref: [7, 0] },
+        Rect: [100, 700, 300, 740],
+        P: { ref: [3, 0] },
+        F: 4,
+      },
+    },
+    {
+      id: 7,
+      value: signatureDictionary({
+        Name: "Test Signer",
+        M: "D:20260804120000Z",
+        Reason: "Approval",
+        Location: "Synthetic Corpus",
+      }),
+    },
+  ],
+  trailer: { Root: { ref: [1, 0] } },
+});
+
+// A signature field that has never been signed: /FT /Sig with no /V, and
+// /SigFlags 1 (SignaturesExist without AppendOnly). Nothing in this file is
+// protected, so it is the control against which a refusal keyed on "the
+// document has a signature field" reads as too broad.
+writeFixture("unsigned-sig-field.pdf", {
+  objects: [
+    {
+      id: 1,
+      value: {
+        Type: "/Catalog",
+        Pages: { ref: [2, 0] },
+        AcroForm: { Fields: [{ ref: [6, 0] }], SigFlags: 1 },
+      },
+    },
+    { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
+    basePageObjects({
+      pageId: 3,
+      pagesId: 2,
+      contentId: 4,
+      resources: { Font: { F1: { ref: [5, 0] } } },
+      extraPage: { Annots: [{ ref: [6, 0] }] },
+    }),
+    {
+      id: 4,
+      stream: {
+        dict: {},
+        data: "BT\n/F1 24 Tf\n72 600 Td\n(Unsigned Secret) Tj\n0 -32 Td\n(Beta Gamma) Tj\nET\n",
+      },
+    },
+    fontObject,
+    {
+      id: 6,
+      value: {
+        Type: "/Annot",
+        Subtype: "/Widget",
+        FT: "/Sig",
+        T: "Signature1",
+        Rect: [100, 700, 300, 740],
+        P: { ref: [3, 0] },
+        F: 4,
+      },
+    },
+  ],
+  trailer: { Root: { ref: [1, 0] } },
+});
+
+// Usage rights (UR3): the signature hangs off the catalog's /Perms and
+// there is no AcroForm and no signature field anywhere. A scan that only
+// walks /AcroForm /Fields sees an unsigned document here, which is what
+// makes this the third fixture rather than a variant of the first.
+writeFixture("usage-rights-ur3.pdf", {
+  objects: [
+    {
+      id: 1,
+      value: {
+        Type: "/Catalog",
+        Pages: { ref: [2, 0] },
+        Perms: { UR3: { ref: [6, 0] } },
+      },
+    },
+    { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } },
+    basePageObjects({
+      pageId: 3,
+      pagesId: 2,
+      contentId: 4,
+      resources: { Font: { F1: { ref: [5, 0] } } },
+    }),
+    {
+      id: 4,
+      stream: {
+        dict: {},
+        data: "BT\n/F1 24 Tf\n72 600 Td\n(Usage Rights Secret) Tj\n0 -32 Td\n(Beta Gamma) Tj\nET\n",
+      },
+    },
+    fontObject,
+    {
+      id: 6,
+      value: signatureDictionary({
+        Name: "Test Signer",
+        M: "D:20260804120000Z",
+        Reason: "Usage Rights",
+      }),
+    },
+  ],
+  trailer: { Root: { ref: [1, 0] } },
+});
