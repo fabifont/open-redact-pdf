@@ -40,6 +40,10 @@ pub enum SignatureKind {
     UsageRights,
     /// `/V` present, but its `/ByteRange` or `/Contents` is a
     /// signing-in-progress reservation: nothing is protected.
+    ///
+    /// This is an affirmative shape, never a fallthrough for "not
+    /// signed": it requires a `/Contents` that is absent or all-zero,
+    /// so a real signature blob can never be labelled a reservation.
     Placeholder,
     /// `/FT /Sig` field carrying no `/V`.
     Unsigned,
@@ -49,16 +53,30 @@ pub enum SignatureKind {
 /// needs. Internal record; the facade projects a stable subset of it.
 #[derive(Debug, Clone)]
 pub struct SignatureEntry {
+    /// `None` for a `/Perms`-only signature.
     pub field_ref: Option<ObjectRef>,
     pub parent_ref: Option<ObjectRef>,
     pub value_ref: Option<ObjectRef>,
     pub widget_refs: Vec<ObjectRef>,
+    /// Fully-qualified `/T` chain.
     pub name: Option<String>,
     pub kind: SignatureKind,
     pub signed: bool,
     pub sub_filter: Option<String>,
+    /// `/Reference` `/TransformParams` `/P`.
     pub doc_mdp_permissions: Option<i64>,
     pub page_index: Option<usize>,
+    /// The widget's `/Rect` in **normalized page space**, the frame
+    /// every other geometry this engine exposes uses (`GlyphInfo::bbox`,
+    /// match quads, redaction targets), obtained by pushing the raw
+    /// `/Rect` through the page's `normalized_transform`.
+    ///
+    /// `Some` only when `page_index` is `Some`: a widget no page lists
+    /// in its `/Annots` has no page box to normalize against, and
+    /// reporting its raw rectangle would put two coordinate systems in
+    /// one field. Detection never depends on this — a signature with no
+    /// widget, or one detached from the page tree, is detected exactly
+    /// like a visible one.
     pub bbox: Option<Rect>,
 }
 
@@ -171,6 +189,9 @@ pub fn scan_signatures(file: &PdfFile, pages: &[PageInfo]) -> PdfResult<Signatur
 
     append_permission_entries(file, &permissions, &mut scan)?;
 
+    // Evidence only, and only recordable as a reference: a direct /DSS
+    // dictionary has no ref for the strip pass to unlink and leaves
+    // this `None`.
     if let Some(PdfValue::Reference(object_ref)) = catalog.get("DSS") {
         scan.dss_ref = Some(*object_ref);
     }
@@ -263,12 +284,12 @@ fn append_permission_entries(
             value_ref,
             widget_refs: Vec::new(),
             name: None,
-            kind: if state.placeholder {
+            kind: if state == ValueState::Reservation {
                 SignatureKind::Placeholder
             } else {
                 kind
             },
-            signed: state.signed,
+            signed: state == ValueState::Signed,
             sub_filter: sub_filter(file, dictionary),
             doc_mdp_permissions: transform.permissions,
             page_index: None,
@@ -301,9 +322,13 @@ fn walk_field<'a>(
             "field tree exceeds maximum depth".to_string(),
         ));
     }
+    // Shared with every top-level /Fields entry and never popped, like
+    // `collect_pages`'s, so a diamond or a kid also listed flat in
+    // /Fields lands here too. The message says so, because a reader
+    // debugging one of those is not looking for a cycle.
     if !visited.insert(context.field_ref) {
         return Err(PdfError::Corrupt(
-            "cycle detected in field tree".to_string(),
+            "cycle detected in field tree: a field is reachable twice".to_string(),
         ));
     }
     let dictionary = file.get_dictionary(context.field_ref)?;
@@ -342,7 +367,7 @@ fn walk_field<'a>(
             .ok_or_else(|| PdfError::Corrupt("field Kids is not an array".to_string()))?;
         for kid in kids {
             let kid_ref = as_reference(kid, "field Kids")?;
-            if is_widget_only(file.get_dictionary(kid_ref)?) {
+            if is_widget_only(file, file.get_dictionary(kid_ref)?) {
                 widget_refs.push(kid_ref);
             } else {
                 child_fields.push(kid_ref);
@@ -375,27 +400,31 @@ fn walk_field<'a>(
     if !is_signature_field {
         return Ok(());
     }
-    if widget_refs.is_empty() && is_own_widget(dictionary) {
+    if widget_refs.is_empty() && is_own_widget(file, dictionary) {
         widget_refs.push(context.field_ref);
     }
 
-    let value_ref = match dictionary.get("V") {
-        Some(PdfValue::Reference(object_ref)) => Some(*object_ref),
-        _ => None,
-    };
-    // A /V of null is the PDF way of writing "no value"; anything else
-    // that is not a dictionary is a contradiction and fails explicitly.
-    let value = match dictionary.get("V") {
-        None => None,
-        Some(value) => match file.resolve(value)? {
-            PdfValue::Dictionary(dictionary) => Some(dictionary),
-            PdfValue::Null => None,
-            _ => {
-                return Err(PdfError::Corrupt(
-                    "signature field V is not a dictionary".to_string(),
-                ));
+    // A /V of null is the PDF way of writing "no value" (ISO 32000-1
+    // § 7.3.9 makes a null-valued entry equivalent to an absent one);
+    // anything else that is not a dictionary is a contradiction and
+    // fails explicitly.
+    let (value_ref, value) = match dictionary.get("V") {
+        None => (None, None),
+        Some(entry) => {
+            let value_ref = match entry {
+                PdfValue::Reference(object_ref) => Some(*object_ref),
+                _ => None,
+            };
+            match file.resolve(entry)? {
+                PdfValue::Dictionary(value) => (value_ref, Some(value)),
+                PdfValue::Null => (None, None),
+                _ => {
+                    return Err(PdfError::Corrupt(
+                        "signature field V is not a dictionary".to_string(),
+                    ));
+                }
             }
-        },
+        }
     };
 
     let (kind, signed, sub_filter, doc_mdp_permissions) = match value {
@@ -403,14 +432,14 @@ fn walk_field<'a>(
         Some(value) => {
             let state = classify_value(file, value, true)?;
             let transform = read_transform(file, value)?;
-            let kind = if state.placeholder {
+            let kind = if state == ValueState::Reservation {
                 SignatureKind::Placeholder
             } else {
                 signature_kind(file, value, value_ref, &transform, permissions)
             };
             (
                 kind,
-                state.signed,
+                state == ValueState::Signed,
                 sub_filter(file, value),
                 transform.permissions,
             )
@@ -434,17 +463,29 @@ fn walk_field<'a>(
     Ok(())
 }
 
-fn is_widget_only(dictionary: &PdfDictionary) -> bool {
-    dictionary.get("Subtype").and_then(PdfValue::as_name) == Some("Widget")
+fn is_widget_only(file: &PdfFile, dictionary: &PdfDictionary) -> bool {
+    is_widget_subtype(file, dictionary)
         && !dictionary.contains_key("T")
         && !dictionary.contains_key("FT")
         && !dictionary.contains_key("Kids")
 }
 
 /// True for the merged shape: the field dictionary is its own widget.
-fn is_own_widget(dictionary: &PdfDictionary) -> bool {
-    dictionary.get("Subtype").and_then(PdfValue::as_name) == Some("Widget")
-        || dictionary.contains_key("Rect")
+fn is_own_widget(file: &PdfFile, dictionary: &PdfDictionary) -> bool {
+    is_widget_subtype(file, dictionary) || dictionary.contains_key("Rect")
+}
+
+fn is_widget_subtype(file: &PdfFile, dictionary: &PdfDictionary) -> bool {
+    name_entry(file, dictionary, "Subtype") == Some("Widget")
+}
+
+/// Reads a name entry through one indirect step, so an indirect
+/// `/Subtype` or `/Type` reads the same as a direct one.
+fn name_entry<'a>(file: &'a PdfFile, dictionary: &'a PdfDictionary, key: &str) -> Option<&'a str> {
+    dictionary
+        .get(key)
+        .and_then(|value| file.resolve(value).ok())
+        .and_then(PdfValue::as_name)
 }
 
 fn as_reference(value: &PdfValue, what: &str) -> PdfResult<ObjectRef> {
@@ -513,7 +554,7 @@ fn signature_kind(
     transform: &TransformInfo,
     permissions: &Permissions<'_>,
 ) -> SignatureKind {
-    let is_timestamp = signature.get("Type").and_then(PdfValue::as_name) == Some("DocTimeStamp")
+    let is_timestamp = name_entry(file, signature, "Type") == Some("DocTimeStamp")
         || sub_filter(file, signature).as_deref() == Some("ETSI.RFC3161");
     let named_by = |perms_ref: Option<ObjectRef>| {
         value_ref.is_some() && perms_ref.is_some() && perms_ref == value_ref
@@ -530,17 +571,43 @@ fn signature_kind(
     }
 }
 
-/// Whether a signature dictionary covers bytes, and whether it is a
-/// reservation that covers none.
-struct ValueState {
-    signed: bool,
-    placeholder: bool,
+/// What a signature dictionary is, once its `/ByteRange` and
+/// `/Contents` have been read together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueState {
+    /// Covers bytes, or claims a signature and contradicts itself.
+    /// Either way a save destroys something, so this is what the
+    /// refusal predicate counts.
+    Signed,
+    /// D4's signing-in-progress reservation: no blob and no coverage.
+    Reservation,
+    /// Neither: a coverage map with no blob under it. Not signed,
+    /// because D3 asks a field's `/V` for a present `/Contents`, but
+    /// not a reservation either, so it keeps its real kind and reports
+    /// `signed: false` rather than hiding as a placeholder.
+    Unverifiable,
 }
 
-/// D3 and D4 in one place. `require_contents` is true for a field's
-/// `/V`, where the predicate asks for a present, non-zero `/Contents`,
-/// and false for a `/Perms` entry, where a `/ByteRange` is the whole
-/// test.
+/// D3 and D4 in one place, plus the two shapes neither of them named.
+/// `require_contents` is true for a field's `/V`, where the predicate
+/// asks for a present, non-zero `/Contents`, and false for a `/Perms`
+/// entry, where D3 makes a `/ByteRange` the whole test.
+///
+/// | `/ByteRange` \ `/Contents` | present, non-zero | all-zero | absent |
+/// |---|---|---|---|
+/// | malformed | signed | signed | signed |
+/// | all-zero | signed | reservation | reservation |
+/// | well-formed | signed | reservation | unverifiable / signed |
+/// | absent | signed | reservation | reservation |
+///
+/// The whole first column is signed: a present, non-zero `/Contents` is
+/// a real PKCS#7 blob, affirmative evidence of a signature, and a
+/// `/ByteRange` that is missing or self-contradicting beside it is the
+/// same "claims to be signed and contradicts itself" case D4 already
+/// refuses. Only the two right-hand columns can be a reservation, so a
+/// blob is never labelled one. The single cell that depends on
+/// `require_contents` is well-formed range with no `/Contents`: signed
+/// on the `/Perms` path, unverifiable on a field's `/V`.
 fn classify_value(
     file: &PdfFile,
     signature: &PdfDictionary,
@@ -548,21 +615,16 @@ fn classify_value(
 ) -> PdfResult<ValueState> {
     let range = byte_range_state(file, signature)?;
     let contents = contents_state(file, signature);
-    let signed = match range {
-        // A file that claims to be signed and contradicts itself is
-        // exactly the case "fail explicitly" exists for, so a malformed
-        // range counts as signed rather than as absent.
-        ByteRangeState::Malformed => true,
-        ByteRangeState::AllZero | ByteRangeState::Absent => false,
-        ByteRangeState::WellFormed => match contents {
-            ContentsState::Present => true,
-            ContentsState::AllZero => false,
-            ContentsState::Absent => !require_contents,
-        },
-    };
-    Ok(ValueState {
-        signed,
-        placeholder: !signed,
+    Ok(match (range, contents) {
+        (ByteRangeState::Malformed, _) | (_, ContentsState::Present) => ValueState::Signed,
+        (ByteRangeState::WellFormed, ContentsState::Absent) => {
+            if require_contents {
+                ValueState::Unverifiable
+            } else {
+                ValueState::Signed
+            }
+        }
+        _ => ValueState::Reservation,
     })
 }
 
@@ -616,7 +678,9 @@ enum ContentsState {
 }
 
 /// A `/Contents` that is not a string carries no signature blob, so it
-/// reads as absent and the `/ByteRange` decides.
+/// reads as absent and the `/ByteRange` decides. An empty string reads
+/// as all-zero, since `all` is vacuously true on no bytes and an empty
+/// blob protects exactly as much as a zeroed one.
 fn contents_state(file: &PdfFile, signature: &PdfDictionary) -> ContentsState {
     match signature
         .get("Contents")
@@ -635,8 +699,10 @@ fn contents_state(file: &PdfFile, signature: &PdfDictionary) -> ContentsState {
 
 /// Matches the field's widgets against the page annotation lists. The
 /// first widget that appears on a page decides both the page and the
-/// box; a widget on no page still contributes its `/Rect`, because a
-/// signature detached from the page tree is still a signature.
+/// box, and its `/Rect` is normalized into that page's space so the
+/// result shares the frame with every other geometry the engine
+/// exposes. A widget no page lists has no page box to normalize
+/// against, so it reports neither — see [`SignatureEntry::bbox`].
 fn locate_widget(
     file: &PdfFile,
     pages: &[PageInfo],
@@ -647,17 +713,22 @@ fn locate_widget(
             .iter()
             .position(|page| page.annotation_refs.contains(widget_ref))
         {
-            return (Some(index), widget_rect(file, *widget_ref));
+            let bbox = widget_rect(file, *widget_ref).map(|rect| {
+                pages[index]
+                    .page_box
+                    .normalized_transform()
+                    .transform_rect(rect)
+            });
+            return (Some(index), bbox);
         }
     }
-    (
-        None,
-        widget_refs
-            .iter()
-            .find_map(|widget_ref| widget_rect(file, *widget_ref)),
-    )
+    (None, None)
 }
 
+/// Reads a widget's raw `/Rect`. This does not reuse
+/// `document::parse_rect` on purpose: that one errors on a malformed
+/// box, and geometry must never fail a scan whose answer does not
+/// depend on it.
 fn widget_rect(file: &PdfFile, widget_ref: ObjectRef) -> Option<Rect> {
     let entries = file
         .get_dictionary(widget_ref)
@@ -814,15 +885,35 @@ mod tests {
         ])])
     }
 
+    /// A signature dictionary with a caller-chosen `/ByteRange` and no
+    /// `/Contents` at all, which is what separates "the range decides"
+    /// from "the blob decides".
+    fn signature_without_contents(byte_range: PdfValue) -> PdfValue {
+        dict_value(vec![
+            ("Type", name("Sig")),
+            ("SubFilter", name("adbe.pkcs7.detached")),
+            ("ByteRange", byte_range),
+        ])
+    }
+
     /// The page-side half of `page_index`: a `PageInfo` whose
     /// `annotation_refs` name the given widget objects.
     fn page_with_annotations(page_number: u32, annotations: &[u32]) -> PageInfo {
-        let media_box = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 612.0,
-            height: 792.0,
-        };
+        page_with_box(
+            page_number,
+            annotations,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 612.0,
+                height: 792.0,
+            },
+        )
+    }
+
+    /// The same, with a caller-chosen page box, so a test can tell a
+    /// normalized rectangle from a raw one.
+    fn page_with_box(page_number: u32, annotations: &[u32], media_box: Rect) -> PageInfo {
         PageInfo {
             page_ref: ObjectRef::new(page_number, 0),
             resources: PdfDictionary::new(),
@@ -1290,10 +1381,17 @@ mod tests {
 
         let error = scan_signatures(&file, &[]).expect_err("a cycle must not be walked forever");
 
-        assert!(
-            matches!(error, PdfError::Corrupt(_)),
-            "expected Corrupt, got {error:?}"
-        );
+        // The message, not just the variant: this cycle closes at depth
+        // 2, but with the visited set deleted the walk would still stop
+        // at the depth cap with a different Corrupt, and an assertion on
+        // the variant alone could not tell the two guards apart.
+        match error {
+            PdfError::Corrupt(message) => assert!(
+                message.contains("cycle"),
+                "the visited set should be what fires, got: {message}"
+            ),
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
     }
 
     // --- 15. a field tree deeper than the cap ---
@@ -1315,10 +1413,15 @@ mod tests {
         let error =
             scan_signatures(&file, &[]).expect_err("a tree past the cap must not be walked");
 
-        assert!(
-            matches!(error, PdfError::Corrupt(_)),
-            "expected Corrupt, got {error:?}"
-        );
+        // Every ref in the chain is distinct, so the cycle guard cannot
+        // fire here; the message proves the cap is what stopped it.
+        match error {
+            PdfError::Corrupt(message) => assert!(
+                message.contains("depth"),
+                "the depth cap should be what fires, got: {message}"
+            ),
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1430,5 +1533,447 @@ mod tests {
             matches!(error, PdfError::MissingObject(_)),
             "expected MissingObject, got {error:?}"
         );
+    }
+
+    #[test]
+    fn fields_entry_that_is_not_a_reference_is_corrupt() {
+        let file = build_file(vec![(
+            1,
+            dict_value(vec![
+                ("Type", name("Catalog")),
+                (
+                    "AcroForm",
+                    dict_value(vec![(
+                        "Fields",
+                        PdfValue::Array(vec![merged_signature_field(vec![])]),
+                    )]),
+                ),
+            ]),
+        )]);
+
+        let error = scan_signatures(&file, &[])
+            .expect_err("a direct field dictionary is a shape the walk cannot address");
+
+        assert!(
+            matches!(error, PdfError::Corrupt(_)),
+            "expected Corrupt, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn kids_entry_that_is_not_a_reference_is_corrupt() {
+        let file = build_file(vec![
+            (1, acroform_catalog(&[6], vec![], vec![])),
+            (
+                6,
+                dict_value(vec![
+                    ("FT", name("Sig")),
+                    (
+                        "Kids",
+                        PdfValue::Array(vec![dict_value(vec![
+                            ("Subtype", name("Widget")),
+                            ("Rect", integers(&[0, 0, 10, 10])),
+                        ])]),
+                    ),
+                ]),
+            ),
+        ]);
+
+        let error = scan_signatures(&file, &[]).expect_err("a direct kid cannot be addressed");
+
+        assert!(
+            matches!(error, PdfError::Corrupt(_)),
+            "expected Corrupt, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn non_array_kids_is_corrupt() {
+        let file = build_file(vec![
+            (1, acroform_catalog(&[6], vec![], vec![])),
+            (
+                6,
+                dict_value(vec![("FT", name("Sig")), ("Kids", reference(8))]),
+            ),
+            (8, dict_value(vec![("Subtype", name("Widget"))])),
+        ]);
+
+        let error =
+            scan_signatures(&file, &[]).expect_err("a /Kids that is not an array hides subfields");
+
+        assert!(
+            matches!(error, PdfError::Corrupt(_)),
+            "expected Corrupt, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn non_dictionary_perms_is_corrupt() {
+        let file = build_file(vec![(1, plain_catalog(vec![("Perms", name("DocMDP"))]))]);
+
+        let error = scan_signatures(&file, &[])
+            .expect_err("a /Perms nobody can read may be hiding a signature");
+
+        assert!(
+            matches!(error, PdfError::Corrupt(_)),
+            "expected Corrupt, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn trailer_root_must_be_a_resolvable_reference() {
+        // Unreachable through `parse_pdf`, which already demands a
+        // readable catalog, but the scan is public and must not answer
+        // "no signatures" to a question it could not ask.
+        let mut missing = build_file(vec![(1, plain_catalog(vec![]))]);
+        missing.trailer.remove("Root");
+        assert!(
+            matches!(scan_signatures(&missing, &[]), Err(PdfError::Corrupt(_))),
+            "a trailer with no /Root should be Corrupt"
+        );
+
+        let mut direct = build_file(vec![(1, plain_catalog(vec![]))]);
+        direct
+            .trailer
+            .insert("Root".to_string(), plain_catalog(vec![]));
+        assert!(
+            matches!(scan_signatures(&direct, &[]), Err(PdfError::Corrupt(_))),
+            "a /Root that is not a reference should be Corrupt"
+        );
+    }
+
+    // --- the discretionary edges (review findings 2 through 6) ---
+
+    #[test]
+    fn interior_field_with_kids_and_its_own_value_is_reported() {
+        // /V is an inheritable field attribute and this walk does not
+        // inherit it, so the rule that lets an interior node emit its
+        // own entry is the only thing that sees a parent-held /V.
+        let file = build_file(vec![
+            (1, acroform_catalog(&[6], vec![], vec![])),
+            (
+                6,
+                dict_value(vec![
+                    ("FT", name("Sig")),
+                    ("T", text("Sigs")),
+                    ("V", reference(7)),
+                    ("Kids", references(&[8])),
+                ]),
+            ),
+            (7, signature_dictionary(vec![])),
+            (
+                8,
+                dict_value(vec![("T", text("Alice")), ("Parent", reference(6))]),
+            ),
+        ]);
+
+        let scan = scan_signatures(&file, &[]).expect("the interior shape should scan");
+
+        assert!(
+            scan.is_signed(),
+            "a /V on an interior node must not read as unsigned, got {:?}",
+            scan.entries
+        );
+        assert_eq!(scan.signed_count(), 1, "and it must not count twice");
+        let signed = scan
+            .entries
+            .iter()
+            .find(|entry| entry.signed)
+            .expect("one entry is signed");
+        assert_eq!(signed.field_ref, Some(ObjectRef::new(6, 0)));
+        assert_eq!(signed.value_ref, Some(ObjectRef::new(7, 0)));
+    }
+
+    #[test]
+    fn null_value_reads_as_an_unsigned_field() {
+        // ISO 32000-1 § 7.3.9: a null-valued entry is equivalent to an
+        // absent one, so this is the spec's spelling of "never signed".
+        let file = build_file(vec![
+            (1, acroform_catalog(&[6], vec![], vec![])),
+            (6, merged_signature_field(vec![("V", PdfValue::Null)])),
+        ]);
+
+        let scan = scan_signatures(&file, &[]).expect("a null /V should scan");
+
+        let entry = only_entry(&scan);
+        assert_eq!(entry.kind, SignatureKind::Unsigned);
+        assert!(!entry.signed);
+        assert_eq!(entry.value_ref, None, "there is no dictionary to point at");
+        assert!(!scan.is_signed());
+    }
+
+    #[test]
+    fn non_dictionary_value_is_corrupt() {
+        let file = build_file(vec![
+            (1, acroform_catalog(&[6], vec![], vec![])),
+            (6, merged_signature_field(vec![])),
+            (7, name("Sig")),
+        ]);
+
+        let error = scan_signatures(&file, &[])
+            .expect_err("a /V that is neither null nor a dictionary is a contradiction");
+
+        assert!(
+            matches!(error, PdfError::Corrupt(_)),
+            "expected Corrupt, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn contents_blob_without_a_byte_range_counts_as_signed() {
+        // A present, non-zero /Contents is a real PKCS#7 blob:
+        // affirmative evidence of a signature. A /ByteRange missing
+        // beside it is the same self-contradiction D4 refuses for a
+        // malformed one, so it refuses rather than reading as a
+        // reservation whose blob would then survive into the output.
+        let mut signature = dictionary(vec![
+            ("Type", name("Sig")),
+            ("SubFilter", name("adbe.pkcs7.detached")),
+            ("Contents", PdfValue::String(PdfString(vec![0xAB; 64]))),
+        ]);
+        signature.remove("ByteRange");
+        let file = build_file(vec![
+            (1, acroform_catalog(&[6], vec![], vec![])),
+            (6, merged_signature_field(vec![])),
+            (7, PdfValue::Dictionary(signature)),
+        ]);
+
+        let scan = scan_signatures(&file, &[]).expect("a blob with no range should scan");
+
+        let entry = only_entry(&scan);
+        assert!(entry.signed, "a blob with no coverage map is not excused");
+        assert_eq!(
+            entry.kind,
+            SignatureKind::Approval,
+            "and it keeps its real kind rather than hiding as a placeholder"
+        );
+        assert!(scan.is_signed());
+    }
+
+    #[test]
+    fn reservation_without_a_byte_range_is_a_placeholder() {
+        // The other half of the same rule: with no blob under it, a
+        // missing /ByteRange really is a signing-in-progress
+        // reservation, and refusing on it would be a false positive.
+        for (what, contents) in [
+            ("absent", None),
+            (
+                "all-zero",
+                Some(PdfValue::String(PdfString(vec![0x00; 64]))),
+            ),
+            ("empty", Some(PdfValue::String(PdfString(Vec::new())))),
+        ] {
+            let mut signature = dictionary(vec![("Type", name("Sig"))]);
+            if let Some(contents) = contents {
+                signature.insert("Contents".to_string(), contents);
+            }
+            let file = build_file(vec![
+                (1, acroform_catalog(&[6], vec![], vec![])),
+                (6, merged_signature_field(vec![])),
+                (7, PdfValue::Dictionary(signature)),
+            ]);
+
+            let scan = scan_signatures(&file, &[]).expect("a reservation should scan, not error");
+
+            let entry = only_entry(&scan);
+            assert_eq!(
+                entry.kind,
+                SignatureKind::Placeholder,
+                "{what} /Contents with no /ByteRange is a reservation"
+            );
+            assert!(!entry.signed, "{what} /Contents protects nothing");
+        }
+    }
+
+    #[test]
+    fn byte_range_decides_when_the_contents_are_absent() {
+        // Pins the well-formedness boundary itself, which no other test
+        // can: with no /Contents to route around it, the range is the
+        // only thing deciding, so a mutation that widens well-formed
+        // (dropping the arity, sign, or c > b check) flips the last row
+        // from signed to unsigned and fails here.
+        for (what, range) in [
+            ("three entries", integers(&[0, 1234, 5678])),
+            ("five entries", integers(&[0, 1234, 5678, 910, 4])),
+            ("a negative offset", integers(&[-1, 1234, 5678, 910])),
+            ("a zero-length first span", integers(&[0, 0, 5678, 910])),
+            (
+                "a second span that starts at the first's end",
+                integers(&[0, 100, 100, 10]),
+            ),
+            (
+                "a second span before the first's end",
+                integers(&[0, 100, 50, 10]),
+            ),
+            (
+                "a non-integer entry",
+                PdfValue::Array(vec![
+                    PdfValue::Integer(0),
+                    name("Broken"),
+                    PdfValue::Integer(5678),
+                    PdfValue::Integer(910),
+                ]),
+            ),
+        ] {
+            let file = build_file(vec![
+                (1, acroform_catalog(&[6], vec![], vec![])),
+                (6, merged_signature_field(vec![])),
+                (7, signature_without_contents(range)),
+            ]);
+
+            let scan = scan_signatures(&file, &[]).expect("a malformed range should scan");
+
+            assert!(
+                only_entry(&scan).signed,
+                "{what} contradicts the signature it claims, so it refuses"
+            );
+        }
+
+        // The minimal range that satisfies b > 0 and c > b. Well formed,
+        // so nothing contradicts anything, and with no /Contents D3
+        // leaves it unsigned.
+        let file = build_file(vec![
+            (1, acroform_catalog(&[6], vec![], vec![])),
+            (6, merged_signature_field(vec![])),
+            (7, signature_without_contents(integers(&[0, 1, 2, 0]))),
+        ]);
+
+        let scan = scan_signatures(&file, &[]).expect("a well-formed range should scan");
+
+        let entry = only_entry(&scan);
+        assert!(
+            !entry.signed,
+            "D3 asks a field's /V for a present /Contents"
+        );
+        assert_eq!(
+            entry.kind,
+            SignatureKind::Approval,
+            "and a coverage map with no blob is not a reservation either, \
+             so Placeholder must not be the fallthrough for not-signed"
+        );
+        assert!(!scan.is_signed());
+    }
+
+    #[test]
+    fn perms_signature_without_contents_is_signed() {
+        // D3 keys the /Perms half on a /ByteRange alone. A mutation that
+        // made this path demand a /Contents like the field path does
+        // would leave every other test green.
+        let file = build_file(vec![
+            (
+                1,
+                plain_catalog(vec![("Perms", dict_value(vec![("UR3", reference(6))]))]),
+            ),
+            (
+                6,
+                signature_without_contents(integers(&[0, 1234, 5678, 910])),
+            ),
+        ]);
+
+        let scan = scan_signatures(&file, &[]).expect("a UR3 document should scan");
+
+        let entry = only_entry(&scan);
+        assert!(
+            entry.signed,
+            "a permissions dictionary that names a range is covering bytes"
+        );
+        assert_eq!(entry.kind, SignatureKind::UsageRights);
+        assert!(scan.is_signed());
+    }
+
+    #[test]
+    fn perms_signature_with_an_all_zero_range_is_a_placeholder() {
+        // D4's reservation rule applied to the /Perms path, which is the
+        // one place D3-literal and D4 could be read as disagreeing. A
+        // range covering zero bytes was already unverifiable in the
+        // input, so refusing on it would be a false positive.
+        let file = build_file(vec![
+            (
+                1,
+                plain_catalog(vec![("Perms", dict_value(vec![("DocMDP", reference(6))]))]),
+            ),
+            (
+                6,
+                signature_dictionary(vec![
+                    ("ByteRange", integers(&[0, 0, 0, 0])),
+                    ("Contents", PdfValue::String(PdfString(vec![0x00; 64]))),
+                    ("Reference", transform_reference("DocMDP", Some(1))),
+                ]),
+            ),
+        ]);
+
+        let scan = scan_signatures(&file, &[]).expect("a zero-range /Perms should scan");
+
+        let entry = only_entry(&scan);
+        assert_eq!(entry.kind, SignatureKind::Placeholder);
+        assert!(!entry.signed);
+        assert!(!scan.is_signed());
+        assert_eq!(
+            scan.perms_doc_mdp,
+            Some(ObjectRef::new(6, 0)),
+            "the evidence is still recorded"
+        );
+        assert_eq!(
+            entry.doc_mdp_permissions,
+            Some(1),
+            "and so is the certification detail the label drops"
+        );
+    }
+
+    // --- the bbox coordinate space ---
+
+    #[test]
+    fn bbox_is_reported_in_normalized_page_space() {
+        // Normalized page space is the frame every other geometry this
+        // engine exposes uses. A page whose box does not start at the
+        // origin is what tells a normalized rectangle from a raw one.
+        let file = build_file(vec![
+            (1, acroform_catalog(&[6], vec![], vec![])),
+            (6, merged_signature_field(vec![])),
+            (7, signature_dictionary(vec![])),
+        ]);
+        let pages = [page_with_box(
+            3,
+            &[6],
+            Rect {
+                x: 50.0,
+                y: 20.0,
+                width: 512.0,
+                height: 742.0,
+            },
+        )];
+
+        let scan = scan_signatures(&file, &pages).expect("the merged shape should scan");
+
+        let bbox = only_entry(&scan).bbox.expect("the widget carries a /Rect");
+        assert!(
+            (bbox.x - 50.0).abs() < 1e-9
+                && (bbox.y - 680.0).abs() < 1e-9
+                && (bbox.width - 200.0).abs() < 1e-9
+                && (bbox.height - 40.0).abs() < 1e-9,
+            "the raw /Rect [100 700 300 740] should be normalized against the page \
+             box origin, got {bbox:?}"
+        );
+    }
+
+    #[test]
+    fn widget_no_page_lists_reports_neither_page_nor_bbox() {
+        // No page box, no space to express the rectangle in, so the
+        // field stays empty rather than carrying a second coordinate
+        // system. Detection is unaffected.
+        let file = build_file(vec![
+            (1, acroform_catalog(&[6], vec![], vec![])),
+            (6, merged_signature_field(vec![])),
+            (7, signature_dictionary(vec![])),
+        ]);
+        let pages = [page_with_annotations(3, &[99])];
+
+        let scan = scan_signatures(&file, &pages).expect("a detached widget should scan");
+
+        let entry = only_entry(&scan);
+        assert!(entry.signed, "the signature is detected all the same");
+        assert_eq!(entry.page_index, None);
+        assert_eq!(entry.bbox, None);
+        assert_eq!(entry.widget_refs, vec![ObjectRef::new(6, 0)]);
     }
 }

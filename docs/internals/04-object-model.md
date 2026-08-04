@@ -262,18 +262,32 @@ Recursive over `/Kids`, cycle-guarded with a `BTreeSet<ObjectRef>` and depth-cap
 
 **The name** is the `/T` chain joined with `.`, so a field `Alice` under a parent `Sigs` is `Sigs.Alice`. `/T` is optional at every level, so the name is `Option<String>`.
 
-**`page_index` and `bbox`** come from matching the entry's widget refs against `PageInfo.annotation_refs` and reading that widget's `/Rect`. Both are decoration: detection is field-tree driven and geometry-independent. A widget with `/Rect [0 0 0 0]`, or a `/DocTimeStamp` with no widget at all, is detected exactly like one that draws a visible stamp.
+**`page_index` and `bbox`** come from matching the entry's widget refs against `PageInfo.annotation_refs`. The first widget a page lists decides both, and its `/Rect` is pushed through that page's `normalized_transform`, so `bbox` is in **normalized page space** — the same frame as `GlyphInfo::bbox`, match quads, and redaction targets. A widget no page lists has no page box to normalize against, so it reports neither rather than mixing two coordinate systems in one field.
+
+Both are decoration: detection is field-tree driven and geometry-independent. A widget with `/Rect [0 0 0 0]`, one detached from the page tree, or a `/DocTimeStamp` with no widget at all, is detected exactly like one that draws a visible stamp.
 
 ### The predicate
 
-An entry is `signed` when it is a field with an effective `/FT /Sig` whose `/V` resolves to a dictionary with a well-formed `/ByteRange` and a present, non-zero `/Contents`, or when it is a catalog `/Perms /DocMDP` or `/UR3` dictionary carrying a `/ByteRange`. **Well-formed `/ByteRange`** means exactly four non-negative integers with `b > 0` and `c > b`; the natural fifth check, `c + d <= filesize`, is not implementable here because `PdfFile` keeps objects, not the bytes they came from.
+An entry is `signed` when it is a field with an effective `/FT /Sig` whose `/V` resolves to a dictionary that covers bytes, or when it is a catalog `/Perms /DocMDP` or `/UR3` dictionary that does. `/FT /Sig` with no `/V` is `SignatureKind::Unsigned` and never counts as signed.
 
-Two edges decide the false-positive and false-negative directions deliberately:
+Covering bytes is decided by reading `/ByteRange` and `/Contents` **together**, because either one alone can be a reservation and either one alone can be a contradiction:
 
-- An all-zero `/ByteRange` or an all-zero `/Contents` is a **signing-in-progress reservation**: `SignatureKind::Placeholder`, `signed: false`. It protects nothing, so treating it as a signature would be a false positive.
-- A `/ByteRange` that is present but **malformed** (wrong arity, negative, `c <= b`) counts as **signed**. A document that claims to be signed and contradicts itself is exactly what explicit failure is for.
+| `/ByteRange` \ `/Contents` | present, non-zero | all-zero | absent |
+|---|---|---|---|
+| malformed | signed | signed | signed |
+| all-zero | signed | placeholder | placeholder |
+| well-formed | signed | placeholder | unverifiable / signed |
+| absent | signed | placeholder | placeholder |
 
-`/FT /Sig` with no `/V` is `SignatureKind::Unsigned` and never counts as signed. `/SigFlags` is recorded as evidence and is never the trigger: `/SigFlags 3` with an empty `/Fields` is a real producer artifact, and a genuinely signed document may omit the key entirely.
+**Well-formed `/ByteRange`** means exactly four non-negative integers with `b > 0` and `c > b`; the natural fifth check, `c + d <= filesize`, is not implementable here because `PdfFile` keeps objects, not the bytes they came from.
+
+The reasoning behind the three regions:
+
+- **The whole first column is signed.** A present, non-zero `/Contents` is a real PKCS#7 blob — affirmative evidence of a signature, and PII in its own right, since it carries the signer's certificate chain. A `/ByteRange` that is missing or self-contradicting beside it is the same "claims to be signed and contradicts itself" case that makes a **malformed** `/ByteRange` (wrong arity, negative, `c <= b`) signed on its own. Refusing is what explicit failure is for.
+- **A placeholder is an affirmative shape, never a fallthrough for "not signed".** It requires a `/Contents` that is absent or all-zero, so a real blob can never be labelled a reservation and slip through the gate. A signing-in-progress reservation protects nothing, so refusing on it would be a false positive.
+- **Unverifiable** is the one cell that is neither: a well-formed coverage map with no blob under it. D3 asks a field's `/V` for a present `/Contents`, so it is not signed — but it is not a reservation either, so it keeps its real kind and reports `signed: false`. On the `/Perms` path, where a `/ByteRange` is the whole test, that same cell is signed.
+
+`/SigFlags` is recorded as evidence and is never the trigger: `/SigFlags 3` with an empty `/Fields` is a real producer artifact, and a genuinely signed document may omit the key entirely.
 
 ### Leniency, and why it differs from the optional-content gate
 
@@ -287,6 +301,9 @@ Two edges decide the false-positive and false-negative directions deliberately:
 | A field reference that does not resolve | `MissingObject` (propagated) |
 | Cycle in `/Kids`, or depth past the cap | `Corrupt` |
 | `/Perms` present but not a dictionary | `Corrupt` |
+| A missing or non-reference trailer `/Root` | `Corrupt` |
+
+Any of the resolving rows becomes `MissingObject` instead when the entry is a reference to an object that is not in the file: `/AcroForm`, `/Perms /DocMDP`, `/Perms /UR3`, and a field's `/V` all go through `resolve`, which fails on a dangling reference rather than skipping it.
 
 The evidence-only reads — `/SigFlags`, `/XFA`, `/DSS`, a widget `/Rect` — are the exception and stay lenient, because none of them can turn a signature into a non-signature.
 
@@ -314,4 +331,6 @@ A `/Perms` signature and a field's `/V` routinely name the same object — that 
 | Make `scan_signatures` read `/FT` per node instead of inheriting it | Every signature in a nested field tree becomes invisible, and a signed document reads as unsigned |
 | Make a malformed `/AcroForm` return an empty scan instead of `Corrupt` | A document can hide its signatures behind one broken key and pass the refusal gate |
 | Key detection on `/SigFlags`, or on a widget's `/Rect` being non-empty | False positives on the `/SigFlags 3` with empty `/Fields` producer artifact, and false negatives on invisible and widget-less signatures |
+| Make `SignatureKind::Placeholder` the fallthrough for "not signed" | A signature blob with a broken or missing `/ByteRange` is labelled a reservation, passes the gate, and its certificate chain survives into the output |
+| Report `bbox` in raw PDF user space | The facade hands consumers a rectangle in a different frame from every other geometry it exposes, and nothing in the type says so |
 | Drop the `/Perms` half of the scan | `/UR3` and `/DocMDP` documents with no signature field at all read as unsigned |

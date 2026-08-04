@@ -8832,7 +8832,8 @@ fn signed_approval_fixture_scans_as_a_signed_approval() {
     let bbox = entry.bbox.expect("the widget carries a /Rect");
     assert!(
         (bbox.x - 100.0).abs() < 0.01 && (bbox.width - 200.0).abs() < 0.01,
-        "the bbox should be the widget /Rect, got {bbox:?}"
+        "the bbox should be the widget /Rect in normalized page space, which for \
+         this fixture's origin-anchored page box is the raw rectangle, got {bbox:?}"
     );
     assert_eq!(scan.sig_flags, Some(3));
     assert!(scan.is_signed());
