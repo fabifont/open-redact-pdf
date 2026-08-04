@@ -71,6 +71,11 @@ pub struct OverlayLabelClip {
 /// signature that has no field at all, nor a destroyed certification
 /// from an approval, which is the difference a caller auditing what the
 /// opt-in cost them needs to see.
+///
+/// Every entry here is a structure that is gone from the saved bytes,
+/// not merely unlinked, and that is checked rather than assumed: if
+/// anything still reaches the signature the apply fails instead of
+/// producing this record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovedSignature {
     /// The fully-qualified `/T` chain, `None` for a field with no `/T`
@@ -781,6 +786,13 @@ fn collect_dictionary_refs(
 /// reaches, so this is not what keeps the file intact; it is what keeps
 /// the candidate set the size of the signature instead of the size of
 /// the document.
+///
+/// The three keys are matched at every dictionary depth of the walk, not
+/// only on the widget, field and `/SigRef` dictionaries they were chosen
+/// for, so an unrelated `/P` or `/Data` deeper in the structure is also
+/// not descended through. That errs toward collecting fewer candidates,
+/// which is the safe direction: a candidate that is never collected is
+/// simply never deleted.
 const SIGNATURE_OUTWARD_KEYS: [&str; 3] = ["P", "Parent", "Data"];
 
 /// Adds everything a signature structure owns, reached from `value`, to
@@ -845,12 +857,34 @@ fn signed_entry_list(scan: &SignatureScan) -> String {
     scan.entries
         .iter()
         .filter(|entry| entry.signed)
-        .map(|entry| match &entry.name {
-            Some(name) => name.clone(),
-            None => format!("<unnamed {:?} signature>", entry.kind),
-        })
+        .map(describe_signature)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// One signature structure, named the way a reader can act on: its
+/// fully-qualified field name when it has one, and what it *is* when it
+/// has none, which happens for a field carrying no `/T` and always for a
+/// `/Perms` signature that has no field at all.
+fn describe_signature(entry: &SignatureEntry) -> String {
+    match &entry.name {
+        Some(name) => name.clone(),
+        None => format!("<unnamed {} signature>", kind_label(entry.kind)),
+    }
+}
+
+/// How a refusal message spells a signature kind. Deliberately a match
+/// rather than the derived `Debug`, so the wording of a sentence a user
+/// reads is a decision rather than a side effect of a derive.
+fn kind_label(kind: SignatureKind) -> &'static str {
+    match kind {
+        SignatureKind::Approval => "approval",
+        SignatureKind::Certification => "certification",
+        SignatureKind::DocTimeStamp => "document timestamp",
+        SignatureKind::UsageRights => "usage rights",
+        SignatureKind::Placeholder => "placeholder",
+        SignatureKind::Unsigned => "unsigned",
+    }
 }
 
 /// Where a dictionary this pass rewrites actually lives: an object of
@@ -1029,6 +1063,12 @@ fn catalog_ref(file: &PdfFile) -> PdfResult<ObjectRef> {
 /// signed, and a signing-in-progress reservation, protect nothing, so
 /// there is nothing about them to invalidate and the option that names
 /// invalidation does not reach them.
+///
+/// The result is verified before it is returned, and a signature that
+/// survived fails the whole apply rather than being reported as removed
+/// (see [`verify_signatures_removed`]). That check is the only part of
+/// this pass that can fail, and it fails after mutation has begun, so a
+/// document refused here may already be partly rewritten.
 fn strip_signatures(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
@@ -1074,7 +1114,56 @@ fn strip_signatures(
         &mut candidates,
     )?;
     prune_unreachable_objects(file, &candidates);
+    verify_signatures_removed(file, scan)?;
     Ok(removed)
+}
+
+/// Proves the strip actually happened, and fails the apply when it did
+/// not.
+///
+/// Unlinking and sweeping remove a signature only when nothing the
+/// trailer can still reach names it, and this engine does not rewrite
+/// every structure a PDF is allowed to point from. A tagged document is
+/// the ordinary case: a `/StructTreeRoot` element carrying
+/// `/K << /Type /OBJR /Obj <widget> >>` is what an accessibility-aware
+/// producer emits for a signature widget, nothing here touches struct
+/// trees, so the reference survives, keeps the widget alive, the widget
+/// keeps its `/V` alive, and the PKCS#7 blob with the signer's
+/// certificate chain ships inside a file whose report says it was
+/// removed. Reporting a removal that did not happen is worse than
+/// refusing, because a caller who is told the certificate is gone stops
+/// looking for it.
+///
+/// Only each structure's own core references are checked, never the
+/// whole candidate set: a `/DR` resource dictionary or an `/AP` stream
+/// another field still names is *supposed* to survive, which is what
+/// `stripping_a_signature_leaves_the_rest_of_the_form_alone` pins.
+///
+/// Unlike the phase 1 gates this runs after mutation has begun, so the
+/// document can be partly rewritten when it fires. That is the same
+/// residual class as an image that only fails once decoded, and the
+/// alternative is a report that lies.
+fn verify_signatures_removed(file: &PdfFile, scan: &SignatureScan) -> PdfResult<()> {
+    for entry in scan.entries.iter().filter(|entry| entry.signed) {
+        let survivor = entry
+            .field_ref
+            .into_iter()
+            .chain(entry.value_ref)
+            .chain(entry.widget_refs.iter().copied())
+            .find(|object_ref| file.objects.contains_key(object_ref));
+        if let Some(survivor) = survivor {
+            return Err(PdfError::Unsupported(format!(
+                "signature {} could not be removed: object {} {} is still reachable from a \
+                 part of the document this engine does not rewrite, a structure tree for \
+                 example, so stripping it would leave the signature in the saved file while \
+                 the report claimed it was gone",
+                describe_signature(entry),
+                survivor.object_number,
+                survivor.generation
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Unlinks a field from whatever lists it, and keeps going upward: a
@@ -1090,11 +1179,20 @@ fn unlink_field(
     candidates: &mut BTreeSet<ObjectRef>,
 ) -> PdfResult<()> {
     candidates.insert(field_ref);
+    // Unconditionally, before the `/Kids` walk. A field listed in both
+    // `/AcroForm /Fields` and a parent's `/Kids` is malformed (ISO
+    // 32000-1 § 12.7.3.1) and producers emit it anyway, and unlinking it
+    // from only one of the two lists would leave it reachable and so
+    // leave its `/V` and its blob in the file. Removing a reference that
+    // is not there is a no-op, so this costs the ordinary shape nothing.
+    // The scan refuses that document earlier, as a field reachable
+    // twice, which is why no test drives this line: it is depth, so a
+    // later loosening of the scan cannot silently open the hole.
+    remove_ref_from_array(file, acroform_at, "Fields", field_ref)?;
     // The scan's parent is authoritative for the first hop: it is the
     // field that actually listed this one in its `/Kids`, which a
     // `/Parent` back-reference is only supposed to agree with.
     let Some(mut parent) = entry.parent_ref else {
-        remove_ref_from_array(file, acroform_at, "Fields", field_ref)?;
         return Ok(());
     };
     let mut child = field_ref;
@@ -1106,10 +1204,19 @@ fn unlink_field(
         if !seen.insert(parent) {
             return Ok(());
         }
-        if remove_ref_from_array(file, DictLocation::Object(parent), "Kids", child)?
-            .is_some_and(|remaining| remaining > 0)
-        {
-            return Ok(());
+        match remove_ref_from_array(file, DictLocation::Object(parent), "Kids", child)? {
+            // Other kids remain, so the parent is a live field that has
+            // simply lost a signed child, and the walk stops here.
+            Some(remaining) if remaining > 0 => return Ok(()),
+            // Its `/Kids` just emptied: an inheritance carrier with
+            // nothing left to inherit to, so it goes up with the field.
+            Some(_) => {}
+            // No `/Kids` array at the parent at all. The scan sets
+            // `parent_ref` only for a field it reached *through* a
+            // parent's `/Kids`, so this cannot happen; if it ever did,
+            // the parent never listed the child and unlinking it would
+            // destroy a node this signature does not own.
+            None => return Ok(()),
         }
         candidates.insert(parent);
         child = parent;

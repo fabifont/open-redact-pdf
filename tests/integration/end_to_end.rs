@@ -9429,6 +9429,12 @@ fn invisible_signature_refuses_redaction() {
     let message = refusal_message(&bytes, signed_text_plan());
     assert!(message.contains("Signature1"), "got: {message}");
 
+    let control = PdfDocument::open(&bytes)
+        .expect("should open")
+        .save()
+        .expect("the control save should succeed");
+    assert_markers_present(&control, &SIGNATURE_BYTE_MARKERS, "an unstripped save");
+
     let (removed, annotations_removed, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
     assert_eq!(removed.len(), 1, "got {removed:?}");
     assert_eq!(removed[0].widgets_removed, 1);
@@ -9437,6 +9443,7 @@ fn invisible_signature_refuses_redaction() {
         "the annotation sweep never saw the widget, degenerate rect or not"
     );
     assert_markers_absent(&saved, &SIGNATURE_BYTE_MARKERS, "the stripped save");
+    assert_signature_objects_swept(&saved, &[6, 7, 8]);
 }
 
 #[test]
@@ -9604,13 +9611,17 @@ fn malformed_byte_range_refuses() {
     let message = refusal_message(&bytes, signed_text_plan());
     assert!(message.contains("Signature1"), "got: {message}");
 
+    let markers: [&[u8]; 3] = [b"Test Signer", b"/Type /Sig", b"/AcroForm"];
+    let control = PdfDocument::open(&bytes)
+        .expect("should open")
+        .save()
+        .expect("the control save should succeed");
+    assert_markers_present(&control, &markers, "an unstripped malformed-range save");
+
     let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
     assert_eq!(removed.len(), 1, "got {removed:?}");
-    assert_markers_absent(
-        &saved,
-        &[b"Test Signer", b"/Type /Sig", b"/AcroForm"],
-        "the stripped malformed-range save",
-    );
+    assert_markers_absent(&saved, &markers, "the stripped malformed-range save");
+    assert_signature_objects_swept(&saved, &[6, 7, 8]);
 }
 
 #[test]
@@ -9657,6 +9668,12 @@ fn signature_widget_is_not_double_counted() {
         allow_invalidating_signatures: Some(true),
         ..Default::default()
     };
+    let control = PdfDocument::open(&bytes)
+        .expect("should open")
+        .save()
+        .expect("the control save should succeed");
+    assert_markers_present(&control, &SIGNATURE_BYTE_MARKERS, "an unstripped save");
+
     let (removed, annotations_removed, saved) = strip_and_save(&bytes, plan);
 
     assert_eq!(removed.len(), 1, "got {removed:?}");
@@ -9665,6 +9682,7 @@ fn signature_widget_is_not_double_counted() {
         "the widget was already gone when the annotation sweep ran"
     );
     assert_markers_absent(&saved, &SIGNATURE_BYTE_MARKERS, "the stripped save");
+    assert_signature_objects_swept(&saved, &[6, 7, 8]);
 }
 
 #[test]
@@ -9746,4 +9764,208 @@ fn stripping_a_signature_leaves_the_rest_of_the_form_alone() {
     // The text field and the resource dictionary it shared with the
     // signature both survive.
     assert_objects_present(&saved, &[9, 10]);
+}
+
+/// The tagged-document shape: the same signed widget, plus a
+/// `/StructTreeRoot` whose one structure element points back at the
+/// widget through an `/OBJR`. That is what an accessibility-conscious
+/// producer emits for a signature widget, and it is a reference this
+/// engine does not rewrite, so it survives the strip and keeps the whole
+/// signature subtree alive with it. `struct_tree` picks whether the
+/// back-reference is there, so one builder gives the case and its
+/// control.
+fn build_tagged_signed_pdf(struct_tree: bool) -> Vec<u8> {
+    let mut objects = vec![
+        b"<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /V 7 0 R \
+          /Rect [100 700 300 740] /P 3 0 R /F 4 /StructParent 0 /AP << /N 8 0 R >> >>"
+            .to_vec(),
+        signature_object(""),
+        signature_appearance_object(),
+    ];
+    let catalog_extra = if struct_tree {
+        objects.push(b"<< /Type /StructTreeRoot /K [10 0 R] >>".to_vec());
+        objects.push(
+            b"<< /Type /StructElem /S /Form /P 9 0 R \
+              /K [<< /Type /OBJR /Obj 6 0 R /Pg 3 0 R >>] >>"
+                .to_vec(),
+        );
+        "/StructTreeRoot 9 0 R"
+    } else {
+        ""
+    };
+    build_signed_pdf_from_objects(
+        "/Fields [6 0 R] /SigFlags 3",
+        catalog_extra,
+        "[6 0 R]",
+        &objects,
+    )
+}
+
+#[test]
+fn signature_surviving_through_a_live_back_reference_refuses_instead_of_lying() {
+    use open_redact_pdf::PdfError;
+    // The strip unlinks the signature from the form and from the page,
+    // then sweeps whatever the trailer can no longer reach. A tagged
+    // document defeats that: the struct tree still names the widget, the
+    // widget still names its /V, and the whole subtree stays reachable.
+    // Reporting a RemovedSignature there would be the exact lie the opt-in
+    // exists to make impossible, so the apply refuses instead.
+    let mut document =
+        PdfDocument::open(&build_tagged_signed_pdf(true)).expect("the tagged shape should open");
+    let error = document
+        .apply_redactions(signed_text_plan_opted_in())
+        .expect_err("a signature the strip cannot remove must not be reported as removed");
+
+    assert!(
+        matches!(error, PdfError::Unsupported(_)),
+        "expected Unsupported, got: {error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("Signature1"),
+        "the refusal should name the surviving structure, got: {message}"
+    );
+    assert!(
+        message
+            .contains("still reachable from a part of the document this engine does not rewrite"),
+        "the refusal should say why it could not be removed, got: {message}"
+    );
+
+    // And nothing downstream may read a removal claim out of this apply.
+    // The refusal is the only outcome; a re-save carries no report at all,
+    // and the signature is still in it, which is the honest answer.
+    let saved = document.save().expect("save after the failed apply");
+    assert!(
+        contains_subslice(&saved, b"Test Signer"),
+        "the signature is still there, and the engine said so rather than \
+         claiming otherwise"
+    );
+}
+
+#[test]
+fn tagged_document_without_the_back_reference_still_strips_clean() {
+    // The control for the test above: the same document minus the
+    // /StructTreeRoot. If this one refused too, the check would be
+    // rejecting every tagged-shaped document rather than the ones it
+    // genuinely cannot clean.
+    let bytes = build_tagged_signed_pdf(false);
+    let control = PdfDocument::open(&bytes)
+        .expect("should open")
+        .save()
+        .expect("the control save should succeed");
+    assert_markers_present(&control, &SIGNATURE_BYTE_MARKERS, "an unstripped save");
+
+    let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
+    assert_eq!(removed.len(), 1, "got {removed:?}");
+    assert_markers_absent(&saved, &SIGNATURE_BYTE_MARKERS, "the stripped save");
+    assert_signature_objects_swept(&saved, &[6, 7, 8]);
+}
+
+#[test]
+fn field_reachable_twice_is_refused_before_anything_is_mutated() {
+    use open_redact_pdf::PdfError;
+    // A field listed both as a top-level `/Fields` entry and as another
+    // field's kid is malformed (ISO 32000-1 § 12.7.3.1) and producers
+    // emit it anyway. Unlinking such a field from only one of the two
+    // lists would leave it reachable, and reachable means its `/V` and
+    // its PKCS#7 blob stay in the file.
+    //
+    // The strip never sees the shape, because the scan refuses a field
+    // reachable twice outright. That is the behaviour worth pinning: it
+    // is what makes the ambiguity a loud failure instead of a partial
+    // unlink, and it is read-only, so the document is untouched.
+    // `unlink_field` also drops the `/Fields` entry unconditionally, as
+    // depth behind this, but no document can reach that line today.
+    let bytes = build_signed_pdf_from_objects(
+        "/Fields [6 0 R 7 0 R] /SigFlags 3",
+        "",
+        "[7 0 R]",
+        &[
+            b"<< /FT /Sig /T (Sigs) /Kids [7 0 R] >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Widget /T (Alice) /Parent 6 0 R /V 8 0 R \
+              /Rect [100 700 300 740] /P 3 0 R /F 4 /AP << /N 9 0 R >> >>"
+                .to_vec(),
+            signature_object(""),
+            signature_appearance_object(),
+        ],
+    );
+
+    let mut document = PdfDocument::open(&bytes).expect("the malformed shape should still open");
+    let before = document.save().expect("save before the rejected apply");
+    let error = document
+        .apply_redactions(signed_text_plan_opted_in())
+        .expect_err("a field reachable twice must not be half unlinked");
+    assert!(
+        matches!(error, PdfError::Corrupt(_)),
+        "a form that contradicts itself is corrupt, not unsupported, got: {error:?}"
+    );
+    let after = document.save().expect("save after the rejected apply");
+    assert_eq!(
+        before, after,
+        "the scan runs before any mutation, so this refusal is byte-identical too"
+    );
+}
+
+#[test]
+fn xfa_document_with_only_an_unsigned_field_redacts_normally() {
+    // The mirror of `xfa_signed_document_refuses_even_when_opted_in`, and
+    // the direction that gate could get wrong in silence. XFA is refused
+    // because stripping a signature out of it would still leave the
+    // document presenting as signed; an XFA form whose only signature
+    // field was never signed presents as nothing and must go through.
+    let bytes = build_signed_pdf_from_objects(
+        "/Fields [6 0 R] /SigFlags 1 /XFA [(template) 7 0 R]",
+        "",
+        "[6 0 R]",
+        &[
+            b"<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) \
+              /Rect [100 700 300 740] /P 3 0 R /F 4 >>"
+                .to_vec(),
+            b"<< /Length 24 >>\nstream\n<template>x</template>\nendstream".to_vec(),
+        ],
+    );
+    let (removed, _, saved) = strip_and_save(
+        &bytes,
+        RedactionPlan {
+            remove_intersecting_annotations: Some(false),
+            ..signed_text_plan_opted_in()
+        },
+    );
+    assert!(removed.is_empty(), "got {removed:?}");
+    assert_markers_present(
+        &saved,
+        &[b"/XFA", b"/FT /Sig", b"/AcroForm"],
+        "the saved unsigned XFA document",
+    );
+    let reopened = PdfDocument::open(&saved).expect("should reopen");
+    let extracted = reopened.extract_text(0).expect("extraction should succeed");
+    assert!(!extracted.text.contains("Signed Secret"));
+}
+
+#[test]
+fn perms_carrying_an_unrelated_key_survives_with_the_signature_one_gone() {
+    // D11 says remove /DocMDP and /UR3, and remove /Perms only if it
+    // empties. Every other /Perms test has a dictionary whose only key is
+    // the signature one, so nothing pins the half where the dictionary
+    // stays.
+    let bytes = build_signed_pdf(
+        "",
+        "/Reference [<< /Type /SigRef /TransformMethod /DocMDP \
+         /TransformParams << /Type /TransformParams /P 2 /V /1.2 >> >>]",
+        "/Perms << /DocMDP 7 0 R /ORPFixtureUnrelated (keep me) >>",
+        "",
+    );
+    let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
+
+    assert_eq!(removed.len(), 1, "got {removed:?}");
+    assert_markers_absent(
+        &saved,
+        &[b"/DocMDP", b"/TransformMethod", b"Test Signer"],
+        "the stripped mixed-perms save",
+    );
+    assert_markers_present(
+        &saved,
+        &[b"/Perms", b"/ORPFixtureUnrelated", b"(keep me)"],
+        "the stripped mixed-perms save",
+    );
 }

@@ -18,7 +18,7 @@ Encodes every label the plan carries and derives each labelled target's concrete
 
 The document's signature structures are scanned once (`pdf_objects::signatures::scan_signatures`, see `04-object-model.md`) and the result is reused by both halves of the policy, so the walk happens exactly once per apply. The scan is read-only and costs a catalog lookup plus a field-tree walk, which is far less than the image pre-flight below, so asking it first is free correctness.
 
-`reject_signed_document` runs unless the plan sets `allow_invalidating_signatures`. It fires on the _presence_ of a signed structure anywhere in the document, never on whether a target overlaps its appearance: an invisible widget and a fieldless `/Perms` signature are no less signed for being ungeometrable. The refusal is `PdfError::Unsupported`, matching every other document-property refusal, and its message names each signed field and the option that gets past it.
+`reject_signed_document` runs unless the plan sets `allow_invalidating_signatures`. It fires on the *presence* of a signed structure anywhere in the document, never on whether a target overlaps its appearance: an invisible widget and a fieldless `/Perms` signature are no less signed for being ungeometrable. The refusal is `PdfError::Unsupported`, matching every other document-property refusal, and its message names each signed field and the option that gets past it.
 
 `reject_signed_xfa_document` runs next and fires **even under the opt-in**. An `/AcroForm /XFA` document keeps its form and signature state in XML this engine does not rewrite, so removing the field tree would still emit a document presenting as signed at the XFA layer. It is keyed on a signed entry, not on any signature field: an XFA form carrying an unsigned placeholder protects nothing.
 
@@ -58,6 +58,10 @@ It removes, for each signed structure: the field, unlinked from `/AcroForm /Fiel
 Nothing is deleted by name. Everything the structure owns is collected as a sweep candidate, everything is unlinked first, and then `prune_unreachable_objects` deletes the candidates the trailer can no longer reach, so a `/DR` resource dictionary or `/DA` font shared with a surviving form field is not dragged out with the signature. The traversal that collects candidates does not follow `/P`, `/Parent`, or a signature reference dictionary's `/Data`, which point back out at the page, the field above, and the object the signature was computed over (normally the catalog itself).
 
 The sweep here is deliberately **not** the `prune_unreferenced_objects` fixpoint used by the copy-on-write path (§7). That one asks whether anything still points at a candidate, and a signature field's `/Kids` and its widget's `/Parent` point at each other: once both are unlinked they keep each other alive and no fixpoint over that question ever includes either, so the saved file would still carry the blob hanging off the pair. `prune_unreachable_objects` walks forward from the trailer instead, which has no such blind spot and makes the same promise about shared objects: anything another live path still names is still reachable.
+
+The result is then verified rather than assumed. `verify_signatures_removed` checks that each signed structure's field, `/V` and widgets are actually gone from `file.objects`, and fails the apply with `Unsupported` naming the survivor if any is not. This is what keeps the promise that a reported `RemovedSignature` is a structure gone from the saved bytes: unlink-then-sweep removes a signature only when nothing the trailer still reaches names it, and this engine does not rewrite every structure a PDF may point from. The ordinary case is a tagged document, where a `/StructTreeRoot` element carrying `/K << /Type /OBJR /Obj <widget> >>` keeps the widget alive, the widget keeps its `/V` alive, and the signer's certificate chain would ship inside a file whose report said it was removed. Only the core references are checked, never the whole candidate set, because a `/DR` resource or an `/AP` stream another field still names is supposed to survive.
+
+Unlike the phase 1 gates, this check runs after mutation has begun, so a document refused here can already be partly rewritten. That is the same residual class as an image that only fails once decoded, and the alternative is a report that lies.
 
 Running before the per-page loop is what makes `signatures_removed` and `annotations_removed` disjoint by construction: see §9.
 
@@ -127,10 +131,10 @@ A `PdfError::Corrupt` is not routed through the policy at all and aborts the app
 
 Three counters keep the three page-level outcomes apart, so a caller can never mistake a fallback for an intended removal:
 
-| Counter                           | Outcome                                                                                                                        |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `image_draws_removed`             | Full cover: the targets spanned the whole image, so dropping the `Do` was the intended result                                  |
-| `image_draws_masked`              | Partial overlap masked pixel-wise in a copy-on-write copy of the image stream                                                  |
+| Counter | Outcome |
+|---|---|
+| `image_draws_removed` | Full cover: the targets spanned the whole image, so dropping the `Do` was the intended result |
+| `image_draws_masked` | Partial overlap masked pixel-wise in a copy-on-write copy of the image stream |
 | `image_draws_removed_unsupported` | Partial overlap that could not be masked, so the whole invocation was dropped. Always paired with a warning naming the XObject |
 
 The third counter has two sources, and only one of them is governed by `unsupported_image_fallback`:
@@ -268,18 +272,18 @@ Additional rules applied regardless of intersection:
 
 This sweep is geometric and knows nothing about signatures: it reads `/Rect` and `/Subtype`, never `/FT`, `/V` or `/T`. It does not need to. `strip_signatures` runs in §2, before this loop, and takes every signature widget out of both the page dictionary and `PageInfo.annotation_refs`, which is the list this sweep iterates. A stripped signature widget is therefore invisible here, and `signatures_removed` and `annotations_removed` are disjoint by construction rather than by arithmetic, including in the case where the caller both opted in and drew a target over the widget's own rectangle.
 
-Leaving this sweep to handle signature widgets instead would have been the worst of the options available: it rewrites only the page's `/Annots` and never calls `file.objects.remove`, so the signature's _appearance_ would be deleted while all of its _claims_ stayed in the saved bytes.
+Leaving this sweep to handle signature widgets instead would have been the worst of the options available: it rewrites only the page's `/Annots` and never calls `file.objects.remove`, so the signature's *appearance* would be deleted while all of its *claims* stayed in the saved bytes.
 
 ## 10. Why it was coded this way
 
-| Decision                                         | Reason                                                                                                                                                                                                                                                                          |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Deferred cleanup                                 | Prevents removal of shared XObjects before all referencing pages are processed. Removing during the loop corrupts the object graph.                                                                                                                                             |
-| Operator whitelist instead of blacklist          | Unknown operators are rejected with an explicit error. A blacklist approach would silently pass through operators the engine does not understand, potentially allowing redacted content to survive in an unrecognized form.                                                     |
-| Kern compensation                                | Legal and regulatory documents depend on layout stability. Removing glyphs without compensation shifts surrounding text, changes line breaks, and may alter the visible meaning of adjacent content.                                                                            |
+| Decision | Reason |
+|---|---|
+| Deferred cleanup | Prevents removal of shared XObjects before all referencing pages are processed. Removing during the loop corrupts the object graph. |
+| Operator whitelist instead of blacklist | Unknown operators are rejected with an explicit error. A blacklist approach would silently pass through operators the engine does not understand, potentially allowing redacted content to survive in an unrecognized form. |
+| Kern compensation | Legal and regulatory documents depend on layout stability. Removing glyphs without compensation shifts surrounding text, changes line breaks, and may alter the visible meaning of adjacent content. |
 | `q` / `Q` wrap around the rewritten page content | The overlay bytes follow the page content in the same stream, and that content may leave any CTM, clipping path, or color active. The wrap discards all of it, so the overlay draws from the page's initial graphics state instead of the state the content happened to end in. |
-| Clipping each label to one concrete target quad  | Even a label held at the 4pt legibility floor can overflow a narrow target. The exact quad clip truncates it inside already-redacted geometry; using a quad group's union box would allow ink to cross unredacted gaps.                                                         |
-| FileAttachment always removed                    | File attachments contain the attached file's bytes directly in the PDF. They do not appear in the content stream and are invisible to content-stream redaction. Always removing them closes the data exfiltration path.                                                         |
+| Clipping each label to one concrete target quad | Even a label held at the 4pt legibility floor can overflow a narrow target. The exact quad clip truncates it inside already-redacted geometry; using a quad group's union box would allow ink to cross unredacted gaps. |
+| FileAttachment always removed | File attachments contain the attached file's bytes directly in the PDF. They do not appear in the content stream and are invisible to content-stream redaction. Always removing them closes the data exfiltration path. |
 
 ## 11. What would break
 

@@ -56,7 +56,7 @@ pub struct PageText {
 
 `text` is a human-readable page string assembled from the extracted glyphs. `extract_text` assembles it in visual reading order: glyphs are clustered into lines along their own baseline, lines are ordered down the page, and word breaks are inferred from inter-glyph gaps.
 
-`items` carry geometry for authoring workflows such as selection-driven redaction. There is one item per text-showing _operation_, which is not the same as one per operator: a `TJ` array yields one item per string element it contains, so `[(Mario) -900 (Rossi)] TJ` produces two. Items come back in the order the content stream draws them, which is not reading order. Sort them by `byte_start` to walk them in approximate reading order.
+`items` carry geometry for authoring workflows such as selection-driven redaction. There is one item per text-showing *operation*, which is not the same as one per operator: a `TJ` array yields one item per string element it contains, so `[(Mario) -900 (Rossi)] TJ` produces two. Items come back in the order the content stream draws them, which is not reading order. Sort them by `byte_start` to walk them in approximate reading order.
 
 ### `ExtractOptions`
 
@@ -104,7 +104,7 @@ Each side is tested only when the matched text's own edge character on that side
 
 Two things the option is not:
 
-- **It is defined over `char::is_alphanumeric`, not over the regex crate's `\b`.** The two disagree on `_`, which `\b` counts as a word character and `is_alphanumeric` does not, so `_secret_` _is_ bounded under `word_boundary` and is _not_ under `\b`. Pick one; combining them on underscored text will disagree.
+- **It is defined over `char::is_alphanumeric`, not over the regex crate's `\b`.** The two disagree on `_`, which `\b` counts as a word character and `is_alphanumeric` does not, so `_secret_` *is* bounded under `word_boundary` and is *not* under `\b`. Pick one; combining them on underscored text will disagree.
 - **It is meaningful only for space-separated scripts.** The boundary test asks for a non-alphanumeric neighbour, and CJK ideographs are alphanumeric, so a query inside a run of unspaced CJK text is glued on both sides and yields zero matches. The supported `UniGB-UCS2-H`, `UniKS-UCS2-H`, `UniJIS-UTF16-H`, and `UniCNS-UTF16-H` CMaps make that reachable on real documents. Leave the option off for those scripts.
 
 ### Regex search constraints
@@ -113,7 +113,7 @@ Two things the option is not:
 
 What the haystack cannot contain:
 
-- **No newlines.** Every line break collapses to a single space before the pattern runs, so `\s` only ever matches one space and `\s+` only ever a run of one. A pattern that can _only_ match text containing a newline is rejected with `PdfError::UnsupportedOption` rather than silently never matching, because a silent no-match on a redaction query is a sentence left on the page. The test reads what the pattern compiled to rather than how it was spelled, so every spelling of the codepoint is caught and nothing else is. Rejected: `\n`, `\x0a`, `\u{000a}`, `[\n]`, `foo\nbar`, `\n+`. Accepted, because each has matches that are not newlines: `[^\n]+` (the rest-of-line idiom, which takes the whole page), `.`, `(?s).`, `\s`, `\S`, `\d`, `\D`, `\w`, `\W`, `[[:space:]]`, and `\n*` or `\n?`, which match the empty string.
+- **No newlines.** Every line break collapses to a single space before the pattern runs, so `\s` only ever matches one space and `\s+` only ever a run of one. A pattern that can *only* match text containing a newline is rejected with `PdfError::UnsupportedOption` rather than silently never matching, because a silent no-match on a redaction query is a sentence left on the page. The test reads what the pattern compiled to rather than how it was spelled, so every spelling of the codepoint is caught and nothing else is. Rejected: `\n`, `\x0a`, `\u{000a}`, `[\n]`, `foo\nbar`, `\n+`. Accepted, because each has matches that are not newlines: `[^\n]+` (the rest-of-line idiom, which takes the whole page), `.`, `(?s).`, `\s`, `\S`, `\d`, `\D`, `\w`, `\W`, `[[:space:]]`, and `\n*` or `\n?`, which match the empty string.
 - **No whitespace other than the plain space.** The collapsing pass rewrites every whitespace character, so a tab, a carriage return, a form feed, a vertical tab, and a no-break space are all a plain space by the time a pattern runs. A pattern spelling one of them literally compiles and then finds nothing; only `\n` is refused outright. Two spaces on the page are also one space in the index, so ` {2,}` finds nothing.
 
 Not every construct compiles. Backreferences and lookaround are absent from the regex crate's syntax and always fail. The Unicode property classes `\p{...}` and `\P{...}` fail too wherever this crate's own feature selection holds, which includes the shipped browser bundle: it asks for `regex` without `unicode-gencat`, `unicode-script`, and `unicode-bool` to keep the bundle down. Cargo unifies features across a build, so a dependency graph that pulls those tables in for another reason gets the classes back. Do not depend on either answer. Every one of these failures is loud.
@@ -347,7 +347,7 @@ pub struct OverlayLabelClip {
 }
 ```
 
-`target_index` is the position of the target in the plan's `targets` vector, not its position within the page. See `RemovedSignature` below for the other `Vec`-valued report field. The clip is visual only: the label is painted inside the selected concrete target quad, while the full label text is still written into the page's text layer, so a clipped label extracts and searches in full. A labelled target must contain a non-degenerate parallelogram quad; quad groups use the largest such member, and unsupported geometry is rejected before mutation.
+`target_index` is the position of the target in the plan's `targets` vector, not its position within the page. The clip is visual only: the label is painted inside the selected concrete target quad, while the full label text is still written into the page's text layer, so a clipped label extracts and searches in full. A labelled target must contain a non-degenerate parallelogram quad; quad groups use the largest such member, and unsupported geometry is rejected before mutation.
 
 ### `RemovedSignature`
 
@@ -369,6 +369,8 @@ One entry per signature structure the `allow_invalidating_signatures` opt-in des
 What was removed is listed rather than counted because a bare count could not tell a destroyed certification signature from an approval, nor an unnamed field from a `/Perms` signature with no field at all. There is no companion counter; `signatures_removed.len()` is the count, matching `overlay_labels_clipped`.
 
 Every entry is a structure that is gone from the saved bytes, not merely unlinked: the field, its signature dictionary and PKCS#7 blob, its widgets and their appearance streams, and the catalog-level `/Perms` and `/DSS` entries are all swept, because the writer emits every object the file holds and an unlinked one would still ship.
+
+That is checked rather than assumed. If anything the engine does not rewrite still reaches a signature, a tagged document's `/StructTreeRoot` pointing at the widget through an `/OBJR` being the ordinary case, the apply fails with `Unsupported` naming the survivor instead of producing a `RemovedSignature` for it. The check runs after mutation has begun, so a document refused this way may already be partly rewritten; see `supported-subset.md` for the failure model.
 
 ### `PdfError`
 
