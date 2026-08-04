@@ -323,7 +323,7 @@ pub(crate) fn check_mask_support(spec: &ImageSpec) -> PdfResult<()> {
     if is_ccitt_chain(&spec.filters) {
         if spec.color_space.device_family() != Some(DeviceFamily::Gray) {
             return Err(PdfError::Unsupported(format!(
-                "Image XObject /CCITTFaxDecode colour space {} is not supported (only DeviceGray)",
+                "Image XObject /CCITTFaxDecode colour space {} is not supported (only a gray device colour space)",
                 color_space_label(&spec.color_space)
             )));
         }

@@ -827,9 +827,13 @@ fn resolve_supported_alpha(
 ///
 /// Every read here is deliberately unresolved, because `decode_stream`
 /// reads them the same way. A shape neither branch recognises is left
-/// alone: those are `Corrupt`, which aborts under both policies, and
-/// converting one into a codec fallback here would be the pre-flight
-/// answering a question it was not asked.
+/// alone: on the Flate and LZW paths those are `Corrupt` and abort under
+/// both policies, while the CCITT decoder reports its own parameter
+/// refusals as `Unsupported` mid-apply. Mirroring every one of those
+/// refusals here would mean duplicating the decoder's parameter logic
+/// line for line; this gate carries only the two shapes a scan is
+/// likely to hit, and the rustdoc on `preflight_image_support` names
+/// the remainder.
 fn check_decode_parms_support(
     dict: &PdfDictionary,
     spec: &crate::image_spec::ImageSpec,
@@ -2077,6 +2081,10 @@ fn walk_image_invocations<'a>(
 ///
 /// - a blocker only a decode can reveal: a corrupt JPEG, a 16-bit one,
 ///   an alpha whose samples cannot be written exactly;
+/// - a dictionary-level parameter refusal the gate does not mirror: a
+///   fax stream whose `/DecodeParms` geometry contradicts the image's
+///   own `/Width` or `/Height`, an unrecognised `/Predictor` value, and
+///   the rarer fax parameter shapes the decoder itself refuses;
 /// - an image intersecting a target inside a Form XObject, refused where
 ///   it is met by `redact_form_xobject`;
 /// - [`ensure_supported_operators`], for an operator outside the
