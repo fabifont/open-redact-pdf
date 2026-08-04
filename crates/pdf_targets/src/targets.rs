@@ -165,6 +165,13 @@ pub struct RedactionPlan {
     /// see the enum documentation for the conditions it cannot.
     #[serde(rename = "unsupportedImageFallback")]
     pub unsupported_image_fallback: Option<UnsupportedImageFallback>,
+    /// When `Some(true)`, the engine accepts a document carrying digital
+    /// signatures and strips them. A full-save rewrite relocates every
+    /// byte the signatures' `/ByteRange` digests cover, so no signature
+    /// can survive redaction; the only choice is between refusing and
+    /// removing. Defaults to refusing (`None` / `Some(false)`).
+    #[serde(rename = "allowInvalidatingSignatures")]
+    pub allow_invalidating_signatures: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +208,7 @@ pub struct NormalizedRedactionPlan {
     pub strip_attachments: bool,
     pub sanitize_hidden_ocgs: bool,
     pub unsupported_image_fallback: UnsupportedImageFallback,
+    pub allow_invalidating_signatures: bool,
 }
 
 pub fn normalize_plan(
@@ -311,6 +319,7 @@ pub fn normalize_plan(
         strip_attachments: plan.strip_attachments.unwrap_or(false),
         sanitize_hidden_ocgs: plan.sanitize_hidden_ocgs.unwrap_or(false),
         unsupported_image_fallback: plan.unsupported_image_fallback.unwrap_or_default(),
+        allow_invalidating_signatures: plan.allow_invalidating_signatures.unwrap_or(false),
     })
 }
 
@@ -448,6 +457,40 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn allow_invalidating_signatures_parses_and_defaults() {
+        let json = r#"{"targets": [], "allowInvalidatingSignatures": true}"#;
+        let plan: RedactionPlan = serde_json::from_str(json).unwrap();
+        assert_eq!(plan.allow_invalidating_signatures, Some(true));
+        assert!(
+            normalize_plan(plan, &[])
+                .unwrap()
+                .allow_invalidating_signatures
+        );
+
+        // Absent means refuse, which is the whole point of the option:
+        // a caller who never heard of it must not silently get the
+        // signature-destroying behaviour.
+        let json = r#"{"targets": []}"#;
+        let plan: RedactionPlan = serde_json::from_str(json).unwrap();
+        assert_eq!(plan.allow_invalidating_signatures, None);
+        assert!(
+            !normalize_plan(plan, &[])
+                .unwrap()
+                .allow_invalidating_signatures
+        );
+
+        // No cross-field validation: unlike a label, the option does not
+        // interact with the mode, and setting it on a document that
+        // carries no signature is a no-op rather than an error.
+        let plan = RedactionPlan {
+            allow_invalidating_signatures: Some(true),
+            mode: Some(super::RedactionMode::Strip),
+            ..Default::default()
+        };
+        assert!(normalize_plan(plan, &[]).is_ok());
     }
 
     #[test]

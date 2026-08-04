@@ -8994,3 +8994,756 @@ fn unsigned_document_projects_no_signatures() {
     assert!(!signatures.has_dss);
     assert!(!signatures.has_xfa);
 }
+
+// --- the signature gate, the strip pass, and the report ---
+
+/// The signed-document scaffolding as a caller-assembled object list.
+///
+/// [`build_signed_pdf`] splices fragments into a fixed set of eight
+/// objects, which covers every shape that changes a dictionary entry and
+/// none of the shapes that change the object graph. This one takes
+/// objects 6 and up verbatim, so a test can add objects, drop the widget,
+/// or re-point a reference: a split field with its own `/Kids` widget, a
+/// nested tree with an inherited `/FT`, a timestamp with no widget
+/// anywhere, and a `/DSS` whose validation data lives in objects of its
+/// own.
+///
+/// Objects 1 to 5 are the catalog, page tree, page, content stream and
+/// font, identical to `build_signed_pdf`'s, so the page text sits at the
+/// same coordinates and one redaction plan targets every shape built
+/// either way. `acroform_entries` is the whole `/AcroForm` dictionary
+/// body and an empty string means no form at all; `page_annots` is the
+/// whole `/Annots` array and an empty string means the page lists none.
+fn build_signed_pdf_from_objects(
+    acroform_entries: &str,
+    catalog_extra: &str,
+    page_annots: &str,
+    objects: &[Vec<u8>],
+) -> Vec<u8> {
+    let content = "BT\n/F1 24 Tf\n72 600 Td\n(Signed Secret) Tj\n0 -32 Td\n(Beta Gamma) Tj\nET\n";
+    let mut content_object: Vec<u8> = Vec::new();
+    content_object
+        .extend_from_slice(format!("<< /Length {} >>\nstream\n", content.len()).as_bytes());
+    content_object.extend_from_slice(content.as_bytes());
+    content_object.extend_from_slice(b"\nendstream");
+
+    let acroform = if acroform_entries.is_empty() {
+        String::new()
+    } else {
+        format!("/AcroForm << {acroform_entries} >>")
+    };
+    let annots = if page_annots.is_empty() {
+        String::new()
+    } else {
+        format!("/Annots {page_annots}")
+    };
+
+    let mut bodies = vec![
+        format!("<< /Type /Catalog /Pages 2 0 R {acroform} {catalog_extra} >>").into_bytes(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R {annots} >>"
+        )
+        .into_bytes(),
+        content_object,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    ];
+    bodies.extend(objects.iter().cloned());
+    assemble_numbered_pdf(&bodies)
+}
+
+/// A signature dictionary body in the corpus fixtures' shape, with the
+/// caller's extra entries spliced last so they can override a base key.
+fn signature_object(extra: &str) -> Vec<u8> {
+    let hex_contents = "AB".repeat(64);
+    format!(
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
+         /ByteRange [0 1234 5678 910] /Contents <{hex_contents}> /Name (Test Signer) {extra} >>"
+    )
+    .into_bytes()
+}
+
+/// The widget appearance stream `build_signed_pdf` writes as object 8,
+/// carrying the same signer-name marker so a strip test can prove the
+/// appearance object itself is gone.
+fn signature_appearance_object() -> Vec<u8> {
+    let appearance = "q\n0.6 w\n4 4 192 32 re\nS\n4 4 m\n196 36 l\nS\nQ\n";
+    let mut object: Vec<u8> = Vec::new();
+    object.extend_from_slice(
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 200 40] \
+             /LastModified (D:20260804120000Z) \
+             /PieceInfo << /ORPFixture << /LastModified (D:20260804120000Z) \
+             /Private (Signed by Test Signer) >> >> /Length {} >>\nstream\n",
+            appearance.len()
+        )
+        .as_bytes(),
+    );
+    object.extend_from_slice(appearance.as_bytes());
+    object.extend_from_slice(b"\nendstream");
+    object
+}
+
+/// Redacts the page text every signed shape in this file carries, at
+/// (72, 600). Deliberately clear of the widget `/Rect [100 700 300 740]`,
+/// so a refusal cannot be confused with a target that happened to hit the
+/// signature and a strip cannot be confused with the annotation sweep.
+fn signed_text_plan() -> RedactionPlan {
+    RedactionPlan {
+        targets: vec![RedactionTarget::Rect {
+            page_index: 0,
+            x: 70.0,
+            y: 595.0,
+            width: 320.0,
+            height: 30.0,
+            label: None,
+        }],
+        ..Default::default()
+    }
+}
+
+/// The same plan with the opt-in set.
+fn signed_text_plan_opted_in() -> RedactionPlan {
+    RedactionPlan {
+        allow_invalidating_signatures: Some(true),
+        ..signed_text_plan()
+    }
+}
+
+/// Applies a plan that is expected to be refused and returns the message,
+/// after proving the refusal was read-only: the gate runs before any
+/// mutation, so save-before and save-after must be byte-identical.
+fn refusal_message(bytes: &[u8], plan: RedactionPlan) -> String {
+    use open_redact_pdf::PdfError;
+    let mut document = PdfDocument::open(bytes).expect("the signed shape should open");
+    let before = document.save().expect("save before the rejected apply");
+    let error = document
+        .apply_redactions(plan)
+        .expect_err("a signed document must refuse the apply");
+    assert!(
+        matches!(error, PdfError::Unsupported(_)),
+        "a signed input is a property of the file, so the refusal is Unsupported, got: {error:?}"
+    );
+    let after = document.save().expect("save after the rejected apply");
+    assert_eq!(
+        before, after,
+        "a rejected plan must leave the document byte-identical"
+    );
+    error.to_string()
+}
+
+/// Applies an opted-in plan and returns the report together with the
+/// saved bytes, which is what every strip-completeness assertion reads.
+fn strip_and_save(
+    bytes: &[u8],
+    plan: RedactionPlan,
+) -> (Vec<open_redact_pdf::RemovedSignature>, usize, Vec<u8>) {
+    let mut document = PdfDocument::open(bytes).expect("the signed shape should open");
+    let report = document
+        .apply_redactions(plan)
+        .expect("the opt-in must let the apply through");
+    let saved = document.save().expect("save after the strip");
+    (report.signatures_removed, report.annotations_removed, saved)
+}
+
+/// Every marker a stripped signature must take out of the saved bytes.
+/// `\253` is how the serializer spells the `0xAB` bytes of the hex
+/// `/Contents` blob: the parser reads the hex token into a string and
+/// the writer emits every string in literal form, so the PKCS#7 payload
+/// is octal-escaped in a save even though the input spelled it in hex.
+/// That round trip is a known writer limitation, and one more reason no
+/// signature survives a save; here it is only the spelling to grep for.
+const SIGNATURE_BYTE_MARKERS: [&[u8]; 7] = [
+    br"\253\253\253\253",
+    b"Test Signer",
+    b"/ByteRange",
+    b"/Type /Sig",
+    b"/adbe.pkcs7.detached",
+    b"/SigFlags",
+    b"/AcroForm",
+];
+
+/// Asserts every marker is present, which is what makes the absence
+/// assertion afterwards mean something: a grep that could never have
+/// matched proves nothing about the strip.
+fn assert_markers_present(bytes: &[u8], markers: &[&[u8]], what: &str) {
+    for marker in markers {
+        assert!(
+            contains_subslice(bytes, marker),
+            "{what} should contain {:?} before the strip, otherwise the absence \
+             assertion below is vacuous",
+            String::from_utf8_lossy(marker)
+        );
+    }
+}
+
+fn assert_markers_absent(bytes: &[u8], markers: &[&[u8]], what: &str) {
+    for marker in markers {
+        assert!(
+            !contains_subslice(bytes, marker),
+            "{what} still contains {:?} after the strip",
+            String::from_utf8_lossy(marker)
+        );
+    }
+}
+
+/// Asserts none of the given object numbers survive in the saved file,
+/// and that nothing left in it still references them. The byte greps
+/// prove the payload is gone; this proves the graph is consistent too,
+/// which is the half a grep could not see if the objects were packed
+/// into an object stream.
+fn assert_signature_objects_swept(saved: &[u8], object_numbers: &[u32]) {
+    assert_objects_absent(saved, object_numbers);
+    let raw = String::from_utf8_lossy(saved);
+    for number in object_numbers {
+        assert!(
+            !raw.contains(&format!("{number} 0 R")),
+            "nothing should still reference the deleted object {number} 0"
+        );
+    }
+}
+
+#[test]
+fn signed_document_refuses_redaction_by_default() {
+    let message = refusal_message(&fixture("signed-approval.pdf"), signed_text_plan());
+
+    // The refusal has to name the blocker and the way out, the bar the
+    // image pre-flight's message set: a reader who sees this needs to
+    // know which field cost them the apply and what to do about it.
+    assert!(
+        message.contains("Signature1"),
+        "the refusal should name the signature field, got: {message}"
+    );
+    assert!(
+        message.contains("1 signed signature field(s)"),
+        "the refusal should say how many, got: {message}"
+    );
+    assert!(
+        message.contains("allowInvalidatingSignatures"),
+        "the refusal should name the option that gets past it, got: {message}"
+    );
+}
+
+#[test]
+fn signed_document_extraction_and_search_still_work() {
+    // The refusal is apply-scoped. Opening, extracting and searching a
+    // signed document read nothing and change nothing, and a caller who
+    // cannot inspect a document cannot decide what to do about it.
+    let document = PdfDocument::open(&fixture("signed-approval.pdf")).expect("should open");
+    let extracted = document.extract_text(0).expect("extraction should succeed");
+    assert!(
+        extracted.text.contains("Signed Secret"),
+        "got: {:?}",
+        extracted.text
+    );
+    let matches = document
+        .search_text(0, "Signed Secret")
+        .expect("search should succeed");
+    assert_eq!(matches.len(), 1);
+    assert!(
+        document
+            .signatures()
+            .expect("the pre-check should work")
+            .signed_count
+            == 1
+    );
+}
+
+#[test]
+fn signed_document_save_without_a_plan_is_permitted() {
+    // Documented behaviour, locked in on purpose: a full save relocates
+    // every byte a /ByteRange covers, so this output is an invalidated
+    // signature rather than a preserved one. `signatures()` is the
+    // documented pre-check. Refusing here instead would make the engine
+    // unable to round-trip a signed document for inspection, and would
+    // break the byte-identity idiom every refusal test above relies on.
+    let document = PdfDocument::open(&fixture("signed-approval.pdf")).expect("should open");
+    let saved = document.save().expect("save must stay permitted");
+    PdfDocument::open(&saved).expect("the saved document should reopen");
+}
+
+#[test]
+fn allow_invalidating_signatures_strips_fields_and_allows_redaction() {
+    let mut document = PdfDocument::open(&fixture("signed-approval.pdf")).expect("should open");
+    let report = document
+        .apply_redactions(signed_text_plan_opted_in())
+        .expect("the opt-in must let the apply through");
+
+    assert_eq!(
+        report.signatures_removed.len(),
+        1,
+        "got {:?}",
+        report.signatures_removed
+    );
+    let removed = &report.signatures_removed[0];
+    assert_eq!(removed.field_name.as_deref(), Some("Signature1"));
+    assert_eq!(removed.kind, open_redact_pdf::SignatureKind::Approval);
+    assert_eq!(removed.sub_filter.as_deref(), Some("adbe.pkcs7.detached"));
+    assert_eq!(removed.widgets_removed, 1);
+    assert!(
+        report.text_glyphs_removed > 0,
+        "the redaction itself must still have happened"
+    );
+
+    // And the document that comes out is no longer signed at all.
+    let signatures = document
+        .signatures()
+        .expect("the stripped document should still scan");
+    assert_eq!(signatures.signed_count, 0);
+    assert!(signatures.fields.is_empty(), "got {:?}", signatures.fields);
+    assert_eq!(signatures.sig_flags, None);
+}
+
+#[test]
+fn stripped_signature_contents_absent_from_saved_bytes() {
+    // The test the no-garbage-collector hazard demands. Unlinking is not
+    // removing: the writer emits every object in the map, so a signature
+    // dropped from /AcroForm /Fields would still ship its PKCS#7 blob,
+    // its signer name and its appearance stream. This greps the SAVED
+    // BYTES, and greps the untouched save first so the absence below
+    // cannot pass vacuously.
+    let bytes = fixture("signed-approval.pdf");
+    let control = PdfDocument::open(&bytes)
+        .expect("should open")
+        .save()
+        .expect("the control save should succeed");
+    let mut markers = SIGNATURE_BYTE_MARKERS.to_vec();
+    markers.push(b"Signed by Test Signer");
+    assert_markers_present(&control, &markers, "an unstripped save");
+
+    let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
+    assert_eq!(removed.len(), 1);
+    assert_markers_absent(&saved, &markers, "the stripped save");
+    // The hex spelling too, so a later fix to the string round trip
+    // cannot quietly turn the blob assertion above into a no-op.
+    assert_markers_absent(&saved, &[b"ABABABABAB"], "the stripped save");
+    // Object 6 is the merged field/widget, 7 the signature dictionary,
+    // 8 the appearance stream a viewer draws over the /Rect.
+    assert_signature_objects_swept(&saved, &[6, 7, 8]);
+
+    // The page it was on is still a page, and the redaction still ran.
+    let reopened = PdfDocument::open(&saved).expect("the stripped file should reopen");
+    let extracted = reopened.extract_text(0).expect("extraction should succeed");
+    assert!(!extracted.text.contains("Signed Secret"));
+    assert!(extracted.text.contains("Beta Gamma"));
+}
+
+#[test]
+fn stripped_certification_clears_catalog_perms() {
+    let bytes = build_signed_pdf(
+        "",
+        "/Reference [<< /Type /SigRef /TransformMethod /DocMDP \
+         /TransformParams << /Type /TransformParams /P 2 /V /1.2 >> >>]",
+        "/Perms << /DocMDP 7 0 R >>",
+        "",
+    );
+    let markers: [&[u8]; 4] = [b"/Perms", b"/DocMDP", b"/TransformMethod", b"/SigRef"];
+    let control = PdfDocument::open(&bytes)
+        .expect("should open")
+        .save()
+        .expect("the control save should succeed");
+    assert_markers_present(&control, &markers, "an unstripped certification save");
+
+    let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
+    assert_eq!(removed.len(), 1, "got {removed:?}");
+    assert_eq!(
+        removed[0].kind,
+        open_redact_pdf::SignatureKind::Certification
+    );
+    assert_markers_absent(&saved, &markers, "the stripped certification save");
+    assert_markers_absent(&saved, &SIGNATURE_BYTE_MARKERS, "the stripped save");
+}
+
+#[test]
+fn stripped_signature_removes_dss() {
+    // The validation store hangs off the catalog and is reachable from
+    // nothing else, so a strip that only walked /AcroForm would leave the
+    // signer's certificate chain and revocation data in the file.
+    let bytes = build_signed_pdf_from_objects(
+        "/Fields [6 0 R] /SigFlags 3",
+        "/DSS 9 0 R",
+        "[6 0 R]",
+        &[
+            b"<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /V 7 0 R \
+              /Rect [100 700 300 740] /P 3 0 R /F 4 /AP << /N 8 0 R >> >>"
+                .to_vec(),
+            signature_object(""),
+            signature_appearance_object(),
+            b"<< /Certs [10 0 R] /VRI << /ABCD << /Type /VRI /Cert [10 0 R] >> >> >>".to_vec(),
+            b"<< /Length 21 >>\nstream\nORP FIXTURE CERT BLOB\nendstream".to_vec(),
+        ],
+    );
+    let markers: [&[u8]; 4] = [b"/VRI", b"/Certs", b"ORP FIXTURE CERT BLOB", b"/DSS"];
+    let control = PdfDocument::open(&bytes)
+        .expect("should open")
+        .save()
+        .expect("the control save should succeed");
+    assert_markers_present(&control, &markers, "an unstripped DSS save");
+
+    let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
+    assert_eq!(removed.len(), 1, "got {removed:?}");
+    assert_markers_absent(&saved, &markers, "the stripped DSS save");
+    assert_signature_objects_swept(&saved, &[6, 7, 8, 9, 10]);
+}
+
+#[test]
+fn usage_rights_only_document_refuses_and_strips() {
+    // No /AcroForm and no field anywhere: the signature is reachable only
+    // through the catalog's /Perms, which is what makes this shape the
+    // control on a gate that only walked the field tree.
+    let bytes = fixture("usage-rights-ur3.pdf");
+    let message = refusal_message(&bytes, signed_text_plan());
+    assert!(
+        message.contains("1 signed signature field(s)")
+            && message.contains("allowInvalidatingSignatures"),
+        "got: {message}"
+    );
+
+    let markers: [&[u8]; 4] = [b"/Perms", b"/UR3", b"/ByteRange", b"Test Signer"];
+    let control = PdfDocument::open(&bytes)
+        .expect("should open")
+        .save()
+        .expect("the control save should succeed");
+    assert_markers_present(&control, &markers, "an unstripped UR3 save");
+
+    let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
+    assert_eq!(removed.len(), 1, "got {removed:?}");
+    assert_eq!(removed[0].kind, open_redact_pdf::SignatureKind::UsageRights);
+    assert_eq!(
+        removed[0].field_name, None,
+        "there is no field for this one to be named by"
+    );
+    assert_eq!(removed[0].widgets_removed, 0);
+    assert_markers_absent(&saved, &markers, "the stripped UR3 save");
+    assert_signature_objects_swept(&saved, &[6]);
+}
+
+#[test]
+fn invisible_signature_refuses_redaction() {
+    // A zero-sized widget cannot intersect anything, so a gate keyed on
+    // redaction geometry would call this document unsigned. Detection is
+    // field-tree driven precisely so it cannot.
+    let bytes = build_signed_pdf("/Rect [0 0 0 0]", "", "", "");
+    let message = refusal_message(&bytes, signed_text_plan());
+    assert!(message.contains("Signature1"), "got: {message}");
+
+    let (removed, annotations_removed, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
+    assert_eq!(removed.len(), 1, "got {removed:?}");
+    assert_eq!(removed[0].widgets_removed, 1);
+    assert_eq!(
+        annotations_removed, 0,
+        "the annotation sweep never saw the widget, degenerate rect or not"
+    );
+    assert_markers_absent(&saved, &SIGNATURE_BYTE_MARKERS, "the stripped save");
+}
+
+#[test]
+fn doc_timestamp_refuses_redaction() {
+    // A document timestamp with no widget at all: nothing is drawn, so
+    // nothing about it is visible to a geometric check.
+    let bytes = build_signed_pdf_from_objects(
+        "/Fields [6 0 R] /SigFlags 3",
+        "",
+        "",
+        &[
+            b"<< /FT /Sig /T (Timestamp) /V 7 0 R >>".to_vec(),
+            signature_object("/Type /DocTimeStamp /SubFilter /ETSI.RFC3161"),
+        ],
+    );
+    let message = refusal_message(&bytes, signed_text_plan());
+    assert!(message.contains("Timestamp"), "got: {message}");
+
+    let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
+    assert_eq!(removed.len(), 1, "got {removed:?}");
+    assert_eq!(
+        removed[0].kind,
+        open_redact_pdf::SignatureKind::DocTimeStamp
+    );
+    assert_eq!(removed[0].widgets_removed, 0);
+    assert_markers_absent(
+        &saved,
+        &[b"/ByteRange", b"/DocTimeStamp", b"/AcroForm", b"/SigFlags"],
+        "the stripped timestamp save",
+    );
+    assert_signature_objects_swept(&saved, &[6, 7]);
+}
+
+#[test]
+fn nested_signature_field_is_detected_and_stripped() {
+    // A two-level tree whose terminal field inherits /FT from its parent
+    // and whose name is the joined /T chain. Stripping it empties the
+    // parent's /Kids, which empties /AcroForm /Fields, which takes the
+    // form with it.
+    let bytes = build_signed_pdf_from_objects(
+        "/Fields [6 0 R] /SigFlags 3 /DA (/Helv 0 Tf 0 g)",
+        "",
+        "[7 0 R]",
+        &[
+            b"<< /FT /Sig /T (Sigs) /Kids [7 0 R] >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Widget /T (Alice) /Parent 6 0 R /V 8 0 R \
+              /Rect [100 700 300 740] /P 3 0 R /F 4 /AP << /N 9 0 R >> >>"
+                .to_vec(),
+            signature_object(""),
+            signature_appearance_object(),
+        ],
+    );
+    let message = refusal_message(&bytes, signed_text_plan());
+    assert!(
+        message.contains("Sigs.Alice"),
+        "the refusal should name the fully qualified field, got: {message}"
+    );
+
+    let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
+    assert_eq!(removed.len(), 1, "got {removed:?}");
+    assert_eq!(removed[0].field_name.as_deref(), Some("Sigs.Alice"));
+    assert_markers_absent(
+        &saved,
+        &[
+            b"(Sigs)",
+            b"(Alice)",
+            b"/Kids [7 0 R]",
+            b"/AcroForm",
+            b"/SigFlags",
+        ],
+        "the stripped nested save",
+    );
+    assert_signature_objects_swept(&saved, &[6, 7, 8, 9]);
+}
+
+#[test]
+fn split_field_and_widget_are_both_removed() {
+    // The other legal field/widget shape: the field holds /FT, /T and
+    // /V, and its widget hangs off /Kids with a /Parent back-reference.
+    // Removing one and not the other leaves a dangling pointer either
+    // way round.
+    let bytes = build_signed_pdf_from_objects(
+        "/Fields [6 0 R] /SigFlags 3",
+        "",
+        "[7 0 R]",
+        &[
+            b"<< /FT /Sig /T (Signature1) /V 8 0 R /Kids [7 0 R] >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Widget /Parent 6 0 R /Rect [100 700 300 740] \
+              /P 3 0 R /F 4 /AP << /N 9 0 R >> >>"
+                .to_vec(),
+            signature_object(""),
+            signature_appearance_object(),
+        ],
+    );
+    let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
+
+    assert_eq!(removed.len(), 1, "got {removed:?}");
+    assert_eq!(removed[0].field_name.as_deref(), Some("Signature1"));
+    assert_eq!(removed[0].widgets_removed, 1);
+    assert_markers_absent(&saved, &SIGNATURE_BYTE_MARKERS, "the stripped split save");
+    assert_markers_absent(
+        &saved,
+        &[b"/Kids [7 0 R]", b"/Annots", b"Signed by Test Signer"],
+        "the stripped split save",
+    );
+    assert_signature_objects_swept(&saved, &[6, 7, 8, 9]);
+}
+
+#[test]
+fn unsigned_signature_field_document_redacts_unchanged() {
+    // /FT /Sig with no /V protects nothing, so refusing on it would
+    // reject every ordinary e-sign template and teach callers to set the
+    // opt-in unconditionally. It is not stripped under the opt-in either:
+    // there is nothing to invalidate.
+    let bytes = fixture("unsigned-sig-field.pdf");
+    for plan in [
+        RedactionPlan {
+            remove_intersecting_annotations: Some(false),
+            ..signed_text_plan()
+        },
+        RedactionPlan {
+            remove_intersecting_annotations: Some(false),
+            ..signed_text_plan_opted_in()
+        },
+    ] {
+        let (removed, _, saved) = strip_and_save(&bytes, plan);
+        assert!(removed.is_empty(), "got {removed:?}");
+        assert_markers_present(
+            &saved,
+            &[b"/FT /Sig", b"/AcroForm", b"/SigFlags"],
+            "the saved unsigned-field document",
+        );
+        let reopened = PdfDocument::open(&saved).expect("should reopen");
+        let extracted = reopened.extract_text(0).expect("extraction should succeed");
+        assert!(!extracted.text.contains("Unsigned Secret"));
+    }
+}
+
+#[test]
+fn placeholder_byte_range_does_not_refuse() {
+    // A signing-in-progress reservation: the range and the blob are both
+    // all zero, so nothing is covered and refusing would be a false
+    // positive on a document that is simply mid-workflow.
+    let zero_contents = "0".repeat(128);
+    let bytes = build_signed_pdf(
+        "",
+        &format!("/ByteRange [0 0 0 0] /Contents <{zero_contents}>"),
+        "",
+        "",
+    );
+    let (removed, _, _) = strip_and_save(&bytes, signed_text_plan());
+    assert!(
+        removed.is_empty(),
+        "a reservation protects nothing, so there is nothing to remove: {removed:?}"
+    );
+}
+
+#[test]
+fn malformed_byte_range_refuses() {
+    // A document that claims to be signed and contradicts itself is
+    // exactly the case "fail explicitly" exists for: three entries is not
+    // a byte range, and treating it as absent would be the silent
+    // degradation the engine refuses everywhere else.
+    let bytes = build_signed_pdf("", "/ByteRange [0 1234 5678]", "", "");
+    let message = refusal_message(&bytes, signed_text_plan());
+    assert!(message.contains("Signature1"), "got: {message}");
+
+    let (removed, _, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
+    assert_eq!(removed.len(), 1, "got {removed:?}");
+    assert_markers_absent(
+        &saved,
+        &[b"Test Signer", b"/Type /Sig", b"/AcroForm"],
+        "the stripped malformed-range save",
+    );
+}
+
+#[test]
+fn xfa_signed_document_refuses_even_when_opted_in() {
+    // Form and signature state living in XML this engine cannot rewrite.
+    // Stripping the field tree would still emit a document presenting as
+    // signed at the XFA layer, so the opt-in does not reach this one.
+    let bytes = build_signed_pdf("", "", "", "/XFA [(template) 8 0 R]");
+
+    let default_message = refusal_message(&bytes, signed_text_plan());
+    assert!(
+        default_message.contains("Signature1"),
+        "got: {default_message}"
+    );
+
+    let opted_in_message = refusal_message(&bytes, signed_text_plan_opted_in());
+    assert!(
+        opted_in_message.contains("XFA"),
+        "the opt-in refusal should name XFA as the blocker, got: {opted_in_message}"
+    );
+    assert!(
+        opted_in_message.contains("presents as signed"),
+        "the refusal should say why stripping is not enough, got: {opted_in_message}"
+    );
+}
+
+#[test]
+fn signature_widget_is_not_double_counted() {
+    // A plan that both opts in and covers the widget's own rectangle.
+    // The strip runs before the per-page loop and takes the widget out of
+    // the page dictionary and out of PageInfo::annotation_refs, so the
+    // annotation sweep never sees it: the two report fields are disjoint
+    // by construction rather than by arithmetic.
+    let bytes = fixture("signed-approval.pdf");
+    let plan = RedactionPlan {
+        targets: vec![RedactionTarget::Rect {
+            page_index: 0,
+            x: 90.0,
+            y: 690.0,
+            width: 230.0,
+            height: 60.0,
+            label: None,
+        }],
+        allow_invalidating_signatures: Some(true),
+        ..Default::default()
+    };
+    let (removed, annotations_removed, saved) = strip_and_save(&bytes, plan);
+
+    assert_eq!(removed.len(), 1, "got {removed:?}");
+    assert_eq!(
+        annotations_removed, 0,
+        "the widget was already gone when the annotation sweep ran"
+    );
+    assert_markers_absent(&saved, &SIGNATURE_BYTE_MARKERS, "the stripped save");
+}
+
+#[test]
+fn unsigned_document_redacts_unchanged() {
+    // The regression guard: the gate runs on every apply, so an ordinary
+    // document must be entirely unaffected by it, report field included.
+    let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("should open");
+    let matches = document
+        .search_text(0, "Secret")
+        .expect("search should succeed");
+    assert!(!matches.is_empty());
+    let report = document
+        .apply_redactions(RedactionPlan {
+            targets: vec![RedactionTarget::QuadGroup {
+                page_index: 0,
+                quads: matches[0].quads.iter().map(|quad| quad.points).collect(),
+                label: None,
+            }],
+            ..Default::default()
+        })
+        .expect("an unsigned document must redact exactly as it did before");
+    assert!(report.signatures_removed.is_empty());
+    assert!(report.text_glyphs_removed > 0);
+}
+
+#[test]
+fn stripping_a_signature_leaves_the_rest_of_the_form_alone() {
+    // The over-deletion guard. A form that carries a signed signature
+    // field next to an ordinary text field shares its `/DR` resources and
+    // `/DA` default appearance between the two, so a strip that deleted
+    // everything the signature could reach would take the surviving
+    // field's font with it. Unlink first, then sweep by reachability, and
+    // only what nothing else names goes.
+    let bytes = build_signed_pdf_from_objects(
+        "/Fields [6 0 R 9 0 R] /SigFlags 3 /DR 10 0 R /DA (/Helv 0 Tf 0 g)",
+        "",
+        "[6 0 R 9 0 R]",
+        &[
+            b"<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /V 7 0 R \
+              /Rect [100 700 300 740] /P 3 0 R /F 4 /AP << /N 8 0 R >> >>"
+                .to_vec(),
+            signature_object(""),
+            // The appearance stream names the same resource dictionary
+            // the form's /DR does, so object 10 lands in the sweep
+            // candidate set through an object that is about to die, and
+            // only reachability from the surviving /AcroForm keeps it.
+            b"<< /Type /XObject /Subtype /Form /BBox [0 0 200 40] /Resources 10 0 R \
+              /Length 30 >>\nstream\nq 0.6 w 4 4 192 32 re S Q\nendstream"
+                .to_vec(),
+            b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (Name) /Rect [100 500 300 540] \
+              /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
+                .to_vec(),
+            b"<< /Font << /Helv 5 0 R >> >>".to_vec(),
+        ],
+    );
+    let (removed, annotations_removed, saved) = strip_and_save(&bytes, signed_text_plan_opted_in());
+
+    assert_eq!(removed.len(), 1, "got {removed:?}");
+    assert_eq!(annotations_removed, 0);
+    assert_markers_absent(
+        &saved,
+        &[
+            br"\253\253\253\253",
+            b"Test Signer",
+            b"/ByteRange",
+            b"/Type /Sig",
+            // The flag goes even though the form stays: the document is
+            // no longer signed and must not keep saying it is.
+            b"/SigFlags",
+        ],
+        "the stripped mixed-form save",
+    );
+    assert_markers_present(
+        &saved,
+        &[b"/AcroForm", b"/FT /Tx", b"(Name)", b"/DR", b"/Helv"],
+        "the stripped mixed-form save",
+    );
+    assert_signature_objects_swept(&saved, &[6, 7, 8]);
+    // The text field and the resource dictionary it shared with the
+    // signature both survive.
+    assert_objects_present(&saved, &[9, 10]);
+}

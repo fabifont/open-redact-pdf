@@ -6,7 +6,7 @@ use pdf_objects::{
     PageInfo, ParsedDocument, PdfResult, parse_pdf, parse_pdf_with_certificate,
     parse_pdf_with_password, scan_signatures,
 };
-use pdf_redact::{ApplyReport, apply_redactions};
+use pdf_redact::apply_redactions;
 use pdf_targets::{NormalizedRedactionPlan, normalize_plan};
 use pdf_text::{
     ExtractedPageText, analyze_page_text, search_page_regex, search_page_text_with_options,
@@ -457,7 +457,7 @@ impl PdfDocument {
 pub use pdf_graphics::{Point, Quad, Rect};
 pub use pdf_objects::PdfError;
 pub use pdf_objects::signatures::SignatureKind;
-pub use pdf_redact::OverlayLabelClip;
+pub use pdf_redact::{ApplyReport, OverlayLabelClip, RemovedSignature};
 pub use pdf_targets::{
     FillColor, RedactionMode, RedactionPlan, RedactionTarget, UnsupportedImageFallback,
 };

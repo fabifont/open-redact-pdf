@@ -7,6 +7,7 @@ use pdf_graphics::{Color, Matrix, Point, Quad, Rect};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfString, PdfValue, decode_stream, flate_encode, serialize_value,
+    signatures::{SignatureEntry, SignatureKind, SignatureScan, scan_signatures},
 };
 use pdf_targets::{
     NormalizedPageTarget, NormalizedRedactionPlan, RedactionMode, UnsupportedImageFallback,
@@ -48,6 +49,12 @@ pub struct ApplyReport {
     /// the full text still lands in the text layer.
     #[serde(default)]
     pub overlay_labels_clipped: Vec<OverlayLabelClip>,
+    /// Signature structures removed under `allow_invalidating_signatures`.
+    /// Disjoint from `annotations_removed`: signature widgets are
+    /// unlinked before the per-page annotation sweep runs, so it never
+    /// sees them.
+    #[serde(default)]
+    pub signatures_removed: Vec<RemovedSignature>,
     pub warnings: Vec<String>,
 }
 
@@ -55,6 +62,25 @@ pub struct ApplyReport {
 pub struct OverlayLabelClip {
     pub page_index: usize,
     pub target_index: usize,
+}
+
+/// One signature structure the strip pass destroyed, named the way the
+/// document named it rather than by object number.
+///
+/// A bare string could not tell an unnamed field from a `/Perms`
+/// signature that has no field at all, nor a destroyed certification
+/// from an approval, which is the difference a caller auditing what the
+/// opt-in cost them needs to see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedSignature {
+    /// The fully-qualified `/T` chain, `None` for a field with no `/T`
+    /// and for a signature reached only through the catalog's `/Perms`.
+    pub field_name: Option<String>,
+    pub kind: SignatureKind,
+    pub sub_filter: Option<String>,
+    /// Widget annotations unlinked with it, zero for an invisible
+    /// signature and for one that never had a widget.
+    pub widgets_removed: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +101,20 @@ pub fn apply_redactions(
     let mut report = ApplyReport::default();
     let page_targets = group_targets(plan);
 
+    // Scanned once, before anything is decided, and reused by both the
+    // refusal and the strip. The walk is a catalog lookup plus a field
+    // tree, far cheaper than the image pre-flight below, so asking the
+    // signature question first costs nothing and buys a refusal that
+    // leaves the document byte-identical.
+    let signature_scan = scan_signatures(file, pages)?;
+    if !plan.allow_invalidating_signatures {
+        reject_signed_document(&signature_scan)?;
+    }
+    // Fires even under the opt-in: stripping the field tree of an XFA
+    // document would still leave it presenting as signed at a layer this
+    // engine cannot rewrite.
+    reject_signed_xfa_document(&signature_scan)?;
+
     // Under the default policy an image the mask path cannot rewrite
     // fails the apply, and `apply_redactions` mutates in place: by the
     // time the mask loop reaches such an image, earlier pages, earlier
@@ -89,6 +129,14 @@ pub fn apply_redactions(
         sanitize_hidden_optional_content(file, pages, &mut report.warnings)?;
     } else {
         reject_hidden_optional_content(file)?;
+    }
+
+    // Every read-only gate has passed; mutation begins here. The strip
+    // runs before the per-page loop so `remove_annotations` never sees a
+    // signature widget, which is what makes `signatures_removed` and
+    // `annotations_removed` disjoint by construction.
+    if plan.allow_invalidating_signatures && signature_scan.is_signed() {
+        report.signatures_removed = strip_signatures(file, pages, &signature_scan)?;
     }
 
     if plan.strip_metadata {
@@ -639,7 +687,13 @@ fn strip_attachments(file: &mut PdfFile) -> PdfResult<()> {
     if let Some(names_ref) = names_ref {
         if let Ok(names_dict) = file.get_dictionary(names_ref) {
             if let Some(ef_value) = names_dict.get("EmbeddedFiles").cloned() {
-                collect_reachable_refs(file, &ef_value, &mut refs_to_remove, &mut BTreeSet::new());
+                collect_reachable_refs(
+                    file,
+                    &ef_value,
+                    &mut refs_to_remove,
+                    &mut BTreeSet::new(),
+                    &[],
+                );
             }
         }
     }
@@ -664,11 +718,17 @@ fn strip_attachments(file: &mut PdfFile) -> PdfResult<()> {
 }
 
 /// Recursively collects all ObjectRefs reachable from a PdfValue tree.
+///
+/// `skip` names dictionary keys the walk does not descend through, which
+/// is how a caller collecting one structure's own objects stops at the
+/// entries that point back out at the document (see
+/// [`SIGNATURE_OUTWARD_KEYS`]). An empty list walks everything.
 fn collect_reachable_refs(
     file: &PdfFile,
     value: &PdfValue,
     refs: &mut Vec<ObjectRef>,
     visited: &mut BTreeSet<ObjectRef>,
+    skip: &[&str],
 ) {
     match value {
         PdfValue::Reference(object_ref) => {
@@ -677,12 +737,10 @@ fn collect_reachable_refs(
                 if let Ok(object) = file.get_object(*object_ref) {
                     match object.clone() {
                         PdfObject::Value(v) => {
-                            collect_reachable_refs(file, &v, refs, visited);
+                            collect_reachable_refs(file, &v, refs, visited, skip);
                         }
                         PdfObject::Stream(s) => {
-                            for v in s.dict.values() {
-                                collect_reachable_refs(file, v, refs, visited);
-                            }
+                            collect_dictionary_refs(file, &s.dict, refs, visited, skip);
                         }
                     }
                 }
@@ -690,16 +748,532 @@ fn collect_reachable_refs(
         }
         PdfValue::Array(items) => {
             for item in items {
-                collect_reachable_refs(file, item, refs, visited);
+                collect_reachable_refs(file, item, refs, visited, skip);
             }
         }
-        PdfValue::Dictionary(dict) => {
-            for v in dict.values() {
-                collect_reachable_refs(file, v, refs, visited);
+        PdfValue::Dictionary(dict) => collect_dictionary_refs(file, dict, refs, visited, skip),
+        _ => {}
+    }
+}
+
+fn collect_dictionary_refs(
+    file: &PdfFile,
+    dictionary: &PdfDictionary,
+    refs: &mut Vec<ObjectRef>,
+    visited: &mut BTreeSet<ObjectRef>,
+    skip: &[&str],
+) {
+    for (key, value) in dictionary {
+        if skip.contains(&key.as_str()) {
+            continue;
+        }
+        collect_reachable_refs(file, value, refs, visited, skip);
+    }
+}
+
+/// Keys that point away from a signature structure rather than into it.
+/// A widget's `/P` names the page it sits on and a field's `/Parent` the
+/// field above it; a signature reference dictionary's `/Data` names the
+/// object the signature was computed over, normally the catalog itself
+/// (ISO 32000-1 § 12.8.1). Following any of them would put the
+/// document's own structure into the deletion candidate set. The
+/// reachability sweep would still refuse to delete anything the trailer
+/// reaches, so this is not what keeps the file intact; it is what keeps
+/// the candidate set the size of the signature instead of the size of
+/// the document.
+const SIGNATURE_OUTWARD_KEYS: [&str; 3] = ["P", "Parent", "Data"];
+
+/// Adds everything a signature structure owns, reached from `value`, to
+/// the sweep candidate set.
+fn collect_signature_candidates(
+    file: &PdfFile,
+    value: &PdfValue,
+    candidates: &mut BTreeSet<ObjectRef>,
+) {
+    let mut refs = Vec::new();
+    collect_reachable_refs(
+        file,
+        value,
+        &mut refs,
+        &mut BTreeSet::new(),
+        &SIGNATURE_OUTWARD_KEYS,
+    );
+    candidates.extend(refs);
+}
+
+/// Read-only refusal. Fires on the presence of a signature anywhere in
+/// the document, never on whether a target overlaps its appearance: an
+/// invisible widget and a fieldless `/Perms` signature are no less
+/// signed for being ungeometrable.
+fn reject_signed_document(scan: &SignatureScan) -> PdfResult<()> {
+    let signed_count = scan.signed_count();
+    if signed_count == 0 {
+        return Ok(());
+    }
+    Err(PdfError::Unsupported(format!(
+        "document carries {signed_count} signed signature field(s) ({}): redaction rewrites \
+         every object in the file, so their /ByteRange digests cannot survive; set \
+         allowInvalidatingSignatures to strip the signature fields and proceed",
+        signed_entry_list(scan)
+    )))
+}
+
+/// The XFA half of the gate, which the opt-in does not get past. An
+/// `/AcroForm /XFA` document keeps its form and signature state in XML
+/// this engine does not rewrite, so removing the field tree would leave
+/// a document that still presents as signed. Keyed on a *signed* entry,
+/// not on any signature field: an XFA form carrying an unsigned
+/// placeholder protects nothing, and refusing it would be the same false
+/// positive the unsigned-field rule exists to avoid.
+fn reject_signed_xfa_document(scan: &SignatureScan) -> PdfResult<()> {
+    if !scan.has_xfa || !scan.is_signed() {
+        return Ok(());
+    }
+    Err(PdfError::Unsupported(format!(
+        "document carries an /AcroForm /XFA and {} signed signature field(s): XFA form state \
+         is XML this engine cannot rewrite, so stripping the field tree would still emit a \
+         document that presents as signed",
+        scan.signed_count()
+    )))
+}
+
+/// Names the signed structures for the refusal message. A structure with
+/// no `/T` (legal for a field, and unavoidable for a `/Perms` signature
+/// that has no field at all) is listed by what it is, so the list never
+/// shows an empty slot.
+fn signed_entry_list(scan: &SignatureScan) -> String {
+    scan.entries
+        .iter()
+        .filter(|entry| entry.signed)
+        .map(|entry| match &entry.name {
+            Some(name) => name.clone(),
+            None => format!("<unnamed {:?} signature>", entry.kind),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Where a dictionary this pass rewrites actually lives: an object of
+/// its own, or inline under a key of one. `/AcroForm` and `/Perms` are
+/// both legal either way, and a rewrite that handled only one of the two
+/// would silently do nothing on the other.
+#[derive(Clone, Copy)]
+enum DictLocation {
+    Object(ObjectRef),
+    Inline(ObjectRef, &'static str),
+}
+
+fn dict_at(file: &PdfFile, at: DictLocation) -> Option<&PdfDictionary> {
+    match at {
+        DictLocation::Object(object_ref) => file.get_dictionary(object_ref).ok(),
+        DictLocation::Inline(object_ref, key) => file
+            .get_dictionary(object_ref)
+            .ok()?
+            .get(key)?
+            .as_dictionary(),
+    }
+}
+
+fn dict_at_mut(file: &mut PdfFile, at: DictLocation) -> Option<&mut PdfDictionary> {
+    let (object_ref, key) = match at {
+        DictLocation::Object(object_ref) => (object_ref, None),
+        DictLocation::Inline(object_ref, key) => (object_ref, Some(key)),
+    };
+    let PdfObject::Value(PdfValue::Dictionary(dictionary)) =
+        file.get_object_mut(object_ref).ok()?
+    else {
+        return None;
+    };
+    match key {
+        None => Some(dictionary),
+        Some(key) => match dictionary.get_mut(key)? {
+            PdfValue::Dictionary(inner) => Some(inner),
+            _ => None,
+        },
+    }
+}
+
+/// Drops every reference to `target` from the array at `key`, following
+/// one level of indirection so a list that is an object of its own is
+/// rewritten in place rather than left pointing at a deleted object.
+/// A direct array that empties has its key removed; an indirect one is
+/// left as an empty array, because the object may be shared and the
+/// dictionaries that name it must keep naming something.
+///
+/// Returns how many entries remain, or `None` when there was no array
+/// there to rewrite.
+fn remove_ref_from_array(
+    file: &mut PdfFile,
+    at: DictLocation,
+    key: &str,
+    target: ObjectRef,
+) -> PdfResult<Option<usize>> {
+    let (array_ref, entries) = {
+        let Some(dictionary) = dict_at(file, at) else {
+            return Ok(None);
+        };
+        match dictionary.get(key) {
+            Some(PdfValue::Array(entries)) => (None, entries.clone()),
+            Some(PdfValue::Reference(array_ref)) => {
+                let array_ref = *array_ref;
+                match file.get_value(array_ref) {
+                    Ok(PdfValue::Array(entries)) => (Some(array_ref), entries.clone()),
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        }
+    };
+    let kept: Vec<PdfValue> = entries
+        .into_iter()
+        .filter(|entry| !matches!(entry, PdfValue::Reference(entry_ref) if *entry_ref == target))
+        .collect();
+    let remaining = kept.len();
+    match array_ref {
+        Some(array_ref) => {
+            if let PdfObject::Value(value) = file.get_object_mut(array_ref)? {
+                *value = PdfValue::Array(kept);
+            }
+        }
+        None => {
+            if let Some(dictionary) = dict_at_mut(file, at) {
+                if remaining == 0 {
+                    dictionary.remove(key);
+                } else {
+                    dictionary.insert(key.to_string(), PdfValue::Array(kept));
+                }
+            }
+        }
+    }
+    Ok(Some(remaining))
+}
+
+/// Deletes every candidate the document can no longer reach, by walking
+/// forward from the trailer.
+///
+/// [`prune_unreferenced_objects`] asks the opposite question (does
+/// anything still point at this candidate) and that question has one
+/// blind spot this pass walks straight into: a signature field's `/Kids`
+/// and its widget's `/Parent` point at each other, so once both are
+/// unlinked from the form and from the page they keep each other alive
+/// and no fixpoint over "is anyone pointing at it" ever includes either.
+/// The saved file would then still carry the PKCS#7 blob hanging off the
+/// pair, which is the one outcome the strip exists to prevent.
+///
+/// Reachability from the trailer has no such blind spot, and it keeps
+/// the same promise about shared objects: a `/DR` resource dictionary,
+/// a `/DA` font, or an `/AP` stream that another annotation still names
+/// is still reachable, so it survives. It also correctly ignores an
+/// object that is itself already unreachable, which the reverse question
+/// would have counted as a live referrer.
+fn prune_unreachable_objects(file: &mut PdfFile, candidates: &BTreeSet<ObjectRef>) {
+    let mut reachable: BTreeSet<ObjectRef> = BTreeSet::new();
+    let mut queue: Vec<ObjectRef> = Vec::new();
+    for value in file.trailer.values() {
+        push_direct_refs(value, &mut queue);
+    }
+    while let Some(object_ref) = queue.pop() {
+        if !reachable.insert(object_ref) {
+            continue;
+        }
+        match file.objects.get(&object_ref) {
+            Some(PdfObject::Value(value)) => push_direct_refs(value, &mut queue),
+            Some(PdfObject::Stream(stream)) => {
+                for value in stream.dict.values() {
+                    push_direct_refs(value, &mut queue);
+                }
+            }
+            None => {}
+        }
+    }
+    for candidate in candidates {
+        if !reachable.contains(candidate) {
+            file.objects.remove(candidate);
+        }
+    }
+}
+
+fn push_direct_refs(value: &PdfValue, queue: &mut Vec<ObjectRef>) {
+    match value {
+        PdfValue::Reference(object_ref) => queue.push(*object_ref),
+        PdfValue::Array(items) => {
+            for item in items {
+                push_direct_refs(item, queue);
+            }
+        }
+        PdfValue::Dictionary(dictionary) => {
+            for value in dictionary.values() {
+                push_direct_refs(value, queue);
             }
         }
         _ => {}
     }
+}
+
+fn catalog_ref(file: &PdfFile) -> PdfResult<ObjectRef> {
+    match file.trailer.get("Root") {
+        Some(PdfValue::Reference(object_ref)) => Ok(*object_ref),
+        _ => Err(PdfError::Corrupt("trailer Root is missing".to_string())),
+    }
+}
+
+/// Removes every signed structure the scan found: the field subtree, its
+/// `/V` dictionary and PKCS#7 blob, its widgets and `/AP` streams,
+/// catalog `/Perms /DocMDP` and `/UR3`, catalog `/DSS`, and
+/// `/AcroForm /SigFlags`. Unlinks first, then sweeps by reachability so
+/// a shared `/DR` resource or `/DA` font is not dragged out with it.
+/// Runs before the per-page loop so `remove_annotations` never sees a
+/// signature widget.
+///
+/// Only *signed* entries are stripped. A `/FT /Sig` field that was never
+/// signed, and a signing-in-progress reservation, protect nothing, so
+/// there is nothing about them to invalidate and the option that names
+/// invalidation does not reach them.
+fn strip_signatures(
+    file: &mut PdfFile,
+    pages: &mut [PageInfo],
+    scan: &SignatureScan,
+) -> PdfResult<Vec<RemovedSignature>> {
+    let catalog_ref = catalog_ref(file)?;
+    let acroform_at = scan.acroform_ref.map_or(
+        DictLocation::Inline(catalog_ref, "AcroForm"),
+        DictLocation::Object,
+    );
+
+    let mut removed = Vec::new();
+    let mut candidates: BTreeSet<ObjectRef> = BTreeSet::new();
+    let mut widgets: BTreeSet<ObjectRef> = BTreeSet::new();
+
+    for entry in scan.entries.iter().filter(|entry| entry.signed) {
+        if let Some(value_ref) = entry.value_ref {
+            collect_signature_candidates(file, &PdfValue::Reference(value_ref), &mut candidates);
+        }
+        for widget_ref in &entry.widget_refs {
+            widgets.insert(*widget_ref);
+            collect_signature_candidates(file, &PdfValue::Reference(*widget_ref), &mut candidates);
+        }
+        if let Some(field_ref) = entry.field_ref {
+            collect_signature_candidates(file, &PdfValue::Reference(field_ref), &mut candidates);
+            unlink_field(file, acroform_at, entry, field_ref, &mut candidates)?;
+        }
+        removed.push(RemovedSignature {
+            field_name: entry.name.clone(),
+            kind: entry.kind,
+            sub_filter: entry.sub_filter.clone(),
+            widgets_removed: entry.widget_refs.len(),
+        });
+    }
+
+    unlink_widgets(file, pages, &widgets)?;
+    clear_catalog_signature_entries(file, catalog_ref, &mut candidates)?;
+    clear_form_signature_state(
+        file,
+        catalog_ref,
+        scan.acroform_ref,
+        acroform_at,
+        &mut candidates,
+    )?;
+    prune_unreachable_objects(file, &candidates);
+    Ok(removed)
+}
+
+/// Unlinks a field from whatever lists it, and keeps going upward: a
+/// parent whose `/Kids` empties is an inheritance carrier with nothing
+/// left to inherit to, so it is unlinked in turn. A parent that still
+/// has other kids stops the walk, which is what keeps a signed field's
+/// unsigned siblings in the form.
+fn unlink_field(
+    file: &mut PdfFile,
+    acroform_at: DictLocation,
+    entry: &SignatureEntry,
+    field_ref: ObjectRef,
+    candidates: &mut BTreeSet<ObjectRef>,
+) -> PdfResult<()> {
+    candidates.insert(field_ref);
+    // The scan's parent is authoritative for the first hop: it is the
+    // field that actually listed this one in its `/Kids`, which a
+    // `/Parent` back-reference is only supposed to agree with.
+    let Some(mut parent) = entry.parent_ref else {
+        remove_ref_from_array(file, acroform_at, "Fields", field_ref)?;
+        return Ok(());
+    };
+    let mut child = field_ref;
+    let mut seen: BTreeSet<ObjectRef> = BTreeSet::new();
+    loop {
+        // A `/Parent` chain that loops is not something to walk forever;
+        // the field is already unlinked from the node below, so stopping
+        // here leaves no dangling reference.
+        if !seen.insert(parent) {
+            return Ok(());
+        }
+        if remove_ref_from_array(file, DictLocation::Object(parent), "Kids", child)?
+            .is_some_and(|remaining| remaining > 0)
+        {
+            return Ok(());
+        }
+        candidates.insert(parent);
+        child = parent;
+        match field_parent(file, parent) {
+            Some(grandparent) => parent = grandparent,
+            None => {
+                remove_ref_from_array(file, acroform_at, "Fields", child)?;
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn field_parent(file: &PdfFile, field_ref: ObjectRef) -> Option<ObjectRef> {
+    match file.get_dictionary(field_ref).ok()?.get("Parent") {
+        Some(PdfValue::Reference(object_ref)) => Some(*object_ref),
+        _ => None,
+    }
+}
+
+/// Drops every signature widget from the page dictionaries that list it
+/// and from the matching [`PageInfo::annotation_refs`]. Both halves
+/// matter: the page dictionary is what the writer emits, and
+/// `annotation_refs` is what `remove_annotations` reads, so a widget
+/// removed from both is one the annotation sweep can no longer see and
+/// therefore cannot count a second time.
+fn unlink_widgets(
+    file: &mut PdfFile,
+    pages: &mut [PageInfo],
+    widgets: &BTreeSet<ObjectRef>,
+) -> PdfResult<()> {
+    if widgets.is_empty() {
+        return Ok(());
+    }
+    for page in pages.iter_mut() {
+        let doomed: Vec<ObjectRef> = page
+            .annotation_refs
+            .iter()
+            .copied()
+            .filter(|annotation_ref| widgets.contains(annotation_ref))
+            .collect();
+        if doomed.is_empty() {
+            continue;
+        }
+        page.annotation_refs
+            .retain(|annotation_ref| !widgets.contains(annotation_ref));
+        for widget_ref in doomed {
+            remove_ref_from_array(
+                file,
+                DictLocation::Object(page.page_ref),
+                "Annots",
+                widget_ref,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Clears the two signature structures that hang off the catalog rather
+/// than off the form: `/Perms`, whose `/DocMDP` and `/UR3` are signature
+/// dictionaries by definition, and `/DSS`, the validation store holding
+/// the signers' certificates and revocation data (ISO 32000-2 § 12.8.4.3).
+/// Neither is reachable from `/AcroForm`, so a strip that walked only the
+/// field tree would leave both in the file.
+fn clear_catalog_signature_entries(
+    file: &mut PdfFile,
+    catalog_ref: ObjectRef,
+    candidates: &mut BTreeSet<ObjectRef>,
+) -> PdfResult<()> {
+    let (perms_ref, has_perms, dss_value) = {
+        let catalog = file.get_dictionary(catalog_ref)?;
+        (
+            match catalog.get("Perms") {
+                Some(PdfValue::Reference(object_ref)) => Some(*object_ref),
+                _ => None,
+            },
+            catalog.contains_key("Perms"),
+            catalog.get("DSS").cloned(),
+        )
+    };
+
+    if let Some(dss_value) = dss_value {
+        collect_signature_candidates(file, &dss_value, candidates);
+        remove_catalog_key(file, catalog_ref, "DSS")?;
+    }
+
+    if !has_perms {
+        return Ok(());
+    }
+    let perms_at = perms_ref.map_or(
+        DictLocation::Inline(catalog_ref, "Perms"),
+        DictLocation::Object,
+    );
+    let named: Vec<PdfValue> = dict_at(file, perms_at)
+        .map(|perms| {
+            ["DocMDP", "UR3"]
+                .iter()
+                .filter_map(|key| perms.get(*key).cloned())
+                .collect()
+        })
+        .unwrap_or_default();
+    for value in &named {
+        collect_signature_candidates(file, value, candidates);
+    }
+    let emptied = match dict_at_mut(file, perms_at) {
+        Some(perms) => {
+            perms.remove("DocMDP");
+            perms.remove("UR3");
+            perms.is_empty()
+        }
+        None => false,
+    };
+    if emptied {
+        remove_catalog_key(file, catalog_ref, "Perms")?;
+        candidates.extend(perms_ref);
+    }
+    Ok(())
+}
+
+/// Clears the form's signature state: `/SigFlags` always, and the whole
+/// `/AcroForm` when stripping the signed fields left `/Fields` empty. A
+/// form with no fields is a shell whose only remaining content was the
+/// flag saying the document had been signed.
+fn clear_form_signature_state(
+    file: &mut PdfFile,
+    catalog_ref: ObjectRef,
+    acroform_ref: Option<ObjectRef>,
+    acroform_at: DictLocation,
+    candidates: &mut BTreeSet<ObjectRef>,
+) -> PdfResult<()> {
+    let (fields_empty, fields_ref) = {
+        let Some(acroform) = dict_at(file, acroform_at) else {
+            return Ok(());
+        };
+        let fields = acroform.get("Fields");
+        (
+            fields.is_none_or(|value| {
+                file.resolve(value)
+                    .ok()
+                    .and_then(PdfValue::as_array)
+                    .is_none_or(<[PdfValue]>::is_empty)
+            }),
+            match fields {
+                Some(PdfValue::Reference(object_ref)) => Some(*object_ref),
+                _ => None,
+            },
+        )
+    };
+
+    if fields_empty {
+        remove_catalog_key(file, catalog_ref, "AcroForm")?;
+        candidates.extend(acroform_ref);
+        candidates.extend(fields_ref);
+    } else if let Some(acroform) = dict_at_mut(file, acroform_at) {
+        acroform.remove("SigFlags");
+    }
+    Ok(())
+}
+
+fn remove_catalog_key(file: &mut PdfFile, catalog_ref: ObjectRef, key: &str) -> PdfResult<()> {
+    if let PdfObject::Value(PdfValue::Dictionary(catalog)) = file.get_object_mut(catalog_ref)? {
+        catalog.remove(key);
+    }
+    Ok(())
 }
 
 /// One image stream and everything a single page asks of it: the pixel

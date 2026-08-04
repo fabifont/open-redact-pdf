@@ -56,7 +56,7 @@ pub struct PageText {
 
 `text` is a human-readable page string assembled from the extracted glyphs. `extract_text` assembles it in visual reading order: glyphs are clustered into lines along their own baseline, lines are ordered down the page, and word breaks are inferred from inter-glyph gaps.
 
-`items` carry geometry for authoring workflows such as selection-driven redaction. There is one item per text-showing *operation*, which is not the same as one per operator: a `TJ` array yields one item per string element it contains, so `[(Mario) -900 (Rossi)] TJ` produces two. Items come back in the order the content stream draws them, which is not reading order. Sort them by `byte_start` to walk them in approximate reading order.
+`items` carry geometry for authoring workflows such as selection-driven redaction. There is one item per text-showing _operation_, which is not the same as one per operator: a `TJ` array yields one item per string element it contains, so `[(Mario) -900 (Rossi)] TJ` produces two. Items come back in the order the content stream draws them, which is not reading order. Sort them by `byte_start` to walk them in approximate reading order.
 
 ### `ExtractOptions`
 
@@ -104,7 +104,7 @@ Each side is tested only when the matched text's own edge character on that side
 
 Two things the option is not:
 
-- **It is defined over `char::is_alphanumeric`, not over the regex crate's `\b`.** The two disagree on `_`, which `\b` counts as a word character and `is_alphanumeric` does not, so `_secret_` *is* bounded under `word_boundary` and is *not* under `\b`. Pick one; combining them on underscored text will disagree.
+- **It is defined over `char::is_alphanumeric`, not over the regex crate's `\b`.** The two disagree on `_`, which `\b` counts as a word character and `is_alphanumeric` does not, so `_secret_` _is_ bounded under `word_boundary` and is _not_ under `\b`. Pick one; combining them on underscored text will disagree.
 - **It is meaningful only for space-separated scripts.** The boundary test asks for a non-alphanumeric neighbour, and CJK ideographs are alphanumeric, so a query inside a run of unspaced CJK text is glued on both sides and yields zero matches. The supported `UniGB-UCS2-H`, `UniKS-UCS2-H`, `UniJIS-UTF16-H`, and `UniCNS-UTF16-H` CMaps make that reachable on real documents. Leave the option off for those scripts.
 
 ### Regex search constraints
@@ -113,7 +113,7 @@ Two things the option is not:
 
 What the haystack cannot contain:
 
-- **No newlines.** Every line break collapses to a single space before the pattern runs, so `\s` only ever matches one space and `\s+` only ever a run of one. A pattern that can *only* match text containing a newline is rejected with `PdfError::UnsupportedOption` rather than silently never matching, because a silent no-match on a redaction query is a sentence left on the page. The test reads what the pattern compiled to rather than how it was spelled, so every spelling of the codepoint is caught and nothing else is. Rejected: `\n`, `\x0a`, `\u{000a}`, `[\n]`, `foo\nbar`, `\n+`. Accepted, because each has matches that are not newlines: `[^\n]+` (the rest-of-line idiom, which takes the whole page), `.`, `(?s).`, `\s`, `\S`, `\d`, `\D`, `\w`, `\W`, `[[:space:]]`, and `\n*` or `\n?`, which match the empty string.
+- **No newlines.** Every line break collapses to a single space before the pattern runs, so `\s` only ever matches one space and `\s+` only ever a run of one. A pattern that can _only_ match text containing a newline is rejected with `PdfError::UnsupportedOption` rather than silently never matching, because a silent no-match on a redaction query is a sentence left on the page. The test reads what the pattern compiled to rather than how it was spelled, so every spelling of the codepoint is caught and nothing else is. Rejected: `\n`, `\x0a`, `\u{000a}`, `[\n]`, `foo\nbar`, `\n+`. Accepted, because each has matches that are not newlines: `[^\n]+` (the rest-of-line idiom, which takes the whole page), `.`, `(?s).`, `\s`, `\S`, `\d`, `\D`, `\w`, `\W`, `[[:space:]]`, and `\n*` or `\n?`, which match the empty string.
 - **No whitespace other than the plain space.** The collapsing pass rewrites every whitespace character, so a tab, a carriage return, a form feed, a vertical tab, and a no-break space are all a plain space by the time a pattern runs. A pattern spelling one of them literally compiles and then finds nothing; only `\n` is refused outright. Two spaces on the page are also one space in the index, so ` {2,}` finds nothing.
 
 Not every construct compiles. Backreferences and lookaround are absent from the regex crate's syntax and always fail. The Unicode property classes `\p{...}` and `\P{...}` fail too wherever this crate's own feature selection holds, which includes the shipped browser bundle: it asks for `regex` without `unicode-gencat`, `unicode-script`, and `unicode-bool` to keep the bundle down. Cargo unifies features across a build, so a dependency graph that pulls those tables in for another reason gets the classes back. Do not depend on either answer. Every one of these failures is loud.
@@ -292,6 +292,7 @@ Important fields:
 - `strip_metadata`
 - `strip_attachments`
 - `sanitize_hidden_ocgs` — opt in to stripping content gated by hidden Optional Content Groups; defaults to refusing such documents
+- `allow_invalidating_signatures`: opt in to redacting a document that carries digital signatures. Defaults to refusing such a document with `Unsupported`. A full-save rewrite relocates every byte the signatures' `/ByteRange` digests cover, so no signature can survive redaction and the only choice is between refusing and removing; there is no third option in which the document comes back both redacted and signed. Setting it on a document that carries no signature is a no-op, not an error. It does not reach an unsigned `/FT /Sig` field or a signing-in-progress placeholder, because neither protects anything, and it does not get past an `/AcroForm /XFA` document (see `supported-subset.md`). What it removed is reported in `ApplyReport::signatures_removed`
 - `unsupported_image_fallback` — what to do when a target partially overlaps an image whose format the mask path cannot rewrite. `UnsupportedImageFallback::Error` is the default: the blockers readable from the image dictionaries (filter chain, colour space, bit depth, `/Decode`, the `/DecodeParms` shape, and the same checks on an `/SMask` or stencil `/Mask`) are caught before any page is modified, so a plan rejected for one of those leaves the document untouched. A `DCTDecode` image that only fails once decoded (corrupt bytes, 16-bit samples), an alpha whose samples cannot be written exactly, a fax stream whose `/DecodeParms` geometry contradicts the image's own `/Width` or `/Height`, and an intersecting image inside a Form XObject are still reported mid-apply, as are other malformed-content errors such as an unsupported operator or an unreadable font, so an error is not by itself a promise that nothing changed. `UnsupportedImageFallback::Remove` drops each such image invocation and records a warning. Full-coverage removals never consult this option, because covering an image entirely reads none of its samples, and neither does an overlap whose pixel geometry could not be computed.
 
 ### `RedactionTarget`
@@ -328,6 +329,7 @@ Important counters:
 - `form_xobjects_rewritten` — Form XObject per-page copies produced by copy-on-write redaction
 - `overlay_labels_applied`: overlay labels painted, counting both per-target `label` values and the plan-level `overlay_text` fallback
 - `overlay_labels_clipped`: `Vec<OverlayLabelClip>`, one entry per target whose label did not fit inside its selected concrete quad even at the smallest allowed font size
+- `signatures_removed`: `Vec<RemovedSignature>`, one entry per signature structure destroyed under `allow_invalidating_signatures`. Empty on every other apply, including on a document whose only signature fields were never signed. Disjoint from `annotations_removed`
 - `warnings`
 
 The three `image_draws_*` counters cover page-level image work. If a target intersects an Image XObject inside a Form XObject, apply returns `PdfError::Unsupported` instead of retaining an unreported raster stream.
@@ -345,7 +347,28 @@ pub struct OverlayLabelClip {
 }
 ```
 
-`target_index` is the position of the target in the plan's `targets` vector, not its position within the page. The clip is visual only: the label is painted inside the selected concrete target quad, while the full label text is still written into the page's text layer, so a clipped label extracts and searches in full. A labelled target must contain a non-degenerate parallelogram quad; quad groups use the largest such member, and unsupported geometry is rejected before mutation.
+`target_index` is the position of the target in the plan's `targets` vector, not its position within the page. See `RemovedSignature` below for the other `Vec`-valued report field. The clip is visual only: the label is painted inside the selected concrete target quad, while the full label text is still written into the page's text layer, so a clipped label extracts and searches in full. A labelled target must contain a non-degenerate parallelogram quad; quad groups use the largest such member, and unsupported geometry is rejected before mutation.
+
+### `RemovedSignature`
+
+Re-exported from `pdf_redact`.
+
+```rust
+pub struct RemovedSignature {
+    pub field_name: Option<String>,
+    pub kind: SignatureKind,
+    pub sub_filter: Option<String>,
+    pub widgets_removed: usize,
+}
+```
+
+One entry per signature structure the `allow_invalidating_signatures` opt-in destroyed. `field_name` is the fully-qualified `/T` chain joined with `.`, and is `None` both for a field that carries no `/T`, which is legal, and for a signature reached only through the catalog's `/Perms`, which has no field to be named by. `widgets_removed` counts the widget annotations unlinked with it, and is zero for a document timestamp and for any other signature that never had a widget.
+
+`kind` is the same `SignatureKind` `signatures()` reports, so a caller can compare what was there before the apply with what the apply removed. `Placeholder` and `Unsigned` never appear here: neither protects anything, so neither is stripped.
+
+What was removed is listed rather than counted because a bare count could not tell a destroyed certification signature from an approval, nor an unnamed field from a `/Perms` signature with no field at all. There is no companion counter; `signatures_removed.len()` is the count, matching `overlay_labels_clipped`.
+
+Every entry is a structure that is gone from the saved bytes, not merely unlinked: the field, its signature dictionary and PKCS#7 blob, its widgets and their appearance streams, and the catalog-level `/Perms` and `/DSS` entries are all swept, because the writer emits every object the file holds and an unlinked one would still ship.
 
 ### `PdfError`
 
