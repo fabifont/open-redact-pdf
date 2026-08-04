@@ -98,16 +98,41 @@ struct PackedObjStm {
     members: Vec<(ObjectRef, u32)>,
 }
 
+/// True for a value that must be emitted as its own direct indirect
+/// object rather than packed into a `/Type /ObjStm` container: a
+/// signature dictionary's `/ByteRange` has to bracket the literal bytes
+/// of its own `/Contents`, which a compressed object stream makes
+/// impossible (ISO 32000-1 §7.5.7).
+///
+/// Matches a dictionary carrying `/ByteRange`, or `/Type /Sig`, or
+/// `/Type /DocTimeStamp`. The guard is unconditional and independent of
+/// any redaction policy: it never makes a document worse, and it keeps a
+/// document that is merely saved (no plan applied) structurally legal
+/// even though its signature digests are broken regardless.
+fn must_stay_direct(value: &PdfValue) -> bool {
+    let PdfValue::Dictionary(dictionary) = value else {
+        return false;
+    };
+    if dictionary.contains_key("ByteRange") {
+        return true;
+    }
+    matches!(
+        dictionary.get("Type"),
+        Some(PdfValue::Name(name)) if name == "Sig" || name == "DocTimeStamp"
+    )
+}
+
 fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
     // 1. Partition: PdfObject::Stream stays as a direct indirect object;
     //    PdfObject::Value with generation 0 is eligible for ObjStm
     //    packing; PdfObject::Value with generation != 0 also stays direct
-    //    (cannot be inside an ObjStm per ISO 32000-1 §7.5.7).
+    //    (cannot be inside an ObjStm per ISO 32000-1 §7.5.7), and so does
+    //    any signature-shaped value (see `must_stay_direct`).
     let mut direct: Vec<(ObjectRef, &PdfObject)> = Vec::new();
     let mut compressible: Vec<(ObjectRef, &PdfValue)> = Vec::new();
     for (object_ref, object) in &file.objects {
         match object {
-            PdfObject::Value(value) if object_ref.generation == 0 => {
+            PdfObject::Value(value) if object_ref.generation == 0 && !must_stay_direct(value) => {
                 compressible.push((*object_ref, value));
             }
             _ => direct.push((*object_ref, object)),
@@ -507,6 +532,147 @@ mod tests {
         assert_eq!(pack.members[1].0.object_number, 8);
         assert_eq!(pack.members[2].0.object_number, 9);
         assert!(pack.first > 0, "ObjStm header must have positive length");
+    }
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    /// True when object `number` was emitted as its own indirect object.
+    /// Direct objects are always written as a whole `"\nN 0 obj\n"` line,
+    /// so this distinguishes a direct emission from an ObjStm member.
+    /// Absence of the dictionary's keys from the plaintext is *not* a
+    /// usable proxy for "packed": deflate stores tiny inputs verbatim.
+    fn emitted_directly(output: &[u8], number: u32) -> bool {
+        contains_bytes(output, format!("\n{number} 0 obj\n").as_bytes())
+    }
+
+    fn signature_dictionary() -> PdfValue {
+        let mut dict = PdfDictionary::new();
+        dict.insert("Type".to_string(), PdfValue::Name("Sig".to_string()));
+        dict.insert(
+            "Filter".to_string(),
+            PdfValue::Name("Adobe.PPKLite".to_string()),
+        );
+        dict.insert(
+            "SubFilter".to_string(),
+            PdfValue::Name("adbe.pkcs7.detached".to_string()),
+        );
+        dict.insert(
+            "ByteRange".to_string(),
+            PdfValue::Array(vec![
+                PdfValue::Integer(0),
+                PdfValue::Integer(1234),
+                PdfValue::Integer(5678),
+                PdfValue::Integer(910),
+            ]),
+        );
+        PdfValue::Dictionary(dict)
+    }
+
+    fn control_dictionary() -> PdfValue {
+        let mut dict = PdfDictionary::new();
+        dict.insert("Type".to_string(), PdfValue::Name("ExtGState".to_string()));
+        dict.insert("ControlMarker".to_string(), PdfValue::Bool(true));
+        PdfValue::Dictionary(dict)
+    }
+
+    fn xref_stream_file(objects: BTreeMap<ObjectRef, PdfObject>) -> PdfFile {
+        let max_object_number = objects
+            .keys()
+            .map(|object_ref| object_ref.object_number)
+            .max()
+            .unwrap_or(0);
+        PdfFile {
+            version: "1.7".to_string(),
+            objects,
+            trailer: PdfDictionary::new(),
+            max_object_number,
+            xref_form: XrefForm::Stream,
+        }
+    }
+
+    #[test]
+    fn signature_dictionary_stays_direct_in_xref_stream_output() {
+        let mut objects = BTreeMap::new();
+        objects.insert(
+            ObjectRef::new(5, 0),
+            PdfObject::Value(signature_dictionary()),
+        );
+        objects.insert(ObjectRef::new(6, 0), PdfObject::Value(control_dictionary()));
+        let output = serialize_pdf(&xref_stream_file(objects));
+
+        assert!(
+            emitted_directly(&output, 5),
+            "signature dictionary must be emitted as its own indirect object"
+        );
+        assert!(
+            contains_bytes(&output, b"/ByteRange"),
+            "/ByteRange must survive as literal plaintext, not compressed into an ObjStm"
+        );
+        assert!(
+            contains_bytes(&output, b"/ObjStm"),
+            "the control object should still produce an object stream container"
+        );
+        assert!(
+            !emitted_directly(&output, 6),
+            "a dictionary without signature keys must still be packed into the ObjStm"
+        );
+    }
+
+    #[test]
+    fn doc_time_stamp_and_bare_byte_range_dictionaries_stay_direct() {
+        let mut time_stamp = PdfDictionary::new();
+        time_stamp.insert(
+            "Type".to_string(),
+            PdfValue::Name("DocTimeStamp".to_string()),
+        );
+        let mut bare_byte_range = PdfDictionary::new();
+        bare_byte_range.insert(
+            "ByteRange".to_string(),
+            PdfValue::Array(vec![PdfValue::Integer(0), PdfValue::Integer(0)]),
+        );
+
+        let mut objects = BTreeMap::new();
+        objects.insert(
+            ObjectRef::new(3, 0),
+            PdfObject::Value(PdfValue::Dictionary(time_stamp)),
+        );
+        objects.insert(
+            ObjectRef::new(4, 0),
+            PdfObject::Value(PdfValue::Dictionary(bare_byte_range)),
+        );
+        objects.insert(ObjectRef::new(5, 0), PdfObject::Value(control_dictionary()));
+        let output = serialize_pdf(&xref_stream_file(objects));
+
+        assert!(emitted_directly(&output, 3));
+        assert!(contains_bytes(&output, b"/DocTimeStamp"));
+        assert!(emitted_directly(&output, 4));
+        assert!(contains_bytes(&output, b"/ByteRange"));
+        assert!(
+            !emitted_directly(&output, 5),
+            "the control dictionary must still be packed"
+        );
+    }
+
+    #[test]
+    fn must_stay_direct_only_matches_signature_shaped_dictionaries() {
+        assert!(must_stay_direct(&signature_dictionary()));
+        assert!(!must_stay_direct(&control_dictionary()));
+        assert!(!must_stay_direct(&PdfValue::Integer(42)));
+        assert!(!must_stay_direct(&PdfValue::Array(vec![PdfValue::Name(
+            "Sig".to_string()
+        )])));
+
+        let mut annotation = PdfDictionary::new();
+        annotation.insert("Type".to_string(), PdfValue::Name("Annot".to_string()));
+        annotation.insert("FT".to_string(), PdfValue::Name("Sig".to_string()));
+        assert!(
+            !must_stay_direct(&PdfValue::Dictionary(annotation)),
+            "a signature widget carries no ByteRange and may still be packed"
+        );
     }
 
     #[test]
