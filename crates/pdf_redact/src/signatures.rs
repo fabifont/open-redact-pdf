@@ -184,7 +184,7 @@ pub(crate) fn strip_signatures(
         acroform_at,
         &mut candidates,
     )?;
-    prune_unreachable_objects(file, &candidates);
+    prune_unreachable_objects(file, Some(&candidates));
     verify_signatures_removed(file, scan)?;
     Ok(removed)
 }

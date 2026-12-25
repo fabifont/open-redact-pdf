@@ -3,7 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use pdf_objects::{ObjectRef, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
+use pdf_objects::{
+    ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
+};
 
 /// What the per-page work displaced, gathered while the pages are
 /// rewritten and swept once after the last one.
@@ -30,10 +32,17 @@ pub(crate) struct Displaced {
     /// names that reached it, so the sweep's outcome can be reported per
     /// object.
     pub(crate) originals: Vec<DisplacedOriginal>,
+    /// The Forms of the page being rewritten that got a copy, by name.
+    pub(crate) redacted_form_names: BTreeSet<String>,
 }
 
 impl Displaced {
-    pub(crate) fn sweep(self, file: &mut PdfFile, warnings: &mut Vec<String>) -> PdfResult<()> {
+    pub(crate) fn sweep(
+        self,
+        file: &mut PdfFile,
+        _pages: &mut [PageInfo],
+        warnings: &mut Vec<String>,
+    ) -> PdfResult<()> {
         // Now remove deferred objects — no page will need them again
         for (resources, names) in &self.xobject_removals {
             remove_neutralized_xobjects(file, resources, names)?;
@@ -375,7 +384,11 @@ pub(crate) fn remove_ref_from_array(
 /// is still reachable, so it survives. It also correctly ignores an
 /// object that is itself already unreachable, which the reverse question
 /// would have counted as a live referrer.
-pub(crate) fn prune_unreachable_objects(file: &mut PdfFile, candidates: &BTreeSet<ObjectRef>) {
+/// Without `candidates` every object is one.
+pub(crate) fn prune_unreachable_objects(
+    file: &mut PdfFile,
+    candidates: Option<&BTreeSet<ObjectRef>>,
+) {
     let mut reachable: BTreeSet<ObjectRef> = BTreeSet::new();
     let mut queue: Vec<ObjectRef> = Vec::new();
     for value in file.trailer.values() {
@@ -395,9 +408,10 @@ pub(crate) fn prune_unreachable_objects(file: &mut PdfFile, candidates: &BTreeSe
             None => {}
         }
     }
-    for candidate in candidates {
-        if !reachable.contains(candidate) {
-            file.objects.remove(candidate);
+    let all = || file.objects.keys().copied().collect();
+    for candidate in candidates.cloned().unwrap_or_else(all) {
+        if !reachable.contains(&candidate) {
+            file.objects.remove(&candidate);
         }
     }
 }

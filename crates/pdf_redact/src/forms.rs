@@ -619,7 +619,8 @@ pub(crate) fn partition_glyphs(
 }
 
 /// The Form step of one page: rewrites the Forms that meet a target,
-/// repoints the page at the copies, and returns the names it repointed.
+/// repoints the page at the copies, and leaves the names it repointed in
+/// `displaced`.
 ///
 /// `operations` is the page's working copy, so a `Do` can be given another
 /// name here. It is a slice because the glyph removals still index it:
@@ -629,7 +630,6 @@ pub(crate) fn redact_page_forms(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
     page_index: usize,
-    page: &PageInfo,
     operations: &mut [Operation],
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
@@ -639,13 +639,13 @@ pub(crate) fn redact_page_forms(
     report: &mut ApplyReport,
     displaced: &mut Displaced,
     removed_in_forms: &mut Vec<FormRemovals>,
-) -> PdfResult<BTreeSet<String>> {
+) -> PdfResult<()> {
     // Identify Forms invoked on this page whose bounding quad overlaps a
     // target, and redact each of them by allocating a per-page copy and
     // rewriting its content stream.
     let form_redactions = redact_intersecting_forms(
         file,
-        page,
+        &pages[page_index],
         operations,
         targets,
         page_transform,
@@ -657,8 +657,7 @@ pub(crate) fn redact_page_forms(
         &mut displaced.cowed_originals,
         removed_in_forms,
     )?;
-    let redacted_form_names: BTreeSet<String> =
-        form_redactions.iter().map(|r| r.name.clone()).collect();
+    displaced.redacted_form_names = form_redactions.iter().map(|r| r.name.clone()).collect();
     for redaction in &form_redactions {
         report.text_glyphs_removed += redaction.glyphs_removed;
         displaced.originals.push(DisplacedOriginal {
@@ -685,7 +684,7 @@ pub(crate) fn redact_page_forms(
             &mut displaced.cowed_originals,
         )?;
     }
-    Ok(redacted_form_names)
+    Ok(())
 }
 
 #[cfg(test)]

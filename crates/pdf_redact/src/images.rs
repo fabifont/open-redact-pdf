@@ -1012,7 +1012,6 @@ pub(crate) fn redact_page_images(
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
     xobjects: &BTreeMap<String, XObjectKind>,
-    redacted_form_names: &BTreeSet<String>,
     plan: &NormalizedRedactionPlan,
     report: &mut ApplyReport,
     displaced: &mut Displaced,
@@ -1022,7 +1021,7 @@ pub(crate) fn redact_page_images(
         targets,
         page_transform,
         xobjects,
-        redacted_form_names,
+        &displaced.redacted_form_names,
         plan.fill_color,
     )?;
     report.image_draws_removed += outcome.removed_count;

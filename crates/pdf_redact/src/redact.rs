@@ -217,11 +217,10 @@ pub fn apply_redactions(
 
         let mut operations = parsed.operations.clone();
         let mut page_removals = PageRemovals::default();
-        let redacted_form_names = redact_page_forms(
+        redact_page_forms(
             file,
             pages,
             page_index,
-            &page,
             &mut operations,
             &targets,
             page_transform,
@@ -269,7 +268,6 @@ pub fn apply_redactions(
             &targets,
             page_transform,
             &xobjects,
-            &redacted_form_names,
             plan,
             &mut report,
             &mut displaced,
@@ -315,7 +313,7 @@ pub fn apply_redactions(
     }
 
     clean_navigation(file, plan.strip_navigation, &removed, &mut report.warnings)?;
-    displaced.sweep(file, &mut report.warnings)?;
+    displaced.sweep(file, pages, &mut report.warnings)?;
     verify_output(file, pages, plan)?;
 
     Ok(report)
