@@ -20,6 +20,7 @@ use crate::signatures::{reject_signed_document, reject_signed_xfa_document, stri
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
 use crate::vector::neutralize_vector_operations;
 use crate::verify::verify_output;
+use crate::visible_area::warn_outside_visible_area;
 use pdf_content::parse_page_contents;
 use pdf_objects::signatures::{SignatureKind, scan_signatures};
 use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfResult};
@@ -204,6 +205,14 @@ pub fn apply_redactions(
         ensure_supported_operators(&parsed.operations, ContentScope::Page)?;
         let xobjects = load_xobjects(file, &page.resources)?;
 
+        warn_outside_visible_area(
+            page_index,
+            &page,
+            &extracted.glyphs,
+            &targets,
+            plan.min_glyph_overlap,
+            &mut report.warnings,
+        );
         let (page_glyphs, form_glyph_groups) = partition_glyphs(extracted.glyphs);
 
         let mut operations = parsed.operations.clone();

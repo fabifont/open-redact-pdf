@@ -18,6 +18,7 @@ mod test_targets;
 mod text_ops;
 mod vector;
 mod verify;
+mod visible_area;
 
 pub use redact::{
     ApplyReport, OverlayLabelClip, PageRedactionPlan, RemovedSignature, TargetReport,
