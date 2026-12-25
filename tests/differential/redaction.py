@@ -252,6 +252,21 @@ def _same_size(left, right, tolerance=1.0):
     return max(abs(a - b) for a, b in zip(left, right)) <= tolerance
 
 
+def _shown_part(boxes):
+    """(the part of the page that is shown, its displayed size in points)."""
+    media, crop, rotation, unit = boxes
+    shown = (
+        max(media[0], crop[0]),
+        max(media[1], crop[1]),
+        min(media[2], crop[2]),
+        min(media[3], crop[3]),
+    )
+    if shown[0] >= shown[2] or shown[1] >= shown[3]:
+        shown = media
+    size = (shown[2] - shown[0]) * unit, (shown[3] - shown[1]) * unit
+    return shown, size[::-1] if rotation in (90, 270) else size
+
+
 def frame_of(poppler_size, shown_size, boxes):
     """How poppler's word boxes lie on the page that is displayed.
 
@@ -267,20 +282,11 @@ def frame_of(poppler_size, shown_size, boxes):
             if _same_size((w * unit, h * unit), shown_size):
                 return Frame(unit if abs(unit - 1) > 0.01 else 1.0)
         raise OracleError("poppler and Ghostscript disagree about the page's size")
-    media, crop, rotation, unit = boxes
-    shown = (
-        max(media[0], crop[0]),
-        max(media[1], crop[1]),
-        min(media[2], crop[2]),
-        min(media[3], crop[3]),
-    )
-    if shown[0] >= shown[2] or shown[1] >= shown[3]:
-        shown = media
-    size = shown[2] - shown[0], shown[3] - shown[1]
-    turned = size[::-1] if rotation in (90, 270) else size
-    if not _same_size((turned[0] * unit, turned[1] * unit), shown_size):
+    media, _, rotation, unit = boxes
+    shown, displayed = _shown_part(boxes)
+    if not _same_size(displayed, shown_size):
         raise OracleError("Ghostscript shows another part of the page than the file says")
-    if _same_size(poppler_size, size):
+    if _same_size(poppler_size, (shown[2] - shown[0], shown[3] - shown[1])):
         return Frame(unit)
     if not _same_size(poppler_size, (media[2] - media[0], media[3] - media[1])):
         raise OracleError("poppler shows another part of the page than the file says")
@@ -317,9 +323,10 @@ class Page:
         self.image = ghostscript.render(pdf, index)
         self.width = self.image.width / PIXELS
         self.height = self.image.height / PIXELS
-        # Without a word there is nothing to place, and no reason to insist
-        # that the programs agree about an odd crop box.
+        # Without a word there is nothing to place, so programs that disagree
+        # about an odd crop box only leave the page's size undecided.
         shown = self.width, self.height
+        self.size_is_certain = boxes is None or _same_size(_shown_part(boxes)[1], shown)
         self.frame = frame_of((width, height), shown, boxes) if lines else Frame()
         self.lines = _placed(lines, self.frame)
         self.words = [word for line in self.lines for word in line]
@@ -573,13 +580,14 @@ class Document:
         return [(page["width"], page["height"]) for page in pages]
 
     def wrong_frames(self):
-        """Pages whose size the engine and the renderer disagree about."""
+        """Pages whose size the engine and the renderer disagree about. A page
+        is left out where the renderer does not show what the file says."""
         if self.sizes is None:
             return Counter()
         return Counter(
             page.index
             for page, (width, height) in zip(self.pages, self.sizes)
-            if max(abs(page.width - width), abs(page.height - height)) > 1
+            if page.size_is_certain and not _same_size((page.width, page.height), (width, height))
         )
 
     def search_quads(self, page, word):

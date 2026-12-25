@@ -392,6 +392,23 @@ def test_a_crop_box_partly_outside_the_media_box(tmp_path):
 @pytest.mark.poppler
 @pytest.mark.ghostscript
 @pytest.mark.qpdf
+def test_a_page_the_oracles_show_differently_has_no_frame_verdict(tmp_path):
+    """Ghostscript shows a crop box outside the media box, others ignore it."""
+    page = _PAGE.format(7, "Im2").replace("/MediaBox", "/CropBox[500 400 600 500]/MediaBox")
+    objects = {**_TWO_PAGES, 4: page, 7: ("", "")}
+    pdf = _write_pdf(tmp_path / "disjoint.pdf", objects)
+    document = redaction.open_document(_json_echo(tmp_path), pdf)
+    for size in ((400, 300), (100, 100)):
+        document.sizes = [(400, 300), size]
+        assert not document.wrong_frames()
+    # The other page is still graded.
+    document.sizes = [(300, 400), (400, 300)]
+    assert document.wrong_frames() == {0: 1}
+
+
+@pytest.mark.poppler
+@pytest.mark.ghostscript
+@pytest.mark.qpdf
 def test_no_redacted_file_is_left_behind(devtool_bin, tmp_path, monkeypatch):
     monkeypatch.setattr(redaction.tempfile, "tempdir", str(tmp_path))
     redaction.grade(redaction.Document(devtool_bin, CONTROL, CONTROL_WORDS), TIGHT)

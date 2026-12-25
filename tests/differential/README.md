@@ -131,6 +131,9 @@ What it does not see:
 
 - a target on something that is not a word, such as an image or a drawing
   alone on a page, and words drawn as outlines;
+- `frame` for a page without words whose size the oracles disagree about,
+  such as one whose crop box lies outside its media box. If such a page has
+  words, the document is reported as not graded;
 - pictures of a page stored elsewhere, such as `/Thumb`;
 - `bytes` for a two-byte or re-encoded font, for words under 3 letters, for
   a word split between two content streams, and in embedded files, font
@@ -196,7 +199,8 @@ derives from them survives the process.
 
 Tracebacks are held to the rule too. Pytest's default style prints the
 arguments of a frame, which can be a word, so `conftest.py` replaces it with
-`--tb=short` and turns `--showlocals` and `--full-trace` off, whatever the command line says.
+`--tb=short` and turns `--showlocals` and `--full-trace` off, whatever the
+command line says.
 Gate R also replaces any unexpected exception with one that carries no value.
 
 Gate R follows the same rule and also writes files: each redacted copy goes
