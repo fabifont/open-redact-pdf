@@ -143,3 +143,51 @@ fn strip_navigation_works_without_a_target() {
     let parsed = parse_pdf(&saved).unwrap();
     assert!(!dictionary(&parsed, 1).contains_key("Outlines"));
 }
+
+// --- attachments and metadata -------------------------------------------
+
+#[test]
+fn stripping_attachments_leaves_destinations_and_shared_files() {
+    let original = fixture("attached-files.pdf");
+    let stripping = RedactionPlan {
+        strip_attachments: Some(true),
+        ..plan(vec![over_name(0, 240.0)])
+    };
+    let (_, saved) = apply(&original, stripping);
+    let parsed = parse_pdf(&saved).unwrap();
+    let catalog = dictionary(&parsed, 1);
+    assert!(!catalog.contains_key("AF"));
+    let names: Vec<_> = catalog["Names"].as_dictionary().unwrap().keys().collect();
+    assert_eq!(names, ["Dests"]);
+    assert!(!dictionary(&parsed, 3).contains_key("AF"));
+    for number in [20, 21, 22, 25, 26, 27] {
+        assert!(!has_object(&parsed, number), "object {number}");
+    }
+    assert!(has_object(&parsed, 24), "page 2 still attaches this file");
+}
+
+#[test]
+fn stripping_metadata_reaches_the_metadata_of_a_page() {
+    let mut parsed = parse_pdf(&fixture("page-extras.pdf")).unwrap();
+    let page_ref = parsed.pages[0].page_ref;
+    let xmp = parsed.file.allocate_object_ref();
+    let stream = pdf_objects::PdfStream {
+        dict: [("Type", "Metadata"), ("Subtype", "XML")]
+            .map(|(key, name)| (key.to_string(), PdfValue::Name(name.into())))
+            .into(),
+        data: b"<dc:title>Pay Nora</dc:title>".to_vec(),
+    };
+    parsed.file.insert_object(xmp, PdfObject::Stream(stream));
+    if let Ok(PdfObject::Value(PdfValue::Dictionary(page))) = parsed.file.get_object_mut(page_ref) {
+        page.insert("Metadata".into(), PdfValue::Reference(xmp));
+    }
+    let original = pdf_objects::serialize_pdf(&parsed.file);
+    let stripping = RedactionPlan {
+        strip_metadata: Some(true),
+        ..plan(vec![])
+    };
+    let (_, saved) = apply(&original, stripping);
+    let parsed = parse_pdf(&saved).unwrap();
+    assert!(!dictionary(&parsed, 3).contains_key("Metadata"));
+    assert!(!has_object(&parsed, xmp.object_number));
+}

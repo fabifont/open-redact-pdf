@@ -7,93 +7,100 @@ mod removed_text;
 use std::collections::BTreeSet;
 
 use crate::objects::{
-    DictLocation, catalog_ref, collect_reachable_refs, dict_at, dict_at_mut,
-    prune_unreachable_objects, push_direct_refs,
+    DictLocation, catalog_ref, dict_at, dict_at_mut, prune_unreachable_objects, push_direct_refs,
 };
 use crate::removed::{PageRemovals, RemovedContent};
 use crate::text_ops::GlyphRemovalMap;
 use pdf_content::Operation;
 use pdf_objects::{
-    ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
+    ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
+    PdfValue,
 };
 use removed_text::RemovedText;
 
+/// Removes `/Info` and every XMP stream, the document's and those of single
+/// pages, images, Forms and fonts.
 pub(crate) fn strip_metadata(file: &mut PdfFile) -> PdfResult<()> {
-    // Resolve the Info reference before removing it so we can delete the object
-    let info_ref = match file.trailer.get("Info") {
-        Some(PdfValue::Reference(object_ref)) => Some(*object_ref),
-        _ => None,
-    };
-    file.trailer.remove("Info");
-    if let Some(info_ref) = info_ref {
-        file.objects.remove(&info_ref);
+    let mut detached: Vec<PdfValue> = file.trailer.remove("Info").into_iter().collect();
+    // The catalog's is metadata whatever it says it is. Elsewhere the key
+    // can be the name of a resource.
+    if let Some(catalog) = dict_at_mut(file, DictLocation::Object(catalog_ref(file)?)) {
+        detach(catalog, &["Metadata"], &mut detached);
     }
-
-    let root_ref = match file.trailer.get("Root") {
-        Some(PdfValue::Reference(object_ref)) => *object_ref,
-        _ => return Err(PdfError::Corrupt("trailer Root is missing".to_string())),
+    let is_xmp = |stream: &PdfStream| {
+        let name = |key| stream.dict.get(key).and_then(PdfValue::as_name);
+        name("Type") == Some("Metadata") || name("Subtype") == Some("XML")
     };
-
-    // Resolve the Metadata stream reference before removing it
-    let metadata_ref = file
-        .get_dictionary(root_ref)?
-        .get("Metadata")
-        .and_then(|v| match v {
-            PdfValue::Reference(r) => Some(*r),
-            _ => None,
+    let mut streams = BTreeSet::new();
+    for (object_ref, object) in &file.objects {
+        if matches!(object, PdfObject::Stream(stream) if is_xmp(stream)) {
+            streams.insert(*object_ref);
+        }
+    }
+    if !streams.is_empty() {
+        each_dictionary(file, &mut |dictionary| {
+            if matches!(dictionary.get("Metadata"),
+                Some(PdfValue::Reference(object_ref)) if streams.contains(object_ref))
+            {
+                detach(dictionary, &["Metadata"], &mut detached);
+            }
         });
-
-    if let PdfObject::Value(PdfValue::Dictionary(dictionary)) = file.get_object_mut(root_ref)? {
-        dictionary.remove("Metadata");
     }
-    if let Some(metadata_ref) = metadata_ref {
-        file.objects.remove(&metadata_ref);
-    }
+    // One that nothing uses any more is still in the file.
+    detached.extend(streams.into_iter().map(PdfValue::Reference));
+    drop_detached(file, &detached);
     Ok(())
 }
 
+/// Removes the attached files: the `/EmbeddedFiles` name tree, the
+/// `/Collection` that presents it, and the `/AF` lists of associated files
+/// (ISO 32000-2 14.13), which name the same files. The other name trees stay.
+///
+/// A file that something else still uses, in practice a file attachment
+/// annotation, stays as well.
 pub(crate) fn strip_attachments(file: &mut PdfFile) -> PdfResult<()> {
-    let root_ref = match file.trailer.get("Root") {
-        Some(PdfValue::Reference(object_ref)) => *object_ref,
-        _ => return Err(PdfError::Corrupt("trailer Root is missing".to_string())),
-    };
-    let names_ref = match file.get_dictionary(root_ref)?.get("Names") {
-        Some(PdfValue::Reference(names_ref)) => Some(*names_ref),
-        _ => None,
-    };
+    let root_ref = catalog_ref(file)?;
+    let mut detached = Vec::new();
+    remove_name_tree(file, root_ref, "EmbeddedFiles", &mut detached);
+    if let Some(catalog) = dict_at_mut(file, DictLocation::Object(root_ref)) {
+        detach(catalog, &["Collection", "AF"], &mut detached);
+    }
 
-    // Collect all object refs reachable from EmbeddedFiles so we can remove them
-    let mut refs_to_remove = Vec::new();
-    if let Some(names_ref) = names_ref {
-        if let Ok(names_dict) = file.get_dictionary(names_ref) {
-            if let Some(ef_value) = names_dict.get("EmbeddedFiles").cloned() {
-                collect_reachable_refs(
-                    file,
-                    &ef_value,
-                    &mut refs_to_remove,
-                    &mut BTreeSet::new(),
-                    &[],
-                );
+    // Elsewhere `AF` can be the name of a resource, so the value decides.
+    let is_file = |value: &PdfValue, files: &BTreeSet<ObjectRef>| match value {
+        PdfValue::Reference(object_ref) => files.contains(object_ref),
+        PdfValue::Dictionary(entries) => entries.contains_key("EF"),
+        _ => false,
+    };
+    let is_list = |value: &PdfValue, files: &BTreeSet<ObjectRef>| match value {
+        PdfValue::Array(items) => items.iter().any(|item| is_file(item, files)),
+        other => is_file(other, files),
+    };
+    let mut files = BTreeSet::new();
+    // Twice: the files first, then the lists that are objects of their own.
+    for _ in 0..2 {
+        let found: Vec<ObjectRef> = file
+            .objects
+            .iter()
+            .filter(
+                |(_, object)| matches!(object, PdfObject::Value(value) if is_list(value, &files)),
+            )
+            .map(|(object_ref, _)| *object_ref)
+            .collect();
+        files.extend(found);
+    }
+    if !files.is_empty() {
+        each_dictionary(file, &mut |dictionary| {
+            if dictionary
+                .get("AF")
+                .is_some_and(|value| is_list(value, &files))
+            {
+                detach(dictionary, &["AF"], &mut detached);
             }
-        }
+        });
     }
-
-    // Remove Names key from the root catalog
-    if let PdfObject::Value(PdfValue::Dictionary(dictionary)) = file.get_object_mut(root_ref)? {
-        dictionary.remove("Names");
-    }
-
-    // Also remove EmbeddedFiles from the Names dictionary itself
-    if let Some(names_ref) = names_ref {
-        if let Ok(PdfObject::Value(PdfValue::Dictionary(names))) = file.get_object_mut(names_ref) {
-            names.remove("EmbeddedFiles");
-        }
-    }
-
-    // Remove all collected attachment objects from the file
-    for obj_ref in refs_to_remove {
-        file.objects.remove(&obj_ref);
-    }
+    detached.extend(files.into_iter().map(PdfValue::Reference));
+    drop_detached(file, &detached);
     Ok(())
 }
 
