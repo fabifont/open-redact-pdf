@@ -15,7 +15,10 @@
 //!
 //! with `x`, `y` counted from the corner of the visible area, `W` and `H`
 //! its size, and `/UserUnit` multiplying the result. Those are the places
-//! `pdftotext -bbox`, Ghostscript and pdf.js show the word at.
+//! Ghostscript and pdf.js show the word at. `pdftotext -cropbox -bbox` agrees
+//! except where poppler displays another page: it ignores `/UserUnit`, shows
+//! nothing for a crop box off the page, and ignores a crop box along an axis
+//! where it is longer than the media box.
 
 mod common;
 

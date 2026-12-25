@@ -28,7 +28,11 @@ Up to 0.11.0 coordinates differed on these pages, and plans stored for them have
 
 With `/Rotate` as well, both corners are the ones of the displayed page.
 
-poppler ignores `/UserUnit`: multiply what `pdftotext -bbox` prints for such a page.
+poppler differs in three ways, which matter when `pdftotext -bbox` supplies the boxes:
+
+- It uses the whole media box unless it is given `-cropbox`.
+- It ignores `/UserUnit`: multiply what it prints for such a page.
+- Where the crop box is longer than the media box along an axis, it uses the media box along that axis. For `/CropBox [20 100 600 500]` on a 400 x 300 page it shows 400 x 300. The engine, PDF.js and Ghostscript show the part both boxes share, 380 x 200, so poppler's coordinates are off by (20, 100) there.
 
 ## Target types
 
