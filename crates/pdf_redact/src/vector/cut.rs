@@ -310,9 +310,14 @@ impl Blade {
 
     /// The closed outlines that together wind around every point outside
     /// this area as often as `outline` does, and around none inside.
-    pub(super) fn cut_area(&self, outline: Vec<Segment>) -> Vec<Vec<Segment>> {
+    ///
+    /// With `as_hole` an outline that goes round the area stays as it is and
+    /// gets a counterpart. Where the cuts of two targets overlap that would
+    /// leave outlines that cancel each other out, which renderers can show
+    /// as a hairline.
+    pub(super) fn cut_area(&self, outline: Vec<Segment>, as_hole: bool) -> Vec<Vec<Segment>> {
         let (has_edge, turns) = self.probe(&outline);
-        if !has_edge {
+        if !has_edge && (as_hole || turns == 0) {
             let mut hole = self.outline();
             if turns > 0 {
                 hole.reverse();
@@ -344,6 +349,10 @@ impl Blade {
             rest = clip(&rest, from, to);
         }
         pieces
+    }
+
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
+        self.quad.intersects_quad(&other.quad)
     }
 
     /// Whether the box around a segment, grown by `reach`, meets this area.
@@ -771,7 +780,7 @@ mod tests {
             let (tight, wide) = Blade::pair(&target, Matrix::identity());
             let before = flat(&outline);
             let after: Vec<Vec<Point>> = wide
-                .cut_area(outline.clone())
+                .cut_area(outline.clone(), round % 3 != 0)
                 .iter()
                 .map(|piece| flat(piece))
                 .collect();
@@ -916,7 +925,7 @@ mod tests {
             .map(|index| Segment::line(square[index], square[(index + 1) % 4]))
             .collect();
         assert!(tight.probe(&outline).0);
-        let pieces = wide.cut_area(outline);
+        let pieces = wide.cut_area(outline, true);
         let turns = |x: f64, y: f64| -> i32 {
             let point = Point::new(x, y);
             pieces.iter().map(|p| winding(&flat(p), point).0).sum()

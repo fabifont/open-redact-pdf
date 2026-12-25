@@ -761,21 +761,24 @@ impl Blades {
 
     /// `subpath` without the area of the targets that meet it.
     fn cut_area(&self, subpath: &Subpath, outline: &[Segment]) -> Vec<Subpath> {
-        let mut pieces = vec![outline.to_vec()];
-        let mut is_cut = false;
+        let mut cutting = Vec::new();
         for (tight, wide) in self.tight.iter().zip(&self.wide) {
-            if tight.probe(outline) == (false, 0) {
-                continue;
+            if tight.probe(outline) != (false, 0) {
+                cutting.push(wide);
             }
-            is_cut = true;
+        }
+        if cutting.is_empty() {
+            return vec![subpath.clone()];
+        }
+        let mut pieces = vec![outline.to_vec()];
+        for (index, blade) in cutting.iter().enumerate() {
+            let mut others = cutting.iter().enumerate();
+            let is_alone = others.all(|(other, area)| other == index || !area.overlaps(blade));
             let mut left = Vec::new();
             for piece in pieces {
-                left.append(&mut wide.cut_area(piece));
+                left.append(&mut blade.cut_area(piece, is_alone));
             }
             pieces = left;
-        }
-        if !is_cut {
-            return vec![subpath.clone()];
         }
         pieces
             .into_iter()
