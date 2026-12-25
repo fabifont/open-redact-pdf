@@ -33,8 +33,8 @@ pub(crate) struct SimpleFont {
     pub(crate) first_char: u16,
     pub(crate) unicode_map: BTreeMap<u16, String>,
     pub(crate) encoding: SimpleEncoding,
-    /// `/Ascent` and `/Descent` of the font descriptor, in
-    /// 1/1000 em. Not read yet: always `None`.
+    /// `/Ascent` and `/Descent` of the font descriptor as written, in
+    /// 1/1000 em. `None` when the font has no descriptor or it does not say.
     #[allow(dead_code)] // The interpreter does not ask yet.
     pub(crate) ascent: Option<f64>,
     #[allow(dead_code)]
@@ -47,8 +47,8 @@ pub(crate) struct CompositeFont {
     pub(crate) default_width: f64,
     pub(crate) widths: BTreeMap<u16, f64>,
     pub(crate) unicode_map: BTreeMap<u16, String>,
-    /// `/Ascent` and `/Descent` of the descendant font descriptor, in
-    /// 1/1000 em. Not read yet: always `None`.
+    /// `/Ascent` and `/Descent` of the descendant font descriptor as
+    /// written, in 1/1000 em. `None` when it does not say.
     #[allow(dead_code)] // The interpreter does not ask yet.
     pub(crate) ascent: Option<f64>,
     #[allow(dead_code)]
@@ -59,6 +59,10 @@ pub(crate) struct CompositeFont {
 pub(crate) enum LoadedFont {
     Simple(SimpleFont),
     Composite(CompositeFont),
+    /// A font this engine cannot lay out, and why. A page may name such a
+    /// font without ever showing text in it, so the error waits for the
+    /// first code that is shown.
+    Refused(PdfError),
 }
 
 #[derive(Debug, Clone)]
@@ -74,15 +78,37 @@ pub(crate) struct DecodedGlyph {
     pub(crate) applies_word_spacing: bool,
 }
 
-pub(crate) fn load_single_font(
-    file: &PdfFile,
-    font_dict: &pdf_objects::PdfDictionary,
-) -> PdfResult<LoadedFont> {
+/// Loads one font dictionary. A font that cannot be laid out loads as
+/// [`LoadedFont::Refused`]: it is showing text with it that fails, not
+/// having it in the resources.
+pub(crate) fn load_single_font(file: &PdfFile, font_dict: &PdfDictionary) -> PdfResult<LoadedFont> {
+    let name = resolved_entry(file, font_dict, "BaseFont")
+        .and_then(PdfValue::as_name)
+        .unwrap_or("");
+    Ok(read_font(file, font_dict)
+        .unwrap_or_else(|error| LoadedFont::Refused(name_the_font(name, error))))
+}
+
+fn name_the_font(name: &str, error: PdfError) -> PdfError {
+    match error {
+        PdfError::Unsupported(message) if !name.is_empty() => {
+            PdfError::Unsupported(format!("font {name}: {message}"))
+        }
+        PdfError::Corrupt(message) if !name.is_empty() => {
+            PdfError::Corrupt(format!("font {name}: {message}"))
+        }
+        other => other,
+    }
+}
+
+fn read_font(file: &PdfFile, font_dict: &PdfDictionary) -> PdfResult<LoadedFont> {
     let subtype = resolved_entry(file, font_dict, "Subtype")
         .and_then(PdfValue::as_name)
         .unwrap_or("");
     match subtype {
-        "Type1" | "TrueType" => {
+        // A multiple master instance is a Type1 font in everything read
+        // here (9.6.2.3).
+        "Type1" | "MMType1" | "TrueType" => {
             let first_char = resolved_entry(file, font_dict, "FirstChar")
                 .and_then(PdfValue::as_integer)
                 .unwrap_or(0) as u16;
@@ -106,13 +132,14 @@ pub(crate) fn load_single_font(
                 .unwrap_or_default();
             let unicode_map = load_to_unicode_map(file, font_dict)?;
             let encoding = parse_simple_encoding(file, font_dict);
+            let (ascent, descent) = vertical_extent(file, font_descriptor(file, font_dict));
             Ok(LoadedFont::Simple(SimpleFont {
                 widths,
                 first_char,
                 unicode_map,
                 encoding,
-                ascent: None,
-                descent: None,
+                ascent,
+                descent,
             }))
         }
         "Type0" => Ok(LoadedFont::Composite(load_composite_font(file, font_dict)?)),
@@ -120,6 +147,22 @@ pub(crate) fn load_single_font(
             "font subtype {other} is not supported"
         ))),
     }
+}
+
+fn font_descriptor<'a>(
+    file: &'a PdfFile,
+    font_dict: &'a PdfDictionary,
+) -> Option<&'a PdfDictionary> {
+    resolved_entry(file, font_dict, "FontDescriptor").and_then(PdfValue::as_dictionary)
+}
+
+/// `/Ascent` and `/Descent` of a font descriptor.
+fn vertical_extent(
+    file: &PdfFile,
+    descriptor: Option<&PdfDictionary>,
+) -> (Option<f64>, Option<f64>) {
+    let entry = |key| resolved_entry(file, descriptor?, key).and_then(PdfValue::as_number);
+    (entry("Ascent"), entry("Descent"))
 }
 
 pub(crate) fn decode_font_glyphs(font: &LoadedFont, bytes: &[u8]) -> PdfResult<Vec<DecodedGlyph>> {
@@ -146,6 +189,7 @@ pub(crate) fn decode_font_glyphs(font: &LoadedFont, bytes: &[u8]) -> PdfResult<V
             })
             .collect()),
         LoadedFont::Composite(font) => decode_composite_glyphs(font, bytes),
+        LoadedFont::Refused(error) => Err(error.clone()),
     }
 }
 
@@ -218,14 +262,15 @@ fn load_composite_font(
         .unwrap_or_default();
     reject_unsupported_widths(encoding, &widths)?;
     let unicode_map = load_to_unicode_map(file, font_dict)?;
+    let (ascent, descent) = vertical_extent(file, font_descriptor(file, descendant_dict));
 
     Ok(CompositeFont {
         encoding,
         default_width,
         widths,
         unicode_map,
-        ascent: None,
-        descent: None,
+        ascent,
+        descent,
     })
 }
 
@@ -406,6 +451,7 @@ mod tests {
     };
     use crate::font::cmap::CompositeEncoding;
     use crate::font::encoding::{SimpleEncoding, SimpleEncodingBase};
+    use pdf_objects::{PdfFile, PdfValue, XrefForm};
 
     fn empty_composite(encoding: CompositeEncoding) -> CompositeFont {
         CompositeFont {
@@ -626,5 +672,23 @@ mod tests {
             "SMP must skip ToUnicode"
         );
         assert_eq!(glyph_text(&glyphs[1]), "Z", "BMP must use ToUnicode");
+    }
+
+    #[test]
+    fn the_vertical_extent_comes_from_the_descriptor() {
+        let entry = |value| PdfValue::Dictionary(BTreeMap::from([("Descent".to_string(), value)]));
+        let file = PdfFile {
+            version: "1.7".to_string(),
+            objects: BTreeMap::new(),
+            trailer: BTreeMap::new(),
+            max_object_number: 0,
+            xref_form: XrefForm::Classic,
+        };
+        let descriptor = entry(PdfValue::Integer(-2959));
+        assert_eq!(
+            super::vertical_extent(&file, descriptor.as_dictionary()),
+            (None, Some(-2959.0))
+        );
+        assert_eq!(super::vertical_extent(&file, None), (None, None));
     }
 }

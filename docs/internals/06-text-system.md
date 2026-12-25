@@ -20,7 +20,9 @@ The function returns two maps:
 - **`BTreeMap<String, LoadedFont>`**: the primary font map, keyed by the font resource name as it appears in the content stream (e.g., `"F1"`).
 - **`ExtGStateFontMap`**: a secondary map for fonts referenced through ExtGState entries, described below.
 
-### Simple fonts (Type1, TrueType)
+A font that cannot be laid out loads as `LoadedFont::Refused`, which holds the error. Showing text with it raises that error; having it in the resources does not. Browsers write Type3 fonts into the resources of pages that hardly use them, so refusing on load would refuse pages the engine can redact.
+
+### Simple fonts (Type1, MMType1, TrueType)
 
 Simple fonts use a single byte per glyph code. The engine reads the `FirstChar` entry and the `Widths` array from the font dictionary. Glyph widths are indexed as `Widths[code - FirstChar]`.
 
@@ -51,7 +53,7 @@ Vertical-mode CMaps (`-V` variants) and registry-keyed CMaps such as `90ms-RKSJ-
 
 The `gs` operator in a content stream sets the current graphics state from a named ExtGState resource. ExtGState entries can include a `Font` array that overrides the current font and size. Because `gs` can appear anywhere in the stream — including before `BT` — fonts referenced this way must be pre-loaded.
 
-At load time, the engine scans all ExtGState entries in the page resources. For each entry that contains a `Font` array, it loads the referenced font and stores it under a synthetic key of the form `"__gs:GS1"` (where `GS1` is the ExtGState resource name). The `__gs:` prefix guarantees no collision with normal font resource names.
+At load time, the engine scans all ExtGState entries in the page resources. For each entry that contains a `Font` array, it loads the referenced font (as an error to raise later, if it cannot be laid out) and stores it under a synthetic key of the form `"__gs:GS1"` (where `GS1` is the ExtGState resource name). The `__gs:` prefix guarantees no collision with normal font resource names.
 
 At interpretation time, when a `gs` operator is encountered, the engine looks up the ExtGState font map by the ExtGState name and, if a font entry is found, sets `text_state.font` to the synthetic key.
 
