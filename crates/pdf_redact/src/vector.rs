@@ -39,6 +39,8 @@ pub(crate) fn neutralize_vector_operations_with_ctm(
     _warnings: &mut Vec<String>,
 ) -> PdfResult<usize> {
     let mut removed = 0usize;
+    // The bounds are in page space, which `/UserUnit` scales.
+    let page_scale = page_transform.a.hypot(page_transform.b);
     let mut ctm = base_ctm;
     let mut ctm_stack = StateStack::new();
     let mut stroke_width = 1.0f64;
@@ -104,7 +106,7 @@ pub(crate) fn neutralize_vector_operations_with_ctm(
             }
             operator if PaintOperator::from_operator(operator).is_some() => {
                 if PaintOperator::from_operator(operator) != Some(PaintOperator::NoPaint) {
-                    if let Some(bounds) = path_bounds(&path_segments, stroke_width) {
+                    if let Some(bounds) = path_bounds(&path_segments, stroke_width * page_scale) {
                         if targets.iter().any(|target| target.intersects_rect(&bounds)) {
                             operation.operator = "n".to_string();
                             operation.operands.clear();

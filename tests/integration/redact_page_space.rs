@@ -330,6 +330,23 @@ fn annotation_entries_that_are_no_annotation_are_passed_over() {
 }
 
 #[test]
+fn a_stroke_is_as_wide_as_the_user_unit_makes_it() {
+    // A line 20 units wide on y 250 paints y 240 to 260. The box lies over
+    // x 200-220 y 256-259, all of it times 2.
+    let (report, _) = apply(
+        "user-unit-stroke.pdf",
+        erase(vec![rect(0, 400.0, 512.0, 40.0, 6.0)]),
+    );
+    assert_eq!(report.path_paints_removed, 1);
+    // Clear of it: y 261-264.
+    let (report, _) = apply(
+        "user-unit-stroke.pdf",
+        erase(vec![rect(0, 400.0, 522.0, 40.0, 6.0)]),
+    );
+    assert_eq!(report.path_paints_removed, 0);
+}
+
+#[test]
 fn a_triangle_with_a_nearly_repeated_corner_removes_what_it_covers() {
     // At y 210, above the letters, the triangle still spans x 78.9 to 178.9,
     // so all of "Rossi" (106.906 to 141.906) is inside.

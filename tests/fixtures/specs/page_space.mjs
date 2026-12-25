@@ -101,6 +101,10 @@ export default function ({ writeFixture }) {
   page("crop-disjoint.pdf", { page: { CropBox: [500, 400, 600, 500] } });
   page("user-unit.pdf", { page: { UserUnit: 2 } });
   page("user-unit-third.pdf", { page: { UserUnit: 3 } });
+  page("user-unit-stroke.pdf", {
+    page: { UserUnit: 2 },
+    contents: [`${PAGE_CONTENT}20 w 50 250 m 350 250 l S\n`],
+  });
   page("user-unit-rotate-crop.pdf", { page: { UserUnit: 2, Rotate: 90, CropBox } });
 
   // A second "Rossi" lies below the crop box, followed by text no target

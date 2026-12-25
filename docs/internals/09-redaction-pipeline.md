@@ -186,7 +186,7 @@ The engine simulates the current transformation matrix (CTM) through the content
 
 Path construction operators (`m`, `l`, `c`, `v`, `y`, `h`, `re`) accumulate path segments into a working path bounding box. The `v` and `y` bezier shorthands are expanded into full three-point `CurveTo` segments by inferring the control point the operator omits: `v` reuses the current path point as its first control point, and `y` reuses the endpoint as its second. Both therefore contribute to the bounding box exactly as a spelled-out `c` would.
 
-On any paint operator (`S`, `s`, `f`, `F`, `f*`, `B`, `B*`, `b`, `b*`), the engine inflates the path bounding box by the current stroke width and tests it against all targets. If any target intersects, the paint operator is replaced with `n`. The path is discarded; the surrounding non-intersecting paths are unaffected.
+On any paint operator (`S`, `s`, `f`, `F`, `f*`, `B`, `B*`, `b`, `b*`), the engine inflates the path bounding box by the current stroke width, scaled to page space by `/UserUnit` but not yet by the CTM, and tests it against all targets. If any target intersects, the paint operator is replaced with `n`. The path is discarded; the surrounding non-intersecting paths are unaffected.
 
 ## 6. Image neutralization
 
