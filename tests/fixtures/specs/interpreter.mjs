@@ -338,7 +338,7 @@ ET
 `,
   );
 
-  // The font of the "Z" has the bounding box of a TeX extension font, whose
+  // The font of the "Z" is described like a TeX extension font, whose
   // integrals hang 2.2 em below the baseline.
   page(
     "deep-font.pdf",
@@ -354,8 +354,45 @@ ET
             FontName: "/Extension",
             Flags: 4,
             FontBBox: [-24, -2960, 1454, 772],
+            Ascent: 40,
+            Descent: -600,
             ItalicAngle: 0,
             StemV: 47,
+          },
+        },
+      ],
+    },
+  );
+
+  // A text font whose descriptor is that of a large CJK font: a few glyphs
+  // reach far out of the line and set /FontBBox. Rows are 1.4 em apart.
+  page(
+    "text-font-large-bbox.pdf",
+    `BT
+/F2 20 Tf
+40 240 Td
+(Dock gypsy Nine) Tj
+0 -28 Td
+(Dock Harbor Nine) Tj
+0 -28 Td
+(Dock HEB Nine) Tj
+ET
+`,
+    {
+      fonts: { F2: ref(6) },
+      objects: [
+        font(6, "/ManyGlyphs", HELVETICA, { FontDescriptor: ref(7) }),
+        {
+          id: 7,
+          value: {
+            Type: "/FontDescriptor",
+            FontName: "/ManyGlyphs",
+            Flags: 32,
+            FontBBox: [-1002, -1048, 2928, 1808],
+            Ascent: 1160,
+            Descent: -288,
+            ItalicAngle: 0,
+            StemV: 80,
           },
         },
       ],

@@ -19,18 +19,57 @@ pub(crate) type SelectedFont = Rc<PdfResult<ScopedFont>>;
 #[derive(Debug)]
 pub(crate) struct ScopedFont {
     pub(crate) font: LoadedFont,
-    /// The lowest and highest ink of the font, in em, when its descriptor
-    /// says that glyphs reach far out of the usual band.
-    pub(crate) tall_ink: Option<(f64, f64)>,
+    pub(crate) extent: FontExtent,
 }
 
-/// A `/FontBBox` that goes beyond this, in em, belongs to a font of large
-/// delimiters and integrals and not to a text font. Text fonts for Latin,
-/// Greek and Cyrillic stay well within it, stacked accents included.
+/// What the font descriptor says about the height of the glyphs, in em from
+/// the baseline, lowest first.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct FontExtent {
+    /// `/FontBBox`: the union over all glyphs, so one odd glyph sets it.
+    pub(crate) bbox: Option<(f64, f64)>,
+    /// `/Descent` and `/Ascent`: a line of text.
+    pub(crate) metrics: Option<(f64, f64)>,
+}
+
+/// A `/FontBBox` that goes beyond this, in em, has glyphs far taller than a
+/// line. That alone does not tell what the font is for: text fonts with
+/// many symbols or scripts go beyond it as well.
 const USUAL_FONT_BBOX: (f64, f64) = (-1.0, 1.5);
 
-/// The same for `/Descent` and `/Ascent`, which text fonts set tighter.
+/// The same for `/Descent` and `/Ascent`.
 const USUAL_DESCENT_ASCENT: (f64, f64) = (-0.5, 1.2);
+
+/// The least `/Ascent` of a font that lines of text are set in. The TeX
+/// extension fonts hang their glyphs below the baseline and state 0.04;
+/// some producers write 0 for every font.
+const LEAST_TEXT_ASCENT: f64 = 0.4;
+
+impl FontExtent {
+    /// The extent every glyph of the font has to be given, when the font is
+    /// one of large delimiters and integrals. The character does not help
+    /// there: CMEX10 has a sum at the code of "P" and usually no
+    /// `/ToUnicode`.
+    ///
+    /// It is told by the line metrics. Only when they do not describe a
+    /// line of text does the bounding box count.
+    pub(crate) fn tall_ink(&self) -> Option<(f64, f64)> {
+        let metrics = self
+            .metrics
+            .filter(|band| reaches_beyond(*band, USUAL_DESCENT_ASCENT));
+        let is_text = metrics.is_none() && self.metrics.is_some_and(|m| m.1 >= LEAST_TEXT_ASCENT);
+        if is_text {
+            return None;
+        }
+        let bbox = self
+            .bbox
+            .filter(|band| reaches_beyond(*band, USUAL_FONT_BBOX));
+        match (bbox, metrics) {
+            (Some(bbox), Some(metrics)) => Some((bbox.0.min(metrics.0), bbox.1.max(metrics.1))),
+            (bbox, metrics) => bbox.or(metrics),
+        }
+    }
+}
 
 /// The resource dictionaries of the page and of the Forms being drawn,
 /// innermost last, and the fonts loaded from them so far.
@@ -124,8 +163,8 @@ impl<'a> ResourceScopes<'a> {
                 .entry(std::ptr::from_ref(dict))
                 .or_insert_with(|| {
                     Rc::new(load_single_font(file, dict).map(|font| ScopedFont {
-                        tall_ink: tall_ink(font_bbox(file, dict), descent_ascent(&font)),
                         font,
+                        extent: font_extent(file, dict).unwrap_or_default(),
                     }))
                 })
                 .clone(),
@@ -137,64 +176,65 @@ impl<'a> ResourceScopes<'a> {
     }
 }
 
-fn tall_ink(bbox: Option<(f64, f64)>, metrics: Option<(f64, f64)>) -> Option<(f64, f64)> {
-    let bbox = bbox.filter(|bbox| reaches_beyond(*bbox, USUAL_FONT_BBOX));
-    let metrics = metrics.filter(|band| reaches_beyond(*band, USUAL_DESCENT_ASCENT));
-    match (bbox, metrics) {
-        (Some(bbox), Some(metrics)) => Some((bbox.0.min(metrics.0), bbox.1.max(metrics.1))),
-        (bbox, metrics) => bbox.or(metrics),
-    }
-}
-
-/// `/Descent` and `/Ascent` in em. Some producers write the descent without
-/// its sign.
-pub(crate) fn descent_ascent(font: &LoadedFont) -> Option<(f64, f64)> {
-    let (ascent, descent) = match font {
-        LoadedFont::Simple(font) => (font.ascent, font.descent),
-        LoadedFont::Composite(font) => (font.ascent, font.descent),
-    };
-    if ascent.is_none() && descent.is_none() {
-        return None;
-    }
-    Some((
-        -descent.unwrap_or(0.0).abs() / 1000.0,
-        ascent.unwrap_or(0.0) / 1000.0,
-    ))
-}
-
 fn reaches_beyond(band: (f64, f64), usual: (f64, f64)) -> bool {
     band.0 < usual.0 || band.1 > usual.1
 }
 
-/// Bottom and top of the descriptor's `/FontBBox`, in em. A Type0 font has
-/// its descriptor on the descendant.
-fn font_bbox(file: &PdfFile, dict: &PdfDictionary) -> Option<(f64, f64)> {
+/// A Type0 font has its descriptor on the descendant. `None` without one.
+fn font_extent(file: &PdfFile, dict: &PdfDictionary) -> Option<FontExtent> {
     let holder = match resolved_entry(file, dict, "DescendantFonts").and_then(PdfValue::as_array) {
         Some(descendants) => file.resolve_dict(descendants.first()?).ok()?,
         None => dict,
     };
     let descriptor = file.resolve_dict(holder.get("FontDescriptor")?).ok()?;
-    let [_, bottom, _, top] = resolved_entry(file, descriptor, "FontBBox")?.as_array()? else {
-        return None;
-    };
     let em = |value| Some(file.resolve(value).ok()?.as_number()? / 1000.0);
-    let (bottom, top) = (em(bottom)?, em(top)?);
-    Some((bottom.min(top), bottom.max(top)))
+    let entry = |key| descriptor.get(key).and_then(em);
+    let bbox = resolved_entry(file, descriptor, "FontBBox")
+        .and_then(PdfValue::as_array)
+        .and_then(|bbox| match bbox {
+            [_, bottom, _, top] => Some((em(bottom)?, em(top)?)),
+            _ => None,
+        })
+        .map(|(bottom, top)| (bottom.min(top), bottom.max(top)));
+    let metrics = match (entry("Descent"), entry("Ascent")) {
+        (None, None) => None,
+        // Some producers write the descent without its sign.
+        (descent, ascent) => Some((-descent.unwrap_or(0.0).abs(), ascent.unwrap_or(0.0))),
+    };
+    Some(FontExtent { bbox, metrics })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::tall_ink;
+    use super::FontExtent;
+
+    fn tall_ink(bbox: Option<(f64, f64)>, metrics: Option<(f64, f64)>) -> Option<(f64, f64)> {
+        FontExtent { bbox, metrics }.tall_ink()
+    }
 
     #[test]
-    fn only_a_font_that_reaches_far_out_widens_the_band() {
-        // Arial: bounding box and metrics of a text font.
+    fn a_text_font_never_widens_the_band() {
+        // Arial.
         assert_eq!(tall_ink(Some((-0.325, 1.04)), Some((-0.212, 0.905))), None);
-        // CMEX10 as pdfTeX describes it, whole and without one of the two.
-        let (bbox, metrics) = (Some((-2.96, 0.772)), Some((-0.6, 0.04)));
-        assert_eq!(tall_ink(bbox, metrics), Some((-2.96, 0.772)));
-        assert_eq!(tall_ink(bbox, None), bbox);
-        assert_eq!(tall_ink(None, metrics), metrics);
+        // Iosevka Thin as Chromium and Cairo describe it, and a CJK font.
+        assert_eq!(tall_ink(Some((-1.657, 1.169)), Some((-0.285, 0.965))), None);
+        assert_eq!(tall_ink(Some((-1.048, 1.808)), Some((-0.288, 1.16))), None);
         assert_eq!(tall_ink(None, None), None);
+    }
+
+    /// CMEX10 and CMSY10 as four producers describe them.
+    #[test]
+    fn an_extension_font_widens_the_band_to_its_whole_extent() {
+        let bbox = Some((-2.96, 0.772));
+        // pdfTeX, xdvipdfmx, no metrics at all.
+        assert_eq!(tall_ink(bbox, Some((-0.6, 0.04))), bbox);
+        assert_eq!(tall_ink(bbox, Some((0.0, 0.0))), bbox);
+        assert_eq!(tall_ink(bbox, None), bbox);
+        // Cairo, and Ghostscript, which describes the subset.
+        assert_eq!(tall_ink(bbox, bbox), bbox);
+        let sum = Some((-1.77, 0.05));
+        assert_eq!(tall_ink(sum, sum), sum);
+        let radical = Some((-0.96, 0.716));
+        assert_eq!(tall_ink(radical, radical), radical);
     }
 }

@@ -145,7 +145,9 @@ advance = ((width_units / 1000.0) * font_size + char_spacing + word_spacing_if_s
 `selection` is as high as the ink can be. `ink_band` tells the height by the character: the tail of a `g` reaches 24% below the baseline, a capital 76% above it, an accented capital 100%, an underscore 35% below. The figures were rounded up from the outlines of 48 Latin text fonts. One band for the whole font would have to hold all of these, and a target would then remove letters from the rows above and below. Two cases get more:
 
 - A character outside the Latin repertoire, or a code without a character, gets 30% below to 100% above, widened to the font's `/Descent` and `/Ascent` when they are known.
-- Every glyph of a font with an unusual depth or height gets the font's whole extent. That is a `/FontBBox` beyond -1.0 or 1.5 em, or a `/Descent` or `/Ascent` beyond -0.5 or 1.2 em. The integrals of the TeX font CMEX10 hang 2.2 em below the baseline.
+- Every glyph of a font of large delimiters and integrals gets the font's whole extent, because the character says nothing there: the integrals of the TeX font CMEX10 hang 2.2 em below the baseline, and its sum has the code of a "P". `FontExtent::tall_ink` knows such a font by its line metrics: a `/Descent` or `/Ascent` beyond -0.5 or 1.2 em, or an `/Ascent` under 0.4 em (pdfTeX writes 0.04). Without these entries a `/FontBBox` beyond -1.0 or 1.5 em decides.
+
+`/FontBBox` alone is not enough. It is the union over all glyphs, and one odd glyph sets it: text fonts with many symbols or scripts, CJK fonts among them, state 2 em and more. When their line metrics are those of a text font, only sums, integrals, radicals and pieces of brackets, told by their character, reach over the whole box.
 
 The signs of the font size and of `Tz` are kept. A negative size turns the glyph around, so its box lies on the other side of the origin, and the first edge of `quad` still runs in the writing direction.
 

@@ -295,6 +295,19 @@ fn a_font_with_deep_glyphs_is_selected_over_its_whole_depth() {
     );
 }
 
+/// A box as high as a viewer's highlight, -0.21 to 0.9 em, in rows 1.4 em
+/// apart.
+#[test]
+fn a_large_font_bounding_box_does_not_reach_into_the_next_rows() {
+    let redacted = assert_redacted(
+        &fixture("text-font-large-bbox.pdf"),
+        plan(vec![rect(0, 91.5, 207.8, 60.3, 22.2)]),
+        "Harbor",
+        &["gypsy", "HEB", "Dock", "Nine"],
+    );
+    assert_eq!(redacted.report.text_glyphs_removed, 6);
+}
+
 /// A file of one page. Objects 1 to 4 are the catalog, the page tree, the
 /// page and its content, so `objects` starts at number 5. Pages the engine
 /// refuses are built here and not kept as fixtures, because the
@@ -368,6 +381,38 @@ fn text_in_a_graphics_state_font_that_cannot_be_loaded_is_refused() {
             &[HELVETICA.to_string()],
         );
         assert_refused(&file, message);
+    }
+}
+
+/// The descriptor of a mathematics font: line metrics of a text font and a
+/// bounding box of 3 em below the baseline. The sum (code 80) can be that
+/// deep, the beta (code 66) cannot. The target is 2 em below the baseline.
+#[test]
+fn only_the_large_operators_of_a_text_font_are_selected_far_below_the_line() {
+    let cmap = "begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+                2 beginbfchar\n<42> <03B2>\n<50> <2211>\nendbfchar\nendcmap\n";
+    let file = one_page_file(
+        "/Font << /F1 5 0 R >>",
+        "BT /F1 20 Tf 40 200 Td (P) Tj 60 0 Td (B) Tj ET",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Maths /FirstChar 66 /LastChar 80 \
+             /Widths [1000 0 0 0 0 0 0 0 0 0 0 0 0 0 1000] /FontDescriptor 6 0 R \
+             /ToUnicode 7 0 R >>"
+                .to_string(),
+            "<< /Type /FontDescriptor /FontName /Maths /Flags 4 /Ascent 806 /Descent -194 \
+             /FontBBox [-1042 -3060 4082 3560] >>"
+                .to_string(),
+            format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+        ],
+    );
+    let texts: Vec<String> = page_glyphs(&file).into_iter().map(|g| g.text).collect();
+    assert_eq!(texts, ["\u{2211}", "\u{3b2}"]);
+    for (x, removed) in [(41.0, 1), (101.0, 0)] {
+        let mut document = PdfDocument::open(&file).expect("opens");
+        let report = document
+            .apply_redactions(plan(vec![rect(0, x, 158.0, 18.0, 4.0)]))
+            .expect("applies");
+        assert_eq!(report.text_glyphs_removed, removed, "at x = {x}");
     }
 }
 

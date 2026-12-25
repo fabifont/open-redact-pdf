@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use crate::display::PendingTextItem;
-use crate::font::scope::{ResourceScopes, ScopedFont, SelectedFont, descent_ascent};
+use crate::font::scope::{ResourceScopes, ScopedFont, SelectedFont};
 use crate::font::{decode_font_glyphs, resolved_entry};
 use crate::text::{ExtractedPageText, Glyph, GlyphLocation, InvocationPath};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
@@ -445,14 +445,19 @@ fn ink_band(text: &str, font: &ScopedFont) -> (f64, f64) {
             Some(known) => cover(known),
             None => unknown = true,
         }
+        if is_large_operator(character) {
+            if let Some(bbox) = font.extent.bbox {
+                cover(bbox);
+            }
+        }
     }
     if unknown {
         cover(UNKNOWN_BAND);
-        if let Some(metrics) = descent_ascent(&font.font) {
+        if let Some(metrics) = font.extent.metrics {
             cover(metrics);
         }
     }
-    if let Some(tall) = font.tall_ink {
+    if let Some(tall) = font.extent.tall_ink() {
         cover(tall);
     }
     band
@@ -461,6 +466,21 @@ fn ink_band(text: &str, font: &ScopedFont) -> (f64, f64) {
 /// Accented and special letters from U+00A1 to U+017F that go below the
 /// baseline.
 const LOW_LETTERS: &str = "¡¦§µ¶¸¿ÇßçýþÿĄąĘęĜĝĞğĠġĢģĮį\u{132}\u{133}ĴĵĶķĻļŅņŊŋŖŗŞşŢţŲųŶŷſ";
+
+/// Sums, integrals, radicals and pieces of tall brackets, which a
+/// mathematics font draws several lines high next to letters of usual size.
+fn is_large_operator(character: char) -> bool {
+    matches!(
+        character,
+        '\u{220F}'..='\u{2211}'
+            | '\u{221A}'..='\u{221C}'
+            | '\u{222B}'..='\u{2233}'
+            | '\u{22C0}'..='\u{22C3}'
+            | '\u{239B}'..='\u{23B3}'
+            | '\u{27E6}'..='\u{27EF}'
+            | '\u{2A00}'..='\u{2A1C}'
+    )
+}
 
 /// `None` for a character outside the Latin text repertoire. The figures
 /// are rounded up from the outlines of 48 Latin text fonts (Helvetica,
