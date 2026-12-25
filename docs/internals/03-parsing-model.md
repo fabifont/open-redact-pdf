@@ -41,6 +41,8 @@ This is the most structurally complex stage. It resolves the entire cross-refere
 
 An entry with `W[0] == 0` defaults to type 1.
 
+**Object numbers.** An object in use may be numbered up to 8,388,607 (`MAX_OBJECT_NUMBER`), the limit of ISO 32000-1 Annex C. A higher one is `Unsupported`: poppler stops at 16,777,215 and Ghostscript 10.08 at 3,355,442, so hardly anybody could read the document, and the numbers of the objects a redaction adds stay clear of the end of `u32`.
+
 **Cycle detection.** A `BTreeSet<usize>` of visited byte offsets is maintained across the chain walk. Offsets already visited are skipped, so a malformed file with a self-referential `Prev` simply terminates the walk instead of looping forever.
 
 **Order.** Newest section first: the section at `startxref`, then its `/XRefStm` if it has one, then its `/Prev`, and so on (ISO 32000-1 §7.5.8.4). A `/Prev` inside an `/XRefStm` stream is read after the whole chain.
@@ -86,6 +88,8 @@ All low-level parsing is done through a `Cursor` struct:
 struct Cursor<'a> {
     bytes: &'a [u8],
     position: usize,
+    depth: usize,
+    budget: &'a Budget,
 }
 ```
 
@@ -289,3 +293,26 @@ No `Prev` or `XRefStm` key in the trailer, so the chain walk stops. The merged x
 | Materialize object streams before uncompressed objects | ObjStm lookup fails — the enclosing stream object is not yet in the table |
 | Allow a compressed member to be another `/Type /ObjStm` | Silent corruption — nested object streams are forbidden by the spec and not unpacked here |
 | Assume `W[0]` is always present | Xref streams that omit `W[0]` (default type 1) look like free entries and lose their data |
+
+---
+
+## 9. What the numbers in a file may cost
+
+The engine runs in a browser tab on files from anyone, and a panic or a failed allocation there ends the tab. No number in the file reserves memory by itself. A file can still make the parser do much more than it holds by having one part of it read many times, so all of the following are paid for from one `Budget` per document (`parser.rs`). Running out is `Unsupported("the document is too large to read: ...")`.
+
+| Controlled by the file | Bound |
+|---|---|
+| Entries for one offset, objects inside each other, `/Length` references, the chain of `/Prev` and `/XRefStm` | all sections and objects together are read at most four times the length of the file |
+| Bytes a stream decodes to | 256 MiB (`MAX_DECOMPRESSED_SIZE`) |
+| Object streams and cross-reference streams | 256 MiB decoded, all together; the members of one object stream are read at most four times its length |
+| `/N` and `/First` of an object stream | nothing is reserved for `/N`; the header has to hold the pairs |
+| Rows of cross-reference streams (`/Size`, `/Index`) | the stream has to hold them, and 33,554,428 over all sections; a free number above `MAX_OBJECT_NUMBER` is not stored |
+| `/W` of a cross-reference stream | three widths of 0 to 8 bytes |
+| Offsets, generations, counts | converted with a check; a negative or an overlong one is `Corrupt`, never cut to size |
+| Stream `/Length` | used only when it ends inside the file and before `endstream` |
+| Elements of arrays, keys and values of dictionaries | `MAX_VALUES`, 16,777,216 in one document, and as many in the copies its pages get |
+| Nesting of arrays and dictionaries | `MAX_NESTING_DEPTH`, 256; decryption, serialization and `Drop` recurse as deep |
+| `/Columns`, `/Colors` of a predictor | the product saturates, and the data must be whole rows |
+| Filters of one stream | 16 |
+
+An ordinary document stays far below all of these: its objects do not overlap, so it is read about once.

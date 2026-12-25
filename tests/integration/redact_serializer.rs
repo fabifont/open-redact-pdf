@@ -515,6 +515,59 @@ fn a_small_scale_keeps_its_value() {
     assert_redacted(&original, secret(), "Secret", &["Alpha"]);
 }
 
+/// Bytes this thread asked the allocator for. A count of the work done that
+/// does not depend on the machine: a parser that reads one part of the file
+/// for every entry of a table shows here before it shows as time.
+mod allocated {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    // SAFETY: every call goes to `System` unchanged.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = BYTES.try_with(|bytes| bytes.set(bytes.get() + layout.size()));
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(pointer, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    pub fn during<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        let before = BYTES.get();
+        let result = work();
+        (result, BYTES.get() - before)
+    }
+}
+
+/// Opens the document, reads its page and saves it, and returns the error or
+/// the saved bytes. Fails when that takes more than `limit` bytes of memory
+/// in all.
+fn open_and_save(original: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    let (result, allocated) = allocated::during(|| {
+        let document = PdfDocument::open(original).map_err(|error| error.to_string())?;
+        document
+            .extract_text(0)
+            .map_err(|error| error.to_string())?;
+        document.save().map_err(|error| error.to_string())
+    });
+    assert!(
+        allocated <= limit,
+        "{allocated} bytes allocated for a file of {}",
+        original.len()
+    );
+    result
+}
+
 /// A page whose only text, "Secret Alpha", is in a Form with this `/Matrix`.
 fn form_with_matrix(matrix: &str) -> Vec<u8> {
     let content = "BT /F1 24 Tf 0 0 Td (Secret Alpha) Tj ET";
@@ -585,6 +638,26 @@ fn a_number_pdf_does_not_have_is_refused() {
             },
             "Secret",
             &["Alpha"],
+        );
+    }
+}
+
+/// Annex C, Table C.1. Poppler reads up to twice the number, Ghostscript less
+/// than half of it.
+#[test]
+fn an_object_number_no_reader_accepts_is_refused() {
+    for number in [8_388_608, 20_000_000, u32::MAX] {
+        let original = assemble(&[
+            catalog(),
+            pages(),
+            (3, 0, page(&format!("{number} 0 R"), "5 0 R")),
+            (number, 0, line("Secret Alpha")),
+            (5, 0, font()),
+        ]);
+        let error = open_and_save(&original, 1_000_000).expect_err("too high");
+        assert!(
+            error.contains(&format!("object number {number} is above 8388607")),
+            "{error}"
         );
     }
 }

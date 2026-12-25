@@ -20,8 +20,17 @@ pub fn flate_encode(data: &[u8]) -> PdfResult<Vec<u8>> {
         .map_err(|error| PdfError::Corrupt(format!("flate encode finalize failed: {error}")))
 }
 
+/// How many filters a stream may chain. Two or three occur; each one more is
+/// a pass over up to [`MAX_DECOMPRESSED_SIZE`] bytes.
+const MAX_FILTERS: usize = 16;
+
 pub fn decode_stream(stream: &PdfStream) -> PdfResult<Vec<u8>> {
     let filter_names = normalize_filter_list(stream.dict.get("Filter"))?;
+    if filter_names.len() > MAX_FILTERS {
+        return Err(PdfError::Unsupported(format!(
+            "stream chains more than {MAX_FILTERS} filters"
+        )));
+    }
     let decode_parms = stream.dict.get("DecodeParms");
     let mut decoded = stream.data.clone();
     for (index, filter_name) in filter_names.iter().enumerate() {
@@ -132,7 +141,7 @@ fn lzw_early_change(decode_parms: Option<&PdfValue>) -> PdfResult<bool> {
 
 /// Maximum decompressed stream size (256 MiB). Prevents decompression bombs from
 /// exhausting memory in WASM or native contexts.
-pub(crate) const MAX_DECOMPRESSED_SIZE: u64 = 256 * 1024 * 1024;
+pub const MAX_DECOMPRESSED_SIZE: u64 = 256 * 1024 * 1024;
 
 fn inflate(data: &[u8]) -> PdfResult<Vec<u8>> {
     let decoder = ZlibDecoder::new(data);
@@ -489,27 +498,32 @@ fn tiff_predictor_decode(data: &[u8], parms: &crate::types::PdfDictionary) -> Pd
     let columns = parms
         .get("Columns")
         .and_then(PdfValue::as_integer)
-        .unwrap_or(1) as usize;
+        .unwrap_or(1);
     let colors = parms
         .get("Colors")
         .and_then(PdfValue::as_integer)
-        .unwrap_or(1) as usize;
+        .unwrap_or(1);
     let bits_per_component = parms
         .get("BitsPerComponent")
         .and_then(PdfValue::as_integer)
-        .unwrap_or(8) as usize;
+        .unwrap_or(8);
 
     if bits_per_component != 8 {
         return Err(PdfError::Unsupported(format!(
             "TIFF predictor with BitsPerComponent {bits_per_component} is not supported"
         )));
     }
-    if columns == 0 || colors == 0 {
+    if columns <= 0 || colors <= 0 {
         return Err(PdfError::Corrupt(
             "TIFF predictor Columns/Colors must be positive".to_string(),
         ));
     }
-    let row_stride = columns * colors;
+    // As in the PNG predictor: a hostile product must not wrap, to 0 least of
+    // all. A saturated stride is longer than any data and fails the check.
+    let colors = usize::try_from(colors).unwrap_or(usize::MAX);
+    let row_stride = usize::try_from(columns)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(colors);
     if data.len() % row_stride != 0 {
         return Err(PdfError::Corrupt(format!(
             "TIFF predictor row length mismatch: data={} stride={row_stride}",
@@ -776,6 +790,19 @@ mod tests {
         parms.insert("BitsPerComponent".to_string(), PdfValue::Integer(bits));
         parms.insert("Columns".to_string(), PdfValue::Integer(columns));
         PdfValue::Dictionary(parms)
+    }
+
+    #[test]
+    fn a_predictor_row_wider_than_the_address_space_is_corrupt() {
+        // 2^32 * 2^32 wraps to a stride of 0, and dividing by it panicked.
+        let wide = 1i64 << 32;
+        for predictor in [2, 12] {
+            for (colors, columns) in [(wide, wide), (i64::MAX, 2), (-1, 4), (4, -1)] {
+                let parms = predictor_parms(predictor, colors, 8, columns);
+                let error = apply_predictor(&[1, 2, 3, 4], Some(&parms)).unwrap_err();
+                assert!(matches!(error, PdfError::Corrupt(_)), "{error}");
+            }
+        }
     }
 
     #[test]
