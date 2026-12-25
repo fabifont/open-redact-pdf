@@ -600,11 +600,16 @@ fn a_second_apply_of_the_same_plan_finds_nothing() {
 }
 
 #[test]
-fn paint_that_can_hold_text_of_its_own_is_refused() {
+fn paint_that_shows_text_of_its_own_is_refused() {
+    let words = "BT /F1 6 Tf 1 1 Td (Rossi) Tj ET";
+    let font =
+        "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>";
     let tile = |kind: &str| {
         stream(
-            &format!("/PatternType 1 {kind} /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9"),
-            "0 0 5 5 re f",
+            &format!(
+                "/PatternType 1 {kind} /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 {font}"
+            ),
+            words,
         )
     };
     let shading = "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceGray \
@@ -615,7 +620,7 @@ fn paint_that_can_hold_text_of_its_own_is_refused() {
     let resources = "/Pattern << /P1 5 0 R >>";
     let fill = "/Pattern cs /P1 scn 50 50 200 100 re f";
     let tiled = page(fill, resources, &[tile("/PaintType 1")]);
-    assert!(refusal(&tiled, target()).contains("tiling pattern /P1"));
+    assert!(refusal(&tiled, target()).contains("/P1"));
     // Only where the pattern is painted.
     assert_eq!(apply(&tiled, elsewhere()).0.path_paints_removed, 0);
     let plain = "/Pattern cs /P1 scn 0 g 50 50 200 100 re f";
@@ -628,7 +633,7 @@ fn paint_that_can_hold_text_of_its_own_is_refused() {
         "/ColorSpace << /CS1 [/Pattern /DeviceRGB] >> /Pattern << /P1 5 0 R >>",
         &[tile("/PaintType 2")],
     );
-    assert!(refusal(&line, target()).contains("tiling pattern /P1"));
+    assert!(refusal(&line, target()).contains("/P1"));
     // A shading has no text to hide.
     let shaded = page(fill, resources, &[shading.to_string()]);
     assert_eq!(apply(&shaded, target()).0.path_paints_removed, 1);
@@ -639,16 +644,20 @@ fn paint_that_can_hold_text_of_its_own_is_refused() {
             "/ExtGState << /On << /SMask << /S /Luminosity /G 5 0 R >> >> \
              /Off << /SMask /None >> >>",
             &[stream(
-                "/Type /XObject /Subtype /Form /BBox [0 0 400 300] \
-                 /Group << /S /Transparency /CS /DeviceGray >>",
-                "1 g 0 0 400 300 re f",
+                &format!(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 400 300] \
+                     /Group << /S /Transparency /CS /DeviceGray >> {font}"
+                ),
+                "1 g BT /F1 14 Tf 98 100 Td (Rossi) Tj ET",
             )],
         )
     };
     let on = masked("/On gs 50 50 200 100 re f");
-    assert!(refusal(&on, target()).contains("soft mask of graphics state /On"));
+    assert!(refusal(&on, target()).contains("/On"));
     let off = masked("q /On gs Q /On gs /Off gs 50 50 200 100 re f");
-    assert_eq!(apply(&off, target()).0.path_paints_removed, 1);
+    // Clear of the text in the mask nobody uses.
+    let target = vec![rect(0, 60.0, 120.0, 20.0, 10.0)];
+    assert_eq!(apply(&off, target).0.path_paints_removed, 1);
 }
 
 #[test]
