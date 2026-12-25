@@ -1,0 +1,84 @@
+%PDF-1.4
+%ÿÿÿÿ
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /P0 10 0 R /P1 << /ActualText (Vera) /Metadata 11 0 R >> /P2 << /Lang (en) >> >> /XObject << /X1 12 0 R /Im1 13 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 642 >>
+stream
+BT /F1 20 Tf 40 240 Td (Pay) Tj ET
+/Span << /ActualText (Nora) /Alt (Nora) /E (Nora) /Lang (en) >> BDC
+BT /F1 20 Tf 80.02 240 Td (Nora) Tj ET
+EMC
+BT /F1 20 Tf 40 200 Td (Pay) Tj ET
+/Span << /ActualText (Otto) >> BDC
+BT /F1 20 Tf 80.02 200 Td (Otto) Tj ET
+EMC
+BT /F1 20 Tf 40 160 Td (Pay) Tj ET
+/Span /P0 BDC
+BT /F1 20 Tf 80.02 160 Td (Ivan) Tj ET
+EMC
+BT /F1 20 Tf 40 120 Td (Pay) Tj ET
+/Figure << /Alt (Vera) >> BDC
+/Span /P1 BDC
+/X1 Do
+EMC
+EMC
+BT /F1 20 Tf 40 80 Td (Pay) Tj ET
+BT /F1 20 Tf 80.02 80 Td (Emil) Tj ET
+/Figure << /Alt (A square) >> BDC
+200 80 20 20 re f
+EMC
+/Figure << /Alt (A photo) >> BDC
+q 40 0 0 40 300 80 cm /Im1 Do Q
+EMC
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 611 278 278 278 469 556 333 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 278 556 500 722 500 500 500 334 260 334 584] >>
+endobj
+10 0 obj
+<< /ActualText (Ivan) /Lang (en) >>
+endobj
+11 0 obj
+<< /Note (an object of the property list) >>
+endobj
+12 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 400 300] /Resources << /Font << /F1 5 0 R >> >> /Length 39 >>
+stream
+BT /F1 20 Tf 80.02 120 Td (Vera) Tj ET
+endstream
+endobj
+13 0 obj
+<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 16 >>
+stream
+@@@@pppp@@@@pppp
+endstream
+endobj
+xref
+0 14
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000381 00000 n 
+0000001073 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000001589 00000 n 
+0000001641 00000 n 
+0000001702 00000 n 
+0000001880 00000 n 
+trailer
+<< /Size 14 /Root 1 0 R >>
+startxref
+2041
+%%EOF
