@@ -5,6 +5,7 @@ mod image_spec;
 mod objects;
 mod ocg;
 mod other_text;
+mod overlay;
 mod overlay_label;
 mod overlay_metrics;
 pub mod redact;
