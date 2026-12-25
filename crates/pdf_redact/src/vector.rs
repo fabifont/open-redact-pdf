@@ -119,19 +119,23 @@ pub(crate) fn neutralize_vector_operations_in_state<'a>(
     }
 
     if !rewrites.is_empty() {
-        let mut replaced: Vec<Option<Vec<Operation>>> = operations
-            .drain(..)
-            .map(|operation| Some(vec![operation]))
-            .collect();
+        // Each changed path is written where its last operator was.
+        let mut written: Vec<Option<Vec<Operation>>> = Vec::new();
+        written.resize_with(operations.len(), || None);
         for (indices, new) in rewrites {
             for index in &indices {
-                replaced[*index] = None;
+                written[*index] = Some(Vec::new());
             }
             if let Some(last) = indices.last() {
-                replaced[*last] = Some(new);
+                written[*last] = Some(new);
             }
         }
-        operations.extend(replaced.into_iter().flatten().flatten());
+        for (operation, new) in std::mem::take(operations).into_iter().zip(written) {
+            match new {
+                Some(new) => operations.extend(new),
+                None => operations.push(operation),
+            }
+        }
     }
     if reaches_outside > 0 {
         warnings.push(format!(
@@ -308,9 +312,11 @@ impl Subpath {
     }
 
     fn on_grid(mut segments: Vec<Segment>, closed: bool, grid: f64) -> Option<Self> {
-        for point in segments.iter_mut().flat_map(|s| &mut s.points) {
-            point.x = (point.x * grid).round() / grid;
-            point.y = (point.y * grid).round() / grid;
+        for segment in &mut segments {
+            for point in &mut segment.points {
+                point.x = (point.x * grid).round() / grid;
+                point.y = (point.y * grid).round() / grid;
+            }
         }
         Some(Self {
             start: segments.first()?.start(),
@@ -534,7 +540,13 @@ impl PaintJob<'_> {
         } else {
             0.0
         };
-        let Some(area) = bounds(subpaths.iter().flat_map(|subpath| &subpath.segments)) else {
+        let mut area: Option<Rect> = None;
+        for subpath in &subpaths {
+            if let Some(more) = bounds(&subpath.segments) {
+                area = Some(area.map_or(more, |area| area.union(&more)));
+            }
+        }
+        let Some(area) = area else {
             return Ok(None);
         };
         let area = matrix.transform_rect(area);
@@ -630,10 +642,12 @@ impl PaintJob<'_> {
                 let whole = outcome.whole_shapes(&subpaths, &in_fill, matrix, &near, |subpath| {
                     subpath.is_rectangle()
                 });
-                painted = (0..subpaths.len())
-                    .filter(|index| !whole[*index])
-                    .flat_map(cut)
-                    .collect();
+                painted.clear();
+                for (index, whole) in whole.into_iter().enumerate() {
+                    if !whole {
+                        painted.append(&mut cut(index));
+                    }
+                }
             }
             outcome.write_path(&painted, if even_odd { "f*" } else { "f" });
         }
@@ -660,7 +674,7 @@ impl PaintJob<'_> {
             let mut outline: Vec<Subpath> = Vec::new();
             for (index, subpath) in subpaths.iter().enumerate() {
                 if in_clip[index] {
-                    outline.extend(cut(index));
+                    outline.append(&mut cut(index));
                 } else {
                     outline.push(subpath.clone());
                 }
@@ -704,8 +718,12 @@ impl PaintJob<'_> {
         }
         for (resources, source) in sources {
             if paint_source_contains_text(self.file, resources, source)? {
+                let what = match source {
+                    PaintSource::TilingPattern(name) => format!("tiling pattern /{name}"),
+                    PaintSource::SoftMask(name) => format!("soft mask of graphics state /{name}"),
+                };
                 return Err(PdfError::Unsupported(format!(
-                    "{source:?} shows text and is painted under a redaction target"
+                    "{what} shows text under a redaction target"
                 )));
             }
         }
@@ -726,16 +744,19 @@ struct Blades {
 
 impl Blades {
     fn new(targets: &[Quad], matrix: Matrix, scale: f64) -> Self {
-        let inverse = matrix.inverse();
-        let (tight, wide) = targets
-            .iter()
-            .filter_map(|target| Some(Blade::pair(target, inverse?)))
-            .unzip();
-        Self {
-            tight,
-            wide,
-            grid: 10f64.powf(5.0 + scale.log10().ceil()),
+        let (mut tight, mut wide) = (Vec::new(), Vec::new());
+        if let Some(inverse) = matrix.inverse() {
+            for target in targets {
+                let (own, larger) = Blade::pair(target, inverse);
+                tight.push(own);
+                wide.push(larger);
+            }
         }
+        let mut grid = 1e5;
+        while grid < 1e5 * scale {
+            grid *= 10.0;
+        }
+        Self { tight, wide, grid }
     }
 
     /// `subpath` without the area of the targets that meet it.
@@ -743,13 +764,15 @@ impl Blades {
         let mut pieces = vec![outline.to_vec()];
         let mut is_cut = false;
         for (tight, wide) in self.tight.iter().zip(&self.wide) {
-            if tight.probe(outline) != (false, 0) {
-                is_cut = true;
-                pieces = pieces
-                    .into_iter()
-                    .flat_map(|piece| wide.cut_area(piece))
-                    .collect();
+            if tight.probe(outline) == (false, 0) {
+                continue;
             }
+            is_cut = true;
+            let mut left = Vec::new();
+            for piece in pieces {
+                left.append(&mut wide.cut_area(piece));
+            }
+            pieces = left;
         }
         if !is_cut {
             return vec![subpath.clone()];
@@ -836,15 +859,14 @@ impl Outcome {
         grid: f64,
         dash: Option<&(Vec<PdfValue>, f64)>,
     ) {
-        let on_grid = |segments| Subpath::on_grid(segments, false, grid);
-        let (own, plain): (Vec<Stroke>, Vec<Stroke>) = pieces
-            .into_iter()
-            .partition(|piece| dash.is_some() || piece.half.is_some());
-        kept.extend(
-            plain
-                .into_iter()
-                .filter_map(|piece| on_grid(piece.segments)),
-        );
+        let mut own = Vec::new();
+        for piece in pieces {
+            if dash.is_some() || piece.half.is_some() {
+                own.push(piece);
+            } else {
+                kept.extend(Subpath::on_grid(piece.segments, false, grid));
+            }
+        }
         self.write_path(&kept, "S");
         for piece in own {
             self.operations.push(operation("q", &[]));
@@ -862,7 +884,10 @@ impl Outcome {
                 dash.operands.insert(0, PdfValue::Array(array.clone()));
                 self.operations.push(dash);
             }
-            self.write_path(on_grid(piece.segments).as_slice(), "S");
+            self.write_path(
+                Subpath::on_grid(piece.segments, false, grid).as_slice(),
+                "S",
+            );
             self.operations.push(operation("Q", &[]));
         }
     }

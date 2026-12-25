@@ -118,10 +118,14 @@ impl Segment {
             let root = (linear * linear - 4.0 * square * a).max(0.0).sqrt();
             // The form of the solution that is stable for a small `square`.
             let half = -0.5 * (linear + root.copysign(linear));
-            let mut turns = [half / square, a / half, 1.0];
-            turns.sort_by(f64::total_cmp);
+            let (one, other) = (half / square, a / half);
+            let turns = if one < other {
+                [one, other]
+            } else {
+                [other, one]
+            };
             let mut low = 0.0;
-            for turn in turns {
+            for turn in turns.into_iter().chain([1.0]) {
                 if !(turn > low && turn <= 1.0) {
                     continue;
                 }
@@ -164,20 +168,23 @@ fn cross(from: Point, to: Point, point: Point) -> f64 {
     (to.x - from.x) * (point.y - from.y) - (to.y - from.y) * (point.x - from.x)
 }
 
-fn polygon_area(corners: impl Iterator<Item = Point> + Clone) -> f64 {
-    let next = corners.clone().cycle().skip(1);
-    corners
-        .zip(next)
-        .map(|(a, b)| 0.5 * (a.x * b.y - b.x * a.y))
-        .sum()
+fn polygon_area(corners: &[Point]) -> f64 {
+    let mut area = 0.0;
+    for (index, a) in corners.iter().enumerate() {
+        let b = corners[(index + 1) % corners.len()];
+        area += 0.5 * (a.x * b.y - b.x * a.y);
+    }
+    area
 }
 
-pub(super) fn bounds<'a>(segments: impl IntoIterator<Item = &'a Segment>) -> Option<Rect> {
-    segments
-        .into_iter()
-        .flat_map(|segment| segment.points)
-        .map(|point| square(point, 0.0))
-        .reduce(|all, point| all.union(&point))
+pub(super) fn bounds(segments: &[Segment]) -> Option<Rect> {
+    let mut all = square(segments.first()?.start(), 0.0);
+    for segment in segments {
+        for point in segment.points {
+            all = all.union(&square(point, 0.0));
+        }
+    }
+    Some(all)
 }
 
 fn square(center: Point, half: f64) -> Rect {
@@ -212,19 +219,15 @@ impl Blade {
             corners = target.bounding_rect().to_quad().points.to_vec();
         }
         let count = corners.len();
-        let wide = (0..count)
-            .map(|index| {
-                let corner = corners[index];
-                let before = unit(corners[(index + count - 1) % count], corner);
-                let after = unit(corner, corners[(index + 1) % count]);
-                let turn = 1.0 + before.x * after.x + before.y * after.y;
-                let reach = CLEARANCE / turn.max(0.1);
-                Point::new(
-                    corner.x + reach * (before.y + after.y),
-                    corner.y - reach * (before.x + after.x),
-                )
-            })
-            .collect();
+        let mut wide = corners.clone();
+        for (index, corner) in wide.iter_mut().enumerate() {
+            let before = unit(corners[(index + count - 1) % count], *corner);
+            let after = unit(*corner, corners[(index + 1) % count]);
+            let turn = 1.0 + before.x * after.x + before.y * after.y;
+            let reach = CLEARANCE / turn.max(0.1);
+            corner.x += reach * (before.y + after.y);
+            corner.y -= reach * (before.x + after.x);
+        }
         (
             Self::new(corners, to_user_space),
             Self::new(wide, to_user_space),
@@ -235,7 +238,7 @@ impl Blade {
         for corner in &mut corners {
             *corner = to_user_space.transform_point(*corner);
         }
-        if polygon_area(corners.iter().copied()) < 0.0 {
+        if polygon_area(&corners) < 0.0 {
             corners.reverse();
         }
         let quad = Quad {
@@ -244,16 +247,38 @@ impl Blade {
         Self { corners, quad }
     }
 
-    fn edges(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
-        let next = self.corners.iter().cycle().skip(1);
-        self.corners.iter().copied().zip(next.copied())
+    fn edge(&self, index: usize) -> (Point, Point) {
+        let next = (index + 1) % self.corners.len();
+        (self.corners[index], self.corners[next])
+    }
+
+    /// The outline of the area, counter-clockwise.
+    fn outline(&self) -> Vec<Segment> {
+        let mut outline = Vec::with_capacity(self.corners.len());
+        for index in 0..self.corners.len() {
+            let (from, to) = self.edge(index);
+            outline.push(Segment::line(from, to));
+        }
+        outline
+    }
+
+    /// How far the area reaches to both sides of a line, the right one
+    /// counted below zero.
+    fn extent(&self, from: Point, to: Point) -> (f64, f64) {
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for corner in &self.corners {
+            let side = cross(from, to, *corner);
+            low = low.min(side);
+            high = high.max(side);
+        }
+        (low, high)
     }
 
     /// Whether `point` lies inside and clear of every edge.
     pub(super) fn holds(&self, point: Point) -> bool {
-        self.edges().all(|(from, to)| {
-            let across = self.corners.iter().map(|corner| cross(from, to, *corner));
-            cross(from, to, point) > TOUCH * across.fold(0.0, f64::max)
+        (0..self.corners.len()).all(|index| {
+            let (from, to) = self.edge(index);
+            cross(from, to, point) > TOUCH * self.extent(from, to).1
         })
     }
 
@@ -267,16 +292,20 @@ impl Blade {
             return (false, 0);
         }
         let mut inside = outline.to_vec();
-        for (from, to) in self.edges() {
+        for index in 0..self.corners.len() {
+            let (from, to) = self.edge(index);
             inside = clip(&inside, from, to);
         }
+        let mut border = Vec::with_capacity(inside.len());
+        for segment in &inside {
+            if self.holds(segment.middle()) {
+                return (true, 0);
+            }
+            border.push(segment.start());
+        }
         // Without an edge inside, what is left runs along the border.
-        let area = polygon_area(inside.iter().map(Segment::start));
-        let turns = area / polygon_area(self.corners.iter().copied());
-        (
-            inside.iter().any(|segment| self.holds(segment.middle())),
-            turns.round() as i32,
-        )
+        let turns = polygon_area(&border) / polygon_area(&self.corners);
+        (false, turns.round() as i32)
     }
 
     /// The closed outlines that together wind around every point outside
@@ -284,10 +313,7 @@ impl Blade {
     pub(super) fn cut_area(&self, outline: Vec<Segment>) -> Vec<Vec<Segment>> {
         let (has_edge, turns) = self.probe(&outline);
         if !has_edge {
-            let mut hole: Vec<Segment> = self
-                .edges()
-                .map(|(from, to)| Segment::line(from, to))
-                .collect();
+            let mut hole = self.outline();
             if turns > 0 {
                 hole.reverse();
                 for side in &mut hole {
@@ -295,22 +321,24 @@ impl Blade {
                 }
             }
             let mut pieces = vec![outline];
-            pieces.resize(1 + turns.unsigned_abs() as usize, hole);
+            for _ in 0..turns.unsigned_abs() {
+                pieces.push(hole.clone());
+            }
             return pieces;
         }
         let mut pieces = Vec::new();
         let mut rest = outline;
-        for (from, to) in self.edges() {
+        for index in 0..self.corners.len() {
+            let (from, to) = self.edge(index);
             let piece = clip(&rest, to, from);
-            let depth = |point: &Point| cross(to, from, *point);
-            let slack = TOUCH * self.corners.iter().map(|c| -depth(c)).fold(0.0, f64::max);
+            let slack = TOUCH * self.extent(from, to).1;
             // An outline that only touches the line leaves nothing but that
             // line behind.
-            if piece
-                .iter()
-                .flat_map(|segment| &segment.points)
-                .any(|point| depth(point) > slack)
-            {
+            let is_beyond = |segment: &Segment| {
+                let mut points = segment.points.iter();
+                points.any(|point| cross(to, from, *point) > slack)
+            };
+            if piece.iter().any(is_beyond) {
                 pieces.push(piece);
             }
             rest = clip(&rest, from, to);
@@ -320,12 +348,11 @@ impl Blade {
 
     /// Whether the box around a segment, grown by `reach`, meets this area.
     fn is_near(&self, segment: &Segment, reach: f64) -> bool {
-        segment
-            .points
-            .iter()
-            .map(|point| square(*point, reach))
-            .reduce(|all, point| all.union(&point))
-            .is_some_and(|bounds| self.quad.intersects_rect(&bounds))
+        let mut area = square(segment.start(), reach);
+        for point in segment.points {
+            area = area.union(&square(point, reach));
+        }
+        self.quad.intersects_rect(&area)
     }
 
     /// The stretches of `segment`, from 0 to 1, along which a pen would
@@ -341,36 +368,34 @@ impl Blade {
         half: f64,
         margin: f64,
         overlap: f64,
+        hits: &mut Vec<(f64, f64)>,
         beside: &mut Vec<(Segment, f64)>,
-    ) -> Vec<(f64, f64)> {
+    ) {
         let length = distance(segment.start(), segment.end());
-        let mut hits = Vec::new();
         if !self.is_near(segment, half + margin) {
-            return hits;
+            return;
         }
         if segment.is_curve || length == 0.0 {
-            self.search_curve(segment, (0.0, 1.0), half + margin, CURVE_DEPTH, &mut hits);
-            return hits;
+            self.search_curve(segment, (0.0, 1.0), half + margin, CURVE_DEPTH, hits);
+            return;
         }
         let (start, along) = (segment.start(), segment.directions().0);
         let offset = |side: f64| Point::new(start.x - along.y * side, start.y + along.x * side);
         let ahead = |from: Point| Point::new(from.x + along.x, from.y + along.y);
-        let across = self.corners.iter().map(|c| cross(start, ahead(start), *c));
-        let low = across.clone().fold(f64::INFINITY, f64::min);
-        let high = across.fold(f64::NEG_INFINITY, f64::max);
+        let (low, high) = self.extent(start, ahead(start));
         let slack = TOUCH * (high - low);
         if low >= half - slack || high <= slack - half {
-            return hits;
+            return;
         }
-        let area: Vec<Segment> = self.edges().map(|(a, b)| Segment::line(a, b)).collect();
-        let area = clip(&area, offset(-half), ahead(offset(-half)));
+        let area = clip(&self.outline(), offset(-half), ahead(offset(-half)));
         let area = clip(&area, ahead(offset(half)), offset(half));
-        let reach = area
-            .iter()
-            .map(|side| side.start())
-            .map(|p| (p.x - start.x) * along.x + (p.y - start.y) * along.y);
-        let from = reach.clone().fold(f64::INFINITY, f64::min);
-        let to = reach.fold(f64::NEG_INFINITY, f64::max);
+        let (mut from, mut to) = (f64::INFINITY, f64::NEG_INFINITY);
+        for side in &area {
+            let corner = side.start();
+            let reach = (corner.x - start.x) * along.x + (corner.y - start.y) * along.y;
+            from = from.min(reach);
+            to = to.max(reach);
+        }
         let slack = TOUCH * (to - from);
         if from - margin < length - slack && to + margin > slack {
             hits.push(((from - margin) / length, (to + margin) / length));
@@ -383,7 +408,6 @@ impl Blade {
                 }
             }
         }
-        hits
     }
 
     /// The part of `painted_by` for curves, where the answer is an interval
@@ -488,19 +512,16 @@ impl Pen {
     ) -> Option<Vec<Stroke>> {
         let count = segments.len();
         let margin = if self.has_caps { self.half } else { 0.0 };
-        let mut beside = Vec::new();
+        let mut beside: Vec<(Vec<(Segment, f64)>, f64)> = Vec::with_capacity(count);
         let mut hits: Vec<Vec<(f64, f64)>> = Vec::with_capacity(count);
-        for (index, segment) in segments.iter().enumerate() {
-            let mut bands = Vec::new();
-            hits.push(
-                blades
-                    .iter()
-                    .flat_map(|blade| {
-                        blade.painted_by(segment, self.half, margin, self.narrowest, &mut bands)
-                    })
-                    .collect(),
-            );
-            beside.extend(bands.into_iter().map(|(band, half)| (index, band, half)));
+        for segment in segments {
+            let (mut own, mut bands) = (Vec::new(), Vec::new());
+            for blade in blades {
+                let overlap = self.narrowest;
+                blade.painted_by(segment, self.half, margin, overlap, &mut own, &mut bands);
+            }
+            hits.push(own);
+            beside.push((bands, 0.0));
         }
         let lengths: Vec<f64> = segments.iter().map(Segment::length).collect();
         let mut lifted = vec![false; count];
@@ -523,11 +544,10 @@ impl Pen {
         }
 
         let mut strokes: Vec<Stroke> = Vec::new();
-        let mut offsets = Vec::with_capacity(count);
         let mut offset = 0.0;
         let mut pen_down = false;
         for (index, segment) in segments.iter().enumerate() {
-            let kept = complement(&mut hits[index]);
+            let kept = complement(&hits[index]);
             pen_down &= !lifted[index] && !kept.is_empty();
             for (from, to) in kept {
                 let part = segment.between(from, to);
@@ -541,7 +561,7 @@ impl Pen {
                 }
                 pen_down = to == 1.0;
             }
-            offsets.push(offset);
+            beside[index].1 = offset;
             offset += lengths[index];
         }
         // A closed line that is whole around its start stays whole there.
@@ -558,50 +578,75 @@ impl Pen {
                 last.segments.extend(first.segments);
             }
         }
-        for (index, band, half) in beside {
-            if 2.0 * half < self.narrowest {
-                continue;
+        for (index, (bands, offset)) in beside.into_iter().enumerate() {
+            for (band, half) in bands {
+                if 2.0 * half >= self.narrowest {
+                    self.keep_band(
+                        &segments[index],
+                        band,
+                        half,
+                        offset,
+                        dashed,
+                        blades,
+                        &mut strokes,
+                    );
+                }
             }
-            let pen = Pen {
-                half,
-                has_caps: false,
-                miter_limit: None,
-                narrowest: self.narrowest,
-            };
-            // Another target can reach into the band.
-            let line = std::slice::from_ref(&band);
-            let start = segments[index].start();
-            let along = segments[index].directions().0;
-            let whole = || {
-                vec![Stroke {
-                    segments: vec![band],
-                    offset: 0.0,
-                    half: None,
-                }]
-            };
-            let pieces = pen.cut(line, false, dashed, blades).unwrap_or_else(whole);
-            let ahead = (band.start().x - start.x) * along.x + (band.start().y - start.y) * along.y;
-            strokes.extend(pieces.into_iter().map(|piece| Stroke {
-                offset: offsets[index] + ahead + piece.offset,
-                half: piece.half.or(Some(half)),
-                ..piece
-            }));
         }
         Some(strokes)
+    }
+
+    /// Draws one band of a thick line that passes beside a target, unless
+    /// another target reaches into it. `offset` is where `segment` starts.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_band(
+        &self,
+        segment: &Segment,
+        band: Segment,
+        half: f64,
+        offset: f64,
+        dashed: bool,
+        blades: &[Blade],
+        strokes: &mut Vec<Stroke>,
+    ) {
+        let (start, along) = (segment.start(), segment.directions().0);
+        let begin = band.start();
+        let offset = offset + (begin.x - start.x) * along.x + (begin.y - start.y) * along.y;
+        let pen = Pen {
+            half,
+            has_caps: false,
+            miter_limit: None,
+            narrowest: self.narrowest,
+        };
+        let Some(pieces) = pen.cut(&[band], false, dashed, blades) else {
+            strokes.push(Stroke {
+                segments: vec![band],
+                offset,
+                half: Some(half),
+            });
+            return;
+        };
+        for mut piece in pieces {
+            piece.offset += offset;
+            piece.half = piece.half.or(Some(half));
+            strokes.push(piece);
+        }
     }
 }
 
 /// What the given stretches leave of the range from 0 to 1.
-fn complement(hits: &mut [(f64, f64)]) -> Vec<(f64, f64)> {
-    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut kept = Vec::new();
-    let mut from = 0.0;
-    for (hit, after) in hits.iter().copied().chain([(1.0, 1.0)]) {
-        let to = hit.min(1.0);
-        if to - from > 1e-9 {
-            kept.push((from, to));
+fn complement(hits: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut kept = vec![(0.0f64, 1.0f64)];
+    for (from, to) in hits {
+        let mut left = Vec::with_capacity(kept.len() + 1);
+        for (start, end) in kept {
+            for part in [(start, end.min(*from)), (start.max(*to), end)] {
+                if part.1 - part.0 > 1e-9 {
+                    left.push(part);
+                }
+            }
         }
-        from = after.max(from);
+        kept = left;
     }
     kept
 }
