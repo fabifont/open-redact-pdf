@@ -242,6 +242,9 @@ fn parse_rect(file: &PdfFile, value: &PdfValue) -> PdfResult<Rect> {
 /// an entry may be the annotation dictionary itself (ISO 32000-1 7.3.10,
 /// 12.5.2). Such a dictionary is moved into an object of its own, because
 /// everything downstream names an annotation by reference.
+///
+/// Null entries, references to null or to nothing (7.3.10), and plain values
+/// of another type are passed over: no viewer shows an annotation for them.
 fn annotation_refs(file: &mut PdfFile, page_ref: ObjectRef) -> PdfResult<Vec<ObjectRef>> {
     let (array_ref, mut entries) = match file.get_dictionary(page_ref)?.get("Annots") {
         Some(PdfValue::Array(entries)) => (None, entries.clone()),
@@ -256,7 +259,13 @@ fn annotation_refs(file: &mut PdfFile, page_ref: ObjectRef) -> PdfResult<Vec<Obj
     let mut moved = false;
     for entry in &mut entries {
         match entry {
-            PdfValue::Reference(object_ref) => refs.push(*object_ref),
+            PdfValue::Reference(object_ref) => {
+                if let Some(PdfObject::Value(PdfValue::Dictionary(_)) | PdfObject::Stream(_)) =
+                    file.objects.get(object_ref)
+                {
+                    refs.push(*object_ref);
+                }
+            }
             PdfValue::Dictionary(_) => {
                 let object_ref = file.allocate_object_ref();
                 let annotation = std::mem::replace(entry, PdfValue::Reference(object_ref));
@@ -264,12 +273,7 @@ fn annotation_refs(file: &mut PdfFile, page_ref: ObjectRef) -> PdfResult<Vec<Obj
                 refs.push(object_ref);
                 moved = true;
             }
-            PdfValue::Null => {}
-            _ => {
-                return Err(PdfError::Corrupt(
-                    "annotation entry is neither a dictionary nor a reference".to_string(),
-                ));
-            }
+            _ => {}
         }
     }
     if moved {

@@ -306,6 +306,30 @@ fn a_direct_annotation_is_read_and_removed() {
 }
 
 #[test]
+fn annotation_entries_that_are_no_annotation_are_passed_over() {
+    // Next to the note, x 300-380 y 220-240, the array holds a reference to
+    // null, one to a missing object, a null and a number.
+    let original = parse_pdf(&fixture("annots-empty-entries.pdf")).expect("the file opens");
+    assert_eq!(original.pages[0].annotation_refs, [ObjectRef::new(7, 0)]);
+
+    let redacted = assert_redacted(
+        &fixture("annots-empty-entries.pdf"),
+        erase(vec![rect(0, 107.9, 200.0, 33.0, 9.0)]),
+        "Rossi",
+        &["Pay Mario", "4711 today", "Other line stays here"],
+    );
+    assert_eq!(redacted.report.annotations_removed, 0);
+
+    let (report, saved) = apply(
+        "annots-empty-entries.pdf",
+        erase(vec![rect(0, 330.0, 225.0, 20.0, 10.0)]),
+    );
+    assert_eq!(report.annotations_removed, 1);
+    let parsed = parse_pdf(&saved).expect("parses");
+    assert!(parsed.pages[0].annotation_refs.is_empty());
+}
+
+#[test]
 fn a_triangle_with_a_nearly_repeated_corner_removes_what_it_covers() {
     // At y 210, above the letters, the triangle still spans x 78.9 to 178.9,
     // so all of "Rossi" (106.906 to 141.906) is inside.

@@ -180,6 +180,8 @@ PDF pages are organized in a `Pages` tree of arbitrary depth. `collect_pages` re
 
 `UserUnit` is read from the leaf only, because it is not inheritable. A null entry, or a reference to an object that is not in the file, counts as absent (ISO 32000-1 § 7.3.7, § 7.3.10).
 
+**Annotations.** `/Annots` may be an array or a reference to one, and an entry may be the dictionary itself, which gets an object of its own on open. Null entries, references to null or to a missing object, and plain values of another type are left out of `annotation_refs`: no viewer shows anything for them.
+
 **Depth limit.** `MAX_PAGE_TREE_DEPTH = 64`. If the recursion depth exceeds this value, `collect_pages` returns an error. A deeply nested page tree is almost certainly either malformed or adversarial; 64 levels is far beyond what any real document requires.
 
 **Cycle detection.** A `BTreeSet<ObjectRef>` of visited page tree nodes is passed through the recursion. If a node references an object that is already in the visited set, traversal stops with an error. This prevents infinite loops on PDFs with cyclic `Kids` arrays.

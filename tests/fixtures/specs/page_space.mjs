@@ -117,6 +117,14 @@ export default function ({ writeFixture }) {
   page("annots-direct.pdf", {
     page: { Annots: [null, { ...NOTE, Rect: [30, 270, 110, 290], Contents: "Second note" }, ref(7)] },
   });
+  // Object 9 is null and there is no object 10.
+  page("annots-empty-entries.pdf", {
+    page: { Annots: ref(8) },
+    extra: [
+      { id: 8, value: [ref(9), ref(10), null, 5, ref(7)] },
+      { id: 9, value: null },
+    ],
+  });
   page("contents-indirect-array.pdf", {
     page: { Contents: ref(9) },
     contents: PAGE_CONTENT.trimEnd().split("\n").map((line) => `${line}\n`),
