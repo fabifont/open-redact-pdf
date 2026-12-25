@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::content::{matrix_from_operands, operand_name};
+use crate::forms::{XObjectKind, load_xobjects};
 use crate::objects::write_page_resources_inline;
-use crate::redact::{XObjectKind, load_xobjects};
 use pdf_content::{Operation, parse_page_contents};
 use pdf_graphics::{Color, Matrix, Rect};
 use pdf_objects::{

@@ -1,5 +1,6 @@
 mod annotations;
 mod content;
+mod forms;
 mod image_mask;
 mod image_spec;
 mod images;
