@@ -185,9 +185,9 @@ pub struct RedactionPlan {
     pub min_glyph_overlap: Option<f64>,
     /// When `Some(true)`, remove the document-level text that can repeat
     /// what a page says: outline titles, destination names and page
-    /// labels. Defaults to leaving them (`None` / `Some(false)`).
-    ///
-    /// Accepted but not honoured yet: they stay whatever the value.
+    /// labels. Links and actions by name get the destination itself.
+    /// Defaults to leaving them (`None` / `Some(false)`), with a warning
+    /// when they quote removed text.
     #[serde(rename = "stripNavigation")]
     pub strip_navigation: Option<bool>,
 }
