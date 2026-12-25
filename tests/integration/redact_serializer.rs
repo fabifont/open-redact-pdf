@@ -660,6 +660,51 @@ fn a_content_number_too_long_to_hold_is_refused() {
     assert!(error.contains("invalid content number"), "{error}");
 }
 
+/// The content stream is object 3,000,000. A row for every number up to it
+/// takes 60 MB.
+#[test]
+fn a_high_object_number_does_not_make_the_file_large() {
+    let original = fixture("sparse-object-numbers.pdf");
+    let redacted = assert_redacted(&original, secret(), "Secret", &["Alpha"]);
+    assert!(redacted.saved.len() < 2 * original.len());
+    // 7.5.4: a subsection is a first number and a count.
+    assert!(contains(
+        &redacted.saved,
+        b"xref\n0 4\n0000000000 65535 f \n"
+    ));
+}
+
+/// The same in the form with a cross-reference stream, whose `/Index` lists
+/// the subsections (7.5.8.2), and with the highest number there may be.
+#[test]
+fn a_high_object_number_survives_in_both_forms() {
+    for name in ["simple-text.pdf", "xref-object-stream.pdf"] {
+        let mut file = parse_pdf(&fixture(name)).expect("parses").file;
+        let ordinary = serialize_pdf(&file).len();
+        let high = ObjectRef::new(8_388_607, 0);
+        let marker = PdfObject::Value(PdfValue::Array(vec![PdfValue::Integer(7)]));
+        file.insert_object(high, marker.clone());
+        let (saved, allocated) = allocated::during(|| serialize_pdf(&file));
+        assert!(saved.len() < ordinary + 500, "{name}: {}", saved.len());
+        assert!(allocated < 4_000_000, "{name}: {allocated}");
+        // The object streams of the other form are numbered after the highest
+        // object, so a file at the very limit is saved past it.
+        if name == "simple-text.pdf" {
+            let after = parse_pdf(&saved).expect("parses").file;
+            assert_eq!(after.objects, file.objects);
+        }
+    }
+}
+
+/// 7.5.4 wants one subsection in a file without updates, so the ordinary gaps
+/// that removed objects leave are filled with free entries.
+#[test]
+fn an_ordinary_gap_stays_in_one_subsection() {
+    let mut file = parse_pdf(&fixture("simple-text.pdf")).expect("parses").file;
+    file.insert_object(ObjectRef::new(90_000, 0), PdfObject::Value(PdfValue::Null));
+    assert!(contains(&serialize_pdf(&file), b"xref\n0 90001\n"));
+}
+
 /// Annex C, Table C.1. Poppler reads up to twice the number, Ghostscript less
 /// than half of it.
 #[test]

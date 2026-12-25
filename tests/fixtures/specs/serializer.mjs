@@ -11,6 +11,12 @@
 //     fonts differ, so a reader that folds such bytes together loses one.
 //   - /RoleMap has the shape LibreOffice writes ("Text body"), plus a key for
 //     each kind of byte that needs an escape.
+// - sparse-object-numbers.pdf: "Secret Alpha" at (72, 600), and the content
+//   stream is object 3,000,000. A cross-reference table with a row for every
+//   number takes 60 MB. Below 3,355,443, where Ghostscript stops reading.
+import fs from "node:fs";
+import path from "node:path";
+
 const widths = Array(95).fill(600);
 
 function font(id, baseFont) {
@@ -102,4 +108,35 @@ export default function ({ writeFixture, basePageObjects }) {
     ],
     trailer: { Root: { ref: [1, 0] } },
   });
+
+  const text = "BT\n/F1 24 Tf\n72 600 Td\n(Secret Alpha) Tj\nET\n";
+
+  writeSparse("sparse-object-numbers.pdf", [
+    [1, "<< /Type /Catalog /Pages 2 0 R >>"],
+    [2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"],
+    [
+      3,
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3000000 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    ],
+    [
+      5,
+      `<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [${widths.join(" ")}] >>`,
+    ],
+    [3000000, `<< /Length ${text.length} >>\nstream\n${text}endstream`],
+  ]);
+}
+
+// A file with one cross-reference subsection for each object, which the shared
+// builder cannot write.
+function writeSparse(name, objects) {
+  let body = "%PDF-1.4\n%\xFF\xFF\xFF\xFF\n";
+  let rows = "0 1\n0000000000 65535 f \n";
+  for (const [id, value] of objects) {
+    rows += `${id} 1\n${String(body.length).padStart(10, "0")} 00000 n \n`;
+    body += `${id} 0 obj\n${value}\nendobj\n`;
+  }
+  const start = body.length;
+  const size = Math.max(...objects.map(([id]) => id)) + 1;
+  body += `xref\n${rows}trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${start}\n%%EOF\n`;
+  fs.writeFileSync(path.resolve("tests/fixtures", name), body, "binary");
 }

@@ -97,6 +97,13 @@ search = { ink_left = 24, lost = 18, search_off = 32, text = 11 }
 cause = "RC13"
 tight = { lost = 2 }
 
+["sparse-object-numbers.pdf"]
+cause = "oracle: qpdf 12 passes over an object whose number is above a third of the file size, so it lists neither the original content stream nor the rewritten one"
+tight = { bytes = 2 }
+loose = { bytes = 2 }
+pair = { bytes = 1 }
+search = { bytes = 2 }
+
 ["text-font-large-bbox.pdf"]
 cause = "RC13"
 loose = { lost = 1 }
