@@ -1,18 +1,16 @@
 //! The content-stream interpreter: walks operators, tracks graphics and
 //! text state, and places every glyph a page shows.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::display::PendingTextItem;
-use crate::font::scope::{ExtGStateFontMap, load_fonts};
-use crate::font::{LoadedFont, decode_font_glyphs, resolved_entry};
+use crate::font::scope::{ResourceScopes, ScopedFont, SelectedFont};
+use crate::font::{decode_font_glyphs, resolved_entry};
 use crate::text::{ExtractedPageText, Glyph, GlyphLocation, InvocationPath};
-use pdf_content::{Operation, ParsedPageContent, parse_content_stream, parse_page_contents};
-use pdf_graphics::{Matrix, Rect, StateStack};
+use pdf_content::{Operation, parse_content_stream, parse_page_contents};
+use pdf_graphics::{Matrix, Point, Quad, Rect, StateStack};
 use pdf_objects::document::get_stream;
-use pdf_objects::{
-    ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue, decode_stream,
-};
+use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfResult, PdfValue, decode_stream};
 
 /// Maximum Form XObject recursion depth. Prevents pathological or adversarial
 /// PDFs from driving the interpreter into unbounded recursion.
@@ -24,37 +22,16 @@ pub fn analyze_page_text(
     page: &PageInfo,
 ) -> PdfResult<ExtractedPageText> {
     let parsed = parse_page_contents(file, page)?;
-    let (fonts, extgstate_fonts) = load_fonts(file, &page.resources)?;
-    interpret_page_text(file, page_index, page, &parsed, &fonts, &extgstate_fonts)
-}
-
-fn interpret_page_text(
-    file: &PdfFile,
-    page_index: usize,
-    page: &PageInfo,
-    parsed: &ParsedPageContent,
-    fonts: &BTreeMap<String, LoadedFont>,
-    extgstate_fonts: &ExtGStateFontMap,
-) -> PdfResult<ExtractedPageText> {
-    let page_transform = page.page_box.normalized_transform();
     let mut context = TextContext::new(page_index);
-    let mut ctm = Matrix::identity();
-    let mut ctm_stack = StateStack::resetting_to((Matrix::identity(), RuntimeTextState::default()));
-    let mut text_state = RuntimeTextState::default();
-    let mut xobject_stack: BTreeSet<ObjectRef> = BTreeSet::new();
-
     run_operations(
         file,
         &parsed.operations,
-        fonts,
-        extgstate_fonts,
-        &page.resources,
-        page_transform,
-        &mut ctm,
-        &mut ctm_stack,
-        &mut text_state,
+        &mut ResourceScopes::new(file, &page.resources),
+        page.page_box.normalized_transform(),
+        Matrix::identity(),
+        RuntimeTextState::default(),
         &mut context,
-        &mut xobject_stack,
+        &mut BTreeSet::new(),
         0,
     )?;
 
@@ -66,65 +43,59 @@ fn interpret_page_text(
     ))
 }
 
+/// Walks one content stream. The graphics state comes in by value and the
+/// save stack is made here, so nothing a Form does to either, an unbalanced
+/// `q` or `Q` included, reaches the stream that draws it
+/// (ISO 32000-1 8.10.1).
 #[allow(clippy::too_many_arguments)]
-fn run_operations(
-    file: &PdfFile,
+fn run_operations<'a>(
+    file: &'a PdfFile,
     operations: &[Operation],
-    fonts: &BTreeMap<String, LoadedFont>,
-    extgstate_fonts: &ExtGStateFontMap,
-    resources: &PdfDictionary,
+    resources: &mut ResourceScopes<'a>,
     page_transform: Matrix,
-    ctm: &mut Matrix,
-    ctm_stack: &mut StateStack<(Matrix, RuntimeTextState)>,
-    text_state: &mut RuntimeTextState,
+    mut ctm: Matrix,
+    mut text_state: RuntimeTextState,
     context: &mut TextContext,
     xobject_stack: &mut BTreeSet<ObjectRef>,
     depth: usize,
 ) -> PdfResult<()> {
+    let mut saved_states: StateStack<(Matrix, RuntimeTextState)> = StateStack::new();
     for (operation_index, operation) in operations.iter().enumerate() {
         match operation.operator.as_str() {
-            "q" => ctm_stack.push((*ctm, text_state.clone())),
+            "q" => saved_states.push((ctm, text_state.clone())),
             "Q" => {
-                if let Some((saved_ctm, saved_text_state)) = ctm_stack.pop() {
-                    *ctm = saved_ctm;
-                    *text_state = saved_text_state;
+                if let Some((saved_ctm, saved_text_state)) = saved_states.pop() {
+                    ctm = saved_ctm;
+                    let kept = text_state.kept_position;
+                    text_state = saved_text_state;
+                    text_state.kept_position.keep_pen_of(&kept);
                 }
             }
             "gs" => {
                 let gs_name = operand_name(operation, 0)?;
-                if let Some((font_key, font_size)) = extgstate_fonts.get(gs_name) {
-                    text_state.font = Some(font_key.clone());
-                    text_state.font_size = *font_size;
+                if let Some((font, font_size)) = resources.graphics_state_font(gs_name) {
+                    text_state.font = Some(font);
+                    text_state.font_size = font_size;
                 }
             }
             "cm" => {
                 let matrix = matrix_from_operands(&operation.operands)?;
-                *ctm = matrix.multiply(*ctm);
+                ctm = matrix.multiply(ctm);
             }
-            "BT" => {
-                text_state.text_matrix = Matrix::identity();
-                text_state.line_matrix = Matrix::identity();
-            }
+            "BT" => text_state.set_text_matrix(Matrix::identity()),
             "ET" => {}
             "Tf" => {
                 let resource_name = operand_name(operation, 0)?;
-                text_state.font = Some(resource_name.to_string());
+                text_state.font = Some(resources.font(resource_name));
                 text_state.font_size = operand_number(operation, 1)?;
             }
             "Tm" => {
-                text_state.text_matrix = matrix_from_operands(&operation.operands)?;
-                text_state.line_matrix = text_state.text_matrix;
+                text_state.set_text_matrix(matrix_from_operands(&operation.operands)?);
             }
             "Td" => {
                 let tx = operand_number(operation, 0)?;
                 let ty = operand_number(operation, 1)?;
-                // Text/line matrix updates compose a text-space translation
-                // BEFORE the current matrix (row-vector: `translate * Tm`),
-                // not after. With scaled text matrices (Tm like 9.5 0 0 9.5 x y)
-                // the previous `Tm * translate` form added tx/ty directly to
-                // page coordinates instead of applying them in text space.
-                text_state.line_matrix = Matrix::translate(tx, ty).multiply(text_state.line_matrix);
-                text_state.text_matrix = text_state.line_matrix;
+                text_state.move_line(tx, ty);
                 if ty.abs() > f64::EPSILON {
                     context.pending_line_break = true;
                 }
@@ -133,14 +104,11 @@ fn run_operations(
                 let tx = operand_number(operation, 0)?;
                 let ty = operand_number(operation, 1)?;
                 text_state.leading = -ty;
-                text_state.line_matrix = Matrix::translate(tx, ty).multiply(text_state.line_matrix);
-                text_state.text_matrix = text_state.line_matrix;
+                text_state.move_line(tx, ty);
                 context.pending_line_break = true;
             }
             "T*" => {
-                text_state.line_matrix =
-                    Matrix::translate(0.0, -text_state.leading).multiply(text_state.line_matrix);
-                text_state.text_matrix = text_state.line_matrix;
+                text_state.move_line(0.0, -text_state.leading);
                 context.pending_line_break = true;
             }
             "Tc" => text_state.character_spacing = operand_number(operation, 0)?,
@@ -162,16 +130,13 @@ fn run_operations(
                     operation_index,
                     ShowOperand::Direct { operand_index: 0 },
                     string,
-                    text_state,
-                    fonts,
-                    *ctm,
+                    &mut text_state,
+                    ctm,
                     page_transform,
                 )?;
             }
             "'" => {
-                text_state.line_matrix =
-                    Matrix::translate(0.0, -text_state.leading).multiply(text_state.line_matrix);
-                text_state.text_matrix = text_state.line_matrix;
+                text_state.move_line(0.0, -text_state.leading);
                 context.pending_line_break = true;
                 let string = operand_string(operation, 0)?;
                 show_text(
@@ -179,18 +144,15 @@ fn run_operations(
                     operation_index,
                     ShowOperand::Direct { operand_index: 0 },
                     string,
-                    text_state,
-                    fonts,
-                    *ctm,
+                    &mut text_state,
+                    ctm,
                     page_transform,
                 )?;
             }
             "\"" => {
                 text_state.word_spacing = operand_number(operation, 0)?;
                 text_state.character_spacing = operand_number(operation, 1)?;
-                text_state.line_matrix =
-                    Matrix::translate(0.0, -text_state.leading).multiply(text_state.line_matrix);
-                text_state.text_matrix = text_state.line_matrix;
+                text_state.move_line(0.0, -text_state.leading);
                 context.pending_line_break = true;
                 let string = operand_string(operation, 2)?;
                 show_text(
@@ -198,9 +160,8 @@ fn run_operations(
                     operation_index,
                     ShowOperand::Direct { operand_index: 2 },
                     string,
-                    text_state,
-                    fonts,
-                    *ctm,
+                    &mut text_state,
+                    ctm,
                     page_transform,
                 )?;
             }
@@ -220,9 +181,8 @@ fn run_operations(
                                 element_index,
                             },
                             string,
-                            text_state,
-                            fonts,
-                            *ctm,
+                            &mut text_state,
+                            ctm,
                             page_transform,
                         )?,
                         value => {
@@ -232,8 +192,7 @@ fn run_operations(
                             let scaled = -(adjustment / 1000.0)
                                 * text_state.font_size
                                 * (text_state.horizontal_scaling / 100.0);
-                            text_state.text_matrix =
-                                Matrix::translate(scaled, 0.0).multiply(text_state.text_matrix);
+                            text_state.advance_pen(scaled);
                         }
                     }
                 }
@@ -243,13 +202,11 @@ fn run_operations(
                 enter_form_xobject(
                     file,
                     name,
-                    fonts,
-                    extgstate_fonts,
+                    operation_index,
                     resources,
                     page_transform,
                     ctm,
-                    ctm_stack,
-                    text_state,
+                    &text_state,
                     context,
                     xobject_stack,
                     depth,
@@ -262,26 +219,24 @@ fn run_operations(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn enter_form_xobject(
-    file: &PdfFile,
+fn enter_form_xobject<'a>(
+    file: &'a PdfFile,
     name: &str,
-    outer_fonts: &BTreeMap<String, LoadedFont>,
-    outer_extgstate: &ExtGStateFontMap,
-    outer_resources: &PdfDictionary,
+    operation_index: usize,
+    resources: &mut ResourceScopes<'a>,
     page_transform: Matrix,
-    ctm: &mut Matrix,
-    ctm_stack: &mut StateStack<(Matrix, RuntimeTextState)>,
-    text_state: &mut RuntimeTextState,
+    ctm: Matrix,
+    text_state: &RuntimeTextState,
     context: &mut TextContext,
     xobject_stack: &mut BTreeSet<ObjectRef>,
     depth: usize,
 ) -> PdfResult<()> {
-    if depth + 1 > MAX_FORM_XOBJECT_DEPTH {
-        return Ok(());
-    }
-    let Some(xobject_ref) = lookup_xobject_ref(file, outer_resources, name)? else {
+    // An XObject is a stream, and a stream is only ever an indirect object
+    // (ISO 32000-1 7.3.8).
+    let Some(PdfValue::Reference(xobject_ref)) = resources.entry("XObject", name)? else {
         return Ok(());
     };
+    let xobject_ref = *xobject_ref;
     if !xobject_stack.insert(xobject_ref) {
         // Cycle detected — bail out of this branch without an error.
         return Ok(());
@@ -294,6 +249,11 @@ fn enter_form_xobject(
             // Image XObjects (or unknown subtypes) carry no text — skip silently.
             return Ok(());
         }
+        if depth >= MAX_FORM_XOBJECT_DEPTH {
+            return Err(PdfError::Unsupported(format!(
+                "Form XObjects nested more than {MAX_FORM_XOBJECT_DEPTH} deep"
+            )));
+        }
 
         let form_matrix = resolved_entry(file, &stream.dict, "Matrix")
             .and_then(PdfValue::as_array)
@@ -301,90 +261,52 @@ fn enter_form_xobject(
             .transpose()?
             .unwrap_or_else(Matrix::identity);
 
-        let form_resources_owned: PdfDictionary = stream
-            .dict
-            .get("Resources")
-            .map(|value| file.resolve_dict(value).cloned())
-            .transpose()?
-            .unwrap_or_else(|| outer_resources.clone());
-
-        let (form_fonts, form_extgstate) = load_fonts(file, &form_resources_owned)?;
-        // Inherit from the caller's maps when the Form's own Resources did not
-        // declare a given resource name. This matches PDF 32000-1 § 7.8.3: the
-        // Form's Resources are preferred, but the parent scope is a fall-back
-        // when the Form omits an entry.
-        let mut effective_fonts: BTreeMap<String, LoadedFont> = outer_fonts.clone();
-        for (key, value) in form_fonts {
-            effective_fonts.insert(key, value);
-        }
-        let mut effective_extgstate: ExtGStateFontMap = outer_extgstate.clone();
-        for (key, value) in form_extgstate {
-            effective_extgstate.insert(key, value);
-        }
-
         let decoded = decode_stream(stream)?;
         let form_operations = parse_content_stream(&decoded)?.operations;
 
-        // Form invocation is bracketed by an implicit q/Q. Save CTM and
-        // text_state, pre-multiply the Form's /Matrix into the CTM, and
-        // restore both on exit. The current_form marker on the context lets
-        // callers (redact) tell the difference between glyphs produced by
-        // the page's own content stream and glyphs produced inside this
-        // Form — their operation_index and location refer to different
-        // byte streams.
-        let saved_ctm = *ctm;
-        let saved_text_state = text_state.clone();
-        let saved_form = context.current_form;
-        *ctm = form_matrix.multiply(saved_ctm);
-        context.current_form = Some(xobject_ref);
-
-        run_operations(
+        // The Form starts from the caller's graphics state with its /Matrix
+        // in front of the CTM. A Form without /Resources uses the caller's.
+        // The current_form marker on the context lets callers (redact) tell
+        // the difference between glyphs produced by the page's own content
+        // stream and glyphs produced inside this Form — their
+        // operation_index and location refer to different byte streams.
+        let form_resources = stream
+            .dict
+            .get("Resources")
+            .map(|value| file.resolve_dict(value))
+            .transpose()?;
+        let form_invocation: InvocationPath = context
+            .invocation
+            .iter()
+            .copied()
+            .chain([operation_index])
+            .collect();
+        let saved_invocation = std::mem::replace(&mut context.invocation, form_invocation);
+        let saved_form = context.current_form.replace(xobject_ref);
+        if let Some(form_resources) = form_resources {
+            resources.enter(form_resources);
+        }
+        let outcome = run_operations(
             file,
             &form_operations,
-            &effective_fonts,
-            &effective_extgstate,
-            &form_resources_owned,
+            resources,
             page_transform,
-            ctm,
-            ctm_stack,
-            text_state,
+            form_matrix.multiply(ctm),
+            text_state.clone(),
             context,
             xobject_stack,
             depth + 1,
-        )?;
-
-        *ctm = saved_ctm;
-        *text_state = saved_text_state;
+        );
+        if form_resources.is_some() {
+            resources.leave();
+        }
         context.current_form = saved_form;
-        Ok(())
+        context.invocation = saved_invocation;
+        outcome
     })();
 
     xobject_stack.remove(&xobject_ref);
     result
-}
-
-/// The object a `Do` operand names, or `None` when this scope's
-/// resources do not name it.
-///
-/// A `/XObject` map that is present but unreadable is an error rather
-/// than an empty map: answering "this scope has no XObjects" would drop
-/// every Form behind it out of extraction and search silently. This
-/// mirrors the redact-side twin, `pdf_redact`'s `lookup_form_ref`.
-fn lookup_xobject_ref(
-    file: &PdfFile,
-    resources: &PdfDictionary,
-    name: &str,
-) -> PdfResult<Option<ObjectRef>> {
-    let Some(xobjects_value) = resources.get("XObject") else {
-        return Ok(None);
-    };
-    let xobjects = file.resolve_dict(xobjects_value)?;
-    // The entry itself is always a reference: an XObject is a stream, and
-    // a stream is only ever an indirect object (PDF 32000-1 § 7.3.8).
-    match xobjects.get(name) {
-        Some(PdfValue::Reference(object_ref)) => Ok(Some(*object_ref)),
-        _ => Ok(None),
-    }
 }
 
 fn matrix_from_pdf_values(values: &[PdfValue]) -> PdfResult<Matrix> {
@@ -424,13 +346,14 @@ enum ShowOperand {
 struct RuntimeTextState {
     text_matrix: Matrix,
     line_matrix: Matrix,
+    kept_position: KeptPosition,
     font_size: f64,
     character_spacing: f64,
     word_spacing: f64,
     text_rise: f64,
     horizontal_scaling: f64,
     leading: f64,
-    font: Option<String>,
+    font: Option<SelectedFont>,
     /// PDF text rendering mode. Mode 3 = invisible (used in OCR/PDF-A).
     text_render_mode: i64,
 }
@@ -440,6 +363,7 @@ impl Default for RuntimeTextState {
         Self {
             text_matrix: Matrix::identity(),
             line_matrix: Matrix::identity(),
+            kept_position: KeptPosition::at(Matrix::identity()),
             font_size: 12.0,
             character_spacing: 0.0,
             word_spacing: 0.0,
@@ -449,6 +373,84 @@ impl Default for RuntimeTextState {
             font: None,
             text_render_mode: 0,
         }
+    }
+}
+
+impl RuntimeTextState {
+    fn set_text_matrix(&mut self, matrix: Matrix) {
+        self.text_matrix = matrix;
+        self.line_matrix = matrix;
+        self.kept_position = KeptPosition::at(matrix);
+    }
+
+    /// Starts a line `(tx, ty)` away from the start of the current one.
+    ///
+    /// The translation goes BEFORE the current matrix (row vectors:
+    /// `translate * Tm`), so it is in text space and a scaled text matrix
+    /// (`9.5 0 0 9.5 x y Tm`) scales it.
+    fn move_line(&mut self, tx: f64, ty: f64) {
+        self.line_matrix = Matrix::translate(tx, ty).multiply(self.line_matrix);
+        self.text_matrix = self.line_matrix;
+        let kept = &mut self.kept_position;
+        kept.line = Point::new(kept.line.x + tx, kept.line.y + ty);
+        kept.pen = kept.matrix.transform_point(kept.line);
+    }
+
+    fn advance_pen(&mut self, tx: f64) {
+        self.text_matrix = Matrix::translate(tx, 0.0).multiply(self.text_matrix);
+        let kept = &mut self.kept_position;
+        kept.pen.x += tx * kept.matrix.a;
+        kept.pen.y += tx * kept.matrix.b;
+    }
+
+    /// The text matrix at [`KeptPosition`], when that is another place.
+    fn other_text_matrix(&self) -> Option<Matrix> {
+        let KeptPosition { matrix, pen, .. } = self.kept_position;
+        let differs = |a: f64, b: f64| (a - b).abs() > 1e-6 * b.abs().max(1.0);
+        let elsewhere = self.kept_position.diverged
+            && (differs(pen.x, self.text_matrix.e) || differs(pen.y, self.text_matrix.f));
+        elsewhere.then_some(Matrix {
+            e: pen.x,
+            f: pen.y,
+            ..matrix
+        })
+    }
+}
+
+/// The text position for a renderer whose `Q` restores the text matrix but
+/// not the pen and the start of the line, as in poppler.
+///
+/// It differs from the text matrix only after a `q ... Q` that moved the
+/// pen inside `BT ... ET`, which is not legal (ISO 32000-1 8.4.2).
+/// Ghostscript and pdf.js restore everything there, and so does the text
+/// matrix here.
+#[derive(Debug, Clone, Copy)]
+struct KeptPosition {
+    /// The operand of the last `Tm`.
+    matrix: Matrix,
+    /// The start of the line, before `matrix`.
+    line: Point,
+    /// The pen, after `matrix`.
+    pen: Point,
+    /// A `Q` moved this position away from the text matrix.
+    diverged: bool,
+}
+
+impl KeptPosition {
+    fn at(matrix: Matrix) -> Self {
+        Self {
+            matrix,
+            line: Point::new(0.0, 0.0),
+            pen: Point::new(matrix.e, matrix.f),
+            diverged: false,
+        }
+    }
+
+    /// `Q`: `self` is the saved position, `current` the one it replaces.
+    fn keep_pen_of(&mut self, current: &Self) {
+        self.diverged |= self.line != current.line || self.pen != current.pen;
+        self.line = current.line;
+        self.pen = current.pen;
     }
 }
 
@@ -463,8 +465,7 @@ struct TextContext {
     /// their `source_form` field so downstream consumers (redact, in
     /// particular) can identify which stream holds the glyph's bytes.
     current_form: Option<ObjectRef>,
-    /// The `Do` path every glyph pushed now would carry. Never extended
-    /// yet, so it stays empty inside a Form too.
+    /// The `Do` path every glyph pushed now carries.
     invocation: InvocationPath,
 }
 
@@ -482,6 +483,205 @@ impl TextContext {
     }
 }
 
+/// The layout band every glyph gets, in em from the baseline. Search
+/// highlights and line clustering are measured on it. It is lower than the
+/// tallest letters so that the boxes of adjacent rows stay apart.
+const LAYOUT_BAND: (f64, f64) = (-0.12, 0.68);
+
+/// Ink of a character this module knows nothing about: other scripts,
+/// symbols, and codes without a character.
+const UNKNOWN_BAND: (f64, f64) = (-0.3, 1.0);
+
+/// The vertical extent a glyph's ink can have, in em from the baseline. It
+/// always contains [`LAYOUT_BAND`].
+///
+/// It is told by the character, because one band for the whole font would
+/// have to hold the tallest accent and the lowest tail, and a target would
+/// then remove letters of the rows above and below that it does not touch.
+fn ink_band(text: &str, font: &ScopedFont) -> (f64, f64) {
+    let mut band = LAYOUT_BAND;
+    let mut cover = |(bottom, top): (f64, f64)| {
+        band = (band.0.min(bottom), band.1.max(top));
+    };
+    let mut unknown = text.is_empty();
+    for character in text.chars() {
+        match character_band(character) {
+            Some(known) => cover(known),
+            None => unknown = true,
+        }
+        if is_large_operator(character) {
+            if let Some(bbox) = font.extent.bbox {
+                cover(bbox);
+            }
+        }
+    }
+    if unknown {
+        cover(UNKNOWN_BAND);
+        if let Some(metrics) = font.extent.metrics {
+            cover(metrics);
+        }
+    }
+    if let Some(tall) = font.extent.tall_ink() {
+        cover(tall);
+    }
+    band
+}
+
+/// Accented and special letters from U+00A1 to U+017F that go below the
+/// baseline.
+const LOW_LETTERS: &str = "¡¦§µ¶¸¿ÇßçýþÿĄąĘęĜĝĞğĠġĢģĮį\u{132}\u{133}ĴĵĶķĻļŅņŊŋŖŗŞşŢţŲųŶŷſ";
+
+/// Sums, integrals, radicals and pieces of tall brackets, which a
+/// mathematics font draws several lines high next to letters of usual size.
+fn is_large_operator(character: char) -> bool {
+    matches!(
+        character,
+        '\u{220F}'..='\u{2211}'
+            | '\u{221A}'..='\u{221C}'
+            | '\u{222B}'..='\u{2233}'
+            | '\u{22C0}'..='\u{22C3}'
+            | '\u{239B}'..='\u{23B3}'
+            | '\u{27E6}'..='\u{27EF}'
+            | '\u{2A00}'..='\u{2A1C}'
+    )
+}
+
+/// `None` for a character outside the Latin text repertoire. The figures
+/// come from the outlines of 98 Latin text fonts (Helvetica, Times and
+/// Courier clones, DejaVu, Noto, Palatino, programming fonts and others).
+/// Ink that still sticks out does so by less than 0.1 em, swashes aside.
+fn character_band(character: char) -> Option<(f64, f64)> {
+    const TAIL: f64 = -0.24;
+    const TALL: f64 = 0.76;
+    let (low, high) = LAYOUT_BAND;
+    Some(match character {
+        ' ' | '\u{A0}' | '\u{AD}' | '\u{2000}'..='\u{200B}' | '\u{2010}'..='\u{2015}' => {
+            LAYOUT_BAND
+        }
+        'a' | 'c' | 'e' | 'm' | 'n' | 'o' | 'r' | 's' | 'u' | 'v' | 'w' | 'x' | 'z' | '.' | ':'
+        | '+' | '-' | '<' | '=' | '>' | '~' => LAYOUT_BAND,
+        'g' | 'p' | 'q' | 'y' => (TAIL, high),
+        // An italic f has a tail.
+        'f' => (-0.28, TALL),
+        ',' | ';' => (-0.18, high),
+        'j' | 'J' | 'Q' | '(' | ')' | '[' | ']' | '{' | '}' | '@' => (TAIL, TALL),
+        '|' => (-0.28, 0.96),
+        '$' => (-0.15, 0.88),
+        '/' => (-0.15, TALL),
+        // Underlines are drawn at very different depths.
+        '_' | '\u{2017}' => (-0.35, high),
+        '!'..='~' => (low, TALL),
+        // An accent on top of an ascender.
+        'ĥ' | 'ĺ' => (low, 1.02),
+        '\u{A1}'..='\u{17F}' => (
+            // Cedillas and commas below reach 0.34 em.
+            if LOW_LETTERS.contains(character) {
+                -0.34
+            } else {
+                low
+            },
+            if character.is_uppercase() { 1.0 } else { 0.86 },
+        ),
+        '\u{1E00}'..='\u{1EFF}' => (-0.34, 1.1),
+        '\u{2018}'..='\u{201F}' | '\u{2020}'..='\u{2026}' | '\u{20AC}' => (TAIL, TALL),
+        // Combining marks go above a capital or below a tail.
+        '\u{300}'..='\u{36F}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' => (-0.5, 1.2),
+        _ => return None,
+    })
+}
+
+/// Width, in em, of the layout box of a glyph whose advance width is zero
+/// or negative. Enough for the box to have a direction and to be hit by a
+/// target made from it, and far too little to be seen.
+const HAIRLINE_WIDTH: f64 = 0.001;
+
+/// Below this advance width, in 1/1000 em, the width says nothing about
+/// where the ink is: a combining accent, or a font that leaves all movement
+/// to `TJ`.
+const MIN_INK_WIDTH_UNITS: f64 = 100.0;
+
+/// How far such a glyph's selection box reaches to each side of its
+/// origin, in em.
+const UNKNOWN_INK_REACH: f64 = 0.5;
+
+/// The least extent of a selection box in page space, in points. A font
+/// size or a scale of zero draws nothing, but the text is still there to be
+/// copied, so a target has to be able to hit it.
+const MIN_SELECTION_EXTENT: f64 = 0.1;
+
+/// The three things a glyph's place is used for, apart from moving the pen.
+struct GlyphBoxes {
+    quad: Quad,
+    selection: Quad,
+    trailing_gap: f64,
+}
+
+/// `advance` is the whole pen movement in text space, spacing included
+/// (ISO 32000-1 9.4.4). Font size and horizontal scaling keep their signs:
+/// with a negative one the glyph really extends the other way.
+fn place_glyph(
+    text_state: &RuntimeTextState,
+    width_units: f64,
+    advance: f64,
+    ink_band: (f64, f64),
+    text_to_page: Matrix,
+) -> GlyphBoxes {
+    let em_height = text_state.font_size;
+    let em_width = em_height * text_state.horizontal_scaling / 100.0;
+    // Not normalised: the first edge runs in the writing direction, which
+    // is what line clustering reads from it.
+    let page_quad = |(left, right): (f64, f64), (bottom, top): (f64, f64)| {
+        let (left, right) = (left * em_width, right * em_width);
+        let bottom = text_state.text_rise + bottom * em_height;
+        let top = text_state.text_rise + top * em_height;
+        Quad {
+            points: [
+                Point::new(left, bottom),
+                Point::new(right, bottom),
+                Point::new(right, top),
+                Point::new(left, top),
+            ],
+        }
+        .transform(text_to_page)
+    };
+
+    let width = width_units / 1000.0;
+    let layout_extent = if width >= HAIRLINE_WIDTH {
+        (0.0, width)
+    } else {
+        (-HAIRLINE_WIDTH, 0.0)
+    };
+    let selection_extent = if width_units >= MIN_INK_WIDTH_UNITS {
+        (0.0, width)
+    } else {
+        let reach = width.abs().max(UNKNOWN_INK_REACH);
+        (-reach, reach)
+    };
+
+    let gap = (advance - layout_extent.1 * em_width) * if em_width < 0.0 { -1.0 } else { 1.0 };
+    GlyphBoxes {
+        quad: page_quad(layout_extent, LAYOUT_BAND),
+        selection: with_min_extent(page_quad(selection_extent, ink_band)),
+        trailing_gap: gap.max(0.0) * text_to_page.a.hypot(text_to_page.b),
+    }
+}
+
+/// `quad`, or its bounding rect grown to [`MIN_SELECTION_EXTENT`] when it
+/// is too flat for any target to intersect.
+fn with_min_extent(quad: Quad) -> Quad {
+    let mut bounds = quad.bounding_rect();
+    if bounds.width >= MIN_SELECTION_EXTENT && bounds.height >= MIN_SELECTION_EXTENT {
+        return quad;
+    }
+    let pad_x = (MIN_SELECTION_EXTENT - bounds.width).max(0.0) / 2.0;
+    let pad_y = (MIN_SELECTION_EXTENT - bounds.height).max(0.0) / 2.0;
+    bounds.x -= pad_x;
+    bounds.y -= pad_y;
+    bounds.width += 2.0 * pad_x;
+    bounds.height += 2.0 * pad_y;
+    bounds.to_quad()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_text(
     context: &mut TextContext,
@@ -489,7 +689,6 @@ fn show_text(
     show_operand: ShowOperand,
     string: &pdf_objects::PdfString,
     text_state: &mut RuntimeTextState,
-    fonts: &BTreeMap<String, LoadedFont>,
     ctm: Matrix,
     page_transform: Matrix,
 ) -> PdfResult<()> {
@@ -498,84 +697,109 @@ fn show_text(
         context.pending_line_break = false;
     }
 
-    let font_name = text_state.font.clone().ok_or_else(|| {
-        PdfError::Unsupported("text-showing operator used without selected font".to_string())
-    })?;
-    let font = fonts.get(&font_name).ok_or_else(|| {
-        PdfError::Unsupported(format!("font resource /{font_name} could not be resolved"))
-    })?;
+    if string.0.is_empty() {
+        return Ok(());
+    }
+    let font = text_state.font.clone();
+    let font = match font.as_deref() {
+        Some(Ok(font)) => font,
+        Some(Err(error)) => return Err(error.clone()),
+        None => {
+            return Err(PdfError::Unsupported(
+                "text-showing operator used without selected font".to_string(),
+            ));
+        }
+    };
     let scaling = text_state.horizontal_scaling / 100.0;
+    let visible = text_state.text_render_mode != 3;
     let item_glyph_start = context.glyphs.len();
     let mut item_quad: Option<Rect> = None;
     let mut item_text = String::new();
-    let decoded_glyphs = decode_font_glyphs(font, &string.0)?;
+    let decoded_glyphs = decode_font_glyphs(&font.font, &string.0)?;
 
     for decoded in decoded_glyphs {
-        let advance = ((decoded.width_units / 1000.0) * text_state.font_size
-            + text_state.character_spacing
+        let spacing = text_state.character_spacing
             + if decoded.applies_word_spacing {
                 text_state.word_spacing
             } else {
                 0.0
-            })
-            * scaling;
-        let text_to_page = text_state
-            .text_matrix
-            .multiply(ctm)
-            .multiply(page_transform);
-        // Use heuristic ascent/descent (80%/12% of em-square) instead of the
-        // full font_size to avoid bboxes that span into adjacent text lines.
-        let font_size = text_state.font_size.max(0.0);
-        let local_rect = Rect {
-            x: 0.0,
-            y: text_state.text_rise - font_size * 0.12,
-            width: advance.max(0.0),
-            height: font_size * 0.8,
+            };
+        let advance = ((decoded.width_units / 1000.0) * text_state.font_size + spacing) * scaling;
+        let advance_units = if spacing == 0.0 {
+            decoded.width_units
+        } else {
+            decoded.width_units + 1000.0 * spacing / text_state.font_size
         };
-        let quad = local_rect.to_quad().transform(text_to_page);
-        let bbox = quad.bounding_rect();
+        let ink_band = ink_band(&decoded.text, font);
+        let boxes_at = |text_matrix: Matrix| {
+            place_glyph(
+                text_state,
+                decoded.width_units,
+                advance,
+                ink_band,
+                text_matrix.multiply(ctm).multiply(page_transform),
+            )
+        };
+        let boxes = boxes_at(text_state.text_matrix);
+        let elsewhere = text_state.other_text_matrix().map(boxes_at);
+        let bbox = boxes.quad.bounding_rect();
         item_quad = Some(match item_quad {
             Some(existing) => existing.union(&bbox),
             None => bbox,
         });
-        for character in decoded.text.chars() {
-            let visible = text_state.text_render_mode != 3;
-            context.glyphs.push(Glyph {
-                text: character,
-                bbox,
-                quad,
-                selection: quad,
-                operation_index,
-                source_form: context.current_form,
-                location: match show_operand {
-                    ShowOperand::Direct { operand_index } => GlyphLocation::Direct {
-                        operand_index,
-                        byte_start: decoded.byte_start,
-                        byte_end: decoded.byte_end,
-                    },
-                    ShowOperand::Array {
-                        operand_index,
-                        element_index,
-                    } => GlyphLocation::Array {
-                        operand_index,
-                        element_index,
-                        byte_start: decoded.byte_start,
-                        byte_end: decoded.byte_end,
-                    },
+        // A code that decodes to nothing still draws, so it still gets a
+        // glyph; its character is a placeholder nobody reads.
+        let has_text = !decoded.text.is_empty();
+        let glyph = |text: char, boxes: &GlyphBoxes, has_text: bool| Glyph {
+            text,
+            bbox: boxes.quad.bounding_rect(),
+            quad: boxes.quad,
+            selection: boxes.selection,
+            operation_index,
+            source_form: context.current_form,
+            location: match show_operand {
+                ShowOperand::Direct { operand_index } => GlyphLocation::Direct {
+                    operand_index,
+                    byte_start: decoded.byte_start,
+                    byte_end: decoded.byte_end,
                 },
-                visible,
-                width_units: decoded.width_units,
-                advance_units: decoded.width_units,
-                trailing_gap: 0.0,
-                has_text: true,
-                invocation: context.invocation.clone(),
-            });
-            if visible {
+                ShowOperand::Array {
+                    operand_index,
+                    element_index,
+                } => GlyphLocation::Array {
+                    operand_index,
+                    element_index,
+                    byte_start: decoded.byte_start,
+                    byte_end: decoded.byte_end,
+                },
+            },
+            visible,
+            width_units: decoded.width_units,
+            advance_units,
+            trailing_gap: boxes.trailing_gap,
+            has_text,
+            invocation: context.invocation.clone(),
+        };
+        // The same bytes at the place another renderer draws them. Without
+        // text it stays out of display and search, and a target on either
+        // place removes the bytes.
+        if let Some(elsewhere) = &elsewhere {
+            context
+                .glyphs
+                .push(glyph(char::REPLACEMENT_CHARACTER, elsewhere, false));
+        }
+        let characters = decoded
+            .text
+            .chars()
+            .chain((!has_text).then_some(char::REPLACEMENT_CHARACTER));
+        for character in characters {
+            context.glyphs.push(glyph(character, &boxes, has_text));
+            if visible && has_text {
                 context.text.push(character);
                 item_text.push(character);
             }
         }
-        text_state.text_matrix = Matrix::translate(advance, 0.0).multiply(text_state.text_matrix);
+        text_state.advance_pen(advance);
     }
 
     if !item_text.is_empty() {

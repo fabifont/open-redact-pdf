@@ -6,21 +6,9 @@ This document describes how this engine loads fonts, tracks text state, computes
 
 ## 1. Font loading
 
-Font loading is performed once per page before content stream interpretation begins. The entry point is:
+A font is loaded when `Tf` or `gs` selects it. `ResourceScopes` (`font/scope.rs`) holds the resource dictionaries of the page and of the Forms being drawn, and finds the font a name means at that point. Each font dictionary is loaded once per page, whatever names and references lead to it.
 
-```rust
-pub fn load_fonts(
-    file: &PdfFile,
-    resources: &PdfDictionary,
-) -> (BTreeMap<String, LoadedFont>, ExtGStateFontMap)
-```
-
-The function returns two maps:
-
-- **`BTreeMap<String, LoadedFont>`**: the primary font map, keyed by the font resource name as it appears in the content stream (e.g., `"F1"`).
-- **`ExtGStateFontMap`**: a secondary map for fonts referenced through ExtGState entries, described below.
-
-A font that cannot be laid out loads as `LoadedFont::Refused`, which holds the error. Showing text with it raises that error; having it in the resources does not. Browsers write Type3 fonts into the resources of pages that hardly use them, so refusing on load would refuse pages the engine can redact.
+The text state then holds the font itself (`SelectedFont`), not its name, because `/F1` of a Form and `/F1` of the page can be different fonts. A font that cannot be loaded is held as its error. The error is raised when text is shown with the font, so an unsupported font that shows nothing does not refuse the page. Browsers write Type3 fonts into the resources of pages that hardly use them, so refusing on load would refuse pages the engine can redact.
 
 ### Simple fonts (Type1, MMType1, TrueType)
 
@@ -78,23 +66,23 @@ Vertical-mode CMaps (`-V` variants) and registry-keyed CMaps such as `90ms-RKSJ-
 
 ### ExtGState fonts
 
-The `gs` operator in a content stream sets the current graphics state from a named ExtGState resource. ExtGState entries can include a `Font` array that overrides the current font and size. Because `gs` can appear anywhere in the stream — including before `BT` — fonts referenced this way must be pre-loaded.
-
-At load time, the engine scans all ExtGState entries in the page resources. For each entry that contains a `Font` array, it loads the referenced font (as an error to raise later, if it cannot be laid out) and stores it under a synthetic key of the form `"__gs:GS1"` (where `GS1` is the ExtGState resource name). The `__gs:` prefix guarantees no collision with normal font resource names.
-
-At interpretation time, when a `gs` operator is encountered, the engine looks up the ExtGState font map by the ExtGState name and, if a font entry is found, sets `text_state.font` to the synthetic key.
+An ExtGState entry can carry a `/Font` array with a font and a size, and `gs` then selects both. An entry without `/Font` leaves the current font alone. An entry whose font is missing, unsupported or malformed selects an unusable font: text shown with it is refused. Ghostscript and poppler keep the previous font in some of these cases and pdf.js uses a substitute, so there is no position the engine could rely on.
 
 ### Form XObjects
 
-When the interpreter hits a `Do` operator naming an XObject with `/Subtype /Form`, it recurses into the Form's own content stream. The Form is treated as an implicit `q/Q` pair: the current CTM and text state are saved, the Form's `Matrix` is pre-multiplied into the CTM, the Form's own `Resources.Font` and `Resources.ExtGState` are loaded (falling back to the caller's `Resources` for any names the Form does not declare), and the Form's operations are fed through the same per-operator match used for the page. When the Form returns, the saved CTM and text state are restored.
+When the interpreter hits a `Do` operator naming an XObject with `/Subtype /Form`, it runs the Form's content stream with a copy of the graphics state, the Form's `/Matrix` in front of the CTM, and a save stack of its own. Nothing the Form changes reaches the caller, and an unbalanced `q` or `Q` on either side stays there (ISO 32000-1 §8.10.1). Text the Form shows without a `Tf` uses the font the caller selected.
 
-Cycles — a Form `Do`-ing itself, or two Forms referencing each other — are broken by a `BTreeSet<ObjectRef>` of Forms currently being rendered. Recursion is additionally capped at `MAX_FORM_XOBJECT_DEPTH = 16` to keep pathological or adversarial documents from driving the interpreter into unbounded recursion.
+Names are looked up in the Form's `/Resources` first and then in its callers'. A Form's own entry hides the caller's, even when it lacks the part that is asked for. The fallback is not legal (§7.8.3), but Ghostscript and poppler draw what it finds; pdf.js does not. A Form without `/Resources` uses the caller's.
+
+Each glyph records the Form that shows it (`source_form`) and the placement: `invocation` lists the operation index of every `Do` on the way, outermost first.
+
+Cycles — a Form `Do`-ing itself, or two Forms referencing each other — are broken by a `BTreeSet<ObjectRef>` of Forms currently being rendered. Forms nested more than `MAX_FORM_XOBJECT_DEPTH = 16` deep are refused with an `Unsupported` error, because text that was skipped could be neither found nor removed.
 
 Image XObjects and XObjects with an unknown subtype are skipped silently at this layer — they carry no text.
 
 ### Indirect references on the extraction path
 
-Every entry the extraction walk reads may be spelled as a direct object or as an indirect reference, and the choice between them is a writer's habit that says nothing about the page. So the walk resolves each one through the file before reading it: the `Resources.XObject` map and a Form stream dictionary's `/Subtype` and `/Matrix`; a font dictionary's `/Subtype`, `/BaseFont`, `/FirstChar`, `/LastChar`, `/Widths`, `/FontDescriptor` with its `/MissingWidth`, `/Ascent` and `/Descent`, and `/Encoding` (a name and a dictionary are both legal there, behind a reference or not), an encoding dictionary's `/BaseEncoding` and `/Differences`, an ExtGState `/Font` array and the size inside it, a Type 0 font's `/DescendantFonts` and the descendant's `/Subtype`, `/DW`, and `/W`, and a `/FontFile3` program's `/Subtype`.
+Every entry the extraction walk reads may be spelled as a direct object or as an indirect reference, and the choice between them is a writer's habit that says nothing about the page. So the walk resolves each one through the file before reading it: the `Resources.XObject` map and a Form stream dictionary's `/Subtype` and `/Matrix`; a font dictionary's `/Subtype`, `/BaseFont`, `/FirstChar`, `/LastChar`, `/Widths`, `/FontDescriptor` with its `/MissingWidth`, `/Ascent`, `/Descent` and `/FontBBox`, and `/Encoding` (a name and a dictionary are both legal there, behind a reference or not), an encoding dictionary's `/BaseEncoding` and `/Differences`, an ExtGState `/Font` array and the size inside it, a Type 0 font's `/DescendantFonts` and the descendant's `/Subtype`, `/DW`, and `/W`, and a `/FontFile3` program's `/Subtype`.
 
 Resolution reaches inside two arrays as well. A `/Widths` element behind a reference is legal, and one that is not resolved would refuse a page every viewer shows. `/Differences` is worse: the array is positional, so an unreadable element that left the running code untouched would hand every later name to the wrong code and extract a byte the page draws as one character as a different, perfectly searchable one. An element that is still unreadable after resolution therefore ends the run there rather than shifting it.
 
@@ -122,14 +110,14 @@ The `RuntimeTextState` struct holds all text-related parameters that affect glyp
 | `text_rise` | `f64` | Baseline shift for superscripts/subscripts |
 | `horizontal_scaling` | `f64` | Horizontal stretch factor, percent (default 100) |
 | `leading` | `f64` | Line spacing used by `T*` and `TD` |
-| `font` | `Option<String>` | Current font resource name |
+| `font` | `Option<SelectedFont>` | Current font, or the error that loading it gave |
 | `text_render_mode` | `i64` | Rendering mode (3 = invisible) |
 
 ### Operator effects on text state
 
 **`BT` (Begin Text):** Resets `text_matrix` and `line_matrix` to the identity matrix. **Does not reset font, size, spacing, or any other field.** This is the behavior specified in ISO 32000. Many implementations incorrectly reset the full text state on `BT`; this engine does not, because fonts set via `gs` before `BT` must survive into the text block.
 
-**`Tf /FontName size`:** Sets `font` to `FontName` and `font_size` to `size`.
+**`Tf /FontName size`:** Sets `font` to the font `FontName` means in the current scope and `font_size` to `size`.
 
 **`Tm a b c d e f`:** Sets both `text_matrix` and `line_matrix` to the given matrix. This is an absolute assignment, not a relative advance. Both matrices become equal.
 
@@ -171,27 +159,32 @@ advance = ((width_units / 1000.0) * font_size + char_spacing + word_spacing_if_s
 
 `word_spacing` is added only for the single-byte character code 32, per PDF 32000-1 §9.3.3. The rule keys on the *code*, not on the decoded character: a simple font whose `/Differences` array remaps code 32 to some other glyph still receives word spacing, and a composite glyph does only when an embedded CMap reads the one byte 32 as a code, because the predefined CMaps (`Identity-H`, `*-UCS2-H`, `*-UTF16-H`) are all two-byte. Each `DecodedGlyph` carries this as an `applies_word_spacing` flag set at decode time, so the advance expression never has to inspect the decoded text.
 
-**2. Build the local rectangle.**
+**2. Build the boxes.** `place_glyph` keeps three things apart that look like one rectangle.
 
-```
-local_rect = Rect {
-    x:      0.0,
-    y:      text_rise - font_size * 0.12,
-    width:  advance,
-    height: font_size * 0.8,
-}
-```
+| Field | Question it answers | Extent along the writing direction |
+|---|---|---|
+| `quad` | Where is the letter, for search, line clustering and callers? | the font's advance width, without `Tc` and `Tw` |
+| `selection` | Does a target remove it? | the same, or 0.5 em to each side of the origin when the advance width is under 0.1 em |
+| `trailing_gap` | Where is the pen afterwards? | from the end of `quad` to the next pen position: `Tc`, `Tw`, and the whole advance of a glyph without a usable width. Zero when a negative `Tc` leaves the pen inside `quad`, because a word break is measured from the ink |
 
-The height covers 80% of the font size, starting 12% below the baseline. This heuristic keeps bounding boxes from overlapping adjacent lines without requiring actual ascender/descender metrics from the font file. Parsing font metric tables (head, hhea, OS/2) is outside MVP scope.
+`quad` covers the band from 12% below to 68% above the baseline. The band keeps the boxes of adjacent rows apart without needing the font's metrics.
+
+`selection` is as high as the ink can be. `ink_band` tells the height by the character: the tail of a `g` reaches 24% below the baseline, a capital 76% above it, an accented capital 100%, an underscore 35% below. The figures come from the outlines of 98 Latin text fonts; what still sticks out of them does so by less than 10%, apart from the swashes of script fonts. One band for the whole font would have to hold all of these, and a target would then remove letters from the rows above and below. Two cases get more:
+
+- A character outside the Latin repertoire, or a code without a character, gets 30% below to 100% above, widened to the font's `/Descent` and `/Ascent` when they are known.
+- Every glyph of a font of large delimiters and integrals gets the font's whole extent, because the character says nothing there: the integrals of the TeX font CMEX10 hang 2.2 em below the baseline, and its sum has the code of a "P". `FontExtent::tall_ink` knows such a font by its line metrics: a `/Descent` or `/Ascent` beyond -0.5 or 1.2 em, or an `/Ascent` under 0.4 em (pdfTeX writes 0.04). Without these entries a `/FontBBox` beyond -1.0 or 1.5 em decides.
+
+`/FontBBox` alone is not enough. It is the union over all glyphs, and one odd glyph sets it: text fonts with many symbols or scripts, CJK fonts among them, state 2 em and more. When their line metrics are those of a text font, only sums, integrals, radicals and pieces of brackets, told by their character, reach over the whole box.
+
+The signs of the font size and of `Tz` are kept. A negative size turns the glyph around, so its box lies on the other side of the origin, and the first edge of `quad` still runs in the writing direction.
+
+An advance width of zero or less says nothing about the ink. Accents have one, and so do fonts that leave all movement to `TJ`. Such a glyph gets a hairline `quad` that ends at its origin, which has a direction and can be hit by a target made from it, and a wide `selection`. A selection box also has a minimum extent of 0.1 pt in page space, so text of size 0 can be removed: it draws nothing, but other readers still extract it.
+
+A code whose `/ToUnicode` entry is empty gets one glyph with `has_text: false`. Display and search leave it out. Redaction removes it, because it still draws. The second glyph for text after a `Q` inside `BT … ET` is of the same kind (see `05-graphics-state.md §5`).
 
 **3. Transform to page space.**
 
-```rust
-let text_to_page = text_state.text_matrix.multiply(ctm).multiply(page_transform);
-let quad = local_rect.to_quad().transform(text_to_page);
-```
-
-`text_to_page` is computed once per text-showing operation (not per glyph), since `text_matrix` and `ctm` are constant across a single `Tj` or `TJ` call.
+The corners go through `text_matrix × ctm × page_transform`. They are not normalized, so rotation, skew and mirroring survive.
 
 **4. Advance the text matrix.**
 
@@ -298,9 +291,9 @@ All other operators are ignored. Unknown operators do not produce errors; conten
 
 **`q`/`Q` save and restore text state.** The PDF specification (ISO 32000-1 §8.4.2) includes the text state parameters as part of the graphics state saved by `q` and restored by `Q`. Not saving them means a font or size change inside a `q`/`Q` block leaks out, or a font set before `q` is lost after `Q`. Either corruption produces wrong glyphs or missing text in extraction output.
 
-**80%/12% heuristic for ascent/descent.** The geometrically correct approach would parse the font's `hhea`, `OS/2`, or `FontBBox` entries and use actual ascender/descender values. This is complex, requires handling multiple font formats (Type1, TrueType, CFF), and has a high implementation cost relative to MVP goals. The heuristic produces bounding boxes that are correct enough for search intersection and redaction coverage without false overlaps into adjacent lines for normal body text.
+**A fixed band for layout, a band by character for removal.** Line clustering and search need boxes that stay apart, and removal needs boxes that miss no ink. No single band does both. The figures for removal were measured on common Latin text fonts, not on the embedded font program, which is not parsed.
 
-**Synthetic `__gs:` prefix for ExtGState fonts.** The `Font` resources and ExtGState resources in a PDF share no namespace collision in practice, but the engine uses a single font map. A string prefix is the simplest mechanism that avoids any possible collision with a real font name of the form `GS1` (which a PDF generator could produce).
+**The text state holds a font and not a name.** A name means something only inside one resource dictionary. Looking it up again inside a Form gives another font, other widths, and a target that misses the text.
 
 ---
 

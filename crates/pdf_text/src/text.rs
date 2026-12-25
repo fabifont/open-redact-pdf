@@ -70,11 +70,16 @@ pub struct Glyph {
     pub text: char,
     pub bbox: Rect,
     /// The glyph's layout box, which is what callers see and what line
-    /// clustering and search measure.
+    /// clustering and search measure: the advance width of the font by a
+    /// fixed band, without the character and word spacing that follow. The
+    /// first edge runs in the writing direction, also for a negative font
+    /// size or horizontal scaling. A glyph whose advance width is zero or
+    /// negative gets a hairline that ends at its origin.
     pub quad: Quad,
-    /// The region redaction tests against the targets. Equal to `quad` for
-    /// every glyph today; it is its own field so the removal test can cover
-    /// more than the layout box without moving a search highlight.
+    /// The region redaction tests against the targets. It covers `quad`,
+    /// always has an area, is as high as the ink of its character can be,
+    /// and is wider than `quad` where the advance width says nothing about
+    /// the ink.
     pub selection: Quad,
     pub operation_index: usize,
     pub location: GlyphLocation,
@@ -87,17 +92,23 @@ pub struct Glyph {
     pub width_units: f64,
     /// The pen movement this glyph is worth in a `TJ` array, in 1/1000 em:
     /// the number a kern-compensating mode negates to hold the glyph's
-    /// place. Equal to `width_units` today, so character and word spacing
-    /// are not in it yet.
+    /// place. The advance width plus the character spacing and, where it
+    /// applies, the word spacing that follow the glyph. Horizontal scaling
+    /// is not in it, because it scales a `TJ` number just the same. Not
+    /// finite when the font size is zero and the spacing is not: no `TJ`
+    /// number moves the pen then.
     pub advance_units: f64,
-    /// Page-space distance along the advance direction from the end of
-    /// `quad` to the next pen position. Zero today, because `quad` still
-    /// spans the character and word spacing that follow the glyph.
+    /// Page-space distance along the writing direction from the end of
+    /// `quad` to the next pen position: the character and word spacing, and
+    /// whatever the advance of a glyph without a usable width is worth.
+    /// Zero when the pen ends up before the end of `quad`, because a word
+    /// break is measured from the ink, not from where a negative `Tc` left
+    /// the pen.
     pub trailing_gap: f64,
-    /// False when the code decodes to no character at all. Such a glyph
-    /// still draws and still has to be removable, but `text` is then
-    /// meaningless and display and search leave it out. Always true today:
-    /// the interpreter does not emit a glyph for such a code yet.
+    /// False when the code decodes to no character at all, for example
+    /// because its `/ToUnicode` entry is empty. Such a glyph still draws
+    /// and still has to be removable, but `text` is then meaningless and
+    /// display and search leave it out.
     pub has_text: bool,
     /// When `Some`, the glyph originated inside a Form XObject invoked by
     /// `Do` on the page's content stream. `operation_index` and `location`
@@ -106,8 +117,9 @@ pub struct Glyph {
     /// corresponding Form object, decode its stream, and mutate the
     /// operations of the *Form*, not the page.
     pub source_form: Option<ObjectRef>,
-    /// Not recorded yet: empty for every glyph, including one drawn by a
-    /// Form, so nothing may read it before the interpreter fills it in.
+    /// Which placement of `source_form` drew the glyph. Glyphs of two
+    /// placements share `source_form`, `operation_index` and `location`,
+    /// and differ here.
     pub invocation: InvocationPath,
 }
 

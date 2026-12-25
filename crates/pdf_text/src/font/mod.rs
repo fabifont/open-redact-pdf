@@ -68,10 +68,6 @@ pub(crate) struct CompositeFont {
 pub(crate) enum LoadedFont {
     Simple(SimpleFont),
     Composite(CompositeFont),
-    /// A font this engine cannot lay out, and why. A page may name such a
-    /// font without ever showing text in it, so the error waits for the
-    /// first code that is shown.
-    Refused(PdfError),
 }
 
 #[derive(Debug, Clone)]
@@ -87,15 +83,13 @@ pub(crate) struct DecodedGlyph {
     pub(crate) applies_word_spacing: bool,
 }
 
-/// Loads one font dictionary. A font that cannot be laid out loads as
-/// [`LoadedFont::Refused`]: it is showing text with it that fails, not
-/// having it in the resources.
+/// Loads one font dictionary. The caller keeps the error of a font that
+/// cannot be laid out until text is shown with it.
 pub(crate) fn load_single_font(file: &PdfFile, font_dict: &PdfDictionary) -> PdfResult<LoadedFont> {
     let name = resolved_entry(file, font_dict, "BaseFont")
         .and_then(PdfValue::as_name)
         .unwrap_or("");
-    Ok(read_font(file, font_dict, name)
-        .unwrap_or_else(|error| LoadedFont::Refused(name_the_font(name, error))))
+    read_font(file, font_dict, name).map_err(|error| name_the_font(name, error))
 }
 
 fn name_the_font(name: &str, error: PdfError) -> PdfError {
@@ -267,7 +261,6 @@ pub(crate) fn decode_font_glyphs(font: &LoadedFont, bytes: &[u8]) -> PdfResult<V
             })
             .collect(),
         LoadedFont::Composite(font) => decode_composite_glyphs(font, bytes),
-        LoadedFont::Refused(error) => Err(error.clone()),
     }
 }
 

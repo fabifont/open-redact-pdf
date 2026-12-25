@@ -41,7 +41,7 @@ Spec references use ISO 32000-1:2008 section numbers.
 | Embedded CMaps | ISO 32000 9.7.5.3, 9.7.6.2 | `crates/pdf_text/src/font/cmap.rs` | `CodeMap`, `read_encoding_cmap` |
 | ToUnicode | ISO 32000 9.10.3 | `crates/pdf_text/src/font/cmap.rs` | `parse_to_unicode_cmap` |
 | CID widths | ISO 32000 9.7.4.3 | `crates/pdf_text/src/font/mod.rs` | `parse_cid_widths` |
-| ExtGState | ISO 32000 8.4.5 | `crates/pdf_text/src/font/scope.rs`, `interpret.rs` | `ExtGStateFontMap`, `gs` operator handler |
+| ExtGState | ISO 32000 8.4.5 | `crates/pdf_text/src/font/scope.rs`, `interpret.rs` | `ResourceScopes::graphics_state_font`, `gs` operator handler |
 | Inline images | ISO 32000 8.9.7 | `crates/pdf_content/src/content.rs` | `capture_inline_image` |
 | XObjects | ISO 32000 8.8 | `crates/pdf_redact/src/forms.rs` | `load_xobjects`, `XObjectKind` |
 | Annotations | ISO 32000 12.5 | `crates/pdf_redact/src/annotations.rs` | `remove_annotations` |

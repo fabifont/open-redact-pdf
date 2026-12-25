@@ -156,9 +156,9 @@ pub struct GlyphInfo {
 }
 ```
 
-- `text`: the glyph's decoded text, a single character in the supported subset, held as a `String` so the type survives future decoding that maps one glyph to several characters.
+- `text`: the glyph's decoded text, a single character in the supported subset, held as a `String` so the type survives future decoding that maps one glyph to several characters. Empty when the font says the code has no text; the glyph still draws and is still removed under a target. Also empty for the second entry of a glyph that renderers draw in two different places, which happens after a `Q` inside a text object.
 - `bbox`: axis-aligned bounds in normalized page space.
-- `quad`: the glyph's four corners, which unlike `bbox` keep the rotation and skew of the text matrix.
+- `quad`: the glyph's four corners, which unlike `bbox` keep the rotation and skew of the text matrix. Its width is the font's advance width: character and word spacing after the glyph are not in it. The first edge runs in the writing direction.
 - `visible`: false when the glyph was drawn in text rendering mode 3 (invisible), as in the text layer of a scanned page. Invisible glyphs are reported because redaction still has to remove them, but they are excluded from extracted text and from search results.
 - `width_units`: raw advance width in 1/1000 em font units, before the text matrix, font size, and horizontal scaling are applied.
 

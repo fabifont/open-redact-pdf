@@ -52,13 +52,13 @@ The `Encoding` table inside a font program rather than inside the PDF font dicti
 The mapping from byte values in a string operand to glyph codes. Simple fonts use a single-byte encoding; this engine supports `WinAnsiEncoding`, `MacRomanEncoding`, and `StandardEncoding` fully, plus `/Encoding` dictionaries with a `/Differences` array resolved through an Adobe Glyph List subset, plus the **built-in encoding** of an embedded Type1C font program when the font dictionary names no base encoding. Composite fonts use multi-byte encodings; this engine supports `Identity-H` only.
 
 ### ExtGState
-A named graphics state parameter dictionary stored in the page's `/Resources/ExtGState` subdictionary. Applied with the `gs` operator. Can carry a `Font` array that sets the current font and size; the engine pre-loads these fonts at page initialization. See `06-text-system.md §1`.
+A named graphics state parameter dictionary stored in the page's `/Resources/ExtGState` subdictionary. Applied with the `gs` operator. Can carry a `Font` array that sets the current font and size; the engine loads the font when `gs` selects it. See `06-text-system.md §1`.
 
 ### Filter
 A compression or encoding algorithm applied to a **stream**'s raw bytes. Multiple filters can be chained (e.g. `[/ASCII85Decode /FlateDecode]`). The engine supports `FlateDecode`, `ASCII85Decode`, `ASCIIHexDecode`, `LZWDecode` (with `DecodeParms /EarlyChange`), and `RunLengthDecode` in any order, plus `CCITTFaxDecode` as the last filter of such a chain; any other filter causes `decode_stream` to return an explicit `PdfError::Unsupported`. `DCTDecode` is the one codec read outside `decode_stream`, by the image mask path over the raw stream bytes.
 
 ### Font descriptor
-A dictionary associated with a font object that describes global font metrics and properties: `FontBBox`, `Ascent`, `Descent`, `CapHeight`, `Flags`, and a reference to the embedded font program. This engine does not parse font descriptor metrics; glyph height is estimated by heuristic. The only entry it follows is `/FontFile3`, and only to read a Type1C program's **built-in encoding**. See `06-text-system.md §3`.
+A dictionary associated with a font object that describes global font metrics and properties: `FontBBox`, `Ascent`, `Descent`, `CapHeight`, `Flags`, and a reference to the embedded font program. This engine reads `/MissingWidth` for codes outside `/Widths`, and `/FontFile3`, but only to read a Type1C program's **built-in encoding**. `/Ascent`, `/Descent` and `/FontBBox` tell it whether a font is one of large delimiters, and how far below and above the baseline the box tested for removal reaches where the character does not say. The box search and callers see does not depend on them. See `06-text-system.md §3`.
 
 ### Form XObject
 A self-contained reusable content unit stored as a **stream** with its own operators, resources, and coordinate space. Invoked with the `Do` operator. Text extraction and search recurse into Form XObjects (applying the Form's `Matrix` to the CTM and preferring the Form's `Resources` over the page's). Redaction is intersection-aware and copy-on-write: when the Form's `BBox × Matrix × CTM` does not overlap any target, the Form is left alone; when it does, the engine allocates a per-page copy and rewrites targeted text glyphs and vector paint. Nested Forms are handled recursively up to depth 8, with each outer Form's `Resources.XObject` repointed at the redacted inner copy. Over-depth recursion and intersecting Image XObjects inside Forms fail explicitly. Pages sharing the originals remain unaffected. See `06-text-system.md §1` and `09-redaction-pipeline.md §6`.
@@ -215,7 +215,7 @@ A four-point polygon in **normalized page space** representing the bounding para
 A LIFO stack of **graphics state** snapshots managed by `q` and `Q` operators. In `pdf_text`, both the **CTM** and the **text state** are pushed; in `pdf_redact`, only the CTM is pushed. Implemented as `Vec` to guarantee LIFO order.
 
 ### Kern compensation
-The technique of converting a `Tj` string to a `TJ` array when glyphs are removed, inserting negative kern adjustments equal to the removed glyphs' advance widths. Preserves horizontal text positioning so that surrounding text does not shift after removal. See `09-redaction-pipeline.md §4`.
+The technique of converting a `Tj` string to a `TJ` array when glyphs are removed, inserting negative kern adjustments equal to the removed glyphs' advance widths and the character and word spacing after them. Preserves horizontal text positioning so that surrounding text does not shift after removal. See `09-redaction-pipeline.md §4`.
 
 ### Normalized page space
 The engine's canonical coordinate space for all glyph quads, match rectangles, and redaction targets. Origin is at the corner of the **CropBox**; page rotation is already applied; all coordinates are non-negative. Produced by applying the **page transform** to user-space coordinates. See `05-graphics-state.md §1`.
@@ -274,9 +274,6 @@ The read-only refusal that runs before any mutation in `apply_redactions`: `scan
 
 ### Strip mode
 A **redaction mode** in which targeted glyph bytes are physically removed from the content stream with no kern compensation and no overlay. Surrounding text shifts left to fill the gap. Use only when layout preservation is not required.
-
-### Synthetic font key
-The font map key format `__gs:NAME` used for fonts loaded via **ExtGState** entries, where `NAME` is the ExtGState resource name. The `__gs:` prefix prevents collision with normal font resource names. See `06-text-system.md §1`.
 
 ### Text state
 The collection of text-rendering parameters that persist across text objects: font, font size, character spacing, word spacing, horizontal scaling, leading, text rise, and text rendering mode. Part of the graphics state; saved and restored by `q`/`Q`. Represented as **`RuntimeTextState`** in `pdf_text`. See `06-text-system.md §2`.

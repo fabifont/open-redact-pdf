@@ -68,9 +68,13 @@ pub struct PageText {
 pub struct GlyphInfo {
     /// The glyph's decoded text. A single character in the supported
     /// subset, held as a `String` so the type survives future decoding
-    /// that maps one glyph to several characters.
+    /// that maps one glyph to several characters. Empty when the font says
+    /// the code has no text, and for the second place of a glyph that
+    /// renderers draw in two; a target there still removes the glyph.
     pub text: String,
-    /// Axis-aligned bounds of the glyph in normalized page space.
+    /// Axis-aligned bounds of the glyph in normalized page space. As wide
+    /// as the font's advance: character and word spacing after the glyph
+    /// are not in it.
     pub bbox: Rect,
     /// The glyph's four corners in normalized page space, which unlike
     /// [`GlyphInfo::bbox`] keep the rotation and skew of the text matrix.

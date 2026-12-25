@@ -217,7 +217,7 @@ pub(crate) fn redact_intersecting_forms(
     // MAX_FORM_REDACTION_DEPTH.
     let mut intersecting: Vec<(String, ObjectRef)> = Vec::new();
     let mut ctm = Matrix::identity();
-    let mut ctm_stack = StateStack::resetting_to(Matrix::identity());
+    let mut ctm_stack = StateStack::new();
     for operation in operations {
         match operation.operator.as_str() {
             "q" => ctm_stack.push(ctm),
@@ -251,7 +251,7 @@ pub(crate) fn redact_intersecting_forms(
     // We do the walk again because the mutable recursive calls below require
     // exclusive &mut to file.
     let mut walk_ctm = Matrix::identity();
-    let mut walk_stack = StateStack::resetting_to(Matrix::identity());
+    let mut walk_stack = StateStack::new();
     let mut invocation_ctms: BTreeMap<ObjectRef, Matrix> = BTreeMap::new();
     for operation in operations {
         match operation.operator.as_str() {
@@ -376,7 +376,7 @@ fn redact_form_xobject(
     let mut inner_invocation_ctms: BTreeMap<ObjectRef, Matrix> = BTreeMap::new();
     {
         let mut ctm = form_invocation_ctm;
-        let mut stack = StateStack::resetting_to(form_invocation_ctm);
+        let mut stack = StateStack::new();
         for operation in &parsed.operations {
             match operation.operator.as_str() {
                 "q" => stack.push(ctm),

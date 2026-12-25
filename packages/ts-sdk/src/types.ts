@@ -153,9 +153,17 @@ export type TextItem = {
  * for every page up front.
  */
 export type Glyph = {
-  /** The glyph's decoded text, a single character in the supported subset. */
+  /**
+   * The glyph's decoded text, a single character in the supported subset.
+   * Empty when the font says the code has no text, and for the second
+   * place of a glyph that renderers draw in two; a target there still
+   * removes the glyph.
+   */
   text: string;
-  /** Axis-aligned bounds of the glyph. */
+  /**
+   * Axis-aligned bounds of the glyph. As wide as the font's advance:
+   * character and word spacing after the glyph are not in it.
+   */
   bbox: { x: number; y: number; width: number; height: number };
   /** The glyph's four corners, which unlike `bbox` keep rotation and skew. */
   quad: [Point, Point, Point, Point];
