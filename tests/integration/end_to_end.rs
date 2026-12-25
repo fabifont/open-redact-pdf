@@ -545,8 +545,8 @@ fn wide_gaps_inside_one_line_split_the_match_instead_of_being_painted_over() {
         spread_matches[0].quads[0],
         [
             (72.0, 618.56),
-            (110.4, 618.56),
-            (110.4, 628.16),
+            (98.4, 618.56),
+            (98.4, 628.16),
             (72.0, 628.16),
         ],
         "tc-spread-items \"PR T\"",
