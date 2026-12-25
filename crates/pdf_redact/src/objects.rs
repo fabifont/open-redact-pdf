@@ -5,6 +5,59 @@ use std::collections::BTreeSet;
 
 use pdf_objects::{ObjectRef, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
 
+/// What the per-page work displaced, gathered while the pages are
+/// rewritten and swept once after the last one.
+#[derive(Default)]
+pub(crate) struct Displaced {
+    /// Collect object refs to remove AFTER the loop so shared objects (e.g. a
+    /// logo XObject used on every page) remain available while processing all
+    /// pages.
+    pub(crate) xobject_removals: Vec<(PdfDictionary, Vec<String>)>,
+    pub(crate) content_removals: Vec<ObjectRef>,
+    /// Everything a copy-on-write rewrite displaced on at least one page,
+    /// whatever kind it is: original Image XObjects, the alpha streams
+    /// they pointed at, original Form XObjects (outer and nested), and
+    /// every resource dictionary a rewrite cloned past, on a page or
+    /// inside a Form. After all per-page work finishes we re-check
+    /// whether any live reference still reaches each of them and drop the
+    /// unreachable ones from `file.objects`. This prevents the writer
+    /// from emitting an original as a dangling indirect object, whether
+    /// it dangles on its own or behind a resource dictionary nothing
+    /// reads any more: unmasked pixels for an image, unredacted
+    /// operations for a Form.
+    pub(crate) cowed_originals: BTreeSet<ObjectRef>,
+    /// Every original a copy-on-write rewrite replaced, with the page and
+    /// names that reached it, so the sweep's outcome can be reported per
+    /// object.
+    pub(crate) originals: Vec<DisplacedOriginal>,
+}
+
+impl Displaced {
+    pub(crate) fn sweep(self, file: &mut PdfFile, warnings: &mut Vec<String>) -> PdfResult<()> {
+        // Now remove deferred objects — no page will need them again
+        for (resources, names) in &self.xobject_removals {
+            remove_neutralized_xobjects(file, resources, names)?;
+        }
+        let mut removed_refs = BTreeSet::new();
+        for old_ref in self.content_removals {
+            if removed_refs.insert(old_ref) {
+                file.objects.remove(&old_ref);
+            }
+        }
+
+        // Drop every original a copy-on-write rewrite replaced, image or
+        // Form, that no live page, Form or resource dictionary reaches any
+        // more. Without this the writer would emit each original alongside
+        // its copy, leaving the redacted pixels or the redacted operations
+        // recoverable from the saved bytes.
+        if !self.cowed_originals.is_empty() {
+            prune_unreferenced_objects(file, &self.cowed_originals);
+        }
+        report_surviving_originals(file, &self.originals, warnings);
+        Ok(())
+    }
+}
+
 /// One copy-on-write replacement this apply made, recorded so the
 /// sweep's outcome can be reported against the names the caller knows.
 pub(crate) struct DisplacedOriginal {

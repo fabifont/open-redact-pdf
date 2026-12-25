@@ -5,14 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::content::{matrix_from_operands, operand_name};
 use crate::forms::{XObjectKind, load_xobjects};
-use crate::objects::write_page_resources_inline;
+use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, write_page_resources_inline};
+use crate::redact::ApplyReport;
 use pdf_content::{Operation, parse_page_contents};
 use pdf_graphics::{Color, Matrix, Rect, StateStack};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue,
 };
-use pdf_targets::NormalizedPageTarget;
+use pdf_targets::{NormalizedPageTarget, NormalizedRedactionPlan, UnsupportedImageFallback};
 
 /// One image stream and everything a single page asks of it: the pixel
 /// rectangles to mask, the resource names that reach it, and the sweep
@@ -998,6 +999,127 @@ fn clip_rect(a: Rect, b: Rect) -> Option<Rect> {
         width: max_x - x,
         height: max_y - y,
     })
+}
+
+/// The image step of one page: drops the images a target covers and masks
+/// the ones it covers in part.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn redact_page_images(
+    file: &mut PdfFile,
+    pages: &mut [PageInfo],
+    page_index: usize,
+    operations: &mut [Operation],
+    targets: &[&NormalizedPageTarget],
+    page_transform: Matrix,
+    xobjects: &BTreeMap<String, XObjectKind>,
+    redacted_form_names: &BTreeSet<String>,
+    plan: &NormalizedRedactionPlan,
+    report: &mut ApplyReport,
+    displaced: &mut Displaced,
+) -> PdfResult<()> {
+    let outcome = neutralize_image_operations(
+        operations,
+        targets,
+        page_transform,
+        xobjects,
+        redacted_form_names,
+        plan.fill_color,
+    )?;
+    report.image_draws_removed += outcome.removed_count;
+    report.image_draws_removed_unsupported += outcome.removed_unsupported_count;
+    report.image_draws_masked += outcome.masked_count;
+    if outcome.removed_count > 0 {
+        report.warnings.push(format!(
+            "page {page_index}: intersecting images were removed at invocation level"
+        ));
+    }
+    if outcome.removed_unsupported_count > 0 {
+        report.warnings.push(format!(
+            "page {page_index}: image(s) {} removed entirely instead of partially masked \
+             (geometry could not be computed)",
+            outcome.unsupported_names.join(", ")
+        ));
+    }
+
+    // Apply pending partial-mask rewrites via copy-on-write so any
+    // other page that shares the same image stream is unaffected.
+    // Multiple `Do` invocations of the same Image XObject on a
+    // single page are grouped by `original_ref` so all of their
+    // pixel rectangles land in one masked COW copy — without
+    // grouping, the last `rewire_page_xobject` would clobber
+    // earlier masks. On Unsupported (image format outside the
+    // supported subset) every name in the group falls back to
+    // whole-invocation neutralization.
+    let mut partial_mask_fallback_names: Vec<String> = Vec::new();
+    let mut grouped_masks: BTreeMap<
+        ObjectRef,
+        (Vec<crate::image_mask::ImagePixelRect>, BTreeSet<String>),
+    > = BTreeMap::new();
+    for mask in &outcome.partial_masks {
+        let entry = grouped_masks.entry(mask.original_ref).or_default();
+        entry.0.push(mask.pixel_rect);
+        entry.1.insert(mask.xobject_name.clone());
+    }
+    for (original_ref, (pixel_rects, names)) in &grouped_masks {
+        match apply_partial_masks_for_image(
+            file,
+            pages,
+            page_index,
+            MaskGroup {
+                original_ref: *original_ref,
+                pixel_rects,
+                xobject_names: names,
+                cowed_originals: &mut displaced.cowed_originals,
+            },
+            plan.fill_color,
+            &mut report.warnings,
+        ) {
+            Ok(()) => {
+                displaced.originals.push(DisplacedOriginal {
+                    page_index,
+                    names: names.iter().cloned().collect::<Vec<_>>().join(", "),
+                    original_ref: *original_ref,
+                    kind: DisplacedKind::Image,
+                });
+            }
+            Err(PdfError::Unsupported(reason)) => match plan.unsupported_image_fallback {
+                // Dropping an image the caller never asked to lose is
+                // a decision, not a detail, so the default refuses.
+                // The pre-flight has already answered this question
+                // for every dict-level blocker; what reaches here is
+                // the residue only a decode can see.
+                UnsupportedImageFallback::Error => {
+                    return Err(PdfError::Unsupported(reason));
+                }
+                UnsupportedImageFallback::Remove => {
+                    for name in names {
+                        fallback_image_to_drop(operations, name);
+                        partial_mask_fallback_names.push(name.clone());
+                    }
+                    let group_count = pixel_rects.len();
+                    report.image_draws_masked =
+                        report.image_draws_masked.saturating_sub(group_count);
+                    report.image_draws_removed_unsupported += group_count;
+                    let name_list = names.iter().cloned().collect::<Vec<_>>().join(", ");
+                    report.warnings.push(format!(
+                        "page {page_index}: image(s) {name_list} removed entirely instead of \
+                         partially masked: {reason}"
+                    ));
+                }
+            },
+            Err(other) => return Err(other),
+        }
+    }
+
+    // Defer XObject removal so shared objects stay available for other pages
+    let mut neutralized_names = outcome.neutralized_names;
+    neutralized_names.extend(partial_mask_fallback_names);
+    if !neutralized_names.is_empty() {
+        displaced
+            .xobject_removals
+            .push((pages[page_index].resources.clone(), neutralized_names));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

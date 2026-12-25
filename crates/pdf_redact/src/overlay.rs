@@ -1,9 +1,13 @@
 //! The mark painted over a redacted target, and its label.
 
-use crate::content::format_number;
+use crate::content::{format_number, serialize_operations, wrap_page_content};
+use crate::redact::{ApplyReport, OverlayLabelClip};
+use pdf_content::Operation;
 use pdf_graphics::{Color, Matrix, Point, Quad};
-use pdf_objects::{ObjectRef, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
-use pdf_targets::{NormalizedPageTarget, NormalizedRedactionPlan};
+use pdf_objects::{
+    ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
+};
+use pdf_targets::{NormalizedPageTarget, NormalizedRedactionPlan, RedactionMode};
 
 /// Check every overlay label and its concrete text frame, so unsupported text
 /// or geometry fails the whole apply before any page is mutated.
@@ -295,6 +299,70 @@ pub(crate) fn register_overlay_font_on_page(
             page_ref.object_number, page_ref.generation
         ))),
     }
+}
+
+/// The bytes of one page's new content stream: the rewritten operations
+/// and, in redact mode, the mark painted over them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_page_content(
+    file: &mut PdfFile,
+    pages: &mut [PageInfo],
+    page_index: usize,
+    operations: &[Operation],
+    targets: &[&NormalizedPageTarget],
+    plan: &NormalizedRedactionPlan,
+    overlay_font_ref: &mut Option<ObjectRef>,
+    report: &mut ApplyReport,
+) -> PdfResult<Vec<u8>> {
+    let mut page = pages[page_index].clone();
+    let serialized_ops = serialize_operations(operations);
+    let mut content_bytes: Vec<u8> = Vec::with_capacity(serialized_ops.len() + 16);
+    if plan.mode == RedactionMode::Redact {
+        let any_label =
+            plan.overlay_text.is_some() || targets.iter().any(|target| target.label.is_some());
+        if any_label {
+            *overlay_font_ref = Some(ensure_overlay_font(file, *overlay_font_ref)?);
+            let new_resources = register_overlay_font_on_page(
+                file,
+                page.page_ref,
+                &page.resources,
+                overlay_font_ref.expect("overlay font must be allocated when labels are present"),
+            )?;
+            pages[page_index].resources = new_resources;
+            page = pages[page_index].clone();
+        }
+        wrap_page_content(&serialized_ops, &mut content_bytes);
+        // The wrap restores the initial graphics state (identity
+        // CTM, no clip), so the overlay can draw in mediabox space
+        // directly — no need to compensate for whatever CTM the
+        // original content left active.
+        let overlay = overlay_stream_bytes(
+            targets,
+            plan.fill_color,
+            page.page_box.normalized_transform(),
+            Matrix::identity(),
+            any_label.then_some(OverlayParams {
+                font_name: OVERLAY_FONT_NAME,
+                fallback_text: plan.overlay_text.as_deref(),
+            }),
+        )?;
+        report.overlay_labels_applied += overlay.labels_applied;
+        report
+            .overlay_labels_clipped
+            .extend(
+                overlay
+                    .clipped_plan_indices
+                    .into_iter()
+                    .map(|target_index| OverlayLabelClip {
+                        page_index,
+                        target_index,
+                    }),
+            );
+        content_bytes.extend_from_slice(&overlay.bytes);
+    } else {
+        content_bytes.extend_from_slice(&serialized_ops);
+    }
+    Ok(content_bytes)
 }
 
 #[cfg(test)]

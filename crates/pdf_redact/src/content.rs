@@ -82,6 +82,20 @@ pub(crate) fn ensure_supported_operators(
     Ok(())
 }
 
+/// Wrap the rewritten page content in `q` / `Q` so any state
+/// it leaves behind — clipping path, CTM, colour — is
+/// discarded before the overlay paints. Without this wrap a
+/// rounded clipping path active at the end of the content
+/// (common when an Image XObject was placed inside a
+/// `... W n /Im1 Do ...` block whose `Q` was malformed or
+/// missing) silently re-clips every overlay rectangle to the
+/// image's shape, defeating the redaction visual.
+pub(crate) fn wrap_page_content(serialized_ops: &[u8], content_bytes: &mut Vec<u8>) {
+    content_bytes.extend_from_slice(b"q\n");
+    content_bytes.extend_from_slice(serialized_ops);
+    content_bytes.extend_from_slice(b"\nQ\n");
+}
+
 pub(crate) fn write_page_contents_without_removal(
     file: &mut PdfFile,
     pages: &mut [PageInfo],

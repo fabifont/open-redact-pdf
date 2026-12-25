@@ -8,7 +8,8 @@ use crate::content::{
     serialize_operations,
 };
 use crate::images::neutralize_image_operations_with_ctm;
-use crate::objects::write_page_resources_inline;
+use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, write_page_resources_inline};
+use crate::redact::ApplyReport;
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
 use crate::vector::neutralize_vector_operations_with_ctm;
 use pdf_content::Operation;
@@ -17,7 +18,7 @@ use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue,
 };
-use pdf_targets::{NormalizedPageTarget, RedactionMode};
+use pdf_targets::{NormalizedPageTarget, NormalizedRedactionPlan, RedactionMode};
 use pdf_text::Glyph;
 
 pub(crate) fn load_xobjects(
@@ -577,6 +578,87 @@ pub(crate) fn override_page_xobject_refs(
 
     let page_ref = page.page_ref;
     write_page_resources_inline(file, page_ref, new_resources, stale)
+}
+
+/// Partition glyphs by their origin: page content stream vs. Form
+/// XObject. Form-origin glyphs carry operation indices and byte
+/// locations relative to the Form's stream, so they cannot be mixed
+/// with the page's operations when rewriting.
+pub(crate) fn partition_glyphs(
+    glyphs: Vec<Glyph>,
+) -> (Vec<Glyph>, BTreeMap<ObjectRef, Vec<Glyph>>) {
+    let mut page_glyphs = Vec::with_capacity(glyphs.len());
+    let mut form_glyph_groups: BTreeMap<ObjectRef, Vec<Glyph>> = BTreeMap::new();
+    for glyph in glyphs.into_iter() {
+        match glyph.source_form {
+            None => page_glyphs.push(glyph),
+            Some(form_ref) => form_glyph_groups.entry(form_ref).or_default().push(glyph),
+        }
+    }
+    (page_glyphs, form_glyph_groups)
+}
+
+/// The Form step of one page: rewrites the Forms that meet a target,
+/// repoints the page at the copies, and returns the names it repointed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn redact_page_forms(
+    file: &mut PdfFile,
+    pages: &mut [PageInfo],
+    page_index: usize,
+    page: &PageInfo,
+    operations: &[Operation],
+    targets: &[&NormalizedPageTarget],
+    page_transform: Matrix,
+    xobjects: &BTreeMap<String, XObjectKind>,
+    form_glyph_groups: &BTreeMap<ObjectRef, Vec<Glyph>>,
+    plan: &NormalizedRedactionPlan,
+    report: &mut ApplyReport,
+    displaced: &mut Displaced,
+) -> PdfResult<BTreeSet<String>> {
+    // Identify Forms invoked on this page whose bounding quad overlaps a
+    // target, and redact each of them by allocating a per-page copy and
+    // rewriting its content stream.
+    let form_redactions = redact_intersecting_forms(
+        file,
+        page,
+        operations,
+        targets,
+        page_transform,
+        xobjects,
+        form_glyph_groups,
+        plan.mode,
+        &mut report.warnings,
+        &mut displaced.cowed_originals,
+    )?;
+    let redacted_form_names: BTreeSet<String> =
+        form_redactions.iter().map(|r| r.name.clone()).collect();
+    for redaction in &form_redactions {
+        report.text_glyphs_removed += redaction.glyphs_removed;
+        displaced.originals.push(DisplacedOriginal {
+            page_index,
+            names: redaction.name.clone(),
+            original_ref: redaction.original_ref,
+            kind: DisplacedKind::Form,
+        });
+        for nested_ref in &redaction.nested_originals {
+            displaced.originals.push(DisplacedOriginal {
+                page_index,
+                names: redaction.name.clone(),
+                original_ref: *nested_ref,
+                kind: DisplacedKind::NestedForm,
+            });
+        }
+    }
+    report.form_xobjects_rewritten += form_redactions.len();
+    if !form_redactions.is_empty() {
+        override_page_xobject_refs(
+            file,
+            &mut pages[page_index],
+            &form_redactions,
+            &mut displaced.cowed_originals,
+        )?;
+    }
+    Ok(redacted_form_names)
 }
 
 #[cfg(test)]
