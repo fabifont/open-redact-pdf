@@ -327,4 +327,18 @@ Q
       }),
     ],
   });
+
+  // Seventeen Forms, one inside the other, with text in the last.
+  page("form-nesting-17.pdf", "/Next Do\n", {
+    resources: { XObject: { Next: ref(10) } },
+    objects: Array.from({ length: 17 }, (_, index) =>
+      index < 16
+        ? form(10 + index, "/Next Do\n", {
+            Resources: { XObject: { Next: ref(11 + index) } },
+          })
+        : form(10 + index, "BT\n/F1 20 Tf\n40 200 Td\n(Dock Harbor Nine) Tj\nET\n", {
+            Resources: { Font: { F1: ref(5) } },
+          }),
+    ),
+  });
 }

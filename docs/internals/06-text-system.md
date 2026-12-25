@@ -49,7 +49,7 @@ Names are looked up in the Form's `/Resources` first and then in its callers'. A
 
 Each glyph records the Form that shows it (`source_form`) and the placement: `invocation` lists the operation index of every `Do` on the way, outermost first.
 
-Cycles — a Form `Do`-ing itself, or two Forms referencing each other — are broken by a `BTreeSet<ObjectRef>` of Forms currently being rendered. Recursion is capped at `MAX_FORM_XOBJECT_DEPTH = 16`.
+Cycles — a Form `Do`-ing itself, or two Forms referencing each other — are broken by a `BTreeSet<ObjectRef>` of Forms currently being rendered. Forms nested more than `MAX_FORM_XOBJECT_DEPTH = 16` deep are refused with an `Unsupported` error, because text that was skipped could be neither found nor removed.
 
 Image XObjects and XObjects with an unknown subtype are skipped silently at this layer — they carry no text.
 

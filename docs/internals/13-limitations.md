@@ -24,7 +24,7 @@ This page documents the current known limitations of the engine, organized by su
 
 - _(resolved)_ Per-page extraction results are now cached on `PdfDocument` via an `Arc`-wrapped map keyed by page index; `extract_text` and `search_text` reuse the cached walk across calls, and `apply_redactions` clears the cache so post-redaction reads reflect the rewritten content stream.
 - **No annotation text:** Text in annotation appearances (widget annotations, free text annotations, etc.) is not extracted.
-- _(resolved)_ Text inside Form XObjects is now extracted by recursing into their content streams; their `Matrix`, their local `Resources.Font`, and their local `Resources.ExtGState` are honoured, and the recursion is cycle-protected and depth-capped at 16.
+- _(resolved)_ Text inside Form XObjects is now extracted by recursing into their content streams; their `Matrix`, their local `Resources.Font`, and their local `Resources.ExtGState` are honoured, and the recursion is cycle-protected. Forms nested more than 16 deep are refused.
 
 ### Search
 

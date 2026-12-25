@@ -266,7 +266,9 @@ fn enter_form_xobject<'a>(
             return Ok(());
         }
         if depth >= MAX_FORM_XOBJECT_DEPTH {
-            return Ok(());
+            return Err(PdfError::Unsupported(format!(
+                "Form XObjects nested more than {MAX_FORM_XOBJECT_DEPTH} deep"
+            )));
         }
 
         let form_matrix = resolved_entry(file, &stream.dict, "Matrix")

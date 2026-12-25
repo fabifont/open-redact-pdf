@@ -271,3 +271,11 @@ fn a_form_name_missing_in_a_form_is_looked_up_in_the_page() {
     assert_eq!(glyphs.len(), 16);
     assert_near(glyphs[5].bbox.x, 91.12, "Harbor starts");
 }
+
+#[test]
+fn text_below_the_nesting_limit_is_refused_and_not_skipped() {
+    assert_eq!(
+        extraction_error("form-nesting-17.pdf"),
+        "unsupported feature: Form XObjects nested more than 16 deep"
+    );
+}
