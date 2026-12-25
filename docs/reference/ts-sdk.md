@@ -220,7 +220,7 @@ type Glyph = {
 }
 ```
 
-- `text`: the glyph's decoded text, a single character in the supported subset. Empty when the font says the code has no text; the glyph still draws and is still removed under a target.
+- `text`: the glyph's decoded text, a single character in the supported subset. Empty when the font says the code has no text; the glyph still draws and is still removed under a target. Also empty for the second entry of a glyph that renderers draw in two different places, which happens after a `Q` inside a text object.
 - `bbox`: axis-aligned bounds in normalized page space.
 - `quad`: the glyph's four corners, which unlike `bbox` keep rotation and skew. Its width is the font's advance width: character and word spacing after the glyph are not in it. The first edge runs in the writing direction.
 - `visible`: false when the glyph was drawn in text rendering mode 3 (invisible), as in the text layer of a scanned page. Invisible glyphs are reported because redaction still has to remove them, but they never appear in extracted text or in search results.

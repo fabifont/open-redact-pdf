@@ -66,7 +66,9 @@ fn run_operations<'a>(
             "Q" => {
                 if let Some((saved_ctm, saved_text_state)) = saved_states.pop() {
                     ctm = saved_ctm;
+                    let kept = text_state.kept_position;
                     text_state = saved_text_state;
+                    text_state.kept_position.keep_pen_of(&kept);
                 }
             }
             "gs" => {
@@ -80,10 +82,7 @@ fn run_operations<'a>(
                 let matrix = matrix_from_operands(&operation.operands)?;
                 ctm = matrix.multiply(ctm);
             }
-            "BT" => {
-                text_state.text_matrix = Matrix::identity();
-                text_state.line_matrix = Matrix::identity();
-            }
+            "BT" => text_state.set_text_matrix(Matrix::identity()),
             "ET" => {}
             "Tf" => {
                 let resource_name = operand_name(operation, 0)?;
@@ -91,19 +90,12 @@ fn run_operations<'a>(
                 text_state.font_size = operand_number(operation, 1)?;
             }
             "Tm" => {
-                text_state.text_matrix = matrix_from_operands(&operation.operands)?;
-                text_state.line_matrix = text_state.text_matrix;
+                text_state.set_text_matrix(matrix_from_operands(&operation.operands)?);
             }
             "Td" => {
                 let tx = operand_number(operation, 0)?;
                 let ty = operand_number(operation, 1)?;
-                // Text/line matrix updates compose a text-space translation
-                // BEFORE the current matrix (row-vector: `translate * Tm`),
-                // not after. With scaled text matrices (Tm like 9.5 0 0 9.5 x y)
-                // the previous `Tm * translate` form added tx/ty directly to
-                // page coordinates instead of applying them in text space.
-                text_state.line_matrix = Matrix::translate(tx, ty).multiply(text_state.line_matrix);
-                text_state.text_matrix = text_state.line_matrix;
+                text_state.move_line(tx, ty);
                 if ty.abs() > f64::EPSILON {
                     context.pending_line_break = true;
                 }
@@ -112,14 +104,11 @@ fn run_operations<'a>(
                 let tx = operand_number(operation, 0)?;
                 let ty = operand_number(operation, 1)?;
                 text_state.leading = -ty;
-                text_state.line_matrix = Matrix::translate(tx, ty).multiply(text_state.line_matrix);
-                text_state.text_matrix = text_state.line_matrix;
+                text_state.move_line(tx, ty);
                 context.pending_line_break = true;
             }
             "T*" => {
-                text_state.line_matrix =
-                    Matrix::translate(0.0, -text_state.leading).multiply(text_state.line_matrix);
-                text_state.text_matrix = text_state.line_matrix;
+                text_state.move_line(0.0, -text_state.leading);
                 context.pending_line_break = true;
             }
             "Tc" => text_state.character_spacing = operand_number(operation, 0)?,
@@ -147,9 +136,7 @@ fn run_operations<'a>(
                 )?;
             }
             "'" => {
-                text_state.line_matrix =
-                    Matrix::translate(0.0, -text_state.leading).multiply(text_state.line_matrix);
-                text_state.text_matrix = text_state.line_matrix;
+                text_state.move_line(0.0, -text_state.leading);
                 context.pending_line_break = true;
                 let string = operand_string(operation, 0)?;
                 show_text(
@@ -165,9 +152,7 @@ fn run_operations<'a>(
             "\"" => {
                 text_state.word_spacing = operand_number(operation, 0)?;
                 text_state.character_spacing = operand_number(operation, 1)?;
-                text_state.line_matrix =
-                    Matrix::translate(0.0, -text_state.leading).multiply(text_state.line_matrix);
-                text_state.text_matrix = text_state.line_matrix;
+                text_state.move_line(0.0, -text_state.leading);
                 context.pending_line_break = true;
                 let string = operand_string(operation, 2)?;
                 show_text(
@@ -207,8 +192,7 @@ fn run_operations<'a>(
                             let scaled = -(adjustment / 1000.0)
                                 * text_state.font_size
                                 * (text_state.horizontal_scaling / 100.0);
-                            text_state.text_matrix =
-                                Matrix::translate(scaled, 0.0).multiply(text_state.text_matrix);
+                            text_state.advance_pen(scaled);
                         }
                     }
                 }
@@ -362,6 +346,7 @@ enum ShowOperand {
 struct RuntimeTextState {
     text_matrix: Matrix,
     line_matrix: Matrix,
+    kept_position: KeptPosition,
     font_size: f64,
     character_spacing: f64,
     word_spacing: f64,
@@ -378,6 +363,7 @@ impl Default for RuntimeTextState {
         Self {
             text_matrix: Matrix::identity(),
             line_matrix: Matrix::identity(),
+            kept_position: KeptPosition::at(Matrix::identity()),
             font_size: 12.0,
             character_spacing: 0.0,
             word_spacing: 0.0,
@@ -387,6 +373,84 @@ impl Default for RuntimeTextState {
             font: None,
             text_render_mode: 0,
         }
+    }
+}
+
+impl RuntimeTextState {
+    fn set_text_matrix(&mut self, matrix: Matrix) {
+        self.text_matrix = matrix;
+        self.line_matrix = matrix;
+        self.kept_position = KeptPosition::at(matrix);
+    }
+
+    /// Starts a line `(tx, ty)` away from the start of the current one.
+    ///
+    /// The translation goes BEFORE the current matrix (row vectors:
+    /// `translate * Tm`), so it is in text space and a scaled text matrix
+    /// (`9.5 0 0 9.5 x y Tm`) scales it.
+    fn move_line(&mut self, tx: f64, ty: f64) {
+        self.line_matrix = Matrix::translate(tx, ty).multiply(self.line_matrix);
+        self.text_matrix = self.line_matrix;
+        let kept = &mut self.kept_position;
+        kept.line = Point::new(kept.line.x + tx, kept.line.y + ty);
+        kept.pen = kept.matrix.transform_point(kept.line);
+    }
+
+    fn advance_pen(&mut self, tx: f64) {
+        self.text_matrix = Matrix::translate(tx, 0.0).multiply(self.text_matrix);
+        let kept = &mut self.kept_position;
+        kept.pen.x += tx * kept.matrix.a;
+        kept.pen.y += tx * kept.matrix.b;
+    }
+
+    /// The text matrix at [`KeptPosition`], when that is another place.
+    fn other_text_matrix(&self) -> Option<Matrix> {
+        let KeptPosition { matrix, pen, .. } = self.kept_position;
+        let differs = |a: f64, b: f64| (a - b).abs() > 1e-6 * b.abs().max(1.0);
+        let elsewhere = self.kept_position.diverged
+            && (differs(pen.x, self.text_matrix.e) || differs(pen.y, self.text_matrix.f));
+        elsewhere.then_some(Matrix {
+            e: pen.x,
+            f: pen.y,
+            ..matrix
+        })
+    }
+}
+
+/// The text position for a renderer whose `Q` restores the text matrix but
+/// not the pen and the start of the line, as in poppler.
+///
+/// It differs from the text matrix only after a `q ... Q` that moved the
+/// pen inside `BT ... ET`, which is not legal (ISO 32000-1 8.4.2).
+/// Ghostscript and pdf.js restore everything there, and so does the text
+/// matrix here.
+#[derive(Debug, Clone, Copy)]
+struct KeptPosition {
+    /// The operand of the last `Tm`.
+    matrix: Matrix,
+    /// The start of the line, before `matrix`.
+    line: Point,
+    /// The pen, after `matrix`.
+    pen: Point,
+    /// A `Q` moved this position away from the text matrix.
+    diverged: bool,
+}
+
+impl KeptPosition {
+    fn at(matrix: Matrix) -> Self {
+        Self {
+            matrix,
+            line: Point::new(0.0, 0.0),
+            pen: Point::new(matrix.e, matrix.f),
+            diverged: false,
+        }
+    }
+
+    /// `Q`: `self` is the saved position, `current` the one it replaces.
+    fn keep_pen_of(&mut self, current: &Self) {
+        self.diverged |= self.line != current.line || self.pen != current.pen;
+        self.line = current.line;
+        self.pen = current.pen;
     }
 }
 
@@ -636,7 +700,8 @@ fn show_text(
     if string.0.is_empty() {
         return Ok(());
     }
-    let font = match text_state.font.as_deref() {
+    let font = text_state.font.clone();
+    let font = match font.as_deref() {
         Some(Ok(font)) => font,
         Some(Err(error)) => return Err(error.clone()),
         None => {
@@ -646,6 +711,7 @@ fn show_text(
         }
     };
     let scaling = text_state.horizontal_scaling / 100.0;
+    let visible = text_state.text_render_mode != 3;
     let item_glyph_start = context.glyphs.len();
     let mut item_quad: Option<Rect> = None;
     let mut item_text = String::new();
@@ -664,17 +730,18 @@ fn show_text(
         } else {
             decoded.width_units + 1000.0 * spacing / text_state.font_size
         };
-        let text_to_page = text_state
-            .text_matrix
-            .multiply(ctm)
-            .multiply(page_transform);
-        let boxes = place_glyph(
-            text_state,
-            decoded.width_units,
-            advance,
-            ink_band(&decoded.text, font),
-            text_to_page,
-        );
+        let ink_band = ink_band(&decoded.text, font);
+        let boxes_at = |text_matrix: Matrix| {
+            place_glyph(
+                text_state,
+                decoded.width_units,
+                advance,
+                ink_band,
+                text_matrix.multiply(ctm).multiply(page_transform),
+            )
+        };
+        let boxes = boxes_at(text_state.text_matrix);
+        let elsewhere = text_state.other_text_matrix().map(boxes_at);
         let bbox = boxes.quad.bounding_rect();
         item_quad = Some(match item_quad {
             Some(existing) => existing.union(&bbox),
@@ -683,48 +750,56 @@ fn show_text(
         // A code that decodes to nothing still draws, so it still gets a
         // glyph; its character is a placeholder nobody reads.
         let has_text = !decoded.text.is_empty();
+        let glyph = |text: char, boxes: &GlyphBoxes, has_text: bool| Glyph {
+            text,
+            bbox: boxes.quad.bounding_rect(),
+            quad: boxes.quad,
+            selection: boxes.selection,
+            operation_index,
+            source_form: context.current_form,
+            location: match show_operand {
+                ShowOperand::Direct { operand_index } => GlyphLocation::Direct {
+                    operand_index,
+                    byte_start: decoded.byte_start,
+                    byte_end: decoded.byte_end,
+                },
+                ShowOperand::Array {
+                    operand_index,
+                    element_index,
+                } => GlyphLocation::Array {
+                    operand_index,
+                    element_index,
+                    byte_start: decoded.byte_start,
+                    byte_end: decoded.byte_end,
+                },
+            },
+            visible,
+            width_units: decoded.width_units,
+            advance_units,
+            trailing_gap: boxes.trailing_gap,
+            has_text,
+            invocation: context.invocation.clone(),
+        };
+        // The same bytes at the place another renderer draws them. Without
+        // text it stays out of display and search, and a target on either
+        // place removes the bytes.
+        if let Some(elsewhere) = &elsewhere {
+            context
+                .glyphs
+                .push(glyph(char::REPLACEMENT_CHARACTER, elsewhere, false));
+        }
         let characters = decoded
             .text
             .chars()
             .chain((!has_text).then_some(char::REPLACEMENT_CHARACTER));
         for character in characters {
-            let visible = text_state.text_render_mode != 3;
-            context.glyphs.push(Glyph {
-                text: character,
-                bbox,
-                quad: boxes.quad,
-                selection: boxes.selection,
-                operation_index,
-                source_form: context.current_form,
-                location: match show_operand {
-                    ShowOperand::Direct { operand_index } => GlyphLocation::Direct {
-                        operand_index,
-                        byte_start: decoded.byte_start,
-                        byte_end: decoded.byte_end,
-                    },
-                    ShowOperand::Array {
-                        operand_index,
-                        element_index,
-                    } => GlyphLocation::Array {
-                        operand_index,
-                        element_index,
-                        byte_start: decoded.byte_start,
-                        byte_end: decoded.byte_end,
-                    },
-                },
-                visible,
-                width_units: decoded.width_units,
-                advance_units,
-                trailing_gap: boxes.trailing_gap,
-                has_text,
-                invocation: context.invocation.clone(),
-            });
+            context.glyphs.push(glyph(character, &boxes, has_text));
             if visible && has_text {
                 context.text.push(character);
                 item_text.push(character);
             }
         }
-        text_state.text_matrix = Matrix::translate(advance, 0.0).multiply(text_state.text_matrix);
+        text_state.advance_pen(advance);
     }
 
     if !item_text.is_empty() {

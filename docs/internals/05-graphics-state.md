@@ -122,7 +122,7 @@ The `q` operator saves a snapshot of the graphics state. `Q` restores it.
 
 Every content-stream walker keeps its snapshots in a `StateStack` (`pdf_graphics`). An unmatched `Q` changes nothing, which is what Ghostscript, poppler and pdf.js do, and each Form XObject gets a stack of its own.
 
-One case has no common answer: `q` and `Q` inside `BT … ET`, which the specification does not allow. After the `Q`, pdf.js returns to the text position saved by `q`, Ghostscript and poppler go on from the current one. The engine does what pdf.js does.
+One case has no common answer: `q` and `Q` inside `BT … ET`, which the specification does not allow. After the `Q`, Ghostscript and pdf.js return to the text position saved by `q`. poppler restores the text matrix and keeps the pen and the start of the line, so it draws the following text somewhere else, until the next `Tm` or `BT`. Extraction and search use the first position. Redaction covers both: `KeptPosition` follows the second one, and text drawn while the two differ gets a second glyph there with the same bytes and `has_text: false`. A target on either place removes the text.
 
 In `pdf_text`, the full text state is saved alongside the CTM because the PDF specification includes the text state as part of the graphics state:
 

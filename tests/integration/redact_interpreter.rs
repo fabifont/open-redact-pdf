@@ -416,6 +416,46 @@ fn only_the_large_operators_of_a_text_font_are_selected_far_below_the_line() {
     }
 }
 
+/// `q` and `Q` inside a text object, which is not legal. After the `Q`,
+/// Ghostscript and pdf.js go back to the text position the `q` saved, so
+/// Harbor starts at (40, 200) and Meadow at (40, 120). poppler restores the
+/// matrix and keeps the pen and the line: Harbor starts at (100, 240), after
+/// the five letters of 12 pt, and Meadow at (40, 160). A target from either
+/// view has to work, and one between the two places removes nothing.
+#[test]
+fn text_after_a_restore_in_a_text_object_is_removed_where_any_renderer_draws_it() {
+    let courier = format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding \
+         /FirstChar 32 /LastChar 126 /Widths [{}] >>",
+        "600 ".repeat(95)
+    );
+    let file = one_page_file(
+        "/Font << /F1 5 0 R >>",
+        "BT /F1 20 Tf 40 200 Td q 0 40 Td (Dock ) Tj Q (Harbor) Tj 0 -80 Td (Meadow) Tj \
+         1 0 0 1 40 40 Tm (Nine) Tj ET",
+        &[courier],
+    );
+    for (word, neighbour, places) in [
+        ("Harbor", "Meadow", [(40.0, 200.0), (100.0, 240.0)]),
+        ("Meadow", "Harbor", [(40.0, 120.0), (40.0, 160.0)]),
+    ] {
+        for (x, y) in places {
+            let redacted = assert_redacted(
+                &file,
+                plan(vec![rect(0, x + 0.5, y, 71.0, 13.0)]),
+                word,
+                &["Dock", neighbour, "Nine"],
+            );
+            assert_eq!(redacted.report.text_glyphs_removed, 6, "{word} at {x} {y}");
+        }
+    }
+    let mut document = PdfDocument::open(&file).expect("opens");
+    let report = document
+        .apply_redactions(plan(vec![rect(0, 60.0, 218.0, 60.0, 10.0)]))
+        .expect("applies");
+    assert_eq!(report.text_glyphs_removed, 0);
+}
+
 /// `depth` Forms, one inside the other, with an "A" in the last.
 fn nested_forms(depth: usize) -> Vec<u8> {
     let mut objects = vec![HELVETICA.to_string()];

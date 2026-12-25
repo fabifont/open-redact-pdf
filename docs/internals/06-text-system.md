@@ -153,7 +153,7 @@ The signs of the font size and of `Tz` are kept. A negative size turns the glyph
 
 An advance width of zero or less says nothing about the ink. Accents have one, and so do fonts that leave all movement to `TJ`. Such a glyph gets a hairline `quad` that ends at its origin, which has a direction and can be hit by a target made from it, and a wide `selection`. A selection box also has a minimum extent of 0.1 pt in page space, so text of size 0 can be removed: it draws nothing, but other readers still extract it.
 
-A code whose `/ToUnicode` entry is empty gets one glyph with `has_text: false`. Display and search leave it out. Redaction removes it, because it still draws.
+A code whose `/ToUnicode` entry is empty gets one glyph with `has_text: false`. Display and search leave it out. Redaction removes it, because it still draws. The second glyph for text after a `Q` inside `BT … ET` is of the same kind (see `05-graphics-state.md §5`).
 
 **3. Transform to page space.**
 
