@@ -1,4 +1,7 @@
 mod cff_encoding;
+mod font;
+#[cfg(test)]
+mod test_glyphs;
 pub mod text;
 
 pub use text::{

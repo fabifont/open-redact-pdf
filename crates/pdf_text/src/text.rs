@@ -1,11 +1,15 @@
+//! Types shared by the interpreter, the visual display and search, and by
+//! the crates that consume extraction.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cff_encoding;
+use crate::font::cmap::{CompositeEncoding, composite_encoding_from_name, load_to_unicode_map};
 use pdf_content::{Operation, ParsedPageContent, parse_content_stream, parse_page_contents};
 use pdf_graphics::{Matrix, Point, Quad, Rect};
+use pdf_objects::document::get_stream;
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue, decode_stream,
-    document::get_stream,
 };
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -176,12 +180,12 @@ pub struct ExtractedPageText {
 /// Where those glyphs land in the visual text is not knowable until every
 /// glyph on the page has been placed, so the byte range that turns this
 /// into a [`TextItem`] is resolved during assembly.
-struct PendingTextItem {
-    text: String,
-    bbox: Rect,
-    quad: Option<Quad>,
-    glyph_start: usize,
-    glyph_end: usize,
+pub(crate) struct PendingTextItem {
+    pub(crate) text: String,
+    pub(crate) bbox: Rect,
+    pub(crate) quad: Option<Quad>,
+    pub(crate) glyph_start: usize,
+    pub(crate) glyph_end: usize,
 }
 
 impl ExtractedPageText {
@@ -192,7 +196,7 @@ impl ExtractedPageText {
     /// code paths happening to stay in step. Item byte ranges are resolved
     /// here for the same reason: they point into the string built two lines
     /// above them, not into a string a second pass rebuilt.
-    fn assemble(
+    pub(crate) fn assemble(
         page_index: usize,
         content_order_text: String,
         items: Vec<PendingTextItem>,
@@ -1834,29 +1838,29 @@ enum ShowOperand {
 }
 
 #[derive(Debug, Clone)]
-struct SimpleFont {
-    widths: Vec<f64>,
-    first_char: u16,
-    unicode_map: BTreeMap<u16, String>,
-    encoding: SimpleEncoding,
+pub(crate) struct SimpleFont {
+    pub(crate) widths: Vec<f64>,
+    pub(crate) first_char: u16,
+    pub(crate) unicode_map: BTreeMap<u16, String>,
+    pub(crate) encoding: SimpleEncoding,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-struct SimpleEncoding {
+pub(crate) struct SimpleEncoding {
     /// Base named encoding. When unset the fallback is the identity path
     /// (ASCII only).
-    base: SimpleEncodingBase,
+    pub(crate) base: SimpleEncodingBase,
     /// Byte-level overrides from an `/Encoding` dictionary's `/Differences`
     /// array. Keys are byte codes; values are PDF glyph names (e.g. `"Adieresis"`).
-    differences: BTreeMap<u8, String>,
+    pub(crate) differences: BTreeMap<u8, String>,
     /// Code → glyph name read out of the embedded font program's own
     /// encoding table. Populated only when the font dictionary names no base
     /// encoding and the program is a readable bare CFF; empty otherwise.
-    builtin: BTreeMap<u8, String>,
+    pub(crate) builtin: BTreeMap<u8, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum SimpleEncodingBase {
+pub(crate) enum SimpleEncodingBase {
     /// Fallback: treat bytes as identity if they map to ASCII, otherwise
     /// emit the Unicode replacement character.
     #[default]
@@ -1877,28 +1881,12 @@ enum SimpleEncodingBase {
     Standard,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CompositeEncoding {
-    /// `Identity-H`: the two raw bytes ARE the CID; Unicode comes from
-    /// the `ToUnicode` CMap (or a CID ≤ 0x7F ASCII fallback).
-    IdentityH,
-    /// Adobe predefined `*-UCS2-H` CMaps (`UniGB-UCS2-H`, `UniKS-UCS2-H`):
-    /// every two bytes encode a BMP Unicode scalar directly. Surrogate
-    /// halves are invalid in UCS-2 and decode to `U+FFFD`.
-    Ucs2H,
-    /// Adobe predefined `*-UTF16-H` CMaps (`UniJIS-UTF16-H`,
-    /// `UniCNS-UTF16-H`): the byte stream is UTF-16BE — two bytes per BMP
-    /// glyph, four bytes per surrogate pair. The `ToUnicode` map is keyed
-    /// by 16-bit codes, so it is consulted for BMP code units only.
-    Utf16H,
-}
-
 #[derive(Debug, Clone)]
-struct CompositeFont {
-    encoding: CompositeEncoding,
-    default_width: f64,
-    widths: BTreeMap<u16, f64>,
-    unicode_map: BTreeMap<u16, String>,
+pub(crate) struct CompositeFont {
+    pub(crate) encoding: CompositeEncoding,
+    pub(crate) default_width: f64,
+    pub(crate) widths: BTreeMap<u16, f64>,
+    pub(crate) unicode_map: BTreeMap<u16, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1908,16 +1896,16 @@ enum LoadedFont {
 }
 
 #[derive(Debug, Clone)]
-struct DecodedGlyph {
-    text: String,
-    width_units: f64,
-    byte_start: usize,
-    byte_end: usize,
+pub(crate) struct DecodedGlyph {
+    pub(crate) text: String,
+    pub(crate) width_units: f64,
+    pub(crate) byte_start: usize,
+    pub(crate) byte_end: usize,
     /// True only when this glyph came from the single-byte character code
     /// 32. PDF 32000-1 9.3.3 applies the `Tw` word-spacing parameter to
     /// that code alone: never to a multi-byte code, and never because the
     /// decoded text happens to be U+0020.
-    applies_word_spacing: bool,
+    pub(crate) applies_word_spacing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2885,21 +2873,6 @@ fn reject_unsupported_widths(
     Ok(())
 }
 
-/// Resolve the `/Encoding` name on a Type 0 font dictionary into a
-/// `CompositeEncoding`. Vertical CMaps (`-V`), CMaps for registries we
-/// don't decode (e.g. `90ms-RKSJ-H`), and unknown names return
-/// `PdfError::Unsupported`.
-fn composite_encoding_from_name(name: &str) -> PdfResult<CompositeEncoding> {
-    match name {
-        "Identity-H" => Ok(CompositeEncoding::IdentityH),
-        "UniGB-UCS2-H" | "UniKS-UCS2-H" => Ok(CompositeEncoding::Ucs2H),
-        "UniJIS-UTF16-H" | "UniCNS-UTF16-H" => Ok(CompositeEncoding::Utf16H),
-        other => Err(PdfError::Unsupported(format!(
-            "Type0 font encoding {other} is not supported"
-        ))),
-    }
-}
-
 fn load_composite_font(
     file: &PdfFile,
     font_dict: &pdf_objects::PdfDictionary,
@@ -2996,186 +2969,6 @@ fn parse_cid_widths(value: &PdfValue) -> PdfResult<BTreeMap<u16, f64>> {
         }
     }
     Ok(widths)
-}
-
-fn load_to_unicode_map(
-    file: &PdfFile,
-    font_dict: &pdf_objects::PdfDictionary,
-) -> PdfResult<BTreeMap<u16, String>> {
-    let Some(to_unicode_value) = font_dict.get("ToUnicode") else {
-        return Ok(BTreeMap::new());
-    };
-    let to_unicode_ref = match to_unicode_value {
-        PdfValue::Reference(reference) => *reference,
-        _ => {
-            return Err(PdfError::Unsupported(
-                "direct ToUnicode streams are not supported".to_string(),
-            ));
-        }
-    };
-    let stream = get_stream(file, to_unicode_ref)?;
-    let decoded = decode_stream(stream)?;
-    parse_to_unicode_cmap(&decoded)
-}
-
-fn parse_to_unicode_cmap(data: &[u8]) -> PdfResult<BTreeMap<u16, String>> {
-    let text = String::from_utf8_lossy(data);
-    let mut mapping = BTreeMap::new();
-    enum Mode {
-        BfChar,
-        BfRange,
-    }
-    let mut mode = None;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.ends_with("beginbfchar") {
-            mode = Some(Mode::BfChar);
-            continue;
-        }
-        if line.ends_with("endbfchar") {
-            mode = None;
-            continue;
-        }
-        if line.ends_with("beginbfrange") {
-            mode = Some(Mode::BfRange);
-            continue;
-        }
-        if line.ends_with("endbfrange") {
-            mode = None;
-            continue;
-        }
-        match mode {
-            Some(Mode::BfChar) => parse_bfchar_line(line, &mut mapping)?,
-            Some(Mode::BfRange) => parse_bfrange_line(line, &mut mapping)?,
-            None => {}
-        }
-    }
-    Ok(mapping)
-}
-
-fn parse_bfchar_line(line: &str, mapping: &mut BTreeMap<u16, String>) -> PdfResult<()> {
-    let tokens = extract_hex_tokens(line);
-    if tokens.len() < 2 {
-        return Ok(());
-    }
-    // Source codes longer than two bytes (e.g. UTF-16 surrogate pairs in
-    // `*-UTF16-H` ToUnicode maps) cannot be represented in our u16-keyed
-    // map. Skip the entry rather than failing the entire ToUnicode parse;
-    // the composite-font decoder falls back to direct UTF-16 decoding for
-    // those code points anyway.
-    let Ok(cid) = parse_cid_token(&tokens[0]) else {
-        return Ok(());
-    };
-    mapping.insert(cid, decode_utf16be_lossy(&tokens[1]));
-    Ok(())
-}
-
-fn parse_bfrange_line(line: &str, mapping: &mut BTreeMap<u16, String>) -> PdfResult<()> {
-    let tokens = extract_hex_tokens(line);
-    if tokens.len() < 3 {
-        return Ok(());
-    }
-    // Mirror parse_bfchar_line's tolerance for source codes that exceed
-    // our u16 key space (4-byte UTF-16 surrogate pairs).
-    let (Ok(start), Ok(end)) = (parse_cid_token(&tokens[0]), parse_cid_token(&tokens[1])) else {
-        return Ok(());
-    };
-    if line.contains('[') {
-        for (offset, destination) in tokens.iter().skip(2).enumerate() {
-            let cid = start.saturating_add(offset as u16);
-            if cid > end {
-                break;
-            }
-            mapping.insert(cid, decode_utf16be_lossy(destination));
-        }
-        return Ok(());
-    }
-
-    let base = parse_unicode_scalar(&tokens[2])?;
-    for cid in start..=end {
-        let scalar = base + u32::from(cid - start);
-        mapping.insert(
-            cid,
-            char::from_u32(scalar).unwrap_or('\u{FFFD}').to_string(),
-        );
-    }
-    Ok(())
-}
-
-fn extract_hex_tokens(line: &str) -> Vec<Vec<u8>> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_hex = false;
-    for character in line.chars() {
-        match character {
-            '<' => {
-                current.clear();
-                in_hex = true;
-            }
-            '>' if in_hex => {
-                if let Ok(bytes) = parse_hex_string_token(&current) {
-                    tokens.push(bytes);
-                }
-                in_hex = false;
-            }
-            _ if in_hex => current.push(character),
-            _ => {}
-        }
-    }
-    tokens
-}
-
-fn parse_hex_string_token(token: &str) -> PdfResult<Vec<u8>> {
-    let filtered = token
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect::<String>();
-    let mut chars = filtered.chars().collect::<Vec<_>>();
-    if chars.len() % 2 != 0 {
-        chars.push('0');
-    }
-    let mut bytes = Vec::with_capacity(chars.len() / 2);
-    for pair in chars.chunks(2) {
-        let byte = u8::from_str_radix(&pair.iter().collect::<String>(), 16)
-            .map_err(|_| PdfError::Corrupt("invalid ToUnicode hex token".to_string()))?;
-        bytes.push(byte);
-    }
-    Ok(bytes)
-}
-
-fn parse_cid_token(bytes: &[u8]) -> PdfResult<u16> {
-    match bytes {
-        [single] => Ok(u16::from(*single)),
-        [high, low] => Ok(u16::from_be_bytes([*high, *low])),
-        _ => Err(PdfError::Unsupported(
-            "only one-byte and two-byte CIDs are supported".to_string(),
-        )),
-    }
-}
-
-fn parse_unicode_scalar(bytes: &[u8]) -> PdfResult<u32> {
-    match bytes {
-        [high, low] => Ok(u32::from(u16::from_be_bytes([*high, *low]))),
-        [0, 0, high, low] => Ok(u32::from(u16::from_be_bytes([*high, *low]))),
-        _ => Err(PdfError::Unsupported(
-            "sequential ToUnicode ranges must use a single UTF-16 code unit".to_string(),
-        )),
-    }
-}
-
-fn decode_utf16be_lossy(bytes: &[u8]) -> String {
-    let mut units = Vec::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        let high = bytes[index];
-        let low = *bytes.get(index + 1).unwrap_or(&0);
-        units.push(u16::from_be_bytes([high, low]));
-        index += 2;
-    }
-    String::from_utf16_lossy(&units)
 }
 
 /// Every encoding supported here (`Identity-H`, `*-UCS2-H`, `*-UTF16-H`)
@@ -3355,17 +3148,22 @@ fn operand_string(operation: &Operation, index: usize) -> PdfResult<&pdf_objects
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CompositeEncoding, CompositeFont, DecodedGlyph, ExtractOptions, ExtractedPageText, Glyph,
-        LoadedFont, PdfError, SearchOptions, SimpleEncoding, SimpleEncodingBase, SimpleFont,
-        TextMatch, TextOrder, WORD_GAP_HEIGHT_RATIO, build_search_index, build_visual_lines,
-        decode_composite_glyphs, decode_font_glyphs, glyph_along_extent, glyph_axis_coords,
-        glyph_baseline_dir, search_page_regex, search_page_text, search_page_text_with_options,
-        type1c_font_program,
-    };
-    use pdf_graphics::{Matrix, Point, Quad, Rect};
-    use pdf_objects::{ObjectRef, PdfFile, PdfObject, PdfStream, PdfValue, XrefForm};
     use std::collections::BTreeMap;
+
+    use super::{
+        CompositeFont, DecodedGlyph, ExtractOptions, ExtractedPageText, Glyph, LoadedFont,
+        SearchOptions, SimpleEncoding, SimpleEncodingBase, SimpleFont, TextMatch, TextOrder,
+        WORD_GAP_HEIGHT_RATIO, build_search_index, build_visual_lines, decode_composite_glyphs,
+        decode_font_glyphs, glyph_along_extent, glyph_axis_coords, glyph_baseline_dir,
+        search_page_regex, search_page_text, search_page_text_with_options, type1c_font_program,
+    };
+    use crate::font::cmap::CompositeEncoding;
+    use crate::test_glyphs::{
+        make_glyph, make_glyph_with_height, make_rotated_glyph, make_transformed_glyph, page_of,
+        page_of_lines,
+    };
+    use pdf_graphics::Matrix;
+    use pdf_objects::{ObjectRef, PdfError, PdfFile, PdfObject, PdfStream, PdfValue, XrefForm};
 
     #[test]
     fn an_indirect_font_program_subtype_still_identifies_a_type1c_program() {
@@ -3630,68 +3428,6 @@ mod tests {
     }
 
     #[test]
-    fn composite_encoding_from_name_accepts_known_cmaps() {
-        use super::composite_encoding_from_name;
-        assert_eq!(
-            composite_encoding_from_name("Identity-H").expect("identity-h"),
-            CompositeEncoding::IdentityH
-        );
-        assert_eq!(
-            composite_encoding_from_name("UniGB-UCS2-H").expect("gb"),
-            CompositeEncoding::Ucs2H
-        );
-        assert_eq!(
-            composite_encoding_from_name("UniKS-UCS2-H").expect("ks"),
-            CompositeEncoding::Ucs2H
-        );
-        assert_eq!(
-            composite_encoding_from_name("UniJIS-UTF16-H").expect("jis"),
-            CompositeEncoding::Utf16H
-        );
-        assert_eq!(
-            composite_encoding_from_name("UniCNS-UTF16-H").expect("cns"),
-            CompositeEncoding::Utf16H
-        );
-    }
-
-    #[test]
-    fn tounicode_skips_oversize_bfchar_keys_but_keeps_bmp_entries() {
-        use super::parse_to_unicode_cmap;
-        // The 4-byte source code <D840DC00> is the UTF-16 surrogate pair
-        // for U+20000. Our u16-keyed map cannot represent it, but a
-        // surrounding BMP entry MUST still survive the parse.
-        let cmap = b"/CIDInit /ProcSet findresource begin\n\
-            12 dict begin\n\
-            begincmap\n\
-            2 beginbfchar\n\
-            <D840DC00> <D840DC00>\n\
-            <4E2D> <4E2D>\n\
-            endbfchar\n\
-            endcmap\n";
-        let map = parse_to_unicode_cmap(cmap).expect("parse must succeed");
-        assert_eq!(map.get(&0x4E2D).map(String::as_str), Some("中"));
-        assert!(
-            !map.contains_key(&0xD840),
-            "surrogate-pair source must not leak into the BMP map"
-        );
-    }
-
-    #[test]
-    fn tounicode_skips_oversize_bfrange_keys_but_keeps_bmp_entries() {
-        use super::parse_to_unicode_cmap;
-        let cmap = b"begincmap\n\
-            2 beginbfrange\n\
-            <D840DC00> <D840DC02> <D840DC00>\n\
-            <4E2D> <4E2E> <4E2D>\n\
-            endbfrange\n\
-            endcmap\n";
-        let map = parse_to_unicode_cmap(cmap).expect("parse must succeed");
-        assert_eq!(map.get(&0x4E2D).map(String::as_str), Some("中"));
-        assert_eq!(map.get(&0x4E2E).map(String::as_str), Some("丮"));
-        assert!(!map.contains_key(&0xD840));
-    }
-
-    #[test]
     fn predefined_cmap_without_widths_is_accepted() {
         use super::reject_unsupported_widths;
         // Identity-H always allowed: per-CID widths are looked up directly.
@@ -3730,28 +3466,6 @@ mod tests {
     }
 
     #[test]
-    fn composite_encoding_from_name_rejects_vertical_and_unknown() {
-        use super::composite_encoding_from_name;
-        for name in [
-            "Identity-V",
-            "UniJIS-UTF16-V",
-            "UniGB-UCS2-V",
-            "90ms-RKSJ-H",
-            "GBK-EUC-H",
-            "",
-        ] {
-            let err = composite_encoding_from_name(name)
-                .err()
-                .unwrap_or_else(|| panic!("expected error for {name}"));
-            let msg = format!("{err:?}");
-            assert!(
-                msg.contains("not supported"),
-                "expected unsupported error for {name}, got: {msg}"
-            );
-        }
-    }
-
-    #[test]
     fn utf16_h_to_unicode_consulted_for_bmp_only() {
         let mut font = empty_composite(CompositeEncoding::Utf16H);
         // ToUnicode entry for the BMP code "中" overrides direct decode.
@@ -3767,95 +3481,6 @@ mod tests {
             "SMP must skip ToUnicode"
         );
         assert_eq!(glyph_text(&glyphs[1]), "Z", "BMP must use ToUnicode");
-    }
-
-    fn make_glyph(text: char, x: f64, y: f64) -> Glyph {
-        make_glyph_with_height(text, x, y, 12.0)
-    }
-
-    fn make_glyph_with_height(text: char, x: f64, y: f64, height: f64) -> Glyph {
-        let rect = Rect {
-            x,
-            y,
-            width: 9.5,
-            height,
-        };
-        Glyph {
-            text,
-            bbox: rect,
-            quad: rect.to_quad(),
-            operation_index: 0,
-            location: super::GlyphLocation::Direct {
-                operand_index: 0,
-                byte_start: 0,
-                byte_end: 1,
-            },
-            visible: true,
-            width_units: 600.0,
-            source_form: None,
-        }
-    }
-
-    /// Same 9.5 x 12.0 box as `make_glyph`, rotated a quarter turn
-    /// counter-clockwise: the advance runs up the page at a fixed column,
-    /// exactly like `Tm 0 1 -1 0`. Point order matches `Rect::to_quad`
-    /// after that transform, so `points[1] - points[0]` is the advance.
-    fn make_rotated_glyph(text: char, column: f64, along: f64) -> Glyph {
-        let quad = Quad {
-            points: [
-                Point {
-                    x: column + 12.0,
-                    y: along,
-                },
-                Point {
-                    x: column + 12.0,
-                    y: along + 9.5,
-                },
-                Point {
-                    x: column,
-                    y: along + 9.5,
-                },
-                Point {
-                    x: column,
-                    y: along,
-                },
-            ],
-        };
-        let mut glyph = make_glyph(text, 0.0, 0.0);
-        glyph.bbox = quad.bounding_rect();
-        glyph.quad = quad;
-        glyph
-    }
-
-    /// A glyph laid out the way the engine lays one out: the same
-    /// 9.5 x 12.0 text-space box as `make_glyph`, advanced along the text
-    /// baseline and pushed through `text_to_page`. Building the quad from
-    /// a matrix rather than by hand reproduces the floating-point residue
-    /// real page coordinates carry.
-    fn make_transformed_glyph(text: char, along: f64, text_to_page: Matrix) -> Glyph {
-        let local = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 9.5,
-            height: 12.0,
-        };
-        let quad = local
-            .to_quad()
-            .transform(Matrix::translate(along, 0.0).multiply(text_to_page));
-        let mut glyph = make_glyph(text, 0.0, 0.0);
-        glyph.bbox = quad.bounding_rect();
-        glyph.quad = quad;
-        glyph
-    }
-
-    /// A page assembled the way the interpreter assembles one, so `text`
-    /// and the display artefacts are computed from the glyphs rather than
-    /// seeded. `content_text` is the content-stream order string, which is
-    /// what the interpreter would have accumulated while drawing: it is
-    /// deliberately allowed to differ from the visual display, because
-    /// telling those two apart is the whole point of this module.
-    fn page_of(content_text: &str, glyphs: Vec<Glyph>) -> ExtractedPageText {
-        ExtractedPageText::assemble(0, content_text.to_string(), Vec::new(), glyphs)
     }
 
     #[test]
@@ -4812,25 +4437,6 @@ mod tests {
             regex_matches(&page, r"\bsecret\b").is_empty(),
             "an underscore is a word character for the regex crate"
         );
-    }
-
-    /// A page of stacked lines, 20pt apart so the line grouper never
-    /// merges two of them, with each line's glyphs on a 10pt pitch so no
-    /// gap reaches the synthetic-space threshold. The display string is
-    /// therefore the lines joined by exactly one `'\n'`, which is the
-    /// input the joining rules are written against.
-    fn page_of_lines(lines: &[&str]) -> ExtractedPageText {
-        let mut glyphs = Vec::new();
-        for (row, line) in lines.iter().enumerate() {
-            for (column, character) in line.chars().enumerate() {
-                glyphs.push(make_glyph(
-                    character,
-                    column as f64 * 10.0,
-                    100.0 - row as f64 * 20.0,
-                ));
-            }
-        }
-        page_of(&lines.join("\n"), glyphs)
     }
 
     #[test]
