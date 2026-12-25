@@ -200,7 +200,7 @@ pub(crate) fn load_to_unicode_map(
     if let PdfValue::Reference(reference) = value {
         match file.get_object(*reference) {
             Ok(PdfObject::Stream(stream)) => {
-                return Ok(parse_to_unicode_cmap(&decode_stream(stream)?));
+                return parse_to_unicode_cmap(&decode_stream(stream)?);
             }
             Ok(PdfObject::Value(_)) => {}
             // A reference to a missing object is null (7.3.10).
@@ -327,13 +327,20 @@ fn hex_bytes(digits: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// The most UTF-16 units that the `bfrange` entries of one CMap may write. A
+/// range repeats its text for each of up to 65,536 codes, so a few kilobytes
+/// could otherwise ask for gigabytes. This is all two-byte codes sixteen
+/// times over.
+const MAX_RANGE_UNITS: usize = 16 * 65_536;
+
 /// Reads a `/ToUnicode` CMap (9.10.3).
 ///
 /// A source code longer than two bytes (a UTF-16 surrogate pair in a
 /// `*-UTF16-H` font) does not fit the map and is left out. The decoder of
 /// those fonts reads such a code as UTF-16 by itself.
-fn parse_to_unicode_cmap(data: &[u8]) -> BTreeMap<u16, String> {
+fn parse_to_unicode_cmap(data: &[u8]) -> PdfResult<BTreeMap<u16, String>> {
     let mut mapping = BTreeMap::new();
+    let mut units_left = Some(MAX_RANGE_UNITS);
     read_cmap(data, &mut |operator, operands| match operator {
         b"bfchar" => {
             for pair in operands.chunks(2) {
@@ -344,13 +351,25 @@ fn parse_to_unicode_cmap(data: &[u8]) -> BTreeMap<u16, String> {
                 }
             }
         }
-        b"bfrange" => map_bfranges(operands, &mut mapping),
+        b"bfrange" => map_bfranges(operands, &mut mapping, &mut units_left),
         _ => {}
     });
-    mapping
+    match units_left {
+        Some(_) => Ok(mapping),
+        None => Err(PdfError::Unsupported(format!(
+            "a /ToUnicode CMap whose ranges expand to more than {MAX_RANGE_UNITS} characters is \
+             not supported"
+        ))),
+    }
 }
 
-fn map_bfranges(operands: &[Token<'_>], mapping: &mut BTreeMap<u16, String>) {
+/// `units_left` becomes `None`, and nothing more is mapped, when the ranges
+/// would write more than it holds.
+fn map_bfranges(
+    operands: &[Token<'_>],
+    mapping: &mut BTreeMap<u16, String>,
+    units_left: &mut Option<usize>,
+) {
     let mut operands = operands.iter();
     while let (Some(first), Some(last), Some(target)) =
         (operands.next(), operands.next(), operands.next())
@@ -362,6 +381,11 @@ fn map_bfranges(operands: &[Token<'_>], mapping: &mut BTreeMap<u16, String>) {
         let mut codes = codes.into_iter().flat_map(|(first, last)| first..=last);
         match target {
             Token::Code(text) => {
+                let units = codes.clone().count() * (text.len() / 2).max(1);
+                *units_left = units_left.and_then(|left| left.checked_sub(units));
+                if units_left.is_none() {
+                    return;
+                }
                 for (offset, code) in codes.enumerate() {
                     mapping.insert(code, utf16_text(text, offset as u16));
                 }
@@ -453,7 +477,7 @@ mod tests {
             <4E2D> <4E2D>\n\
             endbfchar\n\
             endcmap\n";
-        let map = parse_to_unicode_cmap(cmap);
+        let map = parse_to_unicode_cmap(cmap).expect("cmap");
         assert_eq!(map.get(&0x4E2D).map(String::as_str), Some("中"));
         assert!(
             !map.contains_key(&0xD840),
@@ -470,7 +494,7 @@ mod tests {
             <4E2D> <4E2E> <4E2D>\n\
             endbfrange\n\
             endcmap\n";
-        let map = parse_to_unicode_cmap(cmap);
+        let map = parse_to_unicode_cmap(cmap).expect("cmap");
         assert_eq!(map.get(&0x4E2D).map(String::as_str), Some("中"));
         assert_eq!(map.get(&0x4E2E).map(String::as_str), Some("丮"));
         assert!(!map.contains_key(&0xD840));
@@ -499,7 +523,9 @@ mod tests {
     }
 
     fn text(cmap: &str, code: u16) -> Option<String> {
-        super::parse_to_unicode_cmap(cmap.as_bytes()).remove(&code)
+        super::parse_to_unicode_cmap(cmap.as_bytes())
+            .expect("cmap")
+            .remove(&code)
     }
 
     #[test]

@@ -443,3 +443,34 @@ fn tounicode_is_read_whatever_its_layout() {
         .check(&original, &["Will pay", "in May"]);
     }
 }
+
+#[test]
+fn a_tounicode_cmap_that_expands_without_bound_is_refused() {
+    let page = |cmap: &str| {
+        page_with(
+            "/Font << /F1 5 0 R >>",
+            &["/F1 (Nora)"],
+            &[
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>",
+                &stream("", cmap),
+            ],
+        )
+    };
+    // 65,536 copies of a text of 2,000 letters, and of a range repeated.
+    let long = "0041".repeat(2_000);
+    let sections = "1 beginbfrange <0000> <FFFF> <0041> endbfrange ".repeat(100);
+    for cmap in [
+        format!("1 beginbfrange <0000> <FFFF> <{long}> endbfrange"),
+        sections,
+    ] {
+        let message = refusal(&page(&cmap));
+        assert!(
+            message.contains("font Helvetica") && message.contains("/ToUnicode"),
+            "{message}"
+        );
+    }
+    // Every code twice, and a long text for one code, are read.
+    let whole = "1 beginbfrange <0000> <FFFF> <0000> endbfrange ".repeat(2);
+    let long = format!("1 beginbfchar <0001> <{long}> endbfchar");
+    Line::new(0, "Nora", &[], NORA).check(&page(&format!("{whole}{long}")), &[]);
+}
