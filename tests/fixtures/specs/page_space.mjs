@@ -102,4 +102,17 @@ export default function ({ writeFixture }) {
   page("user-unit.pdf", { page: { UserUnit: 2 } });
   page("user-unit-third.pdf", { page: { UserUnit: 3 } });
   page("user-unit-rotate-crop.pdf", { page: { UserUnit: 2, Rotate: 90, CropBox } });
+
+  page("annots-indirect.pdf", {
+    page: { Annots: ref(8) },
+    extra: [{ id: 8, value: [ref(7)] }],
+  });
+  page("annots-direct.pdf", {
+    page: { Annots: [null, { ...NOTE, Rect: [30, 270, 110, 290], Contents: "Second note" }, ref(7)] },
+  });
+  page("contents-indirect-array.pdf", {
+    page: { Contents: ref(9) },
+    contents: PAGE_CONTENT.trimEnd().split("\n").map((line) => `${line}\n`),
+    extra: [{ id: 9, value: [ref(20), ref(21), ref(22), ref(23)] }],
+  });
 }

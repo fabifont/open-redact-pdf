@@ -21,7 +21,7 @@ mod common;
 
 use common::{assert_redacted, fixture, rect};
 use open_redact_pdf::{ApplyReport, PdfDocument, RedactionMode, RedactionPlan, RedactionTarget};
-use pdf_objects::{PdfObject, PdfValue, decode_stream, parse_pdf};
+use pdf_objects::{ObjectRef, PdfObject, PdfValue, decode_stream, parse_pdf};
 
 fn erase(targets: Vec<RedactionTarget>) -> RedactionPlan {
     RedactionPlan {
@@ -268,4 +268,43 @@ fn the_mark_covers_the_word_whatever_the_user_unit() {
         .and_then(|operation| operation.operands[0].as_number())
         .expect("the mark is drawn through a matrix");
     assert!((scale * 3.0 - 1.0).abs() < 1e-8, "{scale}");
+}
+
+#[test]
+fn an_indirect_annotation_array_is_read() {
+    // The note's middle, x 330-350 y 225-235.
+    let (report, saved) = apply(
+        "annots-indirect.pdf",
+        erase(vec![rect(0, 330.0, 225.0, 20.0, 10.0)]),
+    );
+    assert_eq!(report.annotations_removed, 1);
+    let parsed = parse_pdf(&saved).expect("parses");
+    assert!(parsed.pages[0].annotation_refs.is_empty());
+}
+
+#[test]
+fn a_direct_annotation_is_read_and_removed() {
+    let original = parse_pdf(&fixture("annots-direct.pdf")).expect("the file opens");
+    assert_eq!(original.pages[0].annotation_refs.len(), 2);
+
+    // The second note's middle, x 60-80 y 275-285.
+    let (report, saved) = apply(
+        "annots-direct.pdf",
+        erase(vec![rect(0, 60.0, 275.0, 20.0, 10.0)]),
+    );
+    assert_eq!(report.annotations_removed, 1);
+    let parsed = parse_pdf(&saved).expect("parses");
+    // The note the target does not meet is still object 7.
+    assert_eq!(parsed.pages[0].annotation_refs, [ObjectRef::new(7, 0)]);
+}
+
+#[test]
+fn page_contents_may_be_a_reference_to_an_array() {
+    let redacted = assert_redacted(
+        &fixture("contents-indirect-array.pdf"),
+        erase(vec![rect(0, 107.9, 200.0, 33.0, 9.0)]),
+        "Rossi",
+        &["Pay Mario", "4711 today", "Other line stays here"],
+    );
+    assert_eq!(redacted.report.text_glyphs_removed, 5);
 }

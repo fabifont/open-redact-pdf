@@ -25,7 +25,7 @@ pub struct ParsedDocument {
     pub pages: Vec<PageInfo>,
 }
 
-pub fn build_document(file: PdfFile) -> PdfResult<ParsedDocument> {
+pub fn build_document(mut file: PdfFile) -> PdfResult<ParsedDocument> {
     // Encrypted PDFs are decrypted in-place earlier in the pipeline
     // (parser::decrypt_document_if_encrypted removes the /Encrypt entry from
     // the trailer on success). A trailer that still contains /Encrypt by the
@@ -69,6 +69,10 @@ pub fn build_document(file: PdfFile) -> PdfResult<ParsedDocument> {
         0,
         &mut visited,
     )?;
+
+    for page in &mut pages {
+        page.annotation_refs = annotation_refs(&mut file, page.page_ref)?;
+    }
 
     Ok(ParsedDocument {
         file,
@@ -178,23 +182,7 @@ fn collect_pages(
                 .and_then(PdfValue::as_number)
                 .filter(|unit| unit.is_finite() && *unit > 0.0)
                 .unwrap_or(1.0);
-            let content_refs = parse_contents_refs(dictionary)?;
-            let annotation_refs = dictionary
-                .get("Annots")
-                .and_then(PdfValue::as_array)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .map(|entry| match entry {
-                            PdfValue::Reference(object_ref) => Ok(*object_ref),
-                            _ => Err(PdfError::Corrupt(
-                                "annotation entry is not a reference".to_string(),
-                            )),
-                        })
-                        .collect::<PdfResult<Vec<_>>>()
-                })
-                .transpose()?
-                .unwrap_or_default();
+            let content_refs = parse_contents_refs(file, dictionary)?;
             output.push(PageInfo {
                 page_ref: node_ref,
                 resources,
@@ -205,7 +193,7 @@ fn collect_pages(
                     user_unit,
                 },
                 content_refs,
-                annotation_refs,
+                annotation_refs: Vec::new(),
             });
         }
         other => {
@@ -250,8 +238,67 @@ fn parse_rect(file: &PdfFile, value: &PdfValue) -> PdfResult<Rect> {
     .normalize())
 }
 
-fn parse_contents_refs(page: &PdfDictionary) -> PdfResult<Vec<ObjectRef>> {
-    match page.get("Contents") {
+/// The annotations of a page. `/Annots` may be a reference to its array, and
+/// an entry may be the annotation dictionary itself (ISO 32000-1 7.3.10,
+/// 12.5.2). Such a dictionary is moved into an object of its own, because
+/// everything downstream names an annotation by reference.
+fn annotation_refs(file: &mut PdfFile, page_ref: ObjectRef) -> PdfResult<Vec<ObjectRef>> {
+    let (array_ref, mut entries) = match file.get_dictionary(page_ref)?.get("Annots") {
+        Some(PdfValue::Array(entries)) => (None, entries.clone()),
+        Some(PdfValue::Reference(array_ref)) => match file.get_value(*array_ref) {
+            Ok(PdfValue::Array(entries)) => (Some(*array_ref), entries.clone()),
+            _ => return Ok(Vec::new()),
+        },
+        _ => return Ok(Vec::new()),
+    };
+
+    let mut refs = Vec::with_capacity(entries.len());
+    let mut moved = false;
+    for entry in &mut entries {
+        match entry {
+            PdfValue::Reference(object_ref) => refs.push(*object_ref),
+            PdfValue::Dictionary(_) => {
+                let object_ref = file.allocate_object_ref();
+                let annotation = std::mem::replace(entry, PdfValue::Reference(object_ref));
+                file.insert_object(object_ref, PdfObject::Value(annotation));
+                refs.push(object_ref);
+                moved = true;
+            }
+            PdfValue::Null => {}
+            _ => {
+                return Err(PdfError::Corrupt(
+                    "annotation entry is neither a dictionary nor a reference".to_string(),
+                ));
+            }
+        }
+    }
+    if moved {
+        let entries = PdfValue::Array(entries);
+        match (
+            array_ref,
+            file.get_object_mut(array_ref.unwrap_or(page_ref))?,
+        ) {
+            (Some(_), PdfObject::Value(array)) => *array = entries,
+            (None, PdfObject::Value(PdfValue::Dictionary(page))) => {
+                page.insert("Annots".to_string(), entries);
+            }
+            _ => {}
+        }
+    }
+    Ok(refs)
+}
+
+/// The content streams of a page, whose `/Contents` may also be a reference
+/// to an array of them.
+fn parse_contents_refs(file: &PdfFile, page: &PdfDictionary) -> PdfResult<Vec<ObjectRef>> {
+    let contents = match page.get("Contents") {
+        Some(PdfValue::Reference(array_ref)) => match file.objects.get(array_ref) {
+            Some(PdfObject::Value(array @ PdfValue::Array(_))) => Some(array),
+            _ => return Ok(vec![*array_ref]),
+        },
+        contents => contents,
+    };
+    match contents {
         Some(PdfValue::Reference(object_ref)) => Ok(vec![*object_ref]),
         Some(PdfValue::Array(entries)) => entries
             .iter()
