@@ -21,7 +21,7 @@ mod common;
 
 use common::{assert_redacted, fixture, rect};
 use open_redact_pdf::{
-    ApplyReport, PdfDocument, Point, RedactionMode, RedactionPlan, RedactionTarget,
+    ApplyReport, PdfDocument, PdfError, Point, RedactionMode, RedactionPlan, RedactionTarget,
 };
 use pdf_objects::{ObjectRef, PdfObject, PdfValue, decode_stream, parse_pdf};
 
@@ -365,4 +365,49 @@ fn an_upright_box_takes_only_the_slanted_glyphs_it_covers() {
     assert_eq!(report.text_glyphs_removed, 1);
     assert_eq!(count(&saved, "ossi"), 1);
     assert_eq!(count(&saved, "Mario"), 1);
+}
+
+/// `tight-leading.pdf` sets "Pay Mario Rossi 4711 today" at 10 pt on a
+/// baseline of 200, between lines 11 pt above and below. "Rossi" advances
+/// from 87.79 to 112.79. The glyph boxes of the three lines are
+/// 187.8-195.8, 198.8-206.8 and 209.8-217.8, so this box reaches 1.2 pt of
+/// the 8 into the line above and 0.8 pt into the line below.
+fn loose_box(min_glyph_overlap: Option<f64>) -> RedactionPlan {
+    RedactionPlan {
+        min_glyph_overlap,
+        ..erase(vec![rect(0, 88.5, 195.0, 23.5, 16.0)])
+    }
+}
+
+#[test]
+fn a_loose_box_removes_what_it_grazes_unless_told_otherwise() {
+    let (report, saved) = apply("tight-leading.pdf", loose_box(None));
+    assert!(report.text_glyphs_removed > 5);
+    assert_eq!(count(&saved, "Bianchi"), 0);
+    assert_eq!(count(&saved, "3805"), 0);
+
+    let redacted = assert_redacted(
+        &fixture("tight-leading.pdf"),
+        loose_box(Some(0.2)),
+        "Rossi",
+        &[
+            "Ann Verdi 3805 sent",
+            "Pay Mario",
+            "4711 today",
+            "Lou Bianchi 9264 due",
+        ],
+    );
+    assert_eq!(redacted.report.text_glyphs_removed, 5);
+}
+
+#[test]
+fn min_glyph_overlap_is_range_checked() {
+    for value in [-0.1, 0.51, f64::NAN, f64::INFINITY] {
+        let mut document = PdfDocument::open(&fixture("tight-leading.pdf")).expect("opens");
+        let error = document
+            .apply_redactions(loose_box(Some(value)))
+            .expect_err("out of range");
+        assert!(matches!(error, PdfError::UnsupportedOption(_)), "{error}");
+        assert!(error.to_string().contains("minGlyphOverlap"), "{error}");
+    }
 }

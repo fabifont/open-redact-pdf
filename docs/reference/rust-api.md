@@ -289,6 +289,7 @@ Important fields:
 - `fill_color`
 - `overlay_text`: label stamped on every target that carries no `label` of its own
 - `remove_intersecting_annotations`
+- `min_glyph_overlap`: the share of a glyph's box, 0 to 0.5, that the targets of its page must cover together before it is removed. Defaults to 0, any contact. Outside that range the plan is refused with `UnsupportedOption`. See [what a target covers](target-model.md#what-a-target-covers)
 - `strip_metadata`
 - `strip_attachments`
 - `sanitize_hidden_ocgs` — opt in to stripping content gated by hidden Optional Content Groups; defaults to refusing such documents

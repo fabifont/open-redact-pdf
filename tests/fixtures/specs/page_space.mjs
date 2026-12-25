@@ -129,4 +129,17 @@ export default function ({ writeFixture }) {
       ].join("\n"),
     ],
   });
+
+  // Lines of 10 pt text 11 pt apart, tight enough for a box with a small
+  // margin to graze both neighbours.
+  page("tight-leading.pdf", {
+    contents: [
+      [
+        "BT /F1 10 Tf 40 211 Td (Ann Verdi 3805 sent) Tj",
+        "0 -11 Td (Pay Mario Rossi 4711 today) Tj",
+        "0 -11 Td (Lou Bianchi 9264 due) Tj ET",
+        "",
+      ].join("\n"),
+    ],
+  });
 }

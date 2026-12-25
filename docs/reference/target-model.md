@@ -61,6 +61,7 @@ The normalization layer:
 
 - validates page indices
 - rejects empty or non-intersecting targets
+- rejects a `minGlyphOverlap` outside 0 to 0.5
 - converts rectangles to canonical quads
 - preserves quad groups as independent geometry regions
 
@@ -70,7 +71,13 @@ A target covers what its quads overlap: not the upright box around a slanted qua
 
 A glyph is removed when a target touches it. Its box spans the advance and the height of a letter, from 0.12 em below the baseline to 0.68 em above, and slants with the text. Only the outer 5% of the advance at either end does not count, so the next letter survives a box that is a hair too wide.
 
-A box with a margin therefore also removes the letters it grazes in the lines above and below.
+A box with a margin therefore also removes the letters it grazes in the lines above and below. To keep those, set the plan option `minGlyphOverlap` to the share of a glyph's box, 0 to 0.5, that the targets of the page must cover together:
+
+```json
+{ "minGlyphOverlap": 0.25, "targets": [] }
+```
+
+The price: a glyph covered less than that stays in the file, even under a painted mark. That includes a comma, a full stop or a hyphen in a box drawn tightly around it alone. Leave the option out when targets come from search, whose quads need no margin.
 
 ## Why the model is geometry-first
 

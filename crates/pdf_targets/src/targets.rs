@@ -172,12 +172,15 @@ pub struct RedactionPlan {
     /// removing. Defaults to refusing (`None` / `Some(false)`).
     #[serde(rename = "allowInvalidatingSignatures")]
     pub allow_invalidating_signatures: Option<bool>,
-    /// Share of a glyph the targets of its page must cover together before
-    /// it is removed, from 0 (any contact, the default) to 0.5. Raising it
-    /// spares the neighbouring rows a loosely drawn box grazes.
+    /// Share of a glyph's selection box the targets of its page must cover
+    /// together before it is removed, from 0 (any contact, the default) to
+    /// 0.5. Raising it spares the neighbouring rows a loosely drawn box
+    /// grazes. The box spans the glyph's advance and the height of a
+    /// letter, so a target drawn tightly around a full stop or a hyphen
+    /// covers little of it: with a value above 0 such a glyph can stay.
     ///
-    /// Accepted and carried to [`targets_select_glyph`], which does not
-    /// honour it yet: every value behaves as 0, and none is rejected.
+    /// Anything outside the range is refused with `UnsupportedOption`. See
+    /// [`targets_select_glyph`] for the exact rule.
     #[serde(rename = "minGlyphOverlap")]
     pub min_glyph_overlap: Option<f64>,
     /// When `Some(true)`, remove the document-level text that can repeat
@@ -230,16 +233,21 @@ const SIDE_BEARING: (f64, f64) = (0.05, 0.001);
 /// than [`SIDE_BEARING`]. It is the quad itself that is met, not the upright
 /// box around it, which for slanted text also holds pieces of other glyphs.
 ///
-/// `min_glyph_overlap` is the plan option of that name, measured on the
-/// union of `targets`, which is why the question is asked of all of them
-/// at once. It is not honoured yet: any contact with any target selects.
+/// With `min_glyph_overlap`, the plan option of that name, above 0, the
+/// targets must also cover that share of the quad's area between them, which
+/// is why the question is asked of all of them at once. Raising the option
+/// can only take glyphs out of the selection.
 pub fn targets_select_glyph(
     targets: &[&NormalizedPageTarget],
     selection: &Quad,
-    _min_glyph_overlap: f64,
+    min_glyph_overlap: f64,
 ) -> bool {
     let core = inset(selection, SIDE_BEARING);
     targets.iter().any(|target| target.intersects_quad(&core))
+        && (min_glyph_overlap <= 0.0
+            || selection.covered_fraction(targets.iter().flat_map(|target| &target.quads))
+                // Half a glyph is half a glyph, whatever the rounding.
+                >= min_glyph_overlap - 1e-9)
 }
 
 /// `quad` without the outer share of its first edge at both ends, and of the
@@ -296,6 +304,13 @@ pub fn normalize_plan(
                     .to_string(),
             ));
         }
+    }
+
+    let min_glyph_overlap = plan.min_glyph_overlap.unwrap_or(0.0);
+    if !(0.0..=0.5).contains(&min_glyph_overlap) {
+        return Err(PdfError::UnsupportedOption(
+            "minGlyphOverlap must be between 0 and 0.5".to_string(),
+        ));
     }
 
     let plan_mode = plan.mode;
@@ -389,7 +404,7 @@ pub fn normalize_plan(
         sanitize_hidden_ocgs: plan.sanitize_hidden_ocgs.unwrap_or(false),
         unsupported_image_fallback: plan.unsupported_image_fallback.unwrap_or_default(),
         allow_invalidating_signatures: plan.allow_invalidating_signatures.unwrap_or(false),
-        min_glyph_overlap: plan.min_glyph_overlap.unwrap_or(0.0),
+        min_glyph_overlap,
         strip_navigation: plan.strip_navigation.unwrap_or(false),
     })
 }
@@ -521,6 +536,18 @@ mod tests {
         assert!(!selects(&[[5.71, -2.0, 9.0, 10.0]], 0.0));
         assert!(selects(&[[-9.0, -2.0, 9.31, 10.0]], 0.0));
         assert!(selects(&[[5.69, -2.0, 9.0, 10.0]], 0.0));
+    }
+
+    #[test]
+    fn min_glyph_overlap_is_the_share_of_the_glyph_all_targets_cover() {
+        // 2 of the 8 pt of height.
+        let quarter = [-5.0, -3.2, 20.0, 4.0];
+        assert!(selects(&[quarter], 0.25));
+        assert!(!selects(&[quarter], 0.26));
+        // A second box over the same part adds nothing, one over another
+        // part does.
+        assert!(!selects(&[quarter, quarter], 0.26));
+        assert!(selects(&[quarter, [-5.0, 4.8, 20.0, 9.0]], 0.5));
     }
 
     #[test]

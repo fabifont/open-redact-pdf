@@ -130,6 +130,48 @@ impl Quad {
         }
     }
 
+    /// The share of this quad's area that `covers` cover together, from 0 to
+    /// 1. A quad without area is covered as soon as one of them meets it.
+    pub fn covered_fraction<'a>(self, covers: impl IntoIterator<Item = &'a Quad>) -> f64 {
+        let covers = covers
+            .into_iter()
+            .filter(|cover| self.intersects_quad(cover));
+        let outline = self.outline();
+        let area = polygon_area(&outline);
+        if area <= 0.0 {
+            return if covers.count() > 0 { 1.0 } else { 0.0 };
+        }
+        // What is left uncovered, as convex pieces: each edge of a cover
+        // cuts off the part of a piece that lies beyond it.
+        let mut uncovered = vec![outline.to_vec()];
+        for cover in covers {
+            let edges = cover.outline();
+            let mut left = Vec::new();
+            for mut piece in uncovered {
+                for index in 0..4 {
+                    let (from, to) = (edges[index], edges[(index + 1) % 4]);
+                    if from == to {
+                        continue;
+                    }
+                    let beyond = clip_to_left(&piece, to, from);
+                    if polygon_area(&beyond) > 0.0 {
+                        left.push(beyond);
+                    }
+                    piece = clip_to_left(&piece, from, to);
+                }
+            }
+            uncovered = left;
+        }
+        let left: f64 = uncovered.iter().map(|piece| polygon_area(piece)).sum();
+        (1.0 - left / area).clamp(0.0, 1.0)
+    }
+
+    /// The convex outline, or the bounding rectangle's when there is none.
+    fn outline(self) -> [Point; 4] {
+        self.convex_outline()
+            .unwrap_or_else(|| self.bounding_rect().to_quad().points)
+    }
+
     /// The corners in counter-clockwise order, or `None` when they do not
     /// outline a convex area in the order given.
     fn convex_outline(self) -> Option<[Point; 4]> {
@@ -181,6 +223,26 @@ fn has_separating_edge(a: &[Point; 4], b: &[Point; 4]) -> bool {
         let (from, to) = (a[index], a[(index + 1) % 4]);
         from != to && b.iter().all(|point| cross(from, to, *point) <= 0.0)
     })
+}
+
+/// The part of a convex polygon to the left of the line from `from` to `to`.
+fn clip_to_left(polygon: &[Point], from: Point, to: Point) -> Vec<Point> {
+    let mut kept = Vec::with_capacity(polygon.len() + 1);
+    for (index, point) in polygon.iter().enumerate() {
+        let next = polygon[(index + 1) % polygon.len()];
+        let (side, next_side) = (cross(from, to, *point), cross(from, to, next));
+        if side >= 0.0 {
+            kept.push(*point);
+        }
+        if side * next_side < 0.0 {
+            let share = side / (side - next_side);
+            kept.push(Point::new(
+                point.x + (next.x - point.x) * share,
+                point.y + (next.y - point.y) * share,
+            ));
+        }
+    }
+    kept
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -457,6 +519,12 @@ mod tests {
         };
         for quad in [zigzag, line] {
             assert!(quad.intersects_rect(&rect(0.0, 4.0, 1.0, 2.0)));
+            assert_eq!(
+                rect(0.0, 0.0, 10.0, 10.0)
+                    .to_quad()
+                    .covered_fraction(&[quad]),
+                1.0
+            );
         }
         // No width, but inside.
         assert!(rect(5.0, 0.0, 0.0, 10.0).intersects(&rect(0.0, 0.0, 10.0, 10.0)));
@@ -470,6 +538,39 @@ mod tests {
         };
         assert!(triangle.intersects_rect(&rect(1.0, 1.0, 1.0, 1.0)));
         assert!(!triangle.intersects_rect(&rect(6.0, 6.0, 1.0, 1.0)));
+        assert_eq!(
+            rect(0.0, 0.0, 10.0, 10.0)
+                .to_quad()
+                .covered_fraction(&[triangle]),
+            0.5
+        );
+    }
+
+    #[test]
+    fn covered_fraction_counts_overlapping_covers_once() {
+        let square = rect(0.0, 0.0, 10.0, 10.0).to_quad();
+        let close = |covers: &[Quad], expected: f64| {
+            let covered = square.covered_fraction(covers);
+            assert!((covered - expected).abs() < 1e-12, "{covered}");
+        };
+        close(&[], 0.0);
+        close(&[rect(0.0, 0.0, 10.0, 4.0).to_quad()], 0.4);
+        close(
+            &[
+                rect(0.0, 0.0, 6.0, 10.0).to_quad(),
+                rect(4.0, 0.0, 6.0, 10.0).to_quad(),
+            ],
+            1.0,
+        );
+        close(
+            &[
+                rect(-5.0, 0.0, 10.0, 10.0).to_quad(),
+                rect(0.0, 5.0, 10.0, 10.0).to_quad(),
+            ],
+            0.75,
+        );
+        // The diamond through the middle of each side covers half.
+        close(&[diamond(5.0, 5.0, 5.0)], 0.5);
     }
 
     #[test]
