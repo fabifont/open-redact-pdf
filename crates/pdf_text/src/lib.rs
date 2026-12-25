@@ -1,6 +1,7 @@
 mod cff_encoding;
 mod display;
 mod font;
+mod interpret;
 mod search;
 #[cfg(test)]
 mod test_glyphs;
