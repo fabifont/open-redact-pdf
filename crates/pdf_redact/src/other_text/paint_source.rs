@@ -66,10 +66,10 @@ pub(crate) fn paint_source_contains_text(
 }
 
 /// Refuses the content stream `operations` when a target meets text it
-/// cannot take out: a path painted with a pattern whose cell shows text, or
-/// text in a soft mask. The text of a mask is placed where the mask puts it,
-/// whether or not anything is painted through it there: poppler extracts it
-/// either way.
+/// cannot take out: a path, or a Form that inherits the colour, painted with
+/// a pattern whose cell shows text, or text in a soft mask. The text of a
+/// mask is placed where the mask puts it, whether or not anything is painted
+/// through it there: poppler extracts it either way.
 ///
 /// `base_ctm` is the matrix the stream starts with.
 pub(crate) fn refuse_text_behind_paint(
@@ -180,20 +180,84 @@ pub(crate) fn refuse_text_behind_paint(
                 {
                     continue;
                 }
-                for name in fill.into_iter().chain(stroke) {
-                    let source = PaintSource::TilingPattern(name);
-                    if paint_source_contains_text(file, resources, source)? {
-                        return Err(PdfError::Unsupported(format!(
-                            "text in tiling pattern /{name} is painted under a redaction target \
-                             and cannot be removed"
-                        )));
-                    }
+                refuse_pattern_text(file, resources, fill.into_iter().chain(stroke))?;
+            }
+            // A Form starts with the colours current here (8.10.1), and its
+            // own stream does not say which they are.
+            "Do" if state.fill.or(state.stroke).is_some() => {
+                let name = last_name.unwrap_or_default();
+                let placement = state.ctm.multiply(page_transform);
+                if form_meets(file, resources, name, targets, placement)? {
+                    let inherited = state.fill.into_iter().chain(state.stroke);
+                    refuse_pattern_text(file, resources, inherited)?;
                 }
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+fn refuse_pattern_text<'a>(
+    file: &PdfFile,
+    resources: &PdfDictionary,
+    names: impl Iterator<Item = &'a str>,
+) -> PdfResult<()> {
+    for name in names {
+        if paint_source_contains_text(file, resources, PaintSource::TilingPattern(name))? {
+            return Err(PdfError::Unsupported(format!(
+                "text in tiling pattern /{name} is painted under a redaction target and cannot \
+                 be removed"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the XObject `name` is a Form with a target on its box. An
+/// unreadable box counts as met, and so does a name that is not in
+/// `resources`: the Form step has renamed the copies of the Forms it rewrote.
+fn form_meets(
+    file: &PdfFile,
+    resources: &PdfDictionary,
+    name: &str,
+    targets: &[&NormalizedPageTarget],
+    placement: Matrix,
+) -> PdfResult<bool> {
+    let Some(value) = entry(file, &[resources], "XObject", name)? else {
+        return Ok(true);
+    };
+    let Some((_, stream)) = stream_at(file, value).filter(|(_, stream)| is_form(file, stream))
+    else {
+        return Ok(false);
+    };
+    let numbers = |key| -> Option<Vec<PdfValue>> {
+        let values = file.resolve(stream.dict.get(key)?).ok()?.as_array()?;
+        let values = values.iter().map(|value| file.resolve(value).ok().cloned());
+        values.collect()
+    };
+    let matrix = match numbers("Matrix") {
+        Some(values) => matrix_from_operands(&values)?,
+        None => Matrix::identity(),
+    };
+    let corners = numbers("BBox").unwrap_or_default();
+    let corners: Vec<f64> = corners.iter().filter_map(PdfValue::as_number).collect();
+    let [x, y, right, top] = corners[..] else {
+        return Ok(true);
+    };
+    let area = Rect {
+        x,
+        y,
+        width: right - x,
+        height: top - y,
+    };
+    let quad = area.to_quad().transform(matrix.multiply(placement));
+    Ok(targets.iter().any(|target| target.intersects_quad(&quad)))
+}
+
+fn is_form(file: &PdfFile, stream: &PdfStream) -> bool {
+    let subtype = stream.dict.get("Subtype").map(|value| file.resolve(value));
+    matches!(subtype, Some(Ok(PdfValue::Name(name))) if name == "Form")
 }
 
 fn refusal(what: &str, name: &str, error: &PdfError) -> PdfError {
@@ -313,10 +377,7 @@ fn shows_text<'a>(
             }
             "Do" => resource("XObject")?
                 .and_then(|value| stream_at(file, value))
-                .filter(|(_, stream)| {
-                    let subtype = stream.dict.get("Subtype").map(|value| file.resolve(value));
-                    matches!(subtype, Some(Ok(PdfValue::Name(name))) if name == "Form")
-                }),
+                .filter(|(_, stream)| is_form(file, stream)),
             "scn" | "SCN" => resource("Pattern")?.and_then(|value| stream_at(file, value)),
             "gs" => resource("ExtGState")?.and_then(|value| soft_mask_group(file, value)),
             _ => None,

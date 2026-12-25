@@ -435,6 +435,54 @@ fn text_in_a_pattern_under_a_target_is_refused_by_name() {
     assert_redacted(&original, on_the_line, "Nora", &["Pay"]);
 }
 
+/// A Form starts with the colour that is current where it is drawn
+/// (ISO 32000-1 8.10.1), so its own stream need not name the pattern.
+#[test]
+fn a_form_that_inherits_a_pattern_with_text_is_refused() {
+    let drawn_with = |pattern: &str| {
+        let mut parsed = parse_pdf(&fixture("pattern-text.pdf")).unwrap();
+        let page = parsed.pages[0].clone();
+        let stream = |dict: PdfDictionary, data: &str| {
+            let data = data.as_bytes().to_vec();
+            PdfObject::Stream(pdf_objects::PdfStream { dict, data })
+        };
+        let form_ref = parsed.file.allocate_object_ref();
+        let number = PdfValue::Integer;
+        let form = [
+            ("Type", PdfValue::Name("XObject".into())),
+            ("Subtype", PdfValue::Name("Form".into())),
+            (
+                "BBox",
+                PdfValue::Array([40, 140, 160, 200].map(number).into()),
+            ),
+            ("Resources", PdfValue::Dictionary(PdfDictionary::new())),
+        ];
+        let form = form.map(|(key, value)| (key.to_string(), value)).into();
+        let square = stream(form, "40 140 120 60 re f");
+        parsed.file.insert_object(form_ref, square);
+        let mut resources = page.resources.clone();
+        let names = [("Square".to_string(), PdfValue::Reference(form_ref))].into();
+        resources.insert("XObject".into(), PdfValue::Dictionary(names));
+        if let Ok(PdfObject::Value(PdfValue::Dictionary(entries))) =
+            parsed.file.get_object_mut(page.page_ref)
+        {
+            entries.insert("Resources".into(), PdfValue::Dictionary(resources));
+        }
+        let content = format!("q /Pattern cs /{pattern} scn /Square Do Q");
+        let content = stream(PdfDictionary::new(), &content);
+        parsed.file.insert_object(page.content_refs[0], content);
+        pdf_objects::serialize_pdf(&parsed.file)
+    };
+    let inside = || plan(vec![rect(0, 60.0, 150.0, 20.0, 10.0)]);
+
+    let error = refusal(&drawn_with("P1"), inside());
+    assert!(error.contains("tiling pattern /P1"), "{error}");
+    // The cell of /P2 has no text, and a target beside the Form meets none.
+    apply(&drawn_with("P2"), inside());
+    let beside = plan(vec![rect(0, 300.0, 50.0, 20.0, 10.0)]);
+    apply(&drawn_with("P1"), beside);
+}
+
 #[test]
 fn text_in_a_soft_mask_under_a_target_is_refused_by_name() {
     let mut original = fixture("smask-text.pdf");
