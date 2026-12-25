@@ -2,3 +2,4 @@
 
 pub(crate) mod cmap;
 pub(crate) mod encoding;
+pub(crate) mod scope;
