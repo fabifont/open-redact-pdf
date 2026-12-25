@@ -72,7 +72,7 @@ Normalization is the only place where input validation occurs. All downstream pi
 - `intersects_rect(rect)` — whether any of the target's quads overlaps an upright rectangle, used for paths and annotations.
 - `intersects_quad(quad)` — whether any of them overlaps a quad, used for images and Forms.
 
-Both ask `Quad::intersects_quad`: first the bounding boxes, which settles most pairs, then a separating-axis test over the edges of both shapes. A shared edge is not an overlap. A quad whose corners are not in the order of a convex outline, or that has no area, stands for its bounding box, so a caller who sends the corners in another order selects more, never less. A rectangle without width or height, a hairline or an empty `/Rect`, counts when it lies inside the target.
+Both ask `Quad::intersects_quad`: first the bounding boxes, which settles most pairs, then a separating-axis test over the edges of both shapes. A shared edge is not an overlap. A quad whose corners are not in the order of a convex outline, or that has no area, stands for its bounding box, so a caller who sends the corners in another order selects more, never less. Two corners may also nearly coincide, as in a triangle sent as a quad after some arithmetic. The edge between them points wherever rounding left it, so an edge separates or cuts only when the quad's own corners all lie on its inner side (`supporting_edges`). A rectangle without width or height, a hairline or an empty `/Rect`, counts when it lies inside the target.
 
 The group's union box plays no part. A path or an annotation in the gap between two quads of a group is not under the target.
 

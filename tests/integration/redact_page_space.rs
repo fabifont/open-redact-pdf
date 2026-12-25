@@ -306,6 +306,38 @@ fn a_direct_annotation_is_read_and_removed() {
 }
 
 #[test]
+fn a_triangle_with_a_nearly_repeated_corner_removes_what_it_covers() {
+    // At y 210, above the letters, the triangle still spans x 78.9 to 178.9,
+    // so all of "Rossi" (106.906 to 141.906) is inside.
+    for (dx, dy) in [
+        (0.0, 0.0),
+        (-1e-13, -1e-13),
+        (1e-12, -1e-12),
+        (-1e-10, -3e-10),
+        (-1e-9, -1e-9),
+        (-1e-8, -2e-8),
+        (-1e-6, -1e-6),
+    ] {
+        let (_, saved) = apply(
+            "crop-disjoint.pdf",
+            erase(vec![RedactionTarget::Quad {
+                page_index: 0,
+                points: [
+                    Point::new(60.0, 190.0),
+                    Point::new(200.0, 190.0),
+                    Point::new(200.0 + dx, 190.0 + dy),
+                    Point::new(126.0, 260.0),
+                ],
+                label: None,
+            }]),
+        );
+        for letter in ["os", "ss", "si"] {
+            assert_eq!(count(&saved, letter), 0, "{letter} with {dx} {dy}");
+        }
+    }
+}
+
+#[test]
 fn page_contents_may_be_a_reference_to_an_array() {
     let redacted = assert_redacted(
         &fixture("contents-indirect-array.pdf"),

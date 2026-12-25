@@ -145,14 +145,10 @@ impl Quad {
         // cuts off the part of a piece that lies beyond it.
         let mut uncovered = vec![outline.to_vec()];
         for cover in covers {
-            let edges = cover.outline();
+            let edges = supporting_edges(&cover.outline());
             let mut left = Vec::new();
             for mut piece in uncovered {
-                for index in 0..4 {
-                    let (from, to) = (edges[index], edges[(index + 1) % 4]);
-                    if from == to {
-                        continue;
-                    }
+                for &(from, to) in &edges {
                     let beyond = clip_to_left(&piece, to, from);
                     if polygon_area(&beyond) > 0.0 {
                         left.push(beyond);
@@ -216,13 +212,35 @@ fn polygon_area(points: &[Point]) -> f64 {
         .sum()
 }
 
+/// The edges of a counter-clockwise outline that have the whole outline on
+/// their inner side. The edge between two corners that nearly coincide points
+/// wherever rounding left it, so it can have the outline on its outer side;
+/// such an edge bounds nothing.
+fn supporting_edges(outline: &[Point; 4]) -> Vec<(Point, Point)> {
+    let extent = Quad { points: *outline }.bounding_rect();
+    // How far, relative to the outline, a corner may lie beyond an edge.
+    let slack = 1e-9 * (extent.width + extent.height);
+    let mut edges = Vec::with_capacity(4);
+    for index in 0..4 {
+        let (from, to) = (outline[index], outline[(index + 1) % 4]);
+        let length = (to.x - from.x).abs() + (to.y - from.y).abs();
+        if length > 0.0
+            && outline
+                .iter()
+                .all(|corner| cross(from, to, *corner) >= -slack * length)
+        {
+            edges.push((from, to));
+        }
+    }
+    edges
+}
+
 /// Whether some edge of the counter-clockwise outline `a` has all of `b` on
-/// its outer side.
+/// its outer side, and `a` itself on its inner side.
 fn has_separating_edge(a: &[Point; 4], b: &[Point; 4]) -> bool {
-    (0..4).any(|index| {
-        let (from, to) = (a[index], a[(index + 1) % 4]);
-        from != to && b.iter().all(|point| cross(from, to, *point) <= 0.0)
-    })
+    supporting_edges(a)
+        .iter()
+        .any(|(from, to)| b.iter().all(|point| cross(*from, *to, *point) <= 0.0))
 }
 
 /// The part of a convex polygon to the left of the line from `from` to `to`.
@@ -544,6 +562,44 @@ mod tests {
                 .covered_fraction(&[triangle]),
             0.5
         );
+    }
+
+    /// A triangle sent as a quad, whose repeated corner has been through
+    /// arithmetic: the edge between the two copies points anywhere.
+    #[test]
+    fn nearly_coincident_corners_do_not_make_a_quad_miss_what_it_covers() {
+        let corners = [
+            Point::new(60.0, 190.0),
+            Point::new(200.0, 190.0),
+            Point::new(126.0, 260.0),
+        ];
+        // Around the centroid, (128.67, 213.33).
+        let inside = rect(127.0, 212.0, 3.0, 3.0).to_quad();
+        for repeated in 0..3 {
+            for exponent in 6..=15 {
+                for step in 0..16 {
+                    let noise = 10f64.powi(-exponent);
+                    let angle = f64::from(step) * std::f64::consts::PI / 8.0;
+                    let corner = corners[repeated];
+                    let copy = Point::new(
+                        corner.x + noise * angle.cos(),
+                        corner.y + noise * angle.sin(),
+                    );
+                    let mut points = corners.to_vec();
+                    points.insert(repeated + 1, copy);
+                    let mut quad = Quad {
+                        points: points.try_into().expect("four points"),
+                    };
+                    for _ in 0..2 {
+                        assert!(quad.intersects_quad(&inside), "{quad:?}");
+                        assert!(inside.intersects_quad(&quad), "{quad:?}");
+                        let covered = inside.covered_fraction(&[quad]);
+                        assert!((covered - 1.0).abs() < 1e-9, "{covered} {quad:?}");
+                        quad.points.reverse();
+                    }
+                }
+            }
+        }
     }
 
     #[test]
