@@ -7,7 +7,7 @@ mod std14;
 
 use std::collections::BTreeMap;
 
-use crate::font::cmap::{CompositeEncoding, composite_encoding_from_name, load_to_unicode_map};
+use crate::font::cmap::{CodeMap, CompositeEncoding, load_composite_encoding, load_to_unicode_map};
 use crate::font::encoding::{SimpleEncoding, decode_simple_byte, parse_simple_encoding};
 use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
 
@@ -43,6 +43,8 @@ pub(crate) struct SimpleFont {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CompositeFont {
+    /// `/BaseFont`, for error messages.
+    pub(crate) name: String,
     pub(crate) encoding: CompositeEncoding,
     pub(crate) default_width: f64,
     pub(crate) widths: BTreeMap<u16, f64>,
@@ -85,7 +87,7 @@ pub(crate) fn load_single_font(file: &PdfFile, font_dict: &PdfDictionary) -> Pdf
     let name = resolved_entry(file, font_dict, "BaseFont")
         .and_then(PdfValue::as_name)
         .unwrap_or("");
-    Ok(read_font(file, font_dict)
+    Ok(read_font(file, font_dict, name)
         .unwrap_or_else(|error| LoadedFont::Refused(name_the_font(name, error))))
 }
 
@@ -101,7 +103,7 @@ fn name_the_font(name: &str, error: PdfError) -> PdfError {
     }
 }
 
-fn read_font(file: &PdfFile, font_dict: &PdfDictionary) -> PdfResult<LoadedFont> {
+fn read_font(file: &PdfFile, font_dict: &PdfDictionary, name: &str) -> PdfResult<LoadedFont> {
     let subtype = resolved_entry(file, font_dict, "Subtype")
         .and_then(PdfValue::as_name)
         .unwrap_or("");
@@ -142,7 +144,9 @@ fn read_font(file: &PdfFile, font_dict: &PdfDictionary) -> PdfResult<LoadedFont>
                 descent,
             }))
         }
-        "Type0" => Ok(LoadedFont::Composite(load_composite_font(file, font_dict)?)),
+        "Type0" => Ok(LoadedFont::Composite(load_composite_font(
+            file, font_dict, name,
+        )?)),
         other => Err(PdfError::Unsupported(format!(
             "font subtype {other} is not supported"
         ))),
@@ -194,18 +198,20 @@ pub(crate) fn decode_font_glyphs(font: &LoadedFont, bytes: &[u8]) -> PdfResult<V
 }
 
 /// Reject Type 0 fonts whose descendant `/W` array would silently change
-/// glyph geometry that we cannot resolve. For `Identity-H` the width
-/// table is keyed by the same two-byte code that decode_composite_glyphs
-/// already uses, so any `/W` is supported. For the predefined Unicode-
-/// keyed CMaps (`Ucs2H` / `Utf16H`) the engine decodes bytes directly to
-/// Unicode without computing real CIDs, so `/W` cannot be looked up during
-/// glyph decoding. Rejecting any non-empty `/W` is honest about this
+/// glyph geometry that we cannot resolve. For `Identity-H` and an embedded
+/// CMap decode_composite_glyphs knows the CID, so any `/W` is supported. For
+/// the predefined Unicode-keyed CMaps (`Ucs2H` / `Utf16H`) the engine decodes
+/// bytes directly to Unicode without computing real CIDs, so `/W` cannot be
+/// looked up during glyph decoding. Rejecting any non-empty `/W` is honest about this
 /// limitation and avoids silent geometry drift (AGENTS.md fail-explicit rule).
 fn reject_unsupported_widths(
-    encoding: CompositeEncoding,
+    encoding: &CompositeEncoding,
     widths: &BTreeMap<u16, f64>,
 ) -> PdfResult<()> {
-    if matches!(encoding, CompositeEncoding::IdentityH) {
+    if matches!(
+        encoding,
+        CompositeEncoding::IdentityH | CompositeEncoding::Embedded(_)
+    ) {
         return Ok(());
     }
     if !widths.is_empty() {
@@ -220,12 +226,10 @@ fn reject_unsupported_widths(
 
 fn load_composite_font(
     file: &PdfFile,
-    font_dict: &pdf_objects::PdfDictionary,
+    font_dict: &PdfDictionary,
+    name: &str,
 ) -> PdfResult<CompositeFont> {
-    let encoding_name = resolved_entry(file, font_dict, "Encoding")
-        .and_then(PdfValue::as_name)
-        .unwrap_or("Identity-H");
-    let encoding = composite_encoding_from_name(encoding_name)?;
+    let encoding = load_composite_encoding(file, font_dict)?;
 
     let descendant = resolved_entry(file, font_dict, "DescendantFonts")
         .and_then(PdfValue::as_array)
@@ -241,9 +245,12 @@ fn load_composite_font(
         )));
     }
 
-    let default_width = resolved_entry(file, descendant_dict, "DW")
-        .and_then(PdfValue::as_number)
-        .unwrap_or(1000.0);
+    let default_width = match resolved_entry(file, descendant_dict, "DW") {
+        None | Some(PdfValue::Null) => 1000.0,
+        Some(value) => value
+            .as_number()
+            .ok_or_else(|| PdfError::Corrupt("CID font DW entry is not a number".to_string()))?,
+    };
     // `/W` keeps the explicit-failure path it already had: a present entry
     // the reader cannot turn into a width array is an error, not silently
     // uniform default widths, and a reference that does not resolve is
@@ -260,11 +267,12 @@ fn load_composite_font(
         .map(|value| parse_cid_widths(file.resolve(value)?))
         .transpose()?
         .unwrap_or_default();
-    reject_unsupported_widths(encoding, &widths)?;
+    reject_unsupported_widths(&encoding, &widths)?;
     let unicode_map = load_to_unicode_map(file, font_dict)?;
     let (ascent, descent) = vertical_extent(file, font_descriptor(file, descendant_dict));
 
     Ok(CompositeFont {
+        name: name.to_string(),
         encoding,
         default_width,
         widths,
@@ -319,13 +327,54 @@ fn parse_cid_widths(value: &PdfValue) -> PdfResult<BTreeMap<u16, f64>> {
     Ok(widths)
 }
 
-/// Every encoding supported here (`Identity-H`, `*-UCS2-H`, `*-UTF16-H`)
-/// is a two-byte CMap, so no glyph produced by this function comes from a
-/// single-byte code and none of them may receive word spacing
-/// (PDF 32000-1 9.3.3). `applies_word_spacing` is therefore `false`
-/// throughout; a future single-byte composite CMap would have to set it
-/// from its own code length.
+/// Decodes a string under a font's embedded CMap.
+///
+/// A code the CMap does not map is refused: Ghostscript and poppler advance
+/// it by CID 0, pdf.js by the default width.
+fn decode_embedded_glyphs(
+    font: &CompositeFont,
+    code_map: &CodeMap,
+    bytes: &[u8],
+) -> PdfResult<Vec<DecodedGlyph>> {
+    let mut glyphs = Vec::new();
+    let mut byte_start = 0usize;
+    while byte_start < bytes.len() {
+        let (length, code, cid) = code_map.next_code(&bytes[byte_start..]).ok_or_else(|| {
+            let message = "text is shown with a code its /Encoding CMap does not map";
+            name_the_font(&font.name, PdfError::Unsupported(message.to_string()))
+        })?;
+        let text = u16::try_from(code)
+            .ok()
+            .filter(|_| length <= 2)
+            .and_then(|code| font.unicode_map.get(&code).cloned())
+            .unwrap_or_else(|| {
+                if u32::from(cid) == code {
+                    decode_fallback_cid(cid)
+                } else {
+                    '\u{FFFD}'.to_string()
+                }
+            });
+        glyphs.push(DecodedGlyph {
+            text,
+            width_units: font.widths.get(&cid).copied().unwrap_or(font.default_width),
+            byte_start,
+            byte_end: byte_start + length,
+            // 9.3.3: a single-byte code 32, in a composite font too.
+            applies_word_spacing: length == 1 && code == 32,
+        });
+        byte_start += length;
+    }
+    Ok(glyphs)
+}
+
+/// Apart from an embedded CMap, every encoding supported here
+/// (`Identity-H`, `*-UCS2-H`, `*-UTF16-H`) is a two-byte CMap, so no glyph
+/// of theirs comes from a single-byte code and none may receive word spacing
+/// (PDF 32000-1 9.3.3).
 fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<DecodedGlyph>> {
+    if let CompositeEncoding::Embedded(code_map) = &font.encoding {
+        return decode_embedded_glyphs(font, code_map, bytes);
+    }
     if bytes.len() % 2 != 0 {
         return Err(PdfError::Corrupt(
             "composite font string must contain an even number of bytes".to_string(),
@@ -335,7 +384,7 @@ fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<
     let mut byte_index = 0usize;
     while byte_index < bytes.len() {
         match font.encoding {
-            CompositeEncoding::IdentityH => {
+            CompositeEncoding::IdentityH | CompositeEncoding::Embedded(_) => {
                 let cid = u16::from_be_bytes([bytes[byte_index], bytes[byte_index + 1]]);
                 let text = font
                     .unicode_map
@@ -455,6 +504,7 @@ mod tests {
 
     fn empty_composite(encoding: CompositeEncoding) -> CompositeFont {
         CompositeFont {
+            name: String::new(),
             encoding,
             default_width: 1000.0,
             widths: BTreeMap::new(),
@@ -622,7 +672,7 @@ mod tests {
     fn predefined_cmap_without_widths_is_accepted() {
         use super::reject_unsupported_widths;
         // Identity-H always allowed: per-CID widths are looked up directly.
-        reject_unsupported_widths(CompositeEncoding::IdentityH, &{
+        reject_unsupported_widths(&CompositeEncoding::IdentityH, &{
             let mut w = BTreeMap::new();
             w.insert(1, 1000.0);
             w.insert(2, 500.0);
@@ -631,9 +681,9 @@ mod tests {
         .expect("identity-h with /W is supported");
         // Ucs2-H and Utf16H allowed only with empty /W: no way to look up
         // widths for non-CID-keyed encodings.
-        reject_unsupported_widths(CompositeEncoding::Ucs2H, &BTreeMap::new())
+        reject_unsupported_widths(&CompositeEncoding::Ucs2H, &BTreeMap::new())
             .expect("ucs2-h without /W is supported");
-        reject_unsupported_widths(CompositeEncoding::Utf16H, &BTreeMap::new())
+        reject_unsupported_widths(&CompositeEncoding::Utf16H, &BTreeMap::new())
             .expect("utf16-h without /W is supported");
     }
 
@@ -643,7 +693,7 @@ mod tests {
         let mut widths = BTreeMap::new();
         widths.insert(1, 1000.0);
         for encoding in [CompositeEncoding::Ucs2H, CompositeEncoding::Utf16H] {
-            let err = reject_unsupported_widths(encoding, &widths)
+            let err = reject_unsupported_widths(&encoding, &widths)
                 .expect_err("any /W must be rejected for predefined CMaps");
             let msg = format!("{err:?}");
             assert!(
@@ -652,7 +702,7 @@ mod tests {
             );
         }
         // Identity-H still OK — it uses /W per CID.
-        reject_unsupported_widths(CompositeEncoding::IdentityH, &widths)
+        reject_unsupported_widths(&CompositeEncoding::IdentityH, &widths)
             .expect("identity-h still uses /W per CID");
     }
 

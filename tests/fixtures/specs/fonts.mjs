@@ -8,6 +8,11 @@
 // - fonts-unused.pdf: a Type3 font, an embedded and an unknown font without
 //   /Widths, none of them used. The text is in an MMType1 font whose /Widths
 //   hold a null for a code that is not shown.
+// - type0-embedded-cmap.pdf: /Encoding streams. Page 1 maps two-byte ASCII
+//   codes to CIDs 32 lower, page 2 one-byte codes to the same CIDs under Tw.
+// - tounicode-layouts.pdf: one ToUnicode CMap per page, each laid out in
+//   another legal way: all on one line, CR line ends, an array split over
+//   lines, a ligature written as a range, /ToUnicode given as a name.
 
 // Helvetica, 32 to 126, from the AFM file.
 const HELVETICA = [
@@ -43,6 +48,9 @@ const descriptor = (name, extra = {}) => ({
   StemV: 88,
   ...extra,
 });
+
+const hex = (text, unit = 1, shift = 0) =>
+  `<${[...text].map((c) => (c.charCodeAt(0) + shift).toString(16).toUpperCase().padStart(unit * 2, "0")).join("")}>`;
 
 export default function ({ writeFixture, basePageObjects, pdfString }) {
   // `lines` of a page: [font resource name, shown string in PDF syntax, operators before it].
@@ -95,6 +103,86 @@ export default function ({ writeFixture, basePageObjects, pdfString }) {
       { id: 30, stream: { dict: {}, data: "1000 0 0 0 750 750 d1\n0 0 750 750 re\nf\n" } },
       { id: 31, value: descriptor("/ABCDEF+DemoSans", { FontFile3: { ref: [32, 0] } }) },
       { id: 32, stream: { dict: { Subtype: "/Type1C" }, data: "not a font program\n" } },
+    ],
+  );
+
+  // Composite fonts whose CID n is the glyph of ASCII code n + 32.
+  const cidSystemInfo = { Registry: "Adobe", Ordering: "Identity", Supplement: 0 };
+  const codeMap = (body) => ({
+    dict: { Type: "/CMap", CMapName: "/ORP-Demo", CIDSystemInfo: cidSystemInfo, WMode: 0 },
+    data: `/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /ORP-Demo def\n/CMapType 1 def\n/WMode 0 def\n${body}endcmap\nend\nend\n`,
+  });
+  const wide = "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 begincidrange\n<0020> <007E> 0\nendcidrange\n";
+  const narrow = "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 begincidrange\n<20> <7E> 0\nendcidrange\n";
+  const composite = (encodingId, toUnicodeId) => ({
+    Type: "/Font",
+    Subtype: "/Type0",
+    BaseFont: "/DemoCIDFont",
+    Encoding: { ref: [encodingId, 0] },
+    DescendantFonts: [{ ref: [30, 0] }],
+    ToUnicode: { ref: [toUnicodeId, 0] },
+  });
+  write(
+    "type0-embedded-cmap.pdf",
+    [
+      [hex("Will pay Nora in May", 2)],
+      [hex("Will pay Ivan in May"), "6 Tw\n"],
+    ].map(([text, before], i) => ({
+      resources: { Font: { F1: { ref: [20 + i, 0] } } },
+      content: lineContent([["F1", text, before]]),
+    })),
+    [
+      { id: 20, value: composite(40, 50) },
+      { id: 21, value: composite(41, 51) },
+      {
+        id: 30,
+        value: {
+          Type: "/Font",
+          Subtype: "/CIDFontType2",
+          BaseFont: "/DemoCIDFont",
+          CIDSystemInfo: cidSystemInfo,
+          DW: 1000,
+          W: [0, HELVETICA],
+        },
+      },
+      { id: 40, stream: codeMap(wide) },
+      { id: 41, stream: codeMap(narrow) },
+      { id: 50, stream: { dict: {}, data: "begincmap\n1 beginbfrange\n<0020> <007E> <0020>\nendbfrange\nendcmap\n" } },
+      { id: 51, stream: { dict: {}, data: "begincmap\n1 beginbfrange\n<20> <7E> <0020>\nendbfrange\nendcmap\n" } },
+    ],
+  );
+
+  // The text is drawn with every code one higher than its character, so that
+  // only a CMap that was read gives the words back.
+  const pairs = Array.from({ length: 91 }, (_, i) => [hex(String.fromCharCode(33 + i)), hex(String.fromCharCode(32 + i), 2)]);
+  const layouts = [
+    `begincmap 91 beginbfchar ${pairs.flat().join(" ")} endbfchar endcmap`,
+    `begincmap\r91 beginbfchar\r${pairs.map((pair) => pair.join(" ")).join("\r")}\rendbfchar\rendcmap\r`,
+    `begincmap\n1 beginbfrange\n<21> <7B> [\n${pairs.map(([, text]) => text).join("\n")}\n]\nendbfrange\nendcmap\n`,
+    "begincmap\n2 beginbfrange\n<21> <7B> <0020>\n<7C> <7C> <00660069>\nendbfrange\nendcmap\n",
+  ];
+  const names = ["Nora", "Ivan", "Lena", "Milo", "Vera"];
+  const shifted = {
+    FirstChar: 33,
+    LastChar: 124,
+    // The last code is the ligature.
+    Widths: [...HELVETICA.slice(0, 91), 500],
+  };
+  write(
+    "tounicode-layouts.pdf",
+    [...layouts, null].map((layout, i) => ({
+      resources: { Font: { F1: { ref: [20 + i, 0] } } },
+      content: lineContent([
+        ["F1", layout ? hex(`Will pay ${names[i]} in May`, 1, 1) : pdfString(`Will pay ${names[i]} in May`)],
+      ]),
+    })),
+    [
+      ...layouts.map((_, i) => ({
+        id: 20 + i,
+        value: font("/DemoSans", { ...shifted, ToUnicode: { ref: [30 + i, 0] } }),
+      })),
+      { id: 24, value: font("/Helvetica", { ...helveticaWidths(32, 126), ToUnicode: "/Identity-H" }) },
+      ...layouts.map((data, i) => ({ id: 30 + i, stream: { dict: {}, data } })),
     ],
   );
 }

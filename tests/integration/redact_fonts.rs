@@ -84,6 +84,7 @@ const WILL_PAY: &[f64] = &[
     944.0, 222.0, 222.0, 222.0, 278.0, 556.0, 556.0, 500.0, 278.0,
 ];
 const NORA: &[f64] = &[722.0, 556.0, 333.0, 556.0];
+const IVAN: &[f64] = &[278.0, 500.0, 556.0, 556.0];
 
 /// One page whose content runs `lines` (font resource and shown string, in
 /// PDF syntax) as the fixtures do. The objects given are 5, 6, 7 and so on.
@@ -179,4 +180,86 @@ fn type3_text_is_refused_however_the_font_is_selected() {
 fn a_font_nobody_shows_refuses_nothing() {
     Line::new(0, "Nora", WILL_PAY, NORA)
         .check(&fixture("fonts-unused.pdf"), &["Will pay", "in May"]);
+}
+
+#[test]
+fn an_embedded_encoding_cmap_selects_the_cids() {
+    // Codes are ASCII and CIDs 32 lower, so reading a code as a CID takes the
+    // width of another letter.
+    let original = fixture("type0-embedded-cmap.pdf");
+    Line::new(0, "Nora", WILL_PAY, NORA).check(&original, &["Will pay", "Ivan"]);
+    // One-byte codes, and `6 Tw` on the two spaces in front of the name:
+    // 9.3.3 applies it to a single-byte code 32 of a composite font too.
+    Line {
+        page: 1,
+        spacing: 12.0,
+        ..Line::new(0, "Ivan", WILL_PAY, IVAN)
+    }
+    .check(&original, &["Will pay", "Nora"]);
+}
+
+#[test]
+fn a_composite_font_whose_codes_cannot_be_read_is_refused() {
+    let refused = |encoding: &str, cmap: &str| {
+        refusal(&page_with(
+            "/Font << /F1 5 0 R >>",
+            &["/F1 <004E>"],
+            &[
+                &format!(
+                    "<< /Type /Font /Subtype /Type0 /BaseFont /DemoCID {encoding} \
+                     /DescendantFonts [6 0 R] >>"
+                ),
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /DemoCID /DW 500 >>",
+                &stream("/Type /CMap", cmap),
+            ],
+        ))
+    };
+    let spaces = "1 begincodespacerange <0000> <FFFF> endcodespacerange";
+    for (encoding, cmap, says) in [
+        ("", String::new(), "/Encoding"),
+        ("/Encoding /Identity-V", String::new(), "Identity-V"),
+        (
+            "/Encoding 7 0 R",
+            format!("/WMode 1 def {spaces} 1 begincidrange <0000> <FFFF> 0 endcidrange"),
+            "WMode 1",
+        ),
+        (
+            "/Encoding 7 0 R",
+            "/GBK-EUC-H usecmap".to_string(),
+            "other than Identity-H",
+        ),
+        (
+            "/Encoding 7 0 R",
+            format!("{spaces} 1 begincidchar <004F> 1 endcidchar"),
+            "does not map",
+        ),
+    ] {
+        let message = refused(encoding, &cmap);
+        assert!(
+            message.contains("font DemoCID") && message.contains(says),
+            "{encoding} {cmap}: {message}"
+        );
+    }
+}
+
+#[test]
+fn tounicode_is_read_whatever_its_layout() {
+    // Every page is drawn in codes that only its own CMap explains.
+    let original = fixture("tounicode-layouts.pdf");
+    for (page, (word, of_word)) in [
+        ("Nora", NORA),
+        ("Ivan", IVAN),
+        ("Lena", &[556.0, 556.0, 556.0, 556.0]),
+        ("Milo", &[833.0, 222.0, 222.0, 556.0]),
+        ("Vera", &[667.0, 556.0, 333.0, 556.0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        Line {
+            page,
+            ..Line::new(0, word, WILL_PAY, of_word)
+        }
+        .check(&original, &["Will pay", "in May"]);
+    }
 }

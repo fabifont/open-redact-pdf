@@ -19,13 +19,13 @@ An array of four integers in a **signature dictionary**, `[a b c d]`, naming the
 A numeric index into a **composite font**'s character set. With `Identity-H` encoding, the CID is the two-byte big-endian integer read directly from the string operand. CIDs are mapped to Unicode via the **ToUnicode** CMap.
 
 ### CMap
-A PostScript-derived mapping structure that translates character codes to Unicode scalar values or glyph names. In PDF, CMaps appear as stream objects and are referenced from a font's `ToUnicode` entry. See `02-pdf-primer.md §11`.
+A PostScript-derived mapping structure that translates character codes to Unicode scalar values or glyph names. In PDF, CMaps appear as stream objects and are referenced from a font's `ToUnicode` entry, or from the `Encoding` entry of a composite font, where they map codes to CIDs. See `02-pdf-primer.md §11`.
 
 ### cm operator
 A content stream operator that concatenates a new affine matrix onto the **CTM**. Takes six numbers `a b c d e f`. The new matrix is **pre-multiplied**: `CTM' = M_new * CTM_old`. See `05-graphics-state.md §4` for why the multiplication order is critical.
 
 ### Composite font (Type0)
-A font that uses variable-width glyph codes (**CIDs**) instead of single-byte codes. Type0 fonts carry a `DescendantFonts` array and a `ToUnicode` CMap. This engine supports Type0 only with `Identity-H` encoding.
+A font that uses variable-width glyph codes (**CIDs**) instead of single-byte codes. Type0 fonts carry a `DescendantFonts` array and a `ToUnicode` CMap. See `06-text-system.md §1` for the encodings this engine supports.
 
 ### Content stream
 A **stream** object (or array of stream objects) attached to a page via its `/Contents` entry. It contains a sequence of **operators** and **operands** in postfix notation that instruct a renderer how to draw the page. See `02-pdf-primer.md §8`.
@@ -145,7 +145,7 @@ A text-showing operator that accepts an array of strings and numeric kern adjust
 A text-showing operator that accepts a single byte string. Each byte is one glyph code for simple fonts; two-byte pairs are CIDs for composite fonts.
 
 ### ToUnicode CMap
-A CMap stream in a font object that maps glyph codes to Unicode scalar values. Without it, non-ASCII text in composite fonts cannot be decoded. The engine parses `ToUnicode` into a `BTreeMap<u16, char>`. See `02-pdf-primer.md §11`.
+A CMap stream in a font object that maps glyph codes to Unicode scalar values. Without it, non-ASCII text in composite fonts cannot be decoded. The engine parses `ToUnicode` into a `BTreeMap<u16, String>`. See `02-pdf-primer.md §11`.
 
 ### Trailer dictionary
 A dictionary at the end of each PDF revision that provides the root entries: `/Root` (document catalog reference), `/Size` (total object count), and optionally `/Prev` (byte offset of previous xref) and `/Encrypt`. The engine reads the trailer to bootstrap document parsing. See `02-pdf-primer.md §1`.

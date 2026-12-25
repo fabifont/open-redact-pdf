@@ -317,7 +317,7 @@ Composite fonts use **variable-width glyph codes called CIDs** (Character IDs). 
 
 Type0 fonts carry a `DescendantFonts` array with one CIDFont object that provides widths via the `/W` array (a compact run-length format). They also carry a `ToUnicode` CMap stream.
 
-This engine supports Type1, TrueType, and Type0 fonts with Identity-H encoding. Other Type0 encodings are rejected with `PdfError::Unsupported`.
+This engine supports Type1, TrueType, and Type0 fonts with `Identity-H`, a horizontal embedded CMap, or one of four Unicode-keyed CJK CMaps. Text in any other font is rejected with `PdfError::Unsupported`.
 
 ### ToUnicode CMap
 
