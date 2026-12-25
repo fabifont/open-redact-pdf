@@ -11,11 +11,14 @@ use crate::forms::{load_xobjects, partition_glyphs, redact_page_forms};
 use crate::images::{preflight_image_support, redact_page_images};
 use crate::objects::Displaced;
 use crate::ocg::{reject_hidden_optional_content, sanitize_hidden_optional_content};
-use crate::other_text::{strip_attachments, strip_metadata};
+use crate::other_text::{
+    clean_marked_content, clean_navigation, clean_page, strip_attachments, strip_metadata,
+};
 use crate::overlay::{compose_page_content, validate_overlay_labels};
 use crate::signatures::{reject_signed_document, reject_signed_xfa_document, strip_signatures};
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
 use crate::vector::neutralize_vector_operations;
+use crate::verify::verify_output;
 use pdf_content::parse_page_contents;
 use pdf_objects::signatures::{SignatureKind, scan_signatures};
 use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfResult};
@@ -219,16 +222,29 @@ pub fn apply_redactions(
         let glyph_removals = collect_glyph_removals(&page_glyphs, &targets, plan.min_glyph_overlap);
         let mut operations = parsed.operations.clone();
         let text_removed = count_removed_glyphs(&glyph_removals);
+        clean_marked_content(
+            file,
+            &page.resources,
+            &mut operations,
+            &glyph_removals,
+            &mut report.warnings,
+        )?;
         rewrite_text_operations(
             &mut operations,
             &glyph_removals,
             plan.mode,
             &mut report.warnings,
-        );
+        )?;
         report.text_glyphs_removed += text_removed;
 
-        let vector_removed =
-            neutralize_vector_operations(&mut operations, &targets, page_transform)?;
+        let vector_removed = neutralize_vector_operations(
+            file,
+            &page.resources,
+            &mut operations,
+            &targets,
+            page_transform,
+            &mut report.warnings,
+        )?;
         report.path_paints_removed += vector_removed;
 
         redact_page_images(
@@ -273,10 +289,19 @@ pub fn apply_redactions(
         let old_content_refs = std::mem::take(&mut pages[page_index].content_refs);
         displaced.content_removals.extend(old_content_refs);
         write_page_contents_without_removal(file, pages, page_index, content_bytes)?;
+        clean_page(
+            file,
+            &pages[page_index],
+            &parsed.operations,
+            &glyph_removals,
+            &mut report.warnings,
+        )?;
         report.pages_touched += 1;
     }
 
+    clean_navigation(file, plan.strip_navigation, &mut report.warnings)?;
     displaced.sweep(file, &mut report.warnings)?;
+    verify_output(file, pages, plan)?;
 
     Ok(report)
 }

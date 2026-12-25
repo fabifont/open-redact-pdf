@@ -9,6 +9,7 @@ use crate::content::{
 };
 use crate::images::neutralize_image_operations_with_ctm;
 use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, write_page_resources_inline};
+use crate::other_text::clean_marked_content;
 use crate::redact::ApplyReport;
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
 use crate::vector::neutralize_vector_operations_with_ctm;
@@ -430,16 +431,20 @@ fn redact_form_xobject(
     let removals = collect_glyph_removals(own_glyphs, targets, min_glyph_overlap);
     glyphs_removed_total += count_removed_glyphs(&removals);
     let mut new_ops = parsed.operations.clone();
-    rewrite_text_operations(&mut new_ops, &removals, mode, warnings);
+    clean_marked_content(file, &form_resources, &mut new_ops, &removals, warnings)?;
+    rewrite_text_operations(&mut new_ops, &removals, mode, warnings)?;
 
     // Neutralize vector paint and Image XObject invocations inside the Form
     // the same way we do on the page, but starting the CTM at this Form's
     // invocation CTM so the resulting quads are in page space.
     neutralize_vector_operations_with_ctm(
+        file,
+        &form_resources,
         &mut new_ops,
         targets,
         page_transform,
         form_invocation_ctm,
+        warnings,
     )?;
     let redacted_inner_form_names: BTreeSet<String> = inner_overrides.keys().cloned().collect();
     // Image streams inside Forms cannot yet be copy-on-write masked or

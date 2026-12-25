@@ -4,7 +4,9 @@
 use std::collections::BTreeSet;
 
 use crate::objects::collect_reachable_refs;
-use pdf_objects::{PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
+use crate::text_ops::GlyphRemovalMap;
+use pdf_content::Operation;
+use pdf_objects::{PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
 
 pub(crate) fn strip_metadata(file: &mut PdfFile) -> PdfResult<()> {
     // Resolve the Info reference before removing it so we can delete the object
@@ -83,4 +85,110 @@ pub(crate) fn strip_attachments(file: &mut PdfFile) -> PdfResult<()> {
         file.objects.remove(&obj_ref);
     }
     Ok(())
+}
+
+/// Cleans the marked-content properties that can repeat a removed glyph:
+/// `/ActualText`, `/Alt` and `/E` on the `BDC` operators enclosing it.
+/// Nothing is cleaned yet.
+///
+/// Called for the page and for each rewritten Form, before
+/// `rewrite_text_operations`, because the keys of `removals` index
+/// `operations` as extraction walked them and later steps may move them.
+/// `resources` are those of the same content stream.
+pub(crate) fn clean_marked_content(
+    _file: &PdfFile,
+    _resources: &PdfDictionary,
+    _operations: &mut [Operation],
+    _removals: &GlyphRemovalMap,
+    _warnings: &mut Vec<String>,
+) -> PdfResult<()> {
+    Ok(())
+}
+
+/// Cleans what a touched page carries outside its content stream: the
+/// structure elements that own a removed glyph, and the page `/Thumb`.
+/// Nothing is cleaned yet.
+///
+/// Called at the end of each page. `original_operations` is the page's
+/// content as it was before any step rewrote it, which is what `removals`
+/// indexes; glyphs removed inside Forms are not in `removals`.
+pub(crate) fn clean_page(
+    _file: &mut PdfFile,
+    _page: &PageInfo,
+    _original_operations: &[Operation],
+    _removals: &GlyphRemovalMap,
+    _warnings: &mut Vec<String>,
+) -> PdfResult<()> {
+    Ok(())
+}
+
+/// Cleans the document-level text that can repeat what a page says:
+/// outline titles, destination names and page labels. Nothing is cleaned
+/// yet, whatever `strip_navigation` says, and no warning is given.
+///
+/// Called once, after the last page and before the displaced objects are
+/// swept.
+pub(crate) fn clean_navigation(
+    _file: &mut PdfFile,
+    _strip_navigation: bool,
+    _warnings: &mut Vec<String>,
+) -> PdfResult<()> {
+    Ok(())
+}
+
+/// A paint whose appearance comes from a content stream of its own.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // The vector step does not ask yet.
+pub(crate) enum PaintSource<'a> {
+    /// A tiling pattern, by its name in `/Resources /Pattern`.
+    TilingPattern(&'a str),
+    /// The soft mask of a graphics state, by its name in
+    /// `/Resources /ExtGState`.
+    SoftMask(&'a str),
+}
+
+/// Whether the content stream behind `source` shows text, following nested
+/// Forms. `Ok(true)` and any error both mean the caller must refuse;
+/// only `Ok(false)` allows it to cut or drop the paint.
+///
+/// This stub cannot look, so it refuses every question.
+#[allow(dead_code)] // The vector step does not ask yet.
+pub(crate) fn paint_source_contains_text(
+    _file: &PdfFile,
+    _resources: &PdfDictionary,
+    source: PaintSource<'_>,
+) -> PdfResult<bool> {
+    let what = match source {
+        PaintSource::TilingPattern(name) => format!("tiling pattern /{name}"),
+        PaintSource::SoftMask(name) => format!("soft mask of graphics state /{name}"),
+    };
+    Err(PdfError::Unsupported(format!(
+        "{what} intersects a redaction target and cannot be checked for text"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PaintSource, paint_source_contains_text};
+    use pdf_objects::{PdfDictionary, PdfError, PdfFile, XrefForm};
+
+    #[test]
+    fn an_unanswerable_paint_source_is_refused_by_name() {
+        let file = PdfFile {
+            version: "1.7".to_string(),
+            objects: Default::default(),
+            trailer: Default::default(),
+            max_object_number: 0,
+            xref_form: XrefForm::Classic,
+        };
+        for (source, name) in [
+            (PaintSource::TilingPattern("P1"), "/P1"),
+            (PaintSource::SoftMask("GS1"), "/GS1"),
+        ] {
+            match paint_source_contains_text(&file, &PdfDictionary::new(), source) {
+                Err(PdfError::Unsupported(message)) => assert!(message.contains(name)),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+    }
 }

@@ -3,22 +3,40 @@
 use crate::content::{matrix_from_operands, operand_number};
 use pdf_content::{Operation, PaintOperator, PathSegment};
 use pdf_graphics::{Matrix, Point, Rect, StateStack};
-use pdf_objects::{PdfError, PdfResult, PdfValue};
+use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
 use pdf_targets::NormalizedPageTarget;
 
 pub(crate) fn neutralize_vector_operations(
-    operations: &mut [Operation],
+    file: &PdfFile,
+    resources: &PdfDictionary,
+    operations: &mut Vec<Operation>,
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
+    warnings: &mut Vec<String>,
 ) -> PdfResult<usize> {
-    neutralize_vector_operations_with_ctm(operations, targets, page_transform, Matrix::identity())
+    neutralize_vector_operations_with_ctm(
+        file,
+        resources,
+        operations,
+        targets,
+        page_transform,
+        Matrix::identity(),
+        warnings,
+    )
 }
 
+/// `resources` are those of the content stream `operations` came from.
+/// They, `file` and `warnings` are here for the graphics-state, pattern
+/// and soft-mask lookups the step does not make yet.
+#[allow(clippy::ptr_arg)] // A step may replace one operation by several.
 pub(crate) fn neutralize_vector_operations_with_ctm(
-    operations: &mut [Operation],
+    _file: &PdfFile,
+    _resources: &PdfDictionary,
+    operations: &mut Vec<Operation>,
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
     base_ctm: Matrix,
+    _warnings: &mut Vec<String>,
 ) -> PdfResult<usize> {
     let mut removed = 0usize;
     let mut ctm = base_ctm;

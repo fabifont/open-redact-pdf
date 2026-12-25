@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pdf_content::Operation;
-use pdf_objects::{PdfString, PdfValue};
+use pdf_objects::{PdfResult, PdfString, PdfValue};
 use pdf_targets::{NormalizedPageTarget, RedactionMode, targets_select_glyph};
 use pdf_text::{Glyph, GlyphLocation};
 
-type GlyphRemovalMap = BTreeMap<usize, Vec<GlyphByteRef>>;
+/// The bytes to remove, by the index of the operation that shows them.
+pub(crate) type GlyphRemovalMap = BTreeMap<usize, Vec<GlyphByteRef>>;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GlyphByteRef {
@@ -58,12 +59,16 @@ pub(crate) fn collect_glyph_removals(
     output
 }
 
+/// Removes the bytes `removals` names. The keys index `operations` as
+/// extraction walked them, so this has to be the first step that may
+/// change how many operations there are.
+#[allow(clippy::ptr_arg)] // A step may replace one operation by several.
 pub(crate) fn rewrite_text_operations(
-    operations: &mut [Operation],
+    operations: &mut Vec<Operation>,
     removals: &GlyphRemovalMap,
     mode: RedactionMode,
     warnings: &mut Vec<String>,
-) -> usize {
+) -> PdfResult<usize> {
     let compensate = matches!(mode, RedactionMode::Redact | RedactionMode::Erase);
     let mut removed = 0usize;
 
@@ -191,7 +196,7 @@ pub(crate) fn rewrite_text_operations(
             }
         }
     }
-    removed
+    Ok(removed)
 }
 
 pub(crate) fn count_removed_glyphs(removals: &GlyphRemovalMap) -> usize {
