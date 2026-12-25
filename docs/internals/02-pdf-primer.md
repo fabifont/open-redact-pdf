@@ -456,7 +456,7 @@ A form XObject is a stream containing arbitrary PDF operators — essentially a 
 
 Form XObjects are used for repeated elements (logos, headers, backgrounds), watermarks, and PDF stamps. When `Do` invokes a form XObject, the content stream executes within the current graphics state plus the form's own matrix.
 
-This engine neutralizes or pixel-masks page-level Image XObjects that intersect a redaction target. Form XObjects are traversed both for text extraction and for redaction: a Form whose `BBox × Matrix × CTM` intersects a target is cloned per page and its text/vector content is rewritten. Nested Forms are handled recursively up to depth 8; over-depth recursion and intersecting Image XObjects inside Forms return explicit unsupported errors.
+This engine neutralizes or pixel-masks page-level Image XObjects that intersect a redaction target. Form XObjects are traversed both for text extraction and for redaction: each placement of a Form that meets a target gets a copy with its text/vector content rewritten. Nested Forms are handled recursively up to depth 16; over-depth recursion and intersecting Image XObjects inside Forms return explicit unsupported errors.
 
 ---
 

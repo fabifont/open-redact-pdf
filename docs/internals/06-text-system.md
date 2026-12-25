@@ -78,9 +78,7 @@ Each glyph records the Form that shows it (`source_form`) and the placement: `in
 
 Cycles — a Form `Do`-ing itself, or two Forms referencing each other — are broken by a `BTreeSet<ObjectRef>` of Forms currently being rendered. Forms nested more than `MAX_FORM_XOBJECT_DEPTH = 16` deep are refused with an `Unsupported` error, because text that was skipped could be neither found nor removed.
 
-Image XObjects and XObjects with an unknown subtype are skipped silently at this layer — they carry no text. An XObject whose object is not in the file is null (ISO 32000-1 7.3.10): it draws nothing, and the page is not refused for it.
-
-`form_matrix` and `form_resources` in `form.rs` read a Form's `/Matrix` and `/Resources`, for this layer and for the redaction pipeline.
+Image XObjects and XObjects with an unknown subtype are skipped silently at this layer — they carry no text.
 
 ### Indirect references on the extraction path
 
@@ -94,7 +92,9 @@ Everywhere else, a reference that does not resolve reads as an absent entry, whi
 
 This matters beyond extraction. The redaction pass resolves the same entries through the file, so an entry only extraction failed to resolve produced a Form that was found, copied, and counted as rewritten while none of its glyphs were ever attributed to it: an overlay painted over text that still shipped underneath. The reverse divergence is just as unsafe, so `pdf_redact` resolves the Form stream dictionary's `/Subtype`, `/BBox`, and `/Matrix` the same way extraction does; those three decide which Forms the apply pass treats as intersecting a target.
 
-Redaction of pages that invoke a Form XObject is supported for text and vector content. Rewriting a Form's content stream in place would change it for every other page that shares it, so the redaction pipeline instead makes a per-page copy of every Form whose `BBox × Matrix × CTM` intersects a target, rewrites the copy, and repoints the page's `Resources.XObject` entry at it. Nested Forms recurse the same way, capped at `MAX_FORM_REDACTION_DEPTH = 8`; exceeding the cap fails explicitly. An intersecting Image XObject inside a Form also fails explicitly until nested-resource copy-on-write can remove or mask its raster stream. See `09-redaction-pipeline.md §6`.
+Redaction of pages that invoke a Form XObject is supported for text and vector content. Rewriting a Form's content stream in place would change it everywhere else it is drawn, so the redaction pipeline follows the same `Do` paths as extraction (`Glyph::invocation`) and gives each placement that meets a target a copy of its own. Nested Forms recurse the same way, to the depth at which extraction stops too (`MAX_FORM_REDACTION_DEPTH = 16`). An intersecting Image XObject inside a Form fails explicitly until its raster stream can be removed or masked. See `09-redaction-pipeline.md §6`.
+
+`form_matrix` and `form_resources` in `form.rs` read a Form's `/Matrix` and `/Resources` for both sides. An XObject whose object is not in the file is null (ISO 32000-1 7.3.10): it draws nothing, and neither extraction nor redaction refuses the page for it.
 
 ---
 

@@ -46,20 +46,6 @@ search = { ink_left = 5, lost = 2, search_off = 8, text = 1 }
 cause = "RC12"
 search = { search_none = 1 }
 
-["form-invocations.pdf"]
-cause = "RC7"
-tight = { lost = 4 }
-loose = { lost = 4 }
-pair = { lost = 4 }
-search = { lost = 4 }
-
-["form-xobject-of-the-page.pdf"]
-cause = "RC7: a Form that uses an XObject only its caller names is refused"
-tight = { refused = 3 }
-loose = { refused = 3 }
-pair = { refused = 2 }
-search = { refused = 3 }
-
 ["hyphen-join.pdf"]
 cause = "design: search joins a word across a soft hyphen that poppler prints"
 search = { search_none = 1 }

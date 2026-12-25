@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::content::{matrix_from_operands, operand_name};
-use crate::forms::{XObjectKind, load_xobjects};
+use crate::forms::{XObjectKind, load_xobjects, unused_name, with_xobjects};
+use crate::image_mask::ImagePixelRect;
 use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, write_page_resources_inline};
 use crate::redact::ApplyReport;
 use pdf_content::{Operation, parse_page_contents};
@@ -14,23 +15,6 @@ use pdf_objects::{
     PdfValue,
 };
 use pdf_targets::{NormalizedPageTarget, NormalizedRedactionPlan, UnsupportedImageFallback};
-
-/// One image stream and everything a single page asks of it: the pixel
-/// rectangles to mask, the resource names that reach it, and the sweep
-/// candidate set every original the masker replaces is recorded into.
-pub(crate) struct MaskGroup<'a> {
-    pub(crate) original_ref: ObjectRef,
-    pub(crate) pixel_rects: &'a [crate::image_mask::ImagePixelRect],
-    pub(crate) xobject_names: &'a BTreeSet<String>,
-    /// Refs the later [`prune_unreferenced_objects`] sweep should
-    /// consider: the base image, every alpha stream hanging off it, and
-    /// the resource dictionaries the rewire cloned past. The alpha refs
-    /// are recorded even when the group fails, because the sweep only
-    /// drops what nothing references, and an alpha whose base was
-    /// removed entirely is an orphan that still carries the redacted
-    /// shape.
-    pub(crate) cowed_originals: &'a mut BTreeSet<ObjectRef>,
-}
 
 /// Fully opaque alpha is the alpha image's own maximum sample, inverse
 /// mapped through its own `/Decode`, which is exactly what a white fill
@@ -255,14 +239,12 @@ fn mask_alpha_stream(
     })
 }
 
-/// Removes the underlying stream objects for neutralized XObjects.
-/// Apply a group of partial-mask requests that all target the same
-/// underlying image stream. Decodes the original once, paints every
-/// pixel rectangle, re-encodes once, allocates one COW image, and
-/// repoints every involved XObject name on this page at the new ref.
-/// Returns [`PdfError::Unsupported`] when the image's format is
-/// outside the supported subset; the caller falls back to
-/// whole-invocation drop for every name in the group.
+/// Writes a copy of the image at `original_ref` with `pixel_rects` painted
+/// over, and returns it. Decodes and encodes once, however many rectangles
+/// there are. `names` is what the page calls the image, for the warnings.
+///
+/// Returns [`PdfError::Unsupported`] when the image's format is outside the
+/// supported subset; the caller then drops the invocations or refuses.
 ///
 /// A mask that could not write the fill colour exactly (an Indexed image
 /// whose palette was already full) still succeeds, but says so through
@@ -286,20 +268,17 @@ fn mask_alpha_stream(
 /// belongs in [`check_partial_mask_support`] as well: the pre-flight
 /// promises the same verdict this path reaches, and a check only one
 /// side knows about is the drift that promise cannot survive.
-pub(crate) fn apply_partial_masks_for_image(
+#[allow(clippy::too_many_arguments)]
+fn mask_image(
     file: &mut PdfFile,
-    pages: &mut [PageInfo],
+    page: &PageInfo,
     page_index: usize,
-    group: MaskGroup<'_>,
+    original_ref: ObjectRef,
+    pixel_rects: &[ImagePixelRect],
+    names: &str,
     fill_color: Color,
     warnings: &mut Vec<String>,
-) -> PdfResult<()> {
-    let MaskGroup {
-        original_ref,
-        pixel_rects,
-        xobject_names,
-        cowed_originals,
-    } = group;
+) -> PdfResult<ObjectRef> {
     let stream = match file.get_object(original_ref)? {
         PdfObject::Stream(stream) => stream.clone(),
         _ => {
@@ -309,32 +288,16 @@ pub(crate) fn apply_partial_masks_for_image(
             )));
         }
     };
-    // Cloned because the spec is resolved against `file` while `pages`
-    // is still borrowed mutably for the rewiring below.
-    let resources = pages[page_index].resources.clone();
-    let spec = crate::image_spec::resolve_image_spec(file, &resources, &stream.dict)?;
-
-    // Offer the alpha streams to the sweep before anything can fail. The
-    // sweep drops only what nothing references, so on the failure path
-    // this is what keeps a dropped image from leaving its alpha behind.
-    if let Some(smask_ref) = spec.smask {
-        cowed_originals.insert(smask_ref);
-    }
-    if let Some(PdfValue::Reference(stencil_ref)) = spec.mask {
-        cowed_originals.insert(stencil_ref);
-    }
-
+    let spec = crate::image_spec::resolve_image_spec(file, &page.resources, &stream.dict)?;
     let mut masked =
         crate::image_mask::mask_image_region_multi(&stream, &spec, pixel_rects, fill_color)?;
     let base_dims = (spec.width, spec.height);
-    let name_list = xobject_names.iter().cloned().collect::<Vec<_>>().join(", ");
 
     // Alpha rewrites, still computed against an untouched document.
     let smask_cow = spec
         .smask
         .map(|smask_ref| {
             mask_alpha_stream(file, smask_ref, base_dims, pixel_rects, OPAQUE_ALPHA)
-                .map(|stream| (smask_ref, stream))
                 .map_err(unsupported_alpha)
         })
         .transpose()?;
@@ -344,26 +307,25 @@ pub(crate) fn apply_partial_masks_for_image(
     // inversion handles a `/Decode [1 0]` stencil.
     let stencil_cow = match stencil_mask_ref(&spec.mask)? {
         None => None,
-        Some(stencil_ref) => Some((
-            stencil_ref,
+        Some(stencil_ref) => Some(
             mask_alpha_stream(file, stencil_ref, base_dims, pixel_rects, Color::BLACK)
                 .map_err(unsupported_alpha)?,
-        )),
+        ),
     };
     let drop_color_key = matches!(spec.mask, Some(PdfValue::Array(_)));
 
     // Everything below mutates.
     if let Some(note) = &masked.palette_note {
-        warnings.push(format!("page {page_index}: image(s) {name_list}: {note}"));
+        warnings.push(format!("page {page_index}: image(s) {names}: {note}"));
     }
     if drop_color_key {
         masked.new_dict.remove("Mask");
         warnings.push(format!(
-            "page {page_index}: image(s) {name_list}: colour-key /Mask dropped from the masked copy"
+            "page {page_index}: image(s) {names}: colour-key /Mask dropped from the masked copy"
         ));
     }
     for (key, cow) in [("SMask", smask_cow), ("Mask", stencil_cow)] {
-        let Some((old_ref, alpha_stream)) = cow else {
+        let Some(alpha_stream) = cow else {
             continue;
         };
         let alpha_ref = file.allocate_object_ref();
@@ -372,7 +334,6 @@ pub(crate) fn apply_partial_masks_for_image(
         masked
             .new_dict
             .insert(key.to_string(), PdfValue::Reference(alpha_ref));
-        cowed_originals.insert(old_ref);
     }
     let new_stream = PdfStream {
         dict: masked.new_dict,
@@ -380,134 +341,40 @@ pub(crate) fn apply_partial_masks_for_image(
     };
     let new_ref = file.allocate_object_ref();
     file.objects.insert(new_ref, PdfObject::Stream(new_stream));
-
-    // Repoint every page-resource name that mapped to this original
-    // image at the single COW copy.
-    for name in xobject_names {
-        rewire_page_xobject(file, pages, page_index, name, new_ref, cowed_originals)?;
-    }
-    cowed_originals.insert(original_ref);
-    Ok(())
+    Ok(new_ref)
 }
 
-/// Replace the page's `Resources.XObject[name]` with a fresh reference,
-/// cloning intermediate dictionaries so other pages that share the same
-/// resources stay pointing at the original image. Updates both the
-/// in-memory `PageInfo.resources` cache AND the page object in
-/// `file.objects` so the writer picks up the new reference.
-///
-/// Cloning leaves the dictionaries it replaced behind, and the writer
-/// emits every object the file holds whether or not anything still
-/// reaches it. A stale `/XObject` dictionary still names the ORIGINAL
-/// image, so leaving it in place both keeps the sweep from collecting
-/// that image and ships its unmasked pixels in the saved bytes. Every
-/// ref this call replaced therefore goes into `stale`, which is the same
-/// candidate set the images use: the sweep drops only what nothing
-/// references, so a dictionary another page genuinely shares survives
-/// and correctly keeps its image alive with it.
-fn rewire_page_xobject(
-    file: &mut PdfFile,
-    pages: &mut [PageInfo],
-    page_index: usize,
-    name: &str,
-    new_ref: ObjectRef,
-    stale: &mut BTreeSet<ObjectRef>,
-) -> PdfResult<()> {
-    let resources_value = pages[page_index]
-        .resources
-        .get("XObject")
-        .cloned()
-        .ok_or_else(|| {
-            PdfError::Corrupt(
-                "page resources missing /XObject when applying partial image mask".to_string(),
-            )
-        })?;
-    let xobjects_ref = match resources_value {
-        PdfValue::Reference(reference) => Some(reference),
-        PdfValue::Dictionary(_) => None,
-        _ => {
-            return Err(PdfError::Corrupt(
-                "page Resources.XObject is not a dict or reference".to_string(),
-            ));
-        }
-    };
-
-    if let Some(xobjects_ref) = xobjects_ref {
-        // Indirect XObject dict: clone and update.
-        let mut dict = match file.get_object(xobjects_ref)? {
-            PdfObject::Value(PdfValue::Dictionary(dict)) => dict.clone(),
-            _ => {
-                return Err(PdfError::Corrupt(
-                    "page Resources.XObject reference does not point at a dictionary".to_string(),
-                ));
-            }
-        };
-        dict.insert(name.to_string(), PdfValue::Reference(new_ref));
-        let new_xobjects_ref = file.allocate_object_ref();
-        file.objects.insert(
-            new_xobjects_ref,
-            PdfObject::Value(PdfValue::Dictionary(dict)),
-        );
-        pages[page_index]
-            .resources
-            .insert("XObject".to_string(), PdfValue::Reference(new_xobjects_ref));
-        stale.insert(xobjects_ref);
-    } else if let Some(PdfValue::Dictionary(dict)) = pages[page_index].resources.get_mut("XObject")
-    {
-        dict.insert(name.to_string(), PdfValue::Reference(new_ref));
-    }
-
-    // Mirror the change into the page object's /Resources so the
-    // writer emits the updated XObject pointer.
-    let page_ref = pages[page_index].page_ref;
-    let updated_resources = pages[page_index].resources.clone();
-    write_page_resources_inline(file, page_ref, updated_resources, stale)
-}
-
-/// Rewrite the `Do` invocation that targets `name` to a no-op `n`.
-/// Used when a partial-mask attempt fails (unsupported format) and the
-/// caller falls back to whole-invocation neutralization.
-pub(crate) fn fallback_image_to_drop(operations: &mut [Operation], name: &str) {
-    for op in operations.iter_mut() {
-        if op.operator == "Do" {
-            if let Some(PdfValue::Name(operand_name)) = op.operands.first() {
-                if operand_name == name {
-                    op.operator = "n".to_string();
-                    op.operands.clear();
-                }
-            }
-        }
-    }
-}
-
-/// Outcome of the image-XObject neutralization pass on a single
-/// content stream. Whole-image drops use `n` rewriting and the
-/// underlying stream is removed by the caller; partial overlaps are
-/// recorded as [`PendingImageMask`] entries to be applied via
-/// copy-on-write so multi-page-shared images don't leak across pages.
+/// What the image pass found on one content stream. The `Do` of an image
+/// that goes entirely is already `n`; one that is covered in part is left
+/// for the caller, which masks a copy of the image.
 #[derive(Debug, Default)]
 pub(crate) struct NeutralizationOutcome {
-    /// Names of XObjects whose `Do` was replaced with `n` (full drop).
-    pub(crate) neutralized_names: Vec<String>,
-    /// Image XObjects whose underlying stream needs to be rewritten in
-    /// place with a masked copy (partial overlap).
-    pub(crate) partial_masks: Vec<PendingImageMask>,
-    /// Count of full-drop replacements.
-    pub(crate) removed_count: usize,
-    /// Count of full-drop replacements forced by an overlap that could
-    /// not be masked (format or geometry outside the supported subset).
-    pub(crate) removed_unsupported_count: usize,
-    /// Names of the XObjects counted in `removed_unsupported_count`.
-    pub(crate) unsupported_names: Vec<String>,
-    /// Count of partial-mask rewrites.
-    pub(crate) masked_count: usize,
+    /// Images a target covers entirely.
+    removed: Vec<ImageUse>,
+    /// Images that went because the covered part could not be computed.
+    removed_unsupported: Vec<ImageUse>,
+    partial_masks: Vec<(ImageUse, Vec<ImagePixelRect>)>,
 }
 
-#[derive(Debug)]
-pub(crate) struct PendingImageMask {
-    pub(crate) xobject_name: String,
-    pub(crate) original_ref: ObjectRef,
-    pub(crate) pixel_rect: crate::image_mask::ImagePixelRect,
+impl NeutralizationOutcome {
+    pub(crate) fn meets_an_image(&self) -> bool {
+        !(self.removed.is_empty()
+            && self.removed_unsupported.is_empty()
+            && self.partial_masks.is_empty())
+    }
+}
+
+/// One `Do` that draws an image.
+#[derive(Debug, Clone)]
+struct ImageUse {
+    op_index: usize,
+    name: String,
+    object_ref: ObjectRef,
+}
+
+fn drop_operation(operations: &mut [Operation], index: usize) {
+    operations[index].operator = "n".to_string();
+    operations[index].operands.clear();
 }
 
 pub(crate) fn neutralize_image_operations(
@@ -515,35 +382,9 @@ pub(crate) fn neutralize_image_operations(
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
     xobjects: &BTreeMap<String, XObjectKind>,
-    redacted_form_names: &BTreeSet<String>,
-    fill_color: Color,
-) -> PdfResult<NeutralizationOutcome> {
-    neutralize_image_operations_with_ctm(
-        operations,
-        targets,
-        page_transform,
-        xobjects,
-        redacted_form_names,
-        Matrix::identity(),
-        fill_color,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn neutralize_image_operations_with_ctm(
-    operations: &mut [Operation],
-    targets: &[&NormalizedPageTarget],
-    page_transform: Matrix,
-    xobjects: &BTreeMap<String, XObjectKind>,
-    redacted_form_names: &BTreeSet<String>,
     base_ctm: Matrix,
-    fill_color: Color,
 ) -> PdfResult<NeutralizationOutcome> {
-    let _ = fill_color; // mask colour is consumed when the partial mask is applied
     let mut outcome = NeutralizationOutcome::default();
-    // Recorded during the walk, applied after it: the walk reads the
-    // operations it reports on, so it cannot hand them out mutably.
-    let mut dropped_ops: Vec<usize> = Vec::new();
     walk_image_invocations(
         operations,
         targets,
@@ -558,37 +399,16 @@ pub(crate) fn neutralize_image_operations_with_ctm(
                     object_ref,
                     overlap,
                     ..
-                } => match overlap {
-                    ImageOverlap::Full => {
-                        outcome.neutralized_names.push(name.to_string());
-                        dropped_ops.push(op_index);
-                        outcome.removed_count += 1;
-                    }
-                    ImageOverlap::Unsupported => {
-                        outcome.neutralized_names.push(name.to_string());
-                        outcome.unsupported_names.push(name.to_string());
-                        dropped_ops.push(op_index);
-                        outcome.removed_unsupported_count += 1;
-                    }
-                    ImageOverlap::Partial(pixel_rect) => {
-                        outcome.partial_masks.push(PendingImageMask {
-                            xobject_name: name.to_string(),
-                            original_ref: object_ref,
-                            pixel_rect,
-                        });
-                        outcome.masked_count += 1;
-                    }
-                },
-                // Forms whose content was rewritten by the pre-pass have
-                // already been redacted in place, so their Do still points
-                // (through the page's updated Resources) at the per-page
-                // copy and must be left alone here.
-                DoEvent::Form { name, intersects } => {
-                    if intersects && !redacted_form_names.contains(name) {
-                        return Err(PdfError::Unsupported(
-                            "Form XObjects intersecting a redaction target are not supported"
-                                .to_string(),
-                        ));
+                } => {
+                    let image = ImageUse {
+                        op_index,
+                        name: name.to_string(),
+                        object_ref,
+                    };
+                    match overlap {
+                        ImageOverlap::Full => outcome.removed.push(image),
+                        ImageOverlap::Unsupported => outcome.removed_unsupported.push(image),
+                        ImageOverlap::Partial(rects) => outcome.partial_masks.push((image, rects)),
                     }
                 }
                 // An inline image's samples live in the content stream
@@ -606,15 +426,12 @@ pub(crate) fn neutralize_image_operations_with_ctm(
                         ));
                     }
                 }
-                DoEvent::Unknown { name } => return Err(unknown_xobject(name)),
             }
             Ok(())
         },
     )?;
-    for op_index in dropped_ops {
-        let operation = &mut operations[op_index];
-        operation.operator = "n".to_string();
-        operation.operands.clear();
+    for image in outcome.removed.iter().chain(&outcome.removed_unsupported) {
+        drop_operation(operations, image.op_index);
     }
     Ok(outcome)
 }
@@ -628,27 +445,11 @@ enum DoEvent<'a> {
         dict: &'a PdfDictionary,
         overlap: ImageOverlap,
     },
-    Form {
-        name: &'a str,
-        intersects: bool,
-    },
     /// An inline image, which paints the unit square under the CTM just
     /// as an Image XObject does but keeps its samples inside the content
     /// stream. It answers to no resource name, so it is reported by the
     /// index of the operation carrying its captured bytes.
-    InlineImage {
-        op_index: usize,
-        intersects: bool,
-    },
-    Unknown {
-        name: &'a str,
-    },
-}
-
-/// The error a `Do` naming an XObject the resources do not carry earns,
-/// wherever it is met.
-fn unknown_xobject(name: &str) -> PdfError {
-    PdfError::Unsupported(format!("Do operator references unknown XObject /{name}"))
+    InlineImage { op_index: usize, intersects: bool },
 }
 
 /// Walk `operations` tracking `q` / `Q` / `cm`, resolving every `Do`
@@ -659,9 +460,8 @@ fn unknown_xobject(name: &str) -> PdfError {
 ///
 /// Only an image whose placed quad intersects a target produces an
 /// `Image` event: an image nothing targets is not the walk's business.
-/// Every Form and every unresolved name is reported as it is met and
-/// judged by the visitor, which is where the two callers legitimately
-/// differ.
+/// Neither are Forms, which `forms.rs` handles, nor names with no object
+/// behind them, which draw nothing in any viewer.
 fn walk_image_invocations<'a>(
     operations: &'a [Operation],
     targets: &[&NormalizedPageTarget],
@@ -712,16 +512,8 @@ fn walk_image_invocations<'a>(
                             overlap: compute_image_pixel_rect(dict, total_transform, targets),
                         })?;
                     }
-                    Some(XObjectKind::Form { bbox, matrix }) => {
-                        let quad = bbox
-                            .to_quad()
-                            .transform(matrix.multiply(ctm).multiply(page_transform));
-                        visit(DoEvent::Form {
-                            name,
-                            intersects: targets.iter().any(|target| target.intersects_quad(&quad)),
-                        })?;
-                    }
-                    None => visit(DoEvent::Unknown { name })?,
+                    Some(XObjectKind::Unusable(error)) => return Err(error.clone()),
+                    Some(XObjectKind::Form { .. }) | None => {}
                 }
             }
             // An inline image paints the unit square under the CTM, the
@@ -766,7 +558,7 @@ fn walk_image_invocations<'a>(
 ///   own `/Width` or `/Height`, an unrecognised `/Predictor` value, and
 ///   the rarer fax parameter shapes the decoder itself refuses;
 /// - an image intersecting a target inside a Form XObject, refused where
-///   it is met by `redact_form_xobject`;
+///   it is met by the Form step;
 /// - [`ensure_supported_operators`], for an operator outside the
 ///   supported set and outside a `BX` / `EX` section;
 /// - [`analyze_page_text`], for a font or encoding extraction cannot
@@ -819,12 +611,10 @@ pub(crate) fn preflight_image_support(
                         other => other,
                     })
                 }
-                // An unknown XObject fails the neutralizer mid-loop
+                // An intersecting inline image fails the neutralizer mid-loop
                 // anyway, so failing here only makes the refusal
-                // transactional. Same for an intersecting inline image,
-                // named by operation index because it answers to no
-                // resource name.
-                DoEvent::Unknown { name } => Err(unknown_xobject(name)),
+                // transactional. It is named by operation index because it
+                // answers to no resource name.
                 DoEvent::InlineImage {
                     op_index,
                     intersects: true,
@@ -833,9 +623,8 @@ pub(crate) fn preflight_image_support(
                      intersecting a redaction target are not supported"
                 ))),
                 DoEvent::InlineImage { .. } => Ok(()),
-                // A full cover reads no samples, so it is codec-blind. An
-                // intersecting Form is redacted on its own path later.
-                DoEvent::Image { .. } | DoEvent::Form { .. } => Ok(()),
+                // A full cover reads no samples, so it is codec-blind.
+                DoEvent::Image { .. } => Ok(()),
             },
         )?;
     }
@@ -845,7 +634,8 @@ pub(crate) fn preflight_image_support(
 #[derive(Debug)]
 enum ImageOverlap {
     Full,
-    Partial(crate::image_mask::ImagePixelRect),
+    /// The covered pixels.
+    Partial(Vec<ImagePixelRect>),
     /// Geometry can't be computed (degenerate CTM, unreadable dict).
     /// Caller falls back to whole-invocation neutralization. An overlap
     /// too small to fill a pixel is not one of these: it is widened to a
@@ -977,12 +767,12 @@ fn compute_image_pixel_rect(
     let y_min = y_min.min(height - 1);
     let y_max = y_max.max(y_min + 1).min(height);
 
-    ImageOverlap::Partial(crate::image_mask::ImagePixelRect {
+    ImageOverlap::Partial(vec![ImagePixelRect {
         x: x_min,
         y: y_min,
         w: x_max - x_min,
         h: y_max - y_min,
-    })
+    }])
 }
 
 fn clip_rect(a: Rect, b: Rect) -> Option<Rect> {
@@ -1021,104 +811,130 @@ pub(crate) fn redact_page_images(
         targets,
         page_transform,
         xobjects,
-        &displaced.redacted_form_names,
-        plan.fill_color,
+        Matrix::identity(),
     )?;
-    report.image_draws_removed += outcome.removed_count;
-    report.image_draws_removed_unsupported += outcome.removed_unsupported_count;
-    report.image_draws_masked += outcome.masked_count;
-    if outcome.removed_count > 0 {
+    report.image_draws_removed += outcome.removed.len();
+    report.image_draws_removed_unsupported += outcome.removed_unsupported.len();
+    if !outcome.removed.is_empty() {
         report.warnings.push(format!(
             "page {page_index}: intersecting images were removed at invocation level"
         ));
     }
-    if outcome.removed_unsupported_count > 0 {
+    if !outcome.removed_unsupported.is_empty() {
         report.warnings.push(format!(
             "page {page_index}: image(s) {} removed entirely instead of partially masked \
              (geometry could not be computed)",
-            outcome.unsupported_names.join(", ")
+            names_of(&outcome.removed_unsupported)
         ));
     }
+    let mut displaced_uses = outcome.removed;
+    displaced_uses.extend(outcome.removed_unsupported);
 
-    // Apply pending partial-mask rewrites via copy-on-write so any
-    // other page that shares the same image stream is unaffected.
-    // Multiple `Do` invocations of the same Image XObject on a
-    // single page are grouped by `original_ref` so all of their
-    // pixel rectangles land in one masked COW copy — without
-    // grouping, the last `rewire_page_xobject` would clobber
-    // earlier masks. On Unsupported (image format outside the
-    // supported subset) every name in the group falls back to
-    // whole-invocation neutralization.
-    let mut partial_mask_fallback_names: Vec<String> = Vec::new();
-    let mut grouped_masks: BTreeMap<
-        ObjectRef,
-        (Vec<crate::image_mask::ImagePixelRect>, BTreeSet<String>),
-    > = BTreeMap::new();
-    for mask in &outcome.partial_masks {
-        let entry = grouped_masks.entry(mask.original_ref).or_default();
-        entry.0.push(mask.pixel_rect);
-        entry.1.insert(mask.xobject_name.clone());
+    // Everything a page masks of one image goes into one copy of it.
+    let mut groups: BTreeMap<ObjectRef, (Vec<ImageUse>, Vec<ImagePixelRect>)> = BTreeMap::new();
+    for (image, rects) in outcome.partial_masks {
+        let (uses, all_rects) = groups.entry(image.object_ref).or_default();
+        uses.push(image);
+        all_rects.extend(rects);
     }
-    for (original_ref, (pixel_rects, names)) in &grouped_masks {
-        match apply_partial_masks_for_image(
+    for (original_ref, (uses, rects)) in groups {
+        let names = names_of(&uses);
+        match mask_image(
             file,
-            pages,
+            &pages[page_index],
             page_index,
-            MaskGroup {
-                original_ref: *original_ref,
-                pixel_rects,
-                xobject_names: names,
-                cowed_originals: &mut displaced.cowed_originals,
-            },
+            original_ref,
+            &rects,
+            &names,
             plan.fill_color,
             &mut report.warnings,
         ) {
-            Ok(()) => {
-                displaced.originals.push(DisplacedOriginal {
-                    page_index,
-                    names: names.iter().cloned().collect::<Vec<_>>().join(", "),
-                    original_ref: *original_ref,
-                    kind: DisplacedKind::Image,
-                });
+            Ok(copy_ref) => {
+                report.image_draws_masked += uses.len();
+                draw_copy(
+                    file, pages, page_index, operations, xobjects, &uses, copy_ref,
+                )?;
             }
-            Err(PdfError::Unsupported(reason)) => match plan.unsupported_image_fallback {
-                // Dropping an image the caller never asked to lose is
-                // a decision, not a detail, so the default refuses.
-                // The pre-flight has already answered this question
-                // for every dict-level blocker; what reaches here is
-                // the residue only a decode can see.
-                UnsupportedImageFallback::Error => {
-                    return Err(PdfError::Unsupported(reason));
+            // Dropping an image the caller never asked to lose is a
+            // decision, not a detail, so the default refuses. The pre-flight
+            // has already answered this question for every dict-level
+            // blocker; what reaches here is the residue only a decode can
+            // see.
+            Err(PdfError::Unsupported(reason))
+                if plan.unsupported_image_fallback == UnsupportedImageFallback::Remove =>
+            {
+                for image in &uses {
+                    drop_operation(operations, image.op_index);
                 }
-                UnsupportedImageFallback::Remove => {
-                    for name in names {
-                        fallback_image_to_drop(operations, name);
-                        partial_mask_fallback_names.push(name.clone());
-                    }
-                    let group_count = pixel_rects.len();
-                    report.image_draws_masked =
-                        report.image_draws_masked.saturating_sub(group_count);
-                    report.image_draws_removed_unsupported += group_count;
-                    let name_list = names.iter().cloned().collect::<Vec<_>>().join(", ");
-                    report.warnings.push(format!(
-                        "page {page_index}: image(s) {name_list} removed entirely instead of \
-                         partially masked: {reason}"
-                    ));
-                }
-            },
+                report.image_draws_removed_unsupported += uses.len();
+                report.warnings.push(format!(
+                    "page {page_index}: image(s) {names} removed entirely instead of \
+                     partially masked: {reason}"
+                ));
+            }
             Err(other) => return Err(other),
         }
+        displaced_uses.extend(uses);
     }
 
-    // Defer XObject removal so shared objects stay available for other pages
-    let mut neutralized_names = outcome.neutralized_names;
-    neutralized_names.extend(partial_mask_fallback_names);
-    if !neutralized_names.is_empty() {
-        displaced
-            .xobject_removals
-            .push((pages[page_index].resources.clone(), neutralized_names));
+    for image in displaced_uses {
+        displaced.originals.push(DisplacedOriginal {
+            page_index,
+            names: image.name,
+            original_ref: image.object_ref,
+            kind: DisplacedKind::Image,
+            copy_ref: None,
+        });
     }
     Ok(())
+}
+
+/// The names of the images, each once.
+fn names_of(uses: &[ImageUse]) -> String {
+    let mut names = BTreeSet::new();
+    for image in uses {
+        names.insert(image.name.clone());
+    }
+    names.into_iter().collect::<Vec<_>>().join(", ")
+}
+
+/// Makes the `Do` operations in `uses` draw the masked copy.
+///
+/// A name keeps its place when every use of it is among them. When the page
+/// also draws the image where no target is, these get a new name and that
+/// one keeps the original.
+fn draw_copy(
+    file: &mut PdfFile,
+    pages: &mut [PageInfo],
+    page_index: usize,
+    operations: &mut [Operation],
+    xobjects: &BTreeMap<String, XObjectKind>,
+    uses: &[ImageUse],
+    copy_ref: ObjectRef,
+) -> PdfResult<()> {
+    let page = &mut pages[page_index];
+    let is_masked = |index: usize| uses.iter().any(|image| image.op_index == index);
+    let mut entries = BTreeMap::new();
+    for image in uses {
+        let stays = operations.iter().enumerate().any(|(index, operation)| {
+            operation.operator == "Do"
+                && !is_masked(index)
+                && operand_name(operation, 0).is_ok_and(|name| name == image.name)
+        });
+        let name = if stays {
+            let taken = crate::forms::xobject_entries(file, &page.resources)?;
+            let name = unused_name(&image.name, |name| {
+                xobjects.contains_key(name) || taken.is_some_and(|taken| taken.contains_key(name))
+            });
+            operations[image.op_index].operands[0] = PdfValue::Name(name.clone());
+            name
+        } else {
+            image.name.clone()
+        };
+        entries.insert(name, copy_ref);
+    }
+    page.resources = with_xobjects(file, &page.resources, entries);
+    write_page_resources_inline(file, page.page_ref, page.resources.clone())
 }
 
 #[cfg(test)]
@@ -1259,11 +1075,9 @@ mod tests {
             let hit = target(vec![rect.to_quad()]);
             let dict = image_dimensions(32, 32);
             match compute_image_pixel_rect(&dict, image_placement(), &[&hit]) {
-                ImageOverlap::Partial(actual) => assert_eq!(
-                    (actual.x, actual.y, actual.w, actual.h),
-                    (expected.x, expected.y, expected.w, expected.h),
-                    "graze {rect:?}"
-                ),
+                ImageOverlap::Partial(actual) => {
+                    assert_eq!(actual, [expected], "graze {rect:?}")
+                }
                 other => panic!("graze {rect:?} should mask one pixel, got {other:?}"),
             }
         }
@@ -1298,7 +1112,10 @@ mod tests {
         ]);
 
         match compute_image_pixel_rect(&image_dimensions(32, 32), rotated, &[&hit]) {
-            ImageOverlap::Partial(rect) => {
+            ImageOverlap::Partial(rects) => {
+                let [rect] = rects[..] else {
+                    panic!("one row of pixels is one rectangle: {rects:?}")
+                };
                 assert_eq!(rect.h, 1, "a sliver of a span masks one pixel line");
                 assert_eq!(rect.y, 31, "v = 0 is the bottom row of the image");
                 assert!(

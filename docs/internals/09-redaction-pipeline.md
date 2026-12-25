@@ -30,7 +30,7 @@ Runs only under `UnsupportedImageFallback::Error`, which is the default. `apply_
 
 It shares one gate with the apply path (`image_spec::check_mask_support`) precisely so the two cannot answer differently. Any support decision a dictionary alone can settle belongs on both sides; a check only the apply path knows about is drift the promise cannot survive.
 
-Two non-codec conditions are refused here as well, for the same transactional reason rather than as codec fallbacks: an unknown XObject name, and an inline image intersecting a target. The inline case is not a policy question at all, since under `Remove` the neutralizer refuses the identical image mid-loop.
+One non-codec condition is refused here as well, for the same transactional reason rather than as a codec fallback: an inline image intersecting a target. It is not a policy question at all, since under `Remove` the neutralizer refuses the identical image mid-loop. An XObject this engine cannot handle (a direct one, an unknown subtype, a reference to something that is not a stream) is refused here when the page draws it. One that is only named, or that is not in the file, is not.
 
 The residue the pre-flight cannot see, and which therefore still surfaces mid-apply, is everything that needs a decode or a deeper walk: a `DCTDecode` image that fails once decoded, an intersecting image inside a Form XObject, an unsupported operator (`ensure_supported_operators` runs per page inside the loop), and an unreadable font (`analyze_page_text`). Pre-flighting the operator check is a one-line change and is deliberately not made: the pre-flight is scoped to the question the fallback option governs.
 
@@ -57,7 +57,7 @@ It removes, for each signed structure: the field, unlinked from `/AcroForm /Fiel
 
 Nothing is deleted by name. Everything the structure owns is collected as a sweep candidate, everything is unlinked first, and then `prune_unreachable_objects` deletes the candidates the trailer can no longer reach, so a `/DR` resource dictionary or `/DA` font shared with a surviving form field is not dragged out with the signature. The traversal that collects candidates does not follow `/P`, `/Parent`, or a signature reference dictionary's `/Data`, which point back out at the page, the field above, and the object the signature was computed over (normally the catalog itself).
 
-The sweep here is deliberately **not** the `prune_unreferenced_objects` fixpoint used by the copy-on-write path (§7). That one asks whether anything still points at a candidate, and a signature field's `/Kids` and its widget's `/Parent` point at each other: once both are unlinked they keep each other alive and no fixpoint over that question ever includes either, so the saved file would still carry the blob hanging off the pair. `prune_unreachable_objects` walks forward from the trailer instead, which has no such blind spot and makes the same promise about shared objects: anything another live path still names is still reachable.
+The sweep walks forward from the trailer, as the one in §7 does. To ask whether anything still points at a candidate would not do: a signature field's `/Kids` and its widget's `/Parent` point at each other, so once both are unlinked they keep each other alive, and the saved file would still carry the blob hanging off the pair. The walk makes the same promise about shared objects: anything another live path still names is still reachable.
 
 The result is then verified rather than assumed. `verify_signatures_removed` checks that each signed structure's field, `/V` and widgets are actually gone from `file.objects`, and fails the apply with `Unsupported` naming the survivor if any is not. This is what keeps the promise that a reported `RemovedSignature` is a structure gone from the saved bytes: unlink-then-sweep removes a signature only when nothing the trailer still reaches names it, and this engine does not rewrite every structure a PDF may point from. The ordinary case is a tagged document, where a `/StructTreeRoot` element carrying `/K << /Type /OBJR /Obj <widget> >>` keeps the widget alive, the widget keeps its `/V` alive, and the signer's certificate chain would ship inside a file whose report said it was removed. Only the core references are checked, never the whole candidate set, because a `/DR` resource or an `/AP` stream another field still names is supposed to survive.
 
@@ -117,15 +117,15 @@ For each `Do` operator referencing an Image XObject, transforms the unit square 
 
 A fourth case sits outside that split: an inline image (`BI`/`ID`/`EI`). Its samples live in the content stream rather than in an XObject, so neither partial masking nor invocation-level removal can reach them. One that does not intersect a target is re-emitted verbatim; one that does refuses the apply under both fallback policies.
 
-After the per-page neutralization completes, pending masks are grouped by their original `ObjectRef` (one page can invoke the same image several times with different targets, and one masked copy has to carry every rectangle) and each group is applied via `apply_partial_masks_for_image`:
+After the per-page neutralization completes, pending masks are grouped by their original `ObjectRef` (one page can invoke the same image several times with different targets, and one masked copy carries every rectangle) and `mask_image` writes one copy for each group.
 
 1. Resolve the image's `ImageSpec` against the file: colour space through `/Resources /ColorSpace`, indirect references, `[/ICCBased ...]` and `[/Indexed ...]` arrays included.
 2. Pass the stream and the spec through `image_mask::mask_image_region_multi`, which routes on the filter chain. The packed path decodes through `decode_stream` (any chain of the text-safe filters, predictors included, plus `CCITTFaxDecode` terminating the chain), paints every pixel rectangle at the image's native bit depth (1, 2, 4, or 8), inverse-maps the fill through `/Decode`, and re-encodes as predictor-free `FlateDecode` with `/DecodeParms` dropped. The JPEG path decodes via `jpeg_decoder` and re-encodes via `jpeg_encoder` at quality 85, keeping `/Filter /DCTDecode`. An `Indexed` image is masked in index space: the fill joins the palette when the depth leaves a free code point, and otherwise the nearest entry is written and a `palette_note` comes back for the report.
 3. Compute the alpha rewrites, still against an untouched document. An `/SMask` is rewritten fully opaque and a stencil `/Mask` fully painted over the same region, rescaled outward onto the alpha's own grid so no fringe survives; a colour-key `/Mask` array is instead dropped from the copy with a warning. Every fallible step runs before the first insertion, so an alpha the engine cannot read leaves the document exactly as it found it.
 4. Allocate fresh `ObjectRef`s for the masked stream and each rewritten alpha; insert them into `file.objects` and point the copy's `/SMask` and `/Mask` at the new alphas.
-5. Repoint every page `Resources.XObject` name that reached the original at the new ref, cloning any intermediate indirect dictionary so other pages keep the original. Each ref the rewrite displaced (the original image, its alphas, and every dictionary cloned past) is registered as a sweep candidate.
+5. Point the masked `Do` operations at the copy (`draw_copy`). A name whose every use on the page was masked keeps its place; when the page also draws the image where no target is, the masked ones get a new name. The `/XObject` dictionary is written into the page as a direct one, so other pages keep the original. The original is named in `Displaced::originals`.
 
-`check_mask_support` returning `PdfError::Unsupported` (`JBIG2Decode`, `JPXDecode`, `Lab` / `Separation` / `DeviceN`, `/ImageMask true` as a base image, 16 bpc, an array-valued `/DecodeParms`, `/Decode` on a JPEG or `Indexed` image, a fax stream that is not 1-bit `DeviceGray`), or the same verdict on an alpha, is where the plan's `unsupported_image_fallback` applies. Under `Error`, the default, the apply returns; the dict-level pre-flight has normally already refused, so what reaches here is the residue only a decode can see. Under `Remove` the group falls back to whole-invocation neutralization (each `Do` is rewritten to `n` and the original stream is queued for removal), the invocations are subtracted from the masked count, and a warning naming the XObjects and the reason is pushed onto the report.
+`check_mask_support` returning `PdfError::Unsupported` (`JBIG2Decode`, `JPXDecode`, `Lab` / `Separation` / `DeviceN`, `/ImageMask true` as a base image, 16 bpc, an array-valued `/DecodeParms`, `/Decode` on a JPEG or `Indexed` image, a fax stream that is not 1-bit `DeviceGray`), or the same verdict on an alpha, is where the plan's `unsupported_image_fallback` applies. Under `Error`, the default, the apply returns; the dict-level pre-flight has normally already refused, so what reaches here is the residue only a decode can see. Under `Remove` the group falls back to whole-invocation neutralization (each `Do` is rewritten to `n` and the original is named as displaced), and a warning naming the XObjects and the reason is pushed onto the report.
 
 A `PdfError::Corrupt` is not routed through the policy at all and aborts the apply, by design: a codec the engine declines is a policy question, a file that contradicts itself is not.
 
@@ -148,7 +148,7 @@ Inside Form XObject content streams the geometry pass still detects image inters
 
 ### Step 9: `remove_annotations`
 
-If `remove_annotations` is enabled in the plan (default: true), parses each annotation's `Rect`, transforms it to page space, and checks for intersection with any target. FileAttachment annotations are always removed regardless of intersection, because attached files bypass the content-stream redaction entirely. Annotations without a `Rect` entry are conservatively removed unless they are Link annotations.
+If `remove_annotations` is enabled in the plan (default: true), takes off the page each annotation whose `Rect` meets a target. §9 has the rules.
 
 ### Step 10: `serialize_operations`
 
@@ -196,31 +196,26 @@ For a `Do` operator referencing an Image XObject, the engine:
 2. Applies the current CTM to transform them to page space (images are placed by setting the CTM before calling `Do`).
 3. Computes the axis-aligned bounding box of the transformed corners.
 4. Tests against all targets.
-5. Maps every hit back into the image's unit square through the inverse transform and classifies the overlap as full, partial, or ungeometrable, which is the three-way split Step 8 above describes. A full cover replaces the `Do` with `n` and adds the XObject reference to the deferred-removal set; a partial overlap becomes a pending pixel rectangle; an unreadable geometry falls back to the removal path loudly.
+5. Maps every target quad that hits back into the image's unit square through the inverse transform and classifies the overlap as full, partial, or ungeometrable, which is the three-way split Step 8 above describes. A full cover replaces the `Do` with `n` and names the image as displaced; a partial overlap becomes a list of pixel rectangles; an unreadable geometry falls back to the removal path loudly.
 
-Form XObjects are handled intersection-aware. Each Form carries a `BBox` and an optional `Matrix`. At neutralization time the Form's rectangle is transformed through `Matrix × current CTM × page transform` and compared against the redaction targets.
+Form XObjects are handled before the page's own text, by `FormPass` in `forms.rs`. It walks the operations as extraction does and keeps the path of `Do` operations it came by, which is the `Glyph::invocation` of the glyphs it meets. A Form is therefore handled once for each place it is drawn at, with the matrix and the glyphs of that place.
 
-When the resulting quad does not touch any target, the Form is left untouched and the page redacts normally. When it does touch a target, the engine allocates a per-page copy of the Form (a new `ObjectRef` with a cloned stream dictionary), rewrites the copy's content stream to strip the targeted glyph bytes — using the glyphs that were already tagged with that Form's ref during extraction — and re-emits the bytes with FlateDecode compression. The page's `Resources.XObject` entry is then rewritten on the page dictionary to point at the per-page copy, so other pages that still use the original Form are unaffected.
+A placement is looked into when a target meets its `/BBox` (through `Matrix × CTM × page transform`), or any glyph it or a Form inside it shows. The second test matters for text outside the box: it is clipped away, but it can be copied. A `/BBox` that is missing or malformed says nothing, so the placement is always looked into.
 
-If the Form's content itself invokes another Form whose bounding quad also intersects a target, the rewrite recurses: the inner Form is copied too, its content is rewritten, and the outer Form's own `Resources.XObject` is repointed at the inner copy. Recursion is capped at depth 8; exceeding the cap returns `PdfError::Unsupported` rather than leaving deeper content untouched. After the text rewrite, vector neutralization runs with the Form's invocation CTM threaded in as the base. The image pass detects inner Image XObjects, but any intersection returns `Unsupported` because the nested raster stream cannot yet be safely masked or removed.
+The content is then rewritten like a page's: nested Forms first, then text, then vector paint with the placement's CTM as the base. If that changes nothing, the original stays. If it does, the result becomes a new object, and the `Do` is given a new name for it (`Fm1-1`), because the old name can still be in use by another placement. The new entries go into a direct `/XObject` dictionary of the stream that draws them, so nobody who shares the old one sees them. A Form without `/Resources` uses those of its caller, and a name a Form does not define is looked up in its callers, as extraction does.
+
+`MAX_FORM_REDACTION_DEPTH` is 16, the depth at which extraction refuses a page. A Form that draws itself, which no legal file has, is refused when a target removes something from it: the copy is another object, so it would draw the original once more. The image pass detects inner Image XObjects, but any intersection returns `Unsupported` because the nested raster stream cannot yet be safely masked or removed.
 
 Text extraction and search still recurse into Form XObjects — see `06-text-system.md §1`. The pipeline above is the redaction side of the story.
 
-## 7. Deferred cleanup
+## 7. What stays in the file
 
-Old content streams and neutralized Image XObjects are not removed during per-page processing. They are removed in a single pass after all pages have been processed.
+No page step deletes an object. PDF objects are shared by reference: a logo on every page is one XObject, and two pages can even have one content stream. So each step only names in `Displaced` what must not stay on its account, and `Displaced::sweep` decides once, after the last page. The named objects are the content streams the pages had, the images and Forms a page no longer draws or draws a copy of, and the annotations taken off a page.
 
-This is necessary because PDF objects are shared by reference. A logo image used on every page of a document is stored as one XObject referenced from every page. If that XObject is removed when the first page is processed, all subsequent pages will reference a missing object and the output PDF will be corrupt.
-
-Deferring to a post-loop cleanup also makes the page loop idempotent: each page sees a consistent object graph.
-
-### The copy-on-write sweep
-
-Copy-on-write leaves originals behind, and the writer emits every object the file holds whether or not anything still reaches it. An unmasked image, an untouched alpha, an unredacted Form, or a stale `/Resources` dictionary that still names one of them would therefore ship inside the "sanitized" output. So every ref a rewrite displaced, on any rewiring path, is registered as a sweep candidate: original images, their `/SMask` and stencil `/Mask` streams, original Forms both outer and nested, and every resource or `/XObject` dictionary a rewrite cloned past.
-
-`prune_unreferenced_objects` then drops each candidate that no live object reaches. It runs to a fixpoint rather than in one pass, because a candidate can be reachable only through another: an alpha is reached through its image's dictionary, and whether that reference is live depends on whether the image itself survives. Counting a reference from a dead image would keep a replaced alpha alive; ignoring a reference from a live one would drop the alpha of an image another page still draws.
-
-What the sweep deliberately does not do is rewrite or drop resources it cannot prove are private to the redacted page. A `/Resources` dictionary shared with, or inherited from, an ancestor `/Pages` node keeps the original reachable, and breaking it would break a page that was never redacted. `report_surviving_originals` therefore checks, after the sweep, which displaced originals are still in `file.objects` and pushes a warning for each, worded per kind: an image discloses unmasked pixels, a Form unredacted operations, and a nested Form is named by object number because it answers to no page resource name of its own.
+1. `prune_unreachable_objects` drops every object the trailer does not lead to. The writer emits whatever `file.objects` holds, so this is what removes an original together with its soft mask, a replaced `/Resources` or `/Annots` object, and also what an older revision of the file left behind without freeing it.
+2. A displaced object can still be reached by something that does not draw it: a resource dictionary shared by all pages, a form field, the structure tree. `DrawnObjects` follows the `Do` operators of every page that could reach it. It errs on the side of "used": what a font, a pattern, a soft mask or an appearance stream reaches is taken whole, and so are the resources of a page whose content cannot be read.
+3. If no page draws the object, `unlink_objects` removes every reference to it, and the first step runs again. Two references are special. A structure element that names a Form as the stream of its content (`/Stm`) is pointed at the redacted copy, and one that stands for a removed object (`/OBJR`) goes itself.
+4. If a page does draw it, it stays, and the report has a warning, worded by kind: an image discloses unmasked pixels, a Form unredacted operations, and a nested Form is named by object number because it answers to no page resource name of its own.
 
 ## 8. Overlay generation
 
@@ -260,19 +255,23 @@ Per-byte advance widths come from the AFM table that extraction uses for standar
 
 For each annotation on the page:
 
-1. Parse the annotation's `Rect` array (PDF rectangle in the page's user space).
+1. Parse the annotation's `Rect` array (PDF rectangle in the page's user space). The array and its numbers may be references.
 2. Transform the rectangle to normalized page space using the page transform.
 3. Test it against the quads of all targets. The union box of a quad group is not used.
-4. If any intersection: mark the annotation for removal from the page's `Annots` array.
+4. If any intersection: take the annotation out of the page's `Annots` array and name it as displaced.
+
+An annotation whose object is not in the file is no annotation and is not counted.
 
 Additional rules applied regardless of intersection:
 
 - **FileAttachment annotations** are always removed. They reference embedded files that exist outside the content stream and would survive content-stream redaction intact.
 - **Annotations without a `Rect`** are conservatively removed, with the exception of Link annotations (which are positional by definition and cannot contain content).
 
+A form field that loses its last widget is removed as well (`fields_without_widgets`), up to the first parent that has other kids: nobody sees it any more, and its `/V` still has the value. While another widget shows the field, the value stays and the report says so. When any widget goes, `/AcroForm /XFA` goes too, with a warning, because it holds every value of the form a second time.
+
 This sweep is geometric and knows nothing about signatures: it reads `/Rect` and `/Subtype`, never `/FT`, `/V` or `/T`. It does not need to. `strip_signatures` runs in §2, before this loop, and takes every signature widget out of both the page dictionary and `PageInfo.annotation_refs`, which is the list this sweep iterates. A stripped signature widget is therefore invisible here, and `signatures_removed` and `annotations_removed` are disjoint by construction rather than by arithmetic, including in the case where the caller both opted in and drew a target over the widget's own rectangle.
 
-Leaving this sweep to handle signature widgets instead would have been the worst of the options available: it rewrites only the page's `/Annots` and never calls `file.objects.remove`, so the signature's *appearance* would be deleted while all of its *claims* stayed in the saved bytes.
+Leaving this sweep to handle signature widgets instead would not be enough: it knows nothing of the catalog's `/Perms` and `/DSS`, so claims of the signature would stay in the saved bytes.
 
 ## 10. Why it was coded this way
 

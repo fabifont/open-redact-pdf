@@ -48,9 +48,9 @@ pub struct ApplyReport {
     #[serde(default)]
     pub image_draws_removed_unsupported: usize,
     pub annotations_removed: usize,
-    /// Count of Form XObject copies produced by copy-on-write redaction, each
-    /// of which carries the rewrite of a Form whose `BBox × Matrix × CTM`
-    /// intersected at least one redaction target.
+    /// Count of redacted copies of Form XObjects: one for each place on a
+    /// page where a target removed something from a Form. Forms inside a
+    /// Form are not counted on their own.
     #[serde(default)]
     pub form_xobjects_rewritten: usize,
     /// Number of overlay labels painted (per-target labels plus the plan

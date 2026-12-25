@@ -327,7 +327,7 @@ Important counters:
 - `image_draws_masked`: Image XObject draws whose stream was rewritten in place to mask only the targeted pixel region, via copy-on-write so images shared across pages are unaffected. An image's `/SMask` alpha and stencil `/Mask` are copy-on-written and rewritten over the same region as part of the same masked draw
 - `image_draws_removed_unsupported`: Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Always accompanied by a warning naming the XObject. Only the first source is governed by `unsupported_image_fallback`, and only its `Remove` setting ever produces a report at all
 - `annotations_removed`
-- `form_xobjects_rewritten` — Form XObject per-page copies produced by copy-on-write redaction
+- `form_xobjects_rewritten` — redacted copies of Form XObjects: one for each place on a page where a target removed something from a Form. Forms inside a Form are not counted on their own
 - `overlay_labels_applied`: overlay labels painted, counting both per-target `label` values and the plan-level `overlay_text` fallback
 - `overlay_labels_clipped`: `Vec<OverlayLabelClip>`, one entry per target whose label did not fit inside its selected concrete quad even at the smallest allowed font size
 - `signatures_removed`: `Vec<RemovedSignature>`, one entry per signature structure destroyed under `allow_invalidating_signatures`. Empty on every other apply, including on a document whose only signature fields were never signed. Disjoint from `annotations_removed`
@@ -335,7 +335,7 @@ Important counters:
 
 The three `image_draws_*` counters cover page-level image work. If a target intersects an Image XObject inside a Form XObject, apply returns `PdfError::Unsupported` instead of retaining an unreported raster stream.
 
-Four warning kinds are worth reading rather than logging. An `Indexed` image whose palette was already full is masked with its nearest existing entry, so the covered pixels are gone but the block renders in a colour the plan did not ask for. A colour-key `/Mask` array is dropped from the masked copy, because a range covering the fill would turn the painted block itself invisible. An original that a copy-on-write rewrite displaced but that shared or inherited resources still reach is kept in the file rather than swept, with distinct wordings for an image, a Form, and a nested Form; the unmasked bytes are still in the output. And every unsupported-format removal under `UnsupportedImageFallback::Remove` names the image and the blocker.
+Four warning kinds are worth reading rather than logging. An `Indexed` image whose palette was already full is masked with its nearest existing entry, so the covered pixels are gone but the block renders in a colour the plan did not ask for. A colour-key `/Mask` array is dropped from the masked copy, because a range covering the fill would turn the painted block itself invisible. An original that was redacted at one place and is still drawn at another stays in the file, with distinct wordings for an image, a Form, a nested Form, a content stream and an annotation, and a form field keeps its value while a widget that was not redacted shows it; the unredacted bytes are still in the output. And every unsupported-format removal under `UnsupportedImageFallback::Remove` names the image and the blocker.
 
 ### `OverlayLabelClip`
 

@@ -1,80 +1,43 @@
 //! The object graph: what a rewrite displaced, what still reaches it, and
-//! the sweeps that drop the rest.
+//! the sweep that drops the rest.
 
 use std::collections::BTreeSet;
 
+use crate::annotations::{fields_without_widgets, remove_xfa};
+use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_objects::{
-    ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
+    ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
+    PdfValue, decode_stream,
 };
+use pdf_text::form_resources;
 
 /// What the per-page work displaced, gathered while the pages are
 /// rewritten and swept once after the last one.
+///
+/// No step deletes an object itself, because another page can use it too.
+/// It names here what must not stay in the file on its account.
 #[derive(Default)]
 pub(crate) struct Displaced {
-    /// Collect object refs to remove AFTER the loop so shared objects (e.g. a
-    /// logo XObject used on every page) remain available while processing all
-    /// pages.
-    pub(crate) xobject_removals: Vec<(PdfDictionary, Vec<String>)>,
+    /// The content streams the rewritten pages had.
     pub(crate) content_removals: Vec<ObjectRef>,
-    /// Everything a copy-on-write rewrite displaced on at least one page,
-    /// whatever kind it is: original Image XObjects, the alpha streams
-    /// they pointed at, original Form XObjects (outer and nested), and
-    /// every resource dictionary a rewrite cloned past, on a page or
-    /// inside a Form. After all per-page work finishes we re-check
-    /// whether any live reference still reaches each of them and drop the
-    /// unreachable ones from `file.objects`. This prevents the writer
-    /// from emitting an original as a dangling indirect object, whether
-    /// it dangles on its own or behind a resource dictionary nothing
-    /// reads any more: unmasked pixels for an image, unredacted
-    /// operations for a Form.
-    pub(crate) cowed_originals: BTreeSet<ObjectRef>,
-    /// Every original a copy-on-write rewrite replaced, with the page and
-    /// names that reached it, so the sweep's outcome can be reported per
-    /// object.
+    /// Images and Forms that a page no longer draws, or draws a copy of.
     pub(crate) originals: Vec<DisplacedOriginal>,
-    /// The Forms of the page being rewritten that got a copy, by name.
-    pub(crate) redacted_form_names: BTreeSet<String>,
+    /// Annotations taken off a page, behind the page.
+    pub(crate) annotations: Vec<(ObjectRef, ObjectRef)>,
+    /// Whether a form field widget is among them.
+    pub(crate) form_values: bool,
 }
 
-impl Displaced {
-    pub(crate) fn sweep(
-        self,
-        file: &mut PdfFile,
-        _pages: &mut [PageInfo],
-        warnings: &mut Vec<String>,
-    ) -> PdfResult<()> {
-        // Now remove deferred objects — no page will need them again
-        for (resources, names) in &self.xobject_removals {
-            remove_neutralized_xobjects(file, resources, names)?;
-        }
-        let mut removed_refs = BTreeSet::new();
-        for old_ref in self.content_removals {
-            if removed_refs.insert(old_ref) {
-                file.objects.remove(&old_ref);
-            }
-        }
-
-        // Drop every original a copy-on-write rewrite replaced, image or
-        // Form, that no live page, Form or resource dictionary reaches any
-        // more. Without this the writer would emit each original alongside
-        // its copy, leaving the redacted pixels or the redacted operations
-        // recoverable from the saved bytes.
-        if !self.cowed_originals.is_empty() {
-            prune_unreferenced_objects(file, &self.cowed_originals);
-        }
-        report_surviving_originals(file, &self.originals, warnings);
-        Ok(())
-    }
-}
-
-/// One copy-on-write replacement this apply made, recorded so the
-/// sweep's outcome can be reported against the names the caller knows.
+/// One image or Form a page was redacted away from, recorded so the sweep's
+/// outcome can be reported against the names the caller knows.
 pub(crate) struct DisplacedOriginal {
     pub(crate) page_index: usize,
     /// The page resource names that reached the original.
     pub(crate) names: String,
     pub(crate) original_ref: ObjectRef,
     pub(crate) kind: DisplacedKind,
+    /// The redacted copy of a Form.
+    pub(crate) copy_ref: Option<ObjectRef>,
 }
 
 /// What kind of object was displaced, which decides what a surviving one
@@ -89,131 +52,378 @@ pub(crate) enum DisplacedKind {
     NestedForm,
 }
 
-/// Report every copy-on-write replacement whose ORIGINAL object survived
-/// the sweep, because something the apply did not rewrite still names
-/// it: another page that draws the same object, or a `/Resources`
-/// dictionary shared with, or inherited from, an ancestor `/Pages` node.
-///
-/// The sweep is deliberately conservative here. Rewriting or dropping an
-/// ancestor's resources would need proof that no other page still reads
-/// them, which needs cross-page content analysis this engine does not
-/// do, and getting it wrong breaks a page that never asked to be
-/// redacted. So the original stays in the file, and the caller is told
-/// rather than left to assume it went away: a redaction consumer who
-/// does not know the original content is still there cannot decide what
-/// to do about it.
-pub(crate) fn report_surviving_originals(
+impl Displaced {
+    /// Drops every object the document does not reach, displaced by this
+    /// apply or left behind by an earlier revision of the file: the writer
+    /// emits whatever `file.objects` holds.
+    ///
+    /// That is not enough for a displaced object. A resource dictionary
+    /// shared with other pages can still name an image none of them draws,
+    /// a form field its removed widget, a structure element the Form that
+    /// held its content. So each displaced object that is still reached is
+    /// looked for in what the pages draw. If no page draws it, whatever
+    /// names it lets go of it. If one does, it stays, and the report says
+    /// so: a caller who does not know the content is still there cannot
+    /// decide what to do about it.
+    pub(crate) fn sweep(
+        self,
+        file: &mut PdfFile,
+        pages: &mut [PageInfo],
+        warnings: &mut Vec<String>,
+    ) -> PdfResult<()> {
+        for page in &mut *pages {
+            let page_ref = page.page_ref;
+            page.annotation_refs
+                .retain(|listed| !self.annotations.contains(&(page_ref, *listed)));
+        }
+        if self.form_values {
+            remove_xfa(file, warnings)?;
+        }
+        prune_unreachable_objects(file, None);
+
+        let mut candidates = self.content_removals.clone();
+        candidates.extend(self.originals.iter().map(|original| original.original_ref));
+        candidates.extend(self.annotations.iter().map(|(_, annotation)| *annotation));
+        candidates.retain(|candidate| file.objects.contains_key(candidate));
+        if !candidates.is_empty() {
+            let used = DrawnObjects::of(file, pages, &candidates);
+            let mut dead = BTreeSet::new();
+            for candidate in candidates {
+                if !used.contains(candidate) {
+                    dead.insert(candidate);
+                }
+            }
+            fields_without_widgets(file, &mut dead, warnings);
+            unlink_objects(file, pages, dead, &self.originals);
+            prune_unreachable_objects(file, None);
+        }
+
+        report_surviving_originals(file, &self.originals, warnings);
+        let stays = |content: &ObjectRef| file.objects.contains_key(content);
+        if self.content_removals.iter().any(stays) {
+            warnings.push(
+                "the original content of a redacted page is also drawn by another page and is \
+                 not removed from the file"
+                    .to_string(),
+            );
+        }
+        for (page_index, page) in pages.iter().enumerate() {
+            if self.annotations.iter().any(|(page_ref, annotation)| {
+                *page_ref == page.page_ref && file.objects.contains_key(annotation)
+            }) {
+                warnings.push(format!(
+                    "page {page_index}: a removed annotation is also shown on another page and \
+                     is not removed from the file"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reports every displaced image and Form that is still in the file, because
+/// a page draws it at a place that was not redacted.
+fn report_surviving_originals(
     file: &PdfFile,
     displaced: &[DisplacedOriginal],
     warnings: &mut Vec<String>,
 ) {
     let mut reported: BTreeSet<ObjectRef> = BTreeSet::new();
     for entry in displaced {
-        if !file.objects.contains_key(&entry.original_ref) {
+        let original_ref = entry.original_ref;
+        if !file.objects.contains_key(&original_ref) || !reported.insert(original_ref) {
             continue;
         }
-        if !reported.insert(entry.original_ref) {
-            continue;
-        }
-        let DisplacedOriginal {
-            page_index, names, ..
-        } = entry;
-        warnings.push(match entry.kind {
-            DisplacedKind::Image => format!(
-                "page {page_index}: image(s) {names}: original image object remains \
-                 referenced by shared or inherited resources and is not removed from the file"
-            ),
-            DisplacedKind::Form => format!(
-                "page {page_index}: Form XObject(s) {names}: original Form object remains \
-                 referenced by shared or inherited resources and is not removed from the file"
-            ),
+        let what = match entry.kind {
+            DisplacedKind::Image => {
+                format!("image(s) {}: original image object", entry.names)
+            }
+            DisplacedKind::Form => {
+                format!("Form XObject(s) {}: original Form object", entry.names)
+            }
             DisplacedKind::NestedForm => format!(
-                "page {page_index}: Form XObject(s) {names}: a nested Form original \
-                 ({} {} R) remains referenced by shared or inherited resources and is not \
-                 removed from the file",
-                entry.original_ref.object_number, entry.original_ref.generation
+                "Form XObject(s) {}: a nested Form original ({} {} R)",
+                entry.names, original_ref.object_number, original_ref.generation
             ),
-        });
+        };
+        warnings.push(format!(
+            "page {}: {what} remains referenced by content that was not redacted and is not \
+             removed from the file",
+            entry.page_index
+        ));
     }
 }
 
-/// Remove every entry of `candidates` from `file.objects` that no
-/// remaining live indirect object references. Reachability is computed
-/// over sweeps of `file.objects` plus the trailer.
+/// The objects the pages of a document use to draw themselves.
 ///
-/// Run to a fixpoint rather than in one pass, because one candidate can
-/// be reachable only through another: an image's alpha is reached
-/// through the image's own dictionary. Whether that reference is live
-/// depends on whether the referring image itself survives, and a single
-/// pass cannot answer both questions at once. Counting a reference from
-/// a dead image would keep a replaced alpha alive; ignoring a reference
-/// from a live one would drop the alpha of an image another page still
-/// draws.
-pub(crate) fn prune_unreferenced_objects(file: &mut PdfFile, candidates: &BTreeSet<ObjectRef>) {
-    let mut dead: BTreeSet<ObjectRef> = BTreeSet::new();
-    loop {
-        let mut still_referenced: BTreeSet<ObjectRef> = BTreeSet::new();
-        for (object_ref, object) in &file.objects {
-            if dead.contains(object_ref) {
+/// A resource dictionary often names far more than a page draws, so of the
+/// `/XObject` entries only those a `Do` operator asks for count. For
+/// everything else the answer errs on the side of "used": what a font, a
+/// pattern, a soft mask or an annotation's appearance reaches is taken
+/// whole, and so are the resources of content that cannot be read.
+struct DrawnObjects<'a> {
+    file: &'a PdfFile,
+    /// Objects used with everything they reach.
+    whole: BTreeSet<ObjectRef>,
+    /// Objects used themselves, whatever their dictionaries name.
+    drawn: BTreeSet<ObjectRef>,
+    /// Forms walked so far, by the Form that draws them: that decides what
+    /// the names mean a Form does not define itself.
+    walked: BTreeSet<(ObjectRef, Option<ObjectRef>)>,
+}
+
+impl<'a> DrawnObjects<'a> {
+    fn none(file: &'a PdfFile) -> Self {
+        Self {
+            file,
+            whole: BTreeSet::new(),
+            drawn: BTreeSet::new(),
+            walked: BTreeSet::new(),
+        }
+    }
+
+    /// Finds which of `candidates` are used; about other objects the result
+    /// says nothing.
+    fn of(file: &'a PdfFile, pages: &'a [PageInfo], candidates: &[ObjectRef]) -> Self {
+        let mut found = Self::none(file);
+        for page in pages {
+            found.drawn.extend(&page.content_refs);
+            for annotation in &page.annotation_refs {
+                found.drawn.insert(*annotation);
+                if let Ok(annotation) = file.get_dictionary(*annotation) {
+                    found.use_whole(["AP", "MK"].iter().filter_map(|key| annotation.get(*key)));
+                }
+            }
+            // Most pages cannot reach a candidate at all, and their content
+            // need not be read.
+            let mut near = BTreeSet::new();
+            reach(file, page.resources.values(), &mut near);
+            if !candidates.iter().any(|candidate| near.contains(candidate)) {
                 continue;
             }
-            // Collected per object so a self-reference can be discarded:
-            // an object pointing at itself is not something else
-            // pointing at it.
-            let mut from_this: BTreeSet<ObjectRef> = BTreeSet::new();
+            match parse_page_contents(file, page) {
+                Ok(parsed) => {
+                    found.use_resources(&page.resources);
+                    found.walk(&parsed.operations, &mut vec![&page.resources], None);
+                }
+                Err(_) => found.whole.extend(near),
+            }
+        }
+        // Pages outside the page tree, such as the templates of a form.
+        for (object_ref, object) in &file.objects {
+            let PdfObject::Value(PdfValue::Dictionary(dictionary)) = object else {
+                continue;
+            };
+            let kind = dictionary.get("Type").and_then(PdfValue::as_name);
+            if matches!(kind, Some("Page" | "Template"))
+                && !pages.iter().any(|page| page.page_ref == *object_ref)
+            {
+                found.use_whole(
+                    ["Contents", "Resources", "Annots"]
+                        .iter()
+                        .filter_map(|key| dictionary.get(*key)),
+                );
+            }
+        }
+        found
+    }
+
+    fn contains(&self, object_ref: ObjectRef) -> bool {
+        self.drawn.contains(&object_ref) || self.whole.contains(&object_ref)
+    }
+
+    fn use_whole<'v>(&mut self, values: impl Iterator<Item = &'v PdfValue>) {
+        reach(self.file, values, &mut self.whole);
+    }
+
+    fn use_resources(&mut self, resources: &PdfDictionary) {
+        self.use_whole(
+            resources
+                .iter()
+                .filter(|(key, _)| *key != "XObject")
+                .map(|(_, value)| value),
+        );
+    }
+
+    /// Follows the `Do` operators of one content stream. `scopes` are the
+    /// resources in force, innermost last, and `form` the Form it belongs to.
+    fn walk(
+        &mut self,
+        operations: &[Operation],
+        scopes: &mut Vec<&'a PdfDictionary>,
+        form: Option<ObjectRef>,
+    ) {
+        for operation in operations {
+            if operation.operator != "Do" {
+                continue;
+            }
+            let Some(name) = operation.operands.first().and_then(PdfValue::as_name) else {
+                continue;
+            };
+            let file = self.file;
+            let found = scopes.iter().rev().find_map(|scope| {
+                let entries = file.resolve_dict(scope.get("XObject")?).ok()?;
+                let PdfValue::Reference(object_ref) = entries.get(name)? else {
+                    return None;
+                };
+                match file.objects.get(object_ref)? {
+                    PdfObject::Stream(stream) => Some((*object_ref, stream)),
+                    PdfObject::Value(_) => None,
+                }
+            });
+            let Some((object_ref, stream)) = found else {
+                continue;
+            };
+            self.drawn.insert(object_ref);
+            if self.walked.insert((object_ref, form)) {
+                self.draw(object_ref, stream, scopes);
+            }
+        }
+    }
+
+    fn draw(
+        &mut self,
+        object_ref: ObjectRef,
+        stream: &'a PdfStream,
+        scopes: &mut Vec<&'a PdfDictionary>,
+    ) {
+        /// Beyond this the content is not followed but taken whole.
+        const MAX_SCOPES: usize = 32;
+        let dict = &stream.dict;
+        self.use_whole(
+            dict.iter()
+                .filter(|(key, _)| *key != "Resources")
+                .map(|(_, value)| value),
+        );
+        let content = decode_stream(stream).and_then(|data| parse_content_stream(&data));
+        let is_form = dict
+            .get("Subtype")
+            .and_then(|value| self.file.resolve(value).ok()?.as_name())
+            == Some("Form");
+        match (content, form_resources(self.file, dict)) {
+            _ if !is_form => {}
+            (Ok(content), Ok(own)) if scopes.len() < MAX_SCOPES => {
+                let own = own.unwrap_or(scopes[scopes.len() - 1]);
+                self.use_resources(own);
+                scopes.push(own);
+                self.walk(&content.operations, scopes, Some(object_ref));
+                scopes.pop();
+            }
+            _ => {
+                let in_force: Vec<&PdfValue> = scopes
+                    .iter()
+                    .flat_map(|scope| scope.values())
+                    .chain(dict.get("Resources"))
+                    .collect();
+                self.use_whole(in_force.into_iter());
+            }
+        }
+    }
+}
+
+/// Whether a content stream draws `object_ref`, itself or through the Forms
+/// it draws.
+pub(crate) fn draws(
+    file: &PdfFile,
+    operations: &[Operation],
+    resources: &PdfDictionary,
+    object_ref: ObjectRef,
+) -> bool {
+    let mut found = DrawnObjects::none(file);
+    found.walk(operations, &mut vec![resources], None);
+    found.drawn.contains(&object_ref)
+}
+
+/// Removes every reference to the objects in `dead`, in the file and in the
+/// resources held in `pages`: the dictionary entry goes, or the array
+/// element. A reference to nothing would do (ISO 32000-1 7.3.10), but a
+/// reader could then not tell a removed object from a damaged file.
+///
+/// A structure element that names a dead Form of `originals` as the stream
+/// its content is in (`/Stm`, 14.7.4.3) is pointed at the redacted copy.
+fn unlink_objects(
+    file: &mut PdfFile,
+    pages: &mut [PageInfo],
+    mut dead: BTreeSet<ObjectRef>,
+    originals: &[DisplacedOriginal],
+) {
+    loop {
+        let mut emptied = Vec::new();
+        for (object_ref, object) in &mut file.objects {
             match object {
                 PdfObject::Value(value) => {
-                    collect_referenced_into(value, candidates, &mut from_this)
+                    if !dead.contains(object_ref) && !keep_without(value, &dead, originals) {
+                        emptied.push(*object_ref);
+                    }
                 }
-                PdfObject::Stream(stream) => {
-                    for value in stream.dict.values() {
-                        collect_referenced_into(value, candidates, &mut from_this);
+                PdfObject::Stream(stream) => unlink_in(&mut stream.dict, &dead, originals),
+            }
+        }
+        if emptied.is_empty() {
+            break;
+        }
+        dead.extend(emptied);
+    }
+    unlink_in(&mut file.trailer, &dead, originals);
+    for page in pages {
+        unlink_in(&mut page.resources, &dead, originals);
+    }
+}
+
+fn unlink_in(
+    dictionary: &mut PdfDictionary,
+    dead: &BTreeSet<ObjectRef>,
+    originals: &[DisplacedOriginal],
+) {
+    let mut emptied = Vec::new();
+    for (key, value) in &mut *dictionary {
+        match (key.as_str(), &mut *value) {
+            ("Stm", PdfValue::Reference(target)) if dead.contains(target) => {
+                let copy = originals
+                    .iter()
+                    .filter(|original| original.original_ref == *target)
+                    .find_map(|original| original.copy_ref);
+                *target = copy.unwrap_or(*target);
+            }
+            // Elements of these arrays go in pairs.
+            ("Nums" | "Names", PdfValue::Array(items)) => {
+                for item in items {
+                    if !keep_without(item, dead, originals) {
+                        *item = PdfValue::Null;
                     }
                 }
             }
-            from_this.remove(object_ref);
-            still_referenced.append(&mut from_this);
+            _ => {}
         }
-        for value in file.trailer.values() {
-            collect_referenced_into(value, candidates, &mut still_referenced);
+        if !keep_without(value, dead, originals) {
+            emptied.push(key.clone());
         }
-        let newly_dead: Vec<ObjectRef> = candidates
-            .iter()
-            .filter(|candidate| !dead.contains(candidate) && !still_referenced.contains(candidate))
-            .copied()
-            .collect();
-        if newly_dead.is_empty() {
-            break;
-        }
-        dead.extend(newly_dead);
     }
-    for candidate in &dead {
-        file.objects.remove(candidate);
+    for key in emptied {
+        dictionary.remove(&key);
     }
 }
 
-fn collect_referenced_into(
-    value: &PdfValue,
-    candidates: &BTreeSet<ObjectRef>,
-    out: &mut BTreeSet<ObjectRef>,
-) {
+/// Removes the dead references inside `value`. False when nothing is left
+/// of it: it is such a reference itself, or stands for a dead object in the
+/// structure tree (`/OBJR`, 14.7.4.3).
+fn keep_without(
+    value: &mut PdfValue,
+    dead: &BTreeSet<ObjectRef>,
+    originals: &[DisplacedOriginal],
+) -> bool {
     match value {
-        PdfValue::Reference(target) => {
-            if candidates.contains(target) {
-                out.insert(*target);
-            }
-        }
+        PdfValue::Reference(object_ref) => !dead.contains(object_ref),
         PdfValue::Array(items) => {
-            for item in items {
-                collect_referenced_into(item, candidates, out);
-            }
+            items.retain_mut(|item| keep_without(item, dead, originals));
+            true
         }
-        PdfValue::Dictionary(dict) => {
-            for v in dict.values() {
-                collect_referenced_into(v, candidates, out);
-            }
+        PdfValue::Dictionary(dictionary) => {
+            let names_an_object = dictionary.contains_key("Obj");
+            unlink_in(dictionary, dead, originals);
+            !names_an_object || dictionary.contains_key("Obj")
         }
-        _ => {}
+        _ => true,
     }
 }
 
@@ -366,36 +576,51 @@ pub(crate) fn remove_ref_from_array(
     Ok(Some(remaining))
 }
 
-/// Deletes every candidate the document can no longer reach, by walking
-/// forward from the trailer.
+/// Deletes the objects the document can no longer reach, by walking forward
+/// from the trailer: those among `candidates`, or all of them.
 ///
-/// [`prune_unreferenced_objects`] asks the opposite question (does
-/// anything still point at this candidate) and that question has one
-/// blind spot this pass walks straight into: a signature field's `/Kids`
-/// and its widget's `/Parent` point at each other, so once both are
-/// unlinked from the form and from the page they keep each other alive
-/// and no fixpoint over "is anyone pointing at it" ever includes either.
-/// The saved file would then still carry the PKCS#7 blob hanging off the
-/// pair, which is the one outcome the strip exists to prevent.
+/// Asking instead whether anything still points at an object has a blind
+/// spot: a form field's `/Kids` and its widget's `/Parent` point at each
+/// other, so once both are unlinked from the form and from the page they
+/// keep each other alive, with the value of the field or the PKCS#7 blob of
+/// a signature hanging off the pair.
 ///
 /// Reachability from the trailer has no such blind spot, and it keeps
 /// the same promise about shared objects: a `/DR` resource dictionary,
 /// a `/DA` font, or an `/AP` stream that another annotation still names
-/// is still reachable, so it survives. It also correctly ignores an
-/// object that is itself already unreachable, which the reverse question
-/// would have counted as a live referrer.
-/// Without `candidates` every object is one.
+/// is still reachable, so it survives.
 pub(crate) fn prune_unreachable_objects(
     file: &mut PdfFile,
     candidates: Option<&BTreeSet<ObjectRef>>,
 ) {
     let mut reachable: BTreeSet<ObjectRef> = BTreeSet::new();
+    reach(file, file.trailer.values(), &mut reachable);
+    let mut dropped = Vec::new();
+    for object_ref in file.objects.keys() {
+        if !reachable.contains(object_ref)
+            && candidates.is_none_or(|candidates| candidates.contains(object_ref))
+        {
+            dropped.push(*object_ref);
+        }
+    }
+    for object_ref in dropped {
+        file.objects.remove(&object_ref);
+    }
+}
+
+/// Adds to `reached` every object `values` lead to. What is in `reached`
+/// already is not followed again.
+fn reach<'v>(
+    file: &PdfFile,
+    values: impl Iterator<Item = &'v PdfValue>,
+    reached: &mut BTreeSet<ObjectRef>,
+) {
     let mut queue: Vec<ObjectRef> = Vec::new();
-    for value in file.trailer.values() {
+    for value in values {
         push_direct_refs(value, &mut queue);
     }
     while let Some(object_ref) = queue.pop() {
-        if !reachable.insert(object_ref) {
+        if !reached.insert(object_ref) {
             continue;
         }
         match file.objects.get(&object_ref) {
@@ -406,12 +631,6 @@ pub(crate) fn prune_unreachable_objects(
                 }
             }
             None => {}
-        }
-    }
-    let all = || file.objects.keys().copied().collect();
-    for candidate in candidates.cloned().unwrap_or_else(all) {
-        if !reachable.contains(&candidate) {
-            file.objects.remove(&candidate);
         }
     }
 }
@@ -451,27 +670,15 @@ pub(crate) fn remove_catalog_key(
     Ok(())
 }
 
-/// Write `resources` into the page object as a direct dictionary,
-/// recording an indirect `/Resources` object the write displaces.
-///
-/// The page now carries its own copy, so the object it used to point at
-/// is stranded, and a stranded `/Resources` still names every resource
-/// dictionary it held. Left in the file that keeps an original image
-/// reachable, and the writer emits every object it holds whether or not
-/// anything reads it. Recording the ref only proposes it to the sweep,
-/// which drops what nothing references, so a `/Resources` object another
-/// page or an ancestor `/Pages` node still names survives untouched.
+/// Writes `resources` into the page object as a direct dictionary. What it
+/// replaces is left to the sweep, because another page can share it.
 pub(crate) fn write_page_resources_inline(
     file: &mut PdfFile,
     page_ref: ObjectRef,
     resources: PdfDictionary,
-    stale: &mut BTreeSet<ObjectRef>,
 ) -> PdfResult<()> {
     match file.get_object_mut(page_ref)? {
         PdfObject::Value(PdfValue::Dictionary(page_dict)) => {
-            if let Some(PdfValue::Reference(resources_ref)) = page_dict.get("Resources") {
-                stale.insert(*resources_ref);
-            }
             page_dict.insert("Resources".to_string(), PdfValue::Dictionary(resources));
             Ok(())
         }
@@ -480,29 +687,4 @@ pub(crate) fn write_page_resources_inline(
             page_ref.object_number, page_ref.generation
         ))),
     }
-}
-
-pub(crate) fn remove_neutralized_xobjects(
-    file: &mut PdfFile,
-    resources: &PdfDictionary,
-    neutralized_names: &[String],
-) -> PdfResult<()> {
-    if neutralized_names.is_empty() {
-        return Ok(());
-    }
-    let Some(xobjects_value) = resources.get("XObject") else {
-        return Ok(());
-    };
-    let xobjects = file.resolve_dict(xobjects_value)?;
-    let refs_to_remove: Vec<ObjectRef> = neutralized_names
-        .iter()
-        .filter_map(|name| match xobjects.get(name) {
-            Some(PdfValue::Reference(object_ref)) => Some(*object_ref),
-            _ => None,
-        })
-        .collect();
-    for obj_ref in refs_to_remove {
-        file.objects.remove(&obj_ref);
-    }
-    Ok(())
 }
