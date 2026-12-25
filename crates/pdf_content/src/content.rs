@@ -252,6 +252,12 @@ impl<'a> ContentParser<'a> {
             }
             self.position += 1;
         }
+        // A brace is a delimiter without a meaning in a content stream
+        // (ISO 32000-1 7.2.2). Ghostscript and pdf.js skip it as an operator
+        // they do not know, and so does extraction.
+        if self.position == start && matches!(self.current(), Some(b'{' | b'}')) {
+            self.position += 1;
+        }
         if self.position == start {
             return Err(PdfError::Parse("expected operator token".to_string()));
         }
@@ -265,22 +271,13 @@ impl<'a> ContentParser<'a> {
             if is_whitespace(byte) || is_delimiter(byte) {
                 break;
             }
-            if byte == b'#' {
-                let high = self.bytes.get(self.position + 1).copied().unwrap_or(b'0');
-                let low = self.bytes.get(self.position + 2).copied().unwrap_or(b'0');
-                if let Ok(decoded) =
-                    u8::from_str_radix(&format!("{}{}", high as char, low as char), 16)
-                {
-                    raw.push(decoded);
-                    self.position += 3;
-                } else {
-                    raw.push(byte);
-                    self.position += 1;
-                }
-            } else {
-                raw.push(byte);
-                self.position += 1;
-            }
+            // Renderers take a `#` without two hex digits as it stands.
+            let escaped = (byte == b'#')
+                .then(|| self.bytes.get(self.position + 1..self.position + 3))
+                .flatten()
+                .and_then(|digits| Some(16 * hex_digit(digits[0])? + hex_digit(digits[1])?));
+            raw.push(escaped.unwrap_or(byte));
+            self.position += if escaped.is_some() { 3 } else { 1 };
         }
         Ok(PdfValue::Name(decode_name(&raw)))
     }
@@ -519,7 +516,14 @@ fn is_whitespace(byte: u8) -> bool {
 }
 
 fn is_delimiter(byte: u8) -> bool {
-    matches!(byte, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%')
+    matches!(
+        byte,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    (byte as char).to_digit(16).map(|digit| digit as u8)
 }
 
 #[cfg(test)]
@@ -612,5 +616,35 @@ mod tests {
         assert_eq!(names[0], names[1]);
         assert_ne!(names[0], names[2]);
         assert_eq!(serialize_value(&parsed.operations[0].operands[0]), "/T#E9");
+    }
+
+    /// ISO 32000-1 7.2.2 and 7.3.5, and for the `#` that is no escape what
+    /// poppler, Ghostscript and pdf.js do.
+    #[test]
+    fn names_end_and_unescape_where_renderers_say() {
+        let names = |content: &[u8]| -> Vec<String> {
+            parse_content_stream(content)
+                .expect("should parse")
+                .operations
+                .iter()
+                .flat_map(|operation| &operation.operands)
+                .map(|operand| operand.as_name().expect("a name").to_string())
+                .collect()
+        };
+        assert_eq!(names(b"/A{B} gs /C}gs"), ["A", "C"]);
+        assert_eq!(names(b"/A#42 gs /A#4a gs"), ["AB", "AJ"]);
+        assert_eq!(names(b"/A#G1 gs /A#4 gs /A# gs"), ["A#G1", "A#4", "A#"]);
+        assert_eq!(names(b"/A#+4 gs"), ["A#+4"]);
+    }
+
+    #[test]
+    fn a_brace_is_an_operator_of_its_own() {
+        let parsed = parse_content_stream(b"{(a) Tj}").expect("should parse");
+        let operators: Vec<_> = parsed
+            .operations
+            .iter()
+            .map(|operation| operation.operator.as_str())
+            .collect();
+        assert_eq!(operators, ["{", "Tj", "}"]);
     }
 }
