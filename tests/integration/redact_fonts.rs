@@ -228,6 +228,69 @@ fn the_afm_is_read_through_the_fonts_encoding() {
 }
 
 #[test]
+fn a_code_without_a_glyph_does_not_refuse_the_page() {
+    let win = |name: &str| {
+        format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding /WinAnsiEncoding >>")
+    };
+    // PyMuPDF's insert_text and fpdf2's cell write a tab or a line end into
+    // the string as it is, and /WinAnsiEncoding on every standard font.
+    let original = page_with(
+        "/Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R >>",
+        &[
+            "/F1 (Name\\tNora Verdi)",
+            "/F1 (Line\\rIvan Bruni)",
+            "/F2 (Name\\tOtto Neri)",
+            "/F3 (abc\\267 xyz)",
+            "/F4 (1234 5678)",
+        ],
+        &[
+            &win("Helvetica"),
+            &win("Courier"),
+            &win("Symbol"),
+            &win("ZapfDingbats"),
+        ],
+    );
+    // The tab is 0 wide in pdf.js and poppler.
+    Line::new(0, "Nora", &[722.0, 556.0, 833.0, 556.0, 0.0], NORA)
+        .check(&original, &["Name", "Verdi", "Ivan"]);
+    Line::new(1, "Ivan", &[556.0, 222.0, 556.0, 556.0, 0.0], IVAN)
+        .check(&original, &["Line", "Bruni", "Nora"]);
+    // In Courier it is 600 in pdf.js and Ghostscript.
+    Line::new(2, "Otto", &[600.0; 5], &[600.0; 4]).check(&original, &["Name", "Neri", "Nora"]);
+    // alpha beta chi bullet space, xi psi zeta.
+    Line::new(
+        3,
+        "xyz",
+        &[631.0, 549.0, 549.0, 460.0, 250.0],
+        &[493.0, 686.0, 494.0],
+    )
+    .check(&original, &["abc", "1234", "Nora"]);
+    Line::new(
+        4,
+        "5678",
+        &[945.0, 974.0, 755.0, 846.0, 278.0],
+        &[762.0, 761.0, 571.0, 677.0],
+    )
+    .check(&original, &["1234", "abc", "Nora"]);
+
+    // Without /Encoding: StandardEncoding has an em dash at 0xD0 and nothing
+    // at 0xFC, which a simple writer means as u with dieresis.
+    let original = page_with(
+        "/Font << /F1 5 0 R >>",
+        &["/F1 (May \\320 Ivan)", "/F1 (f\\374r Nora)"],
+        &["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"],
+    );
+    Line::new(
+        0,
+        "Ivan",
+        &[833.0, 556.0, 500.0, 278.0, 1000.0, 278.0],
+        IVAN,
+    )
+    .check(&original, &["May", "Nora"]);
+    Line::new(1, "Nora", &[278.0, 0.0, 333.0, 278.0], NORA).check(&original, &["May", "Ivan"]);
+}
+
+#[test]
 fn a_code_outside_the_widths_array_has_the_missing_width() {
     let original = fixture("widths-missing-width.pdf");
     // /FirstChar 65: the space is /MissingWidth 278.
@@ -318,17 +381,27 @@ fn a_width_that_cannot_be_known_is_refused_where_it_is_shown() {
             "(Nora)",
             ["font DemoSans", "standard 14"],
         ),
-        // A tab: 278 wide in Ghostscript, 0 in poppler and pdf.js.
+        // A name no glyph has, on a code that had one: 278 wide in
+        // Ghostscript, 0 in poppler and 556 in pdf.js.
         (
-            "/BaseFont /Helvetica",
-            "(No\\tra)",
-            ["font Helvetica", "no such glyph"],
+            "/BaseFont /Helvetica /Encoding << /Differences [97 /nosuchglyph] >>",
+            "(Nora)",
+            ["font Helvetica", "no known glyph"],
+        ),
+        // Ghostscript and poppler draw nothing here, pdf.js alpha and beta.
+        (
+            "/BaseFont /Symbol /Encoding << /BaseEncoding /WinAnsiEncoding >>",
+            "(ab)",
+            ["font Symbol", "no known glyph"],
+        ),
+        // Laid out by Symbol's widths only as long as it has no /Encoding.
+        (
+            "/BaseFont /Symbol,Bold /Encoding /WinAnsiEncoding",
+            "(ab)",
+            ["font Symbol,Bold", "standard 14"],
         ),
     ] {
-        let message = refused(
-            &format!("<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding {font} >>"),
-            shown,
-        );
+        let message = refused(&format!("<< /Type /Font /Subtype /Type1 {font} >>"), shown);
         for part in says {
             assert!(message.contains(part), "{font}: {message}");
         }

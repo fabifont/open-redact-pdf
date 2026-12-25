@@ -12,6 +12,10 @@ pub(crate) struct SimpleEncoding {
     /// Base named encoding. When unset the fallback is the identity path
     /// (ASCII only).
     pub(crate) base: SimpleEncodingBase,
+    /// `base` is the `/BaseEncoding` of an `/Encoding` dictionary, not the
+    /// name `/Encoding` itself. Renderers tell the two apart in the symbolic
+    /// standard fonts.
+    pub(crate) base_in_dictionary: bool,
     /// Byte-level overrides from an `/Encoding` dictionary's `/Differences`
     /// array. Keys are byte codes; values are PDF glyph names (e.g. `"Adieresis"`).
     pub(crate) differences: BTreeMap<u8, String>,
@@ -407,6 +411,7 @@ pub(crate) fn standard_byte_to_char(byte: u8) -> Option<char> {
         0xCD => Some('\u{02DD}'),
         0xCE => Some('\u{02DB}'),
         0xCF => Some('\u{02C7}'),
+        0xD0 => Some('\u{2014}'),
         0xE1 => Some('\u{00C6}'),
         0xE3 => Some('\u{00AA}'),
         0xE8 => Some('\u{0141}'),
@@ -590,8 +595,7 @@ pub(crate) fn parse_simple_encoding(
     match encoding_value {
         Some(PdfValue::Name(name)) => SimpleEncoding {
             base: simple_encoding_base_from_name(name),
-            differences: BTreeMap::new(),
-            builtin: BTreeMap::new(),
+            ..SimpleEncoding::default()
         },
         Some(PdfValue::Dictionary(dict)) => {
             let named_base = resolved_entry(file, dict, "BaseEncoding")
@@ -603,6 +607,7 @@ pub(crate) fn parse_simple_encoding(
                 .unwrap_or_default();
             let mut encoding = SimpleEncoding {
                 base: named_base.unwrap_or_default(),
+                base_in_dictionary: named_base.is_some(),
                 differences,
                 builtin: BTreeMap::new(),
             };

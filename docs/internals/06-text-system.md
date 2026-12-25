@@ -34,7 +34,21 @@ Simple fonts use a single byte per glyph code. `simple_widths` works out the adv
 | no `/Widths` array, a standard 14 font, no embedded program | the AFM width of the glyph the encoding names (§ 9.6.2.2) |
 | no `/Widths` array, anything else | unknown |
 
-The AFM widths are in `crates/pdf_text/src/font/std14.rs`, which records where they come from. The glyph is found through `/Differences` by name, else through the base encoding; without `/Encoding` a Latin standard font uses `StandardEncoding`. Symbol and ZapfDingbats keep their built-in encoding even when the dictionary names a Latin one, as Ghostscript and pdf.js do. The aliases (`Arial`, `TimesNewRoman`, `CourierNew` and their style and `PS`/`MT` spellings) are listed name by name: only names that Ghostscript, poppler and pdf.js were all seen to lay out like the standard font are there, so `Times` or `ArialNarrow` is an unknown font. A code without a glyph, such as a tab under `WinAnsiEncoding`, has no width: poppler and pdf.js advance it by 0 and Ghostscript by 278. The unused codes of `WinAnsiEncoding` above 32 are bullets (Annex D.2).
+The AFM widths are in `crates/pdf_text/src/font/std14.rs`, which records where they come from. The glyph is found through `/Differences` by name, else through the base encoding; without `/Encoding` a Latin standard font uses `StandardEncoding`. The aliases (`Arial`, `TimesNewRoman`, `CourierNew` and their style and `PS`/`MT` spellings) are listed name by name: only names that Ghostscript, poppler and pdf.js were all seen to lay out like the standard font, under every form of `/Encoding`, are there, so `Times`, `ArialNarrow` or `Symbol,Bold` is an unknown font. The unused codes of `WinAnsiEncoding` above 32 are bullets (Annex D.2).
+
+In a standard font without `/Widths` the renderers do not always agree. The engine then takes the width that pdf.js shares with Ghostscript or poppler, and calls the width unknown where pdf.js stands alone:
+
+| Case | Ghostscript | poppler | pdf.js | Engine |
+|---|---|---|---|---|
+| code without a glyph (tab, CR, LF, a code the encoding leaves out), Helvetica and Times | 278 or 250 | 0 | 0 | 0 |
+| the same in Courier | 600 | 0 | 600 | 600 |
+| the same in Symbol and ZapfDingbats | 250 or 278 | 0 | 0 | 0 |
+| `/Differences` name that the font does not have, on a code that has a glyph without it | `.notdef` | 0 | that glyph | unknown (Courier: 600) |
+| Symbol, `/Encoding` is the name of a Latin encoding | built-in code | by Latin name, mostly 0 | built-in code | built-in code; unknown above 126 where Symbol has no glyph |
+| Symbol, a Latin `/BaseEncoding` in a dictionary | by Latin name | by Latin name | built-in code | unknown, except the space and `/Differences` names |
+| ZapfDingbats, a `/BaseEncoding` in a dictionary | `.notdef` | built-in code | built-in code | built-in code; unknown for 0x80 to 0x8D |
+
+The first row and the Symbol row are not corner cases: PyMuPDF and fpdf2 write a tab into a string as it is, and PyMuPDF puts `/WinAnsiEncoding` on Symbol. MuPDF advances the tab like Ghostscript and reads Symbol like Ghostscript and pdf.js. A box drawn on a picture from the renderer that disagrees is off by the difference.
 
 Byte-to-Unicode decoding checks four sources, in order:
 

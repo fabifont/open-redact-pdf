@@ -52,15 +52,30 @@ impl StandardFont {
         })
     }
 
-    /// The advance of each of the 256 codes under `encoding`, `None` where
-    /// the font has no glyph for the code. Renderers disagree about those,
-    /// so there is no number to give.
+    /// The advance of each of the 256 codes under `encoding`, `None` where it
+    /// cannot be said.
+    ///
+    /// Renderers disagree about a code without a glyph (a tab, a line end, a
+    /// code the encoding leaves out) and about the symbolic fonts under a
+    /// Latin encoding. Ordinary generators write both, so refusing them all
+    /// is no answer. A width counts as known here when pdf.js and at least
+    /// one of Ghostscript and poppler were seen to use it.
     pub(crate) fn widths(self, encoding: &SimpleEncoding) -> Vec<Option<f64>> {
+        if self == Self::Courier {
+            // Also without a glyph: poppler alone leaves such a code out.
+            return vec![Some(600.0); 256];
+        }
         (0..=u8::MAX)
             .map(|code| {
                 let width = match encoding.differences.get(&code) {
-                    Some(name) => self.width_of_name(name),
-                    None => self.width_of_code(encoding.base, code),
+                    None => self.width_of_code(encoding, code),
+                    // pdf.js goes back to the base encoding for a name it does
+                    // not know, the others draw nothing. They agree when
+                    // there is nothing in the base encoding either.
+                    Some(name) => self.width_of_name(name).or_else(|| {
+                        self.width_of_code(encoding, code)
+                            .filter(|width| *width == 0)
+                    }),
                 };
                 width.map(f64::from)
             })
@@ -88,14 +103,37 @@ impl StandardFont {
         }
     }
 
-    fn width_of_code(self, base: SimpleEncodingBase, code: u8) -> Option<u16> {
+    /// 0 for a code without a glyph: Ghostscript alone advances such a code
+    /// in these fonts, by the width of its `.notdef`.
+    fn width_of_code(self, encoding: &SimpleEncoding, code: u8) -> Option<u16> {
+        let base = encoding.base;
+        let latin = !matches!(
+            base,
+            SimpleEncodingBase::Identity | SimpleEncodingBase::Standard
+        );
+        let in_dictionary = encoding.base_in_dictionary;
         let index = usize::from(code).wrapping_sub(32);
         let character = match self {
-            // The two symbolic fonts keep their built-in encoding whatever
-            // base encoding the dictionary names, as Ghostscript and pdf.js
-            // read them.
-            Self::Symbol => return non_zero(SYMBOL_WIDTHS.get(index)),
-            Self::ZapfDingbats => return non_zero(DINGBATS_WIDTHS.get(index)),
+            // The symbolic fonts keep their built-in encoding under a Latin
+            // one that `/Encoding` names, as PyMuPDF writes them. poppler
+            // reads Symbol by the Latin glyph names all the same, and so does
+            // Ghostscript when the name stands in a dictionary.
+            Self::Symbol => {
+                let own = SYMBOL_WIDTHS.get(index).copied().unwrap_or(0);
+                let disputed = latin
+                    && if in_dictionary {
+                        code != 32
+                    } else {
+                        code > 126 && own == 0
+                    };
+                return (!disputed).then_some(own);
+            }
+            Self::ZapfDingbats => {
+                // poppler does not know the glyphs of 0x80 to 0x8D.
+                let disputed = in_dictionary && (0x80..=0x8D).contains(&code);
+                let own = DINGBATS_WIDTHS.get(index).copied().unwrap_or(0);
+                return (!disputed).then_some(own);
+            }
             Self::Latin(_) | Self::Courier => match base {
                 // Annex D.2, note 3: the unused codes above 32 are bullets.
                 SimpleEncodingBase::WinAnsi if code > 32 => {
@@ -107,10 +145,11 @@ impl StandardFont {
                 SimpleEncodingBase::Standard | SimpleEncodingBase::Identity => {
                     standard_byte_to_char(code)
                 }
-                SimpleEncodingBase::MacExpert => None,
+                SimpleEncodingBase::MacExpert => return None,
             },
         };
-        self.width_of_character(character?)
+        let width = character.and_then(|character| self.width_of_character(character));
+        Some(width.unwrap_or(0))
     }
 
     fn width_of_character(self, character: char) -> Option<u16> {
@@ -141,7 +180,10 @@ pub fn helvetica_winansi_width(byte: u8) -> Option<u16> {
 
 /// The names of each standard font: first the columns of `LATIN_WIDTHS`, then
 /// Courier, Symbol and ZapfDingbats. An alias is here only when Ghostscript,
-/// poppler and pdf.js were all seen to lay it out like the standard font.
+/// poppler and pdf.js were all seen to lay it out like the standard font
+/// without `/Encoding`, with each Latin encoding named, and with each in a
+/// dictionary. `Symbol,Bold` and its like fail that: under a Latin encoding
+/// the three give three answers.
 const STANDARD_NAMES: [&str; 9] = [
     "Helvetica Helvetica-Oblique Helvetica-Italic Helvetica,Italic \
      Arial ArialMT Arial-Italic Arial-ItalicMT Arial,Italic",
@@ -159,7 +201,7 @@ const STANDARD_NAMES: [&str; 9] = [
      Courier,Italic Courier,BoldItalic CourierNew CourierNew-Bold CourierNew-Italic \
      CourierNew-BoldItalic CourierNew,Bold CourierNew,Italic CourierNew,BoldItalic \
      CourierNewPSMT CourierNewPS-BoldMT CourierNewPS-ItalicMT CourierNewPS-BoldItalicMT",
-    "Symbol Symbol,Bold Symbol,Italic Symbol,BoldItalic",
+    "Symbol",
     "ZapfDingbats",
 ];
 
@@ -435,8 +477,6 @@ const DINGBATS_NUMBERS: [u8; 223] = [
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::{DINGBATS_NUMBERS, LATIN_CHARACTERS, LATIN_WIDTHS, SYMBOL_NAMES, StandardFont};
     use crate::font::encoding::{SimpleEncoding, SimpleEncodingBase};
 
@@ -447,7 +487,7 @@ mod tests {
                 .iter()
                 .map(|(code, name)| (*code, name.to_string()))
                 .collect(),
-            builtin: BTreeMap::new(),
+            ..SimpleEncoding::default()
         }
     }
 
@@ -542,20 +582,87 @@ mod tests {
     }
 
     #[test]
-    fn a_code_without_a_glyph_has_no_width() {
+    fn every_code_of_the_standard_encoding_has_a_width() {
+        // `C <code> ; WX <width>` of Helvetica.afm, whose codes are
+        // StandardEncoding: all 149 lines with a code.
+        let afm = "32 278 33 278 34 355 35 556 36 556 37 889 38 667 39 222 40 333 41 333 \
+            42 389 43 584 44 278 45 333 46 278 47 278 48 556 49 556 50 556 51 556 52 556 \
+            53 556 54 556 55 556 56 556 57 556 58 278 59 278 60 584 61 584 62 584 63 556 \
+            64 1015 65 667 66 667 67 722 68 722 69 667 70 611 71 778 72 722 73 278 74 500 \
+            75 667 76 556 77 833 78 722 79 778 80 667 81 778 82 722 83 667 84 611 85 722 \
+            86 667 87 944 88 667 89 667 90 611 91 278 92 278 93 278 94 469 95 556 96 222 \
+            97 556 98 556 99 500 100 556 101 556 102 278 103 556 104 556 105 222 106 222 \
+            107 500 108 222 109 833 110 556 111 556 112 556 113 556 114 333 115 500 116 278 \
+            117 556 118 500 119 722 120 500 121 500 122 500 123 334 124 260 125 334 126 584 \
+            161 333 162 556 163 556 164 167 165 556 166 556 167 556 168 556 169 191 170 333 \
+            171 556 172 333 173 333 174 500 175 500 177 556 178 556 179 556 180 278 182 537 \
+            183 350 184 222 185 333 186 333 187 556 188 1000 189 1000 191 611 193 333 \
+            194 333 195 333 196 333 197 333 198 333 199 333 200 333 202 333 203 333 205 333 \
+            206 333 207 333 208 1000 225 1000 227 370 232 556 233 778 234 1000 235 365 \
+            241 889 245 278 248 222 249 611 250 944 251 611";
+        let mut expected = vec![Some(0.0); 256];
+        let numbers: Vec<usize> = afm.split_whitespace().flat_map(str::parse).collect();
+        assert_eq!(numbers.len(), 2 * 149);
+        for pair in numbers.chunks(2) {
+            expected[pair[0]] = Some(pair[1] as f64);
+        }
+        for base in [SimpleEncodingBase::Identity, SimpleEncodingBase::Standard] {
+            let widths = StandardFont::Latin(0).widths(&encoding(base, &[]));
+            assert_eq!(widths, expected, "{base:?}");
+        }
+    }
+
+    #[test]
+    fn a_code_without_a_glyph_is_as_wide_as_pdf_js_and_another_renderer_make_it() {
         let win = encoding(
             SimpleEncodingBase::WinAnsi,
-            &[(b'A', "nosuchglyph"), (b'B', ".notdef")],
+            &[
+                (b'A', "nosuchglyph"),
+                (0x01, "nosuchglyph"),
+                (0x02, ".notdef"),
+            ],
         );
-        for code in [b'\t', b'A', b'B'] {
-            assert_eq!(width("Helvetica", &win, code), None);
-            assert_eq!(width("Courier", &win, code), None);
+        for code in [0x01, 0x02, b'\t', b'\n', b'\r'] {
+            assert_eq!(width("Helvetica", &win, code), Some(0.0));
+            assert_eq!(width("Times-Bold", &win, code), Some(0.0));
+            assert_eq!(width("Courier", &win, code), Some(600.0));
+            assert_eq!(width("Symbol", &win, code), Some(0.0));
+            assert_eq!(width("ZapfDingbats", &win, code), Some(0.0));
         }
+        // 0x41 has a glyph without the unknown name, and pdf.js alone then
+        // takes the width of that one.
+        assert_eq!(width("Helvetica", &win, b'A'), None);
+        assert_eq!(width("Symbol", &win, b'A'), None);
+        assert_eq!(width("Courier", &win, b'A'), Some(600.0));
+        // MacRoman 0xB0 is infinity, which Helvetica does not have.
+        let mac = encoding(SimpleEncodingBase::MacRoman, &[]);
+        assert_eq!(width("Helvetica", &mac, 0xB0), Some(0.0));
         let own = SimpleEncoding::default();
-        assert_eq!(width("Symbol", &own, 0x80), None);
-        assert_eq!(width("ZapfDingbats", &own, 0x7F), None);
+        assert_eq!(width("Symbol", &own, 0x80), Some(0.0));
+        assert_eq!(width("ZapfDingbats", &own, 0x7F), Some(0.0));
         let expert = encoding(SimpleEncodingBase::MacExpert, &[]);
         assert_eq!(width("Helvetica", &expert, b'1'), None);
+    }
+
+    #[test]
+    fn a_base_encoding_in_a_dictionary_leaves_symbol_unreadable() {
+        let mut win = encoding(SimpleEncodingBase::WinAnsi, &[(b'B', "beta")]);
+        // The name alone: Ghostscript, pdf.js and MuPDF read the built-in
+        // code. 0x95 is a bullet to poppler and nothing to pdf.js.
+        assert_eq!(width("Symbol", &win, b'a'), Some(631.0));
+        assert_eq!(width("Symbol", &win, 0xB7), Some(460.0));
+        assert_eq!(width("Symbol", &win, 0x95), None);
+        win.base_in_dictionary = true;
+        assert_eq!(width("Symbol", &win, b'a'), None);
+        assert_eq!(width("Symbol", &win, b' '), Some(250.0));
+        assert_eq!(width("Symbol", &win, b'B'), Some(549.0), "by name");
+        // Only Ghostscript reads ZapfDingbats by the Latin names, but poppler
+        // has no width for 0x80 to 0x8D.
+        assert_eq!(width("ZapfDingbats", &win, b'4'), Some(846.0));
+        assert_eq!(width("ZapfDingbats", &win, 0x80), None);
+        // poppler and pdf.js read both by the built-in code.
+        win.base = SimpleEncodingBase::Standard;
+        assert_eq!(width("Symbol", &win, b'a'), Some(631.0));
     }
 
     #[test]
@@ -575,7 +682,7 @@ mod tests {
             ("Times-BoldItalic", Latin(5)),
             ("Courier-Bold", Courier),
             ("CourierNewPSMT", Courier),
-            ("Symbol,Bold", Symbol),
+            ("Symbol", Symbol),
             ("ZapfDingbats", ZapfDingbats),
         ] {
             assert_eq!(StandardFont::from_base_font(name), Some(font), "{name}");
@@ -589,6 +696,9 @@ mod tests {
             "ABCDEF+Helvetica",
             "helvetica",
             "SymbolMT",
+            "Symbol,Bold",
+            "Symbol,Italic",
+            "Symbol,BoldItalic",
             "Courier-Italic",
         ] {
             assert_eq!(StandardFont::from_base_font(name), None, "{name}");

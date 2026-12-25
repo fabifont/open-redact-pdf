@@ -185,7 +185,8 @@ fn simple_widths(
         return match StandardFont::from_base_font(name) {
             Some(standard) => (
                 standard.widths(encoding),
-                "it has no /Widths and the standard font has no such glyph",
+                "it has no /Widths, and under its /Encoding the code has no known glyph of the \
+                 standard font",
             ),
             None => (
                 vec![None; 256],
@@ -596,7 +597,7 @@ mod tests {
             encoding: SimpleEncoding {
                 base: SimpleEncodingBase::WinAnsi,
                 differences,
-                builtin: BTreeMap::new(),
+                ..SimpleEncoding::default()
             },
             ascent: None,
             descent: None,
