@@ -215,7 +215,7 @@ A four-point polygon in **normalized page space** representing the bounding para
 A LIFO stack of **graphics state** snapshots managed by `q` and `Q` operators. In `pdf_text`, both the **CTM** and the **text state** are pushed; in `pdf_redact`, only the CTM is pushed. Implemented as `Vec` to guarantee LIFO order.
 
 ### Kern compensation
-The technique of converting a `Tj` string to a `TJ` array when glyphs are removed, inserting negative kern adjustments equal to the removed glyphs' advance widths. Preserves horizontal text positioning so that surrounding text does not shift after removal. See `09-redaction-pipeline.md §4`.
+The technique of converting a `Tj` string to a `TJ` array when glyphs are removed, inserting negative kern adjustments equal to the removed glyphs' advance widths and the character and word spacing after them. Preserves horizontal text positioning so that surrounding text does not shift after removal. See `09-redaction-pipeline.md §4`.
 
 ### Normalized page space
 The engine's canonical coordinate space for all glyph quads, match rectangles, and redaction targets. Origin is at the corner of the **CropBox**; page rotation is already applied; all coordinates are non-negative. Produced by applying the **page transform** to user-space coordinates. See `05-graphics-state.md §1`.

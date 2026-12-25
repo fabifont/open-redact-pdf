@@ -87,8 +87,11 @@ pub struct Glyph {
     pub width_units: f64,
     /// The pen movement this glyph is worth in a `TJ` array, in 1/1000 em:
     /// the number a kern-compensating mode negates to hold the glyph's
-    /// place. Equal to `width_units` today, so character and word spacing
-    /// are not in it yet.
+    /// place. The advance width plus the character spacing and, where it
+    /// applies, the word spacing that follow the glyph. Horizontal scaling
+    /// is not in it, because it scales a `TJ` number just the same. Not
+    /// finite when the font size is zero and the spacing is not: no `TJ`
+    /// number moves the pen then.
     pub advance_units: f64,
     /// Page-space distance along the advance direction from the end of
     /// `quad` to the next pen position. Zero today, because `quad` still

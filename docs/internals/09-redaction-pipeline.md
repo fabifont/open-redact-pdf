@@ -169,7 +169,7 @@ When a glyph is removed in Redact or Erase mode, the surrounding text must not s
 `build_compensated_array(string, removed_indices, glyph_starts)` converts a `Tj` string into a `TJ` array:
 
 1. Iterates through each character in the string.
-2. If the character is in the removal set, accumulates its advance width in `kern_accum` (in text-space units).
+2. If the character is in the removal set, accumulates its `Glyph::advance_units` in `kern_accum`: the advance width plus `1000 × (Tc + Tw) / Tfs`, in 1/1000 em, with `Tw` only where it applies (ISO 32000-1 §9.4.4). Horizontal scaling cancels out, because it scales the `TJ` number too. At font size 0 with spacing no number can hold the place, and the apply is refused.
 3. If the character is not removed, and `kern_accum > 0`, emits a negative kern entry `PdfValue::Number(-kern_accum)` before emitting the character's byte. In the TJ operator, a negative number moves the text position to the right by that many thousandths of a text-space unit, compensating for the missing glyph width.
 4. Emits the kept character's byte as a string fragment.
 5. Changes the operator from `Tj` to `TJ`.

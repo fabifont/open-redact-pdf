@@ -511,14 +511,18 @@ fn show_text(
     let decoded_glyphs = decode_font_glyphs(font, &string.0)?;
 
     for decoded in decoded_glyphs {
-        let advance = ((decoded.width_units / 1000.0) * text_state.font_size
-            + text_state.character_spacing
+        let spacing = text_state.character_spacing
             + if decoded.applies_word_spacing {
                 text_state.word_spacing
             } else {
                 0.0
-            })
-            * scaling;
+            };
+        let advance = ((decoded.width_units / 1000.0) * text_state.font_size + spacing) * scaling;
+        let advance_units = if spacing == 0.0 {
+            decoded.width_units
+        } else {
+            decoded.width_units + 1000.0 * spacing / text_state.font_size
+        };
         let text_to_page = text_state
             .text_matrix
             .multiply(ctm)
@@ -565,7 +569,7 @@ fn show_text(
                 },
                 visible,
                 width_units: decoded.width_units,
-                advance_units: decoded.width_units,
+                advance_units,
                 trailing_gap: 0.0,
                 has_text: true,
                 invocation: context.invocation.clone(),
