@@ -642,6 +642,20 @@ fn a_field_shown_twice_keeps_its_value_until_both_widgets_go() {
     assert_absent_from_bytes(&saved, "Quartz");
 }
 
+#[test]
+fn a_popup_goes_with_its_note() {
+    let original = form_fields();
+    let (report, saved) = apply(&original, plan(vec![rect(0, 45.0, 105.0, 5.0, 5.0)]));
+    assert_eq!(report.annotations_removed, 2);
+    assert_eq!(fields_and_annotations(&saved), (3, 4));
+    assert_absent_from_bytes(&saved, "Lantern");
+
+    // A target on the closed popup takes only that.
+    let (report, saved) = apply(&original, plan(vec![rect(0, 300.0, 70.0, 5.0, 5.0)]));
+    assert_eq!(report.annotations_removed, 1);
+    assert!(!dictionary(&parsed(&saved), 16).contains_key("Popup"));
+}
+
 /// `original` with the first `from` replaced by `to`, padded to the same
 /// length so that every offset stays right.
 fn edited(original: &[u8], from: &str, to: &str) -> Vec<u8> {
@@ -653,6 +667,18 @@ fn edited(original: &[u8], from: &str, to: &str) -> Vec<u8> {
     output[at..at + from.len()]
         .copy_from_slice(format!("{to:<width$}", width = from.len()).as_bytes());
     output
+}
+
+#[test]
+fn an_open_popup_under_a_target_takes_the_note_whose_text_it_shows() {
+    let original = edited(
+        &form_fields(),
+        "/Type /Annot /Subtype /Popup",
+        "/Subtype /Popup /Open true",
+    );
+    let (report, saved) = apply(&original, plan(vec![rect(0, 300.0, 70.0, 5.0, 5.0)]));
+    assert_eq!(report.annotations_removed, 2);
+    assert_absent_from_bytes(&saved, "Lantern");
 }
 
 #[test]
@@ -669,6 +695,27 @@ fn the_xfa_copy_of_a_redacted_form_goes() {
         assert!(report.warnings.iter().any(|entry| entry.contains("XFA")));
         assert_absent_from_bytes(&saved, "Harbor");
     }
+}
+
+#[test]
+fn an_annotation_that_stays_upright_is_hit_where_it_is_drawn() {
+    // On a page turned by 90 degrees the point (x, y) is shown at
+    // (y, 400 - x). The note's upper left corner (40, 120) is at (120, 360);
+    // upright, it covers (120, 340)..(140, 360).
+    let original = form_fields();
+    let turned = edited(
+        &original,
+        "/Type /Pages /Kids [3 0 R] /Count 1",
+        "/Type/Pages /Kids [3 0 R]/Rotate 90",
+    );
+    let upright = edited(
+        &turned,
+        "/Type /Annot /Subtype /Text",
+        "/F 16 /Subtype /Text",
+    );
+    let target = plan(vec![rect(0, 130.0, 345.0, 5.0, 5.0)]);
+    assert_eq!(apply(&turned, target.clone()).0.annotations_removed, 0);
+    assert_eq!(apply(&upright, target).0.annotations_removed, 2);
 }
 
 #[test]

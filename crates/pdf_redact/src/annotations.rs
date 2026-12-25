@@ -3,14 +3,18 @@
 use std::collections::BTreeSet;
 
 use crate::objects::{DictLocation, Displaced, catalog_ref, dict_at_mut};
-use pdf_graphics::{Matrix, Rect};
+use pdf_graphics::{Matrix, Point, Rect};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
 };
 use pdf_targets::NormalizedPageTarget;
 
+/// Annotation flag bit 5 (ISO 32000-1 12.5.3).
+const NO_ROTATE: i64 = 1 << 4;
+
 /// Takes off the page the annotations that meet a target, and every file
-/// attachment.
+/// attachment. A popup goes with the annotation whose text it shows, and an
+/// annotation with its popup when that one is open under a target.
 ///
 /// The objects are only named in `displaced`: another page can list the same
 /// annotation, and a form field or a structure element can hold on to it.
@@ -22,6 +26,7 @@ pub(crate) fn remove_annotations(
     displaced: &mut Displaced,
 ) -> PdfResult<usize> {
     let mut removed: BTreeSet<ObjectRef> = BTreeSet::new();
+    let mut popups: Vec<(ObjectRef, ObjectRef)> = Vec::new();
     for annotation_ref in &page.annotation_refs {
         let dict = match file.get_dictionary(*annotation_ref) {
             Ok(dict) => dict,
@@ -37,6 +42,8 @@ pub(crate) fn remove_annotations(
             Some(rect) => {
                 let rect = parse_rect(file, rect)?;
                 is_touched(&page_transform.transform_rect(rect))
+                    || upright_rect(file, dict, page, rect, page_transform)
+                        .is_some_and(|rect| is_touched(&rect))
             }
             // Annotations without a Rect are conservatively treated as intersecting
             // unless they are known-harmless subtypes (Link navigation only).
@@ -45,6 +52,18 @@ pub(crate) fn remove_annotations(
         if intersects || subtype == "FileAttachment" {
             removed.insert(*annotation_ref);
             displaced.form_values |= subtype == "Widget";
+        }
+        if let ("Popup", Some(PdfValue::Reference(parent))) = (subtype, dict.get("Parent")) {
+            popups.push((*annotation_ref, *parent));
+            let is_open = entry(file, dict, "Open").and_then(PdfValue::as_bool);
+            if intersects && is_open == Some(true) && page.annotation_refs.contains(parent) {
+                removed.insert(*parent);
+            }
+        }
+    }
+    for (popup, parent) in popups {
+        if removed.contains(&parent) {
+            removed.insert(popup);
         }
     }
 
@@ -154,6 +173,31 @@ fn entry<'a>(file: &'a PdfFile, dict: &'a PdfDictionary, key: &str) -> Option<&'
     file.resolve(dict.get(key)?)
         .ok()
         .filter(|value| !matches!(value, PdfValue::Null))
+}
+
+/// Where an annotation with the NoRotate flag is drawn on a turned page:
+/// upright, with its upper left corner where the page puts it. Not every
+/// viewer does that, so the plain `/Rect` counts as well.
+fn upright_rect(
+    file: &PdfFile,
+    dict: &PdfDictionary,
+    page: &PageInfo,
+    rect: Rect,
+    page_transform: Matrix,
+) -> Option<Rect> {
+    let flags = entry(file, dict, "F")?.as_integer()?;
+    if flags & NO_ROTATE == 0 || page.page_box.rotate % 360 == 0 {
+        return None;
+    }
+    let corner = page_transform.transform_point(Point::new(rect.x, rect.max_y()));
+    let scale = page_transform.a.hypot(page_transform.b);
+    let (width, height) = (rect.width * scale, rect.height * scale);
+    Some(Rect {
+        x: corner.x,
+        y: corner.y - height,
+        width,
+        height,
+    })
 }
 
 fn parse_rect(file: &PdfFile, value: &PdfValue) -> PdfResult<Rect> {

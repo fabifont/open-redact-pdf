@@ -256,7 +256,7 @@ Per-byte advance widths come from the AFM table that extraction uses for standar
 For each annotation on the page:
 
 1. Parse the annotation's `Rect` array (PDF rectangle in the page's user space). The array and its numbers may be references.
-2. Transform the rectangle to normalized page space using the page transform.
+2. Transform the rectangle to normalized page space using the page transform. An annotation with the NoRotate flag is tested a second time at the place it has when a viewer draws it upright on a turned page.
 3. Test it against the quads of all targets. The union box of a quad group is not used.
 4. If any intersection: take the annotation out of the page's `Annots` array and name it as displaced.
 
@@ -266,6 +266,7 @@ Additional rules applied regardless of intersection:
 
 - **FileAttachment annotations** are always removed. They reference embedded files that exist outside the content stream and would survive content-stream redaction intact.
 - **Annotations without a `Rect`** are conservatively removed, with the exception of Link annotations (which are positional by definition and cannot contain content).
+- **Popups** go with the annotation whose text they show. A target on a popup that is open (`/Open true`) also takes that annotation; one on a closed popup takes the popup alone, because its rectangle is usually an empty place in the margin.
 
 A form field that loses its last widget is removed as well (`fields_without_widgets`), up to the first parent that has other kids: nobody sees it any more, and its `/V` still has the value. While another widget shows the field, the value stays and the report says so. When any widget goes, `/AcroForm /XFA` goes too, with a warning, because it holds every value of the form a second time.
 
