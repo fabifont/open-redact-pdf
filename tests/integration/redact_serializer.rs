@@ -724,3 +724,40 @@ fn an_object_number_no_reader_accepts_is_refused() {
         );
     }
 }
+
+/// The saved file is not linearized (Annex F).
+#[test]
+fn the_linearization_dictionary_is_not_saved() {
+    let original = fixture("linearized.pdf");
+    assert!(contains(&original, b"/Linearized") && contains(&original, b"placeholder hint"));
+    let redacted = assert_redacted(&original, secret(), "Secret", &["Alpha"]);
+    assert!(!contains(&redacted.saved, b"/Linearized"));
+    assert!(!contains(&redacted.saved, b"placeholder hint"));
+}
+
+/// Only what Annex F describes goes: a dictionary with a type is something
+/// else, and so is a stream that has no `/S` of a hint table.
+#[test]
+fn a_key_named_linearized_removes_no_other_object() {
+    let mut original = fixture("linearized.pdf");
+    let at = |needle: &[u8], bytes: &[u8]| {
+        bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap()
+    };
+    let hint_key = at(b"/S 20", &original);
+    original[hint_key..hint_key + 5].copy_from_slice(b"/Q 20");
+    let saved = serialize_pdf(&parse_pdf(&original).expect("parses").file);
+    assert!(contains(&saved, b"placeholder hint"));
+
+    let catalog = "<< /Type /Catalog /Pages 2 0 R /Linearized 1 >>";
+    let typed = assemble(&[
+        (1, 0, catalog.to_string()),
+        pages(),
+        (3, 0, page("4 0 R", "5 0 R")),
+        (4, 0, line("Secret Alpha")),
+        (5, 0, font()),
+    ]);
+    assert_redacted(&typed, secret(), "Secret", &["Alpha"]);
+}

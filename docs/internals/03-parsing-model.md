@@ -74,6 +74,8 @@ For each requested index the parser slices to `First + relative_offset`, parses 
 
 Compressed objects always have generation 0. The materialized object is keyed by the `ObjectRef` that the xref stream declared. Afterwards every `/Type /ObjStm` stream is dropped, including one whose members were all replaced or deleted by a later revision: it still holds their old content. `max_object_number` covers the numbers of deleted objects too, so `PdfFile::allocate_object_ref` never gives one of them to a new object.
 
+**The linearization dictionary goes too.** The saved file is a full rewrite and not linearized, so `drop_linearization` removes the parameter dictionary (`/Linearized`, ISO 32000-1 Annex F) and the hint streams it names by offset in `/H`. An object that has a `/Type` is left alone, and so is a stream without the `/S` a hint stream must have.
+
 ### Stage 6: `build_document`
 
 Validates the object table and page tree structure, then builds the final `ParsedDocument`. Every page gets its own copy of its resources and its lists of contents and annotations; together they may hold `MAX_VALUES` values, so ten thousand pages that share one huge dictionary are refused rather than copied. Details in section 5 below.

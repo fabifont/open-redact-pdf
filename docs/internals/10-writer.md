@@ -81,10 +81,12 @@ None of this is fixable inside a full-save writer. Preserving a signature needs 
 
 ## 8. Parse-time cleanup of dangling objects
 
-To support both the leak-prevention property and the writer's mirror-input-shape goal, the parser drops two classes of objects after their content has been consumed:
+To support both the leak-prevention property and the writer's mirror-input-shape goal, the parser drops three classes of objects after their content has been consumed:
 
 - **Encrypt dictionary** — `decrypt_document_if_encrypted` removes it from `file.objects` immediately after the trailer's `/Encrypt` reference is stripped. Without this, the decrypted password verifiers (`/O`, `/U`, `/OE`, `/UE`, `/Perms`) would survive as a dangling unreferenced object in the saved file.
 - **ObjStm containers** — `materialize_object_streams` removes each ObjStm container after copying its members into the top-level objects map. Without this, the writer would re-emit the original Flate-compressed bytes — which mirror the pre-redaction state of every member dictionary.
+
+- **Linearization** — the parameter dictionary and its hint streams describe the byte layout of the input. `drop_linearization` removes them, because the output has another layout and is not linearized.
 
 ## 9. What the writer emits for stream data
 

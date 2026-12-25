@@ -14,6 +14,10 @@
 // - sparse-object-numbers.pdf: "Secret Alpha" at (72, 600), and the content
 //   stream is object 3,000,000. A cross-reference table with a row for every
 //   number takes 60 MB. Below 3,355,443, where Ghostscript stops reading.
+// - linearized.pdf: "Secret Alpha" at (72, 600) in a file with a linearization
+//   dictionary and a hint stream (Annex F). /L is the length before an update
+//   that never happened to this file, so readers ignore the hints, which are
+//   placeholder text; /H is the true place of the stream.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -109,6 +113,10 @@ export default function ({ writeFixture, basePageObjects }) {
     trailer: { Root: { ref: [1, 0] } },
   });
 
+  const catalog = { id: 1, value: { Type: "/Catalog", Pages: { ref: [2, 0] } } };
+  const pages = { id: 2, value: { Type: "/Pages", Count: 1, Kids: [{ ref: [3, 0] }] } };
+  const page = (contentId) =>
+    basePageObjects({ pageId: 3, pagesId: 2, contentId, resources: { Font: { F1: { ref: [5, 0] } } } });
   const text = "BT\n/F1 24 Tf\n72 600 Td\n(Secret Alpha) Tj\nET\n";
 
   writeSparse("sparse-object-numbers.pdf", [
@@ -124,6 +132,23 @@ export default function ({ writeFixture, basePageObjects }) {
     ],
     [3000000, `<< /Length ${text.length} >>\nstream\n${text}endstream`],
   ]);
+
+  // The hint stream follows the 15 bytes of the header and object 7.
+  const parameters = (offset) =>
+    `<< /Linearized 1 /L 90000 /H [ ${String(offset).padStart(5, "0")} 00100 ] /O 3 /E 01500 /N 1 /T 89000 >>`;
+  const hintOffset = 15 + `7 0 obj\n${parameters(0)}\nendobj\n`.length;
+  writeFixture("linearized.pdf", {
+    objects: [
+      { id: 7, value: { raw: parameters(hintOffset) } },
+      { id: 8, stream: { dict: { S: 20 }, data: "placeholder hint tables\n" } },
+      catalog,
+      pages,
+      page(4),
+      { id: 4, stream: { dict: {}, data: text } },
+      font(5, "/Helvetica"),
+    ],
+    trailer: { Root: { ref: [1, 0] } },
+  });
 }
 
 // A file with one cross-reference subsection for each object, which the shared

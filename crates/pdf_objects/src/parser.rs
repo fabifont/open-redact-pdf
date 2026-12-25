@@ -201,6 +201,7 @@ pub fn parse_pdf_with_credential(
     decrypt_document_if_encrypted(&mut objects, &mut trailer, credential)?;
 
     materialize_object_streams(&mut objects, &compressed, &budget)?;
+    drop_linearization(&mut objects, &xref);
     drop_references_to_deleted(&mut objects, &mut trailer, &deleted);
 
     let file = PdfFile {
@@ -583,6 +584,58 @@ fn drop_deleted_in_value(value: &mut PdfValue, deleted: &BTreeSet<ObjectRef>) {
         }
         _ if is_deleted(value, deleted) => *value = PdfValue::Null,
         _ => {}
+    }
+}
+
+/// The saved file is not linearized, so nothing that describes the old byte
+/// layout goes into it (ISO 32000-1 Annex F): not the parameter dictionary,
+/// whose `/L` and offsets are wrong now, and not the hint streams, which it
+/// names by offset and nothing names by reference.
+fn drop_linearization(
+    objects: &mut BTreeMap<ObjectRef, PdfObject>,
+    xref: &BTreeMap<ObjectRef, XrefEntry>,
+) {
+    let mut hint_offsets = BTreeSet::new();
+    objects.retain(|_, object| {
+        let PdfObject::Value(PdfValue::Dictionary(parameters)) = object else {
+            return true;
+        };
+        // An object that has a type is something else, whatever keys it has.
+        if parameters.contains_key("Type")
+            || !matches!(
+                parameters.get("Linearized"),
+                Some(PdfValue::Integer(_) | PdfValue::Number(_))
+            )
+        {
+            return true;
+        }
+        // Offset and length, and the same again for an overflow hint stream.
+        if let Some(hints) = parameters.get("H").and_then(PdfValue::as_array) {
+            hint_offsets.extend(
+                hints
+                    .iter()
+                    .step_by(2)
+                    .filter_map(|offset| usize::try_from(offset.as_integer()?).ok()),
+            );
+        }
+        false
+    });
+    if hint_offsets.is_empty() {
+        return;
+    }
+    for (object_ref, entry) in xref {
+        let XrefEntry::Uncompressed { offset, .. } = entry else {
+            continue;
+        };
+        let is_hint_stream = hint_offsets.contains(offset)
+            && matches!(objects.get(object_ref), Some(PdfObject::Stream(stream))
+                // `/S`, the place of the shared object table, is required.
+                if matches!(stream.dict.get("S"), Some(PdfValue::Integer(_)))
+                    && !stream.dict.contains_key("Type")
+                    && !stream.dict.contains_key("Subtype"));
+        if is_hint_stream {
+            objects.remove(object_ref);
+        }
     }
 }
 
