@@ -234,26 +234,6 @@ fn a_form_uses_the_font_that_was_selected_and_not_one_of_the_same_name() {
     }
 }
 
-fn extraction_error(name: &str) -> String {
-    PdfDocument::open(&fixture(name))
-        .expect("the file should open")
-        .extract_text(0)
-        .expect_err("the page should be refused")
-        .to_string()
-}
-
-#[test]
-fn text_in_a_graphics_state_font_that_cannot_be_loaded_is_refused() {
-    assert_eq!(
-        extraction_error("extgstate-font-missing.pdf"),
-        "unsupported feature: the font that resource /G selects is not in the file"
-    );
-    let mut document = PdfDocument::open(&fixture("extgstate-font-missing.pdf")).expect("opens");
-    document
-        .apply_redactions(plan(vec![rect(0, 80.0, 200.0, 80.0, 14.0)]))
-        .expect_err("the apply should be refused");
-}
-
 #[test]
 fn a_font_that_shows_nothing_does_not_refuse_the_page() {
     assert_redacted(
@@ -270,14 +250,6 @@ fn a_form_name_missing_in_a_form_is_looked_up_in_the_page() {
     let glyphs = page_glyphs(&fixture("form-xobject-of-the-page.pdf"));
     assert_eq!(glyphs.len(), 16);
     assert_near(glyphs[5].bbox.x, 91.12, "Harbor starts");
-}
-
-#[test]
-fn text_below_the_nesting_limit_is_refused_and_not_skipped() {
-    assert_eq!(
-        extraction_error("form-nesting-17.pdf"),
-        "unsupported feature: Form XObjects nested more than 16 deep"
-    );
 }
 
 /// Each strip lies outside -0.12 to 0.68 em, on ink of the word alone: an
@@ -321,4 +293,106 @@ fn a_font_with_deep_glyphs_is_selected_over_its_whole_depth() {
         "Z",
         &["Dock", "Nine"],
     );
+}
+
+/// A file of one page. Objects 1 to 4 are the catalog, the page tree, the
+/// page and its content, so `objects` starts at number 5. Pages the engine
+/// refuses are built here and not kept as fixtures, because the
+/// differential harness extracts every fixture.
+fn one_page_file(resources: &str, content: &str, objects: &[String]) -> Vec<u8> {
+    let stream = format!(
+        "<< /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    );
+    let mut all = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+             /Resources << {resources} >> >>"
+        ),
+        stream,
+    ];
+    all.extend_from_slice(objects);
+    let mut file = "%PDF-1.7\n".to_string();
+    let mut offsets = Vec::new();
+    for (index, body) in all.iter().enumerate() {
+        offsets.push(file.len());
+        file += &format!("{} 0 obj\n{body}\nendobj\n", index + 1);
+    }
+    let start = file.len();
+    file += &format!("xref\n0 {}\n0000000000 65535 f \n", all.len() + 1);
+    for offset in offsets {
+        file += &format!("{offset:010} 00000 n \n");
+    }
+    file += &format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n",
+        all.len() + 1
+    );
+    file.into_bytes()
+}
+
+const HELVETICA: &str =
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /Widths [667] >>";
+
+#[track_caller]
+fn assert_refused(bytes: &[u8], message: &str) {
+    let mut document = PdfDocument::open(bytes).expect("the file should open");
+    let extraction = document.extract_text(0).expect_err("no text to rely on");
+    assert_eq!(
+        extraction.to_string(),
+        format!("unsupported feature: {message}")
+    );
+    document
+        .apply_redactions(plan(vec![rect(0, 0.0, 0.0, 400.0, 300.0)]))
+        .expect_err("the apply should be refused as well");
+}
+
+/// The font reference leads nowhere, or there is no size. The text before
+/// it is in a good font, whose widths must not be used for the rest.
+#[test]
+fn text_in_a_graphics_state_font_that_cannot_be_loaded_is_refused() {
+    for (entry, message) in [
+        (
+            "[99 0 R 20]",
+            "the font that resource /G selects is not in the file",
+        ),
+        (
+            "[5 0 R]",
+            "the /Font entry of graphics state /G is not a font and a size",
+        ),
+    ] {
+        let file = one_page_file(
+            &format!("/Font << /F1 5 0 R >> /ExtGState << /G << /Font {entry} >> >>"),
+            "BT /F1 20 Tf 40 200 Td (A) Tj /G gs (A) Tj ET",
+            &[HELVETICA.to_string()],
+        );
+        assert_refused(&file, message);
+    }
+}
+
+/// `depth` Forms, one inside the other, with an "A" in the last.
+fn nested_forms(depth: usize) -> Vec<u8> {
+    let mut objects = vec![HELVETICA.to_string()];
+    for index in 0..depth {
+        let (resources, content) = if index + 1 < depth {
+            let next = format!("/XObject << /Next {} 0 R >>", 7 + index);
+            (next, "/Next Do")
+        } else {
+            let font = "/Font << /F1 5 0 R >>".to_string();
+            (font, "BT /F1 20 Tf 40 200 Td (A) Tj ET")
+        };
+        objects.push(format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 400 300] /Resources << {resources} >> \
+             /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ));
+    }
+    one_page_file("/XObject << /Next 6 0 R >>", "/Next Do", &objects)
+}
+
+#[test]
+fn text_below_the_nesting_limit_is_refused_and_not_skipped() {
+    assert_eq!(page_glyphs(&nested_forms(16)).len(), 1);
+    assert_refused(&nested_forms(17), "Form XObjects nested more than 16 deep");
 }

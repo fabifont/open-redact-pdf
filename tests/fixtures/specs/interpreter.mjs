@@ -282,13 +282,6 @@ Q
     },
   );
 
-  // A graphics state whose font is not in the file, and text shown with it.
-  page(
-    "extgstate-font-missing.pdf",
-    "BT\n/F1 20 Tf\n40 200 Td\n(Dock ) Tj\n/G gs\n(Harbor) Tj\nET\n",
-    { resources: { ExtGState: { G: { Type: "/ExtGState", Font: [ref(99), 20] } } } },
-  );
-
   // A Type3 font that is selected twice and never shows anything.
   page(
     "type3-unused.pdf",
@@ -326,20 +319,6 @@ Q
         Resources: { Font: { F1: ref(5) } },
       }),
     ],
-  });
-
-  // Seventeen Forms, one inside the other, with text in the last.
-  page("form-nesting-17.pdf", "/Next Do\n", {
-    resources: { XObject: { Next: ref(10) } },
-    objects: Array.from({ length: 17 }, (_, index) =>
-      index < 16
-        ? form(10 + index, "/Next Do\n", {
-            Resources: { XObject: { Next: ref(11 + index) } },
-          })
-        : form(10 + index, "BT\n/F1 20 Tf\n40 200 Td\n(Dock Harbor Nine) Tj\nET\n", {
-            Resources: { Font: { F1: ref(5) } },
-          }),
-    ),
   });
 
   // Ink outside the usual band: an underscore, tails, capital tops. The
