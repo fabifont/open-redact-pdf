@@ -70,7 +70,7 @@ The normalization layer:
 
 A target covers what its quads overlap: not the upright box around a slanted quad, and not the gaps of a group. Corners have to go around the quad in order; other orders are read as the bounding box.
 
-A glyph is removed when a target touches it. Its box spans the advance and the height of a letter, from 0.12 em below the baseline to 0.68 em above, and slants with the text. Only the outer 5% of the advance at either end does not count, so the next letter survives a box that is a hair too wide.
+A glyph is removed when a target touches it. Its box spans the advance and the height of a letter, from 0.12 em below the baseline to 0.68 em above, and slants with the text. Only the outer 5% of the advance at either end, and no more than 5% of the box's height, does not count, so the next letter survives a box that is a hair too wide.
 
 A box with a margin therefore also removes the letters it grazes in the lines above and below. To keep those, set the plan option `minGlyphOverlap` to the share of a glyph's box, 0 to 0.5, that the targets of the page must cover together:
 

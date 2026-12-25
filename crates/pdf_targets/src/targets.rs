@@ -225,6 +225,11 @@ impl NormalizedPageTarget {
 /// quad, so there the share only absorbs rounding.
 const SIDE_BEARING: (f64, f64) = (0.05, 0.001);
 
+/// The most the allowance along the advance may be, as a share of the quad's
+/// height. The quad can be wider than the letter, by the character spacing
+/// for one, and a share of that space could be more than the whole letter.
+const MAX_SIDE_BEARING: f64 = 0.05;
+
 /// Whether the targets of one page select a glyph for removal, given the
 /// glyph's selection quad, whose first edge is the advance. The one rule for
 /// that question, on the page and inside Forms alike.
@@ -250,8 +255,8 @@ pub fn targets_select_glyph(
                 >= min_glyph_overlap - 1e-9)
 }
 
-/// `quad` without the outer share of its first edge at both ends, and of the
-/// edge across it.
+/// `quad` without the outer share of its first edge at both ends, up to
+/// [`MAX_SIDE_BEARING`], and of the edge across it.
 fn inset(quad: &Quad, (along, across): (f64, f64)) -> Quad {
     let toward = |from: Point, to: Point, share: f64| {
         Point::new(
@@ -260,6 +265,10 @@ fn inset(quad: &Quad, (along, across): (f64, f64)) -> Quad {
         )
     };
     let [a, b, c, d] = quad.points;
+    let length = |from: Point, to: Point| (to.x - from.x).hypot(to.y - from.y);
+    let (advance, height) = (length(a, b), length(a, d));
+    // A quad without an advance divides by zero, and `min` keeps the share.
+    let along = along.min(MAX_SIDE_BEARING * height / advance);
     let (a, b) = (toward(a, b, along), toward(b, a, along));
     let (d, c) = (toward(d, c, along), toward(c, d, along));
     Quad {
@@ -530,6 +539,17 @@ mod tests {
         assert!(!selects(&[[5.71, -2.0, 9.0, 10.0]], 0.0));
         assert!(selects(&[[-9.0, -2.0, 9.31, 10.0]], 0.0));
         assert!(selects(&[[5.69, -2.0, 9.0, 10.0]], 0.0));
+    }
+
+    #[test]
+    fn character_spacing_does_not_widen_the_side_bearing() {
+        // A 10 pt Helvetica "i" (222 wide, ink from 67 to 155) whose box
+        // also holds the character spacing after it.
+        let ink = target(&[[0.67, 0.0, 0.88, 7.2]]);
+        for spacing in [0.0, 10.0, 30.0, 300.0] {
+            let selection = quad([0.0, -1.2, 2.22 + spacing, 8.0]);
+            assert!(targets_select_glyph(&[&ink], &selection, 0.0), "{spacing}");
+        }
     }
 
     #[test]
