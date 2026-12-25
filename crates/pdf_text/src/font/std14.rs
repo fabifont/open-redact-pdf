@@ -84,20 +84,9 @@ impl StandardFont {
 
     fn width_of_name(self, name: &str) -> Option<u16> {
         match self {
-            Self::Symbol => {
-                let index = SYMBOL_NAMES.split(' ').position(|known| known == name)?;
-                non_zero(SYMBOL_WIDTHS.get(index))
-            }
+            Self::Symbol => non_zero(SYMBOL_WIDTHS.get(usize::from(symbol_glyph_code(name)? - 32))),
             Self::ZapfDingbats => {
-                let index = if name == "space" {
-                    0
-                } else {
-                    let number: u8 = name.strip_prefix('a')?.parse().ok()?;
-                    DINGBATS_NUMBERS
-                        .iter()
-                        .position(|known| number != 0 && *known == number)?
-                };
-                non_zero(DINGBATS_WIDTHS.get(index))
+                non_zero(DINGBATS_WIDTHS.get(usize::from(dingbat_glyph_code(name)? - 32)))
             }
             Self::Latin(_) | Self::Courier => self.width_of_character(glyph_name_to_char(name)?),
         }
@@ -166,6 +155,26 @@ impl StandardFont {
             _ => Some(600),
         }
     }
+}
+
+/// The built-in code of a glyph name of Symbol.
+pub(crate) fn symbol_glyph_code(name: &str) -> Option<u8> {
+    let index = SYMBOL_NAMES
+        .split(' ')
+        .position(|known| known == name && known != "-")?;
+    u8::try_from(index + 32).ok()
+}
+
+/// The built-in code of a glyph name of ZapfDingbats.
+pub(crate) fn dingbat_glyph_code(name: &str) -> Option<u8> {
+    if name == "space" {
+        return Some(32);
+    }
+    let number: u8 = name.strip_prefix('a')?.parse().ok()?;
+    let index = DINGBATS_NUMBERS
+        .iter()
+        .position(|known| number != 0 && *known == number)?;
+    u8::try_from(index + 32).ok()
 }
 
 fn non_zero(width: Option<&u16>) -> Option<u16> {

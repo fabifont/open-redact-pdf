@@ -8,7 +8,9 @@ pub(crate) mod std14;
 use std::collections::BTreeMap;
 
 use crate::font::cmap::{CodeMap, CompositeEncoding, load_composite_encoding, load_to_unicode_map};
-use crate::font::encoding::{SimpleEncoding, decode_simple_byte, parse_simple_encoding};
+use crate::font::encoding::{
+    GlyphSet, SimpleEncoding, SimpleEncodingBase, decode_simple_byte, parse_simple_encoding,
+};
 use crate::font::std14::StandardFont;
 use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
 
@@ -40,6 +42,24 @@ pub(crate) struct SimpleFont {
     pub(crate) unknown_width: &'static str,
     pub(crate) unicode_map: BTreeMap<u16, String>,
     pub(crate) encoding: SimpleEncoding,
+    /// Which glyph names and built-in encoding `/BaseFont` promises.
+    pub(crate) glyph_set: GlyphSet,
+    /// `/BaseFont` is a Latin standard font and no font program says
+    /// otherwise.
+    pub(crate) standard_latin: bool,
+    /// The file carries the font program.
+    pub(crate) embedded: bool,
+}
+
+impl SimpleFont {
+    /// A symbolic font shows its own glyphs when no encoding is named, and
+    /// the standard one also under a Latin encoding: PyMuPDF writes
+    /// `/WinAnsiEncoding` on Symbol, and Ghostscript, pdf.js and MuPDF draw
+    /// Greek all the same.
+    pub(crate) fn keeps_builtin_encoding(&self) -> bool {
+        self.glyph_set != GlyphSet::Latin
+            && (!self.embedded || self.encoding.base == SimpleEncodingBase::Identity)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -104,7 +124,16 @@ fn read_font(file: &PdfFile, font_dict: &PdfDictionary, name: &str) -> PdfResult
             let descriptor = font_descriptor(file, font_dict);
             let (widths, unknown_width) =
                 simple_widths(file, font_dict, descriptor, name, &encoding);
+            let embedded = descriptor.is_some_and(|descriptor| has_font_program(file, descriptor));
+            let standard = StandardFont::from_base_font(name);
             Ok(LoadedFont::Simple(SimpleFont {
+                glyph_set: GlyphSet::from_base_font(name),
+                standard_latin: !embedded
+                    && matches!(
+                        standard,
+                        Some(StandardFont::Latin(_) | StandardFont::Courier)
+                    ),
+                embedded,
                 name: name.to_string(),
                 widths,
                 unknown_width,
@@ -539,7 +568,7 @@ mod tests {
         decode_font_glyphs, load_single_font,
     };
     use crate::font::cmap::CompositeEncoding;
-    use crate::font::encoding::{SimpleEncoding, SimpleEncodingBase};
+    use crate::font::encoding::{GlyphSet, SimpleEncoding, SimpleEncodingBase, decode_simple_byte};
     use pdf_objects::{PdfDictionary, PdfFile, PdfValue, XrefForm};
 
     fn empty_composite(encoding: CompositeEncoding) -> CompositeFont {
@@ -563,7 +592,83 @@ mod tests {
                 differences,
                 ..SimpleEncoding::default()
             },
+            glyph_set: GlyphSet::Latin,
+            standard_latin: false,
+            embedded: false,
         }
+    }
+
+    #[test]
+    fn a_code_reads_as_the_glyph_the_font_draws() {
+        let read = |name: &str, base: SimpleEncodingBase, embedded: bool, bytes: &[u8]| {
+            let mut font = simple_font(BTreeMap::new());
+            font.encoding.base = base;
+            font.glyph_set = GlyphSet::from_base_font(name);
+            font.standard_latin = name == "Helvetica" && !embedded;
+            font.embedded = embedded;
+            bytes
+                .iter()
+                .map(|byte| decode_simple_byte(&font, *byte))
+                .collect::<String>()
+        };
+        use SimpleEncodingBase::{Identity, MacExpert, Standard, WinAnsi};
+        for (name, base, embedded, bytes, expected) in [
+            ("Symbol", Identity, false, &b"abW \xB3"[..], "αβΩ ≥"),
+            // As PyMuPDF writes it.
+            ("Symbol", WinAnsi, false, b"ab", "αβ"),
+            // A program of its own under a Latin encoding is Latin.
+            ("Symbol", WinAnsi, true, b"ab", "ab"),
+            ("ABCDEF+SymbolMT", Identity, true, b"ab", "αβ"),
+            ("Symbol", Identity, false, b"\x80", "\u{FFFD}"),
+            ("ZapfDingbats", Identity, false, b"!4%\xAC\xFE", "✁✔☎①➾"),
+            // Annex D.5: small capitals, old-style figures, a superior a.
+            ("Expert", MacExpert, true, b"a0\x81G", "A0a¼"),
+            // Annex D.1: without /Encoding a standard font has curly quotes
+            // at the codes of the straight ones, and ligatures above 127.
+            ("Helvetica", Identity, false, b"n't\xAE", "n’t\u{FB01}"),
+            ("Helvetica", Identity, true, b"n't", "n't"),
+            ("Helvetica", WinAnsi, false, b"a\tb\r\x01", "a b \u{FFFD}"),
+            ("Other", Standard, false, b"a\tb", "a b"),
+        ] {
+            assert_eq!(
+                read(name, base, embedded, bytes),
+                expected,
+                "{name} {base:?} embedded: {embedded}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_glyph_name_reads_by_the_rules_of_the_glyph_list() {
+        let read = |glyph_set: GlyphSet, name: &str| {
+            let mut font = simple_font(BTreeMap::from([(1u8, name.to_string())]));
+            font.glyph_set = glyph_set;
+            decode_simple_byte(&font, 1)
+        };
+        for (name, expected) in [
+            ("eacute", "é"),
+            ("alpha", "α"),
+            ("uni0414", "Д"),
+            ("u1F600", "😀"),
+            ("f_f_i", "ffi"),
+            ("a.sc", "a"),
+            ("Eacutesmall", "É"),
+            ("sevenoldstyle", "7"),
+            ("onesuperior", "¹"),
+            ("a4", "\u{FFFD}"),
+            ("uni12", "\u{FFFD}"),
+            ("uniD800", "\u{FFFD}"),
+            (".notdef", "\u{FFFD}"),
+            ("", "\u{FFFD}"),
+            ("_", "\u{FFFD}"),
+            ("g_unknown", "\u{FFFD}"),
+        ] {
+            assert_eq!(read(GlyphSet::Latin, name), expected, "{name:?}");
+        }
+        assert_eq!(read(GlyphSet::ZapfDingbats, "a20"), "✔");
+        // A name can be as long as its file.
+        let endless = "small".repeat(1_000_000);
+        assert_eq!(read(GlyphSet::Latin, &endless), "\u{FFFD}");
     }
 
     fn glyph_text(g: &DecodedGlyph) -> &str {

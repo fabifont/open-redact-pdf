@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::cff_encoding;
+use crate::font::std14::{dingbat_glyph_code, symbol_glyph_code};
 use crate::font::{SimpleFont, resolved_entry};
 use pdf_objects::document::get_stream;
 use pdf_objects::{PdfFile, PdfValue, decode_stream};
@@ -45,10 +46,43 @@ pub(crate) enum SimpleEncodingBase {
     /// `quoteleft` = U+2018) and continues with a sparse high-bit table of
     /// Latin-1 supplement and ligature glyphs.
     Standard,
-    /// PDF `MacExpertEncoding`. Its characters are not decoded: text falls
-    /// back to the identity path. It is kept apart so that no Latin width is
-    /// taken for one of its glyphs.
+    /// PDF `MacExpertEncoding`: small capitals, old-style figures, fractions.
+    /// No Latin width may be taken for one of its glyphs.
     MacExpert,
+}
+
+/// Whose built-in encoding and glyph names a font has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum GlyphSet {
+    #[default]
+    Latin,
+    Symbol,
+    ZapfDingbats,
+}
+
+impl GlyphSet {
+    /// By `/BaseFont`, with or without a subset tag and a style: Symbol and
+    /// ZapfDingbats under their own names and those of the fonts that
+    /// Ghostscript and Word embed for them.
+    pub(crate) fn from_base_font(name: &str) -> Self {
+        let name = match name.split_once('+') {
+            Some((tag, rest)) if tag.len() == 6 => rest,
+            _ => name,
+        };
+        match name.split([',', '-']).next().unwrap_or("") {
+            "Symbol" | "SymbolMT" | "StandardSymL" | "StandardSymbolsPS" => Self::Symbol,
+            "ZapfDingbats" | "Dingbats" | "D050000L" => Self::ZapfDingbats,
+            _ => Self::Latin,
+        }
+    }
+
+    fn byte_to_char(self, byte: u8) -> Option<char> {
+        match self {
+            Self::Latin => None,
+            Self::Symbol => nth_character(SYMBOL_CHARACTERS, byte),
+            Self::ZapfDingbats => dingbat_byte_to_char(byte),
+        }
+    }
 }
 
 pub(crate) fn decode_simple_byte(font: &SimpleFont, byte: u8) -> String {
@@ -57,31 +91,154 @@ pub(crate) fn decode_simple_byte(font: &SimpleFont, byte: u8) -> String {
             return mapped.clone();
         }
     }
-    if let Some(glyph_name) = font.encoding.differences.get(&byte) {
-        if let Some(character) = glyph_name_to_char(glyph_name) {
-            return character.to_string();
-        }
-        return '\u{FFFD}'.to_string();
+    let encoding = &font.encoding;
+    if let Some(glyph_name) = encoding.differences.get(&byte) {
+        return glyph_name_to_text(glyph_name, font.glyph_set)
+            .unwrap_or_else(|| '\u{FFFD}'.to_string());
     }
     // The font program's own encoding, consulted only when the dictionary
     // named no base encoding. Unlike `/Differences` above, a name this engine
     // cannot resolve falls *through* to the base table rather than
     // short-circuiting to U+FFFD: the builtin map is best-effort recovery,
     // not an author-declared override.
-    if let Some(glyph_name) = font.encoding.builtin.get(&byte) {
-        if let Some(character) = glyph_name_to_char(glyph_name) {
-            return character.to_string();
-        }
+    if let Some(text) = encoding
+        .builtin
+        .get(&byte)
+        .and_then(|glyph_name| glyph_name_to_text(glyph_name, font.glyph_set))
+    {
+        return text;
     }
-    let character = match font.encoding.base {
+    let character = match encoding.base {
+        _ if font.keeps_builtin_encoding() => font.glyph_set.byte_to_char(byte),
         SimpleEncodingBase::WinAnsi => winansi_byte_to_char(byte),
         SimpleEncodingBase::MacRoman => mac_roman_byte_to_char(byte),
         SimpleEncodingBase::Standard => standard_byte_to_char(byte),
-        SimpleEncodingBase::Identity | SimpleEncodingBase::MacExpert => identity_byte_to_char(byte),
+        SimpleEncodingBase::MacExpert => nth_character(MAC_EXPERT_CHARACTERS, byte),
+        // The built-in encoding of the Latin standard fonts (Annex D.1).
+        SimpleEncodingBase::Identity if font.standard_latin => standard_byte_to_char(byte),
+        SimpleEncodingBase::Identity => return identity_byte_to_text(byte),
     };
     character
+        // Generators write a tab or a line end into a string as it is. No
+        // encoding has a glyph there, and the reader sees two words.
+        .or_else(|| matches!(byte, b'\t' | b'\n' | b'\r').then_some(' '))
+        .unwrap_or('\u{FFFD}')
+        .to_string()
+}
+
+fn identity_byte_to_text(byte: u8) -> String {
+    identity_byte_to_char(byte)
+        .unwrap_or('\u{FFFD}')
+        .to_string()
+}
+
+/// The character of `byte` in a table that starts at code 32 and has a
+/// U+25A1 at each code without a glyph.
+fn nth_character(table: &str, byte: u8) -> Option<char> {
+    table
+        .chars()
+        .nth(usize::from(byte).checked_sub(32)?)
+        .filter(|character| *character != '\u{25A1}')
+}
+
+/// `MacExpertEncoding` from code 32 (Annex D.5), by what a reader sees: a
+/// small capital is the capital, an old-style, superior or inferior figure
+/// the figure.
+const MAC_EXPERT_CHARACTERS: &str = "\
+    \x20!˝¢$$&´()‥․,-.⁄0123456789:;□—□?□□□□Ð□□¼½¾⅛⅜⅝⅞⅓⅔□□□□□□ﬀﬁﬂﬃﬄ(□)ˆ-`ABC\
+    DEFGHIJKLMNOPQRSTUVWXYZ₡1₨˜□□a¢□□□□ÁÀÂÄÃÅÇÉÈÊËÍÌÎÏÑÓÒÔÖÕÚÙÛÜ□843687Š\
+    □¢2□¨□ˇo5□,.Ý□$□□Þ□90ŽÆØ¿1Ł□□□□□□¸□□□□□Œ‒-□□□□¡□Ÿ□123456790□ert□□isd\
+    □□□□□l˛˘¯bnm,.˙˚";
+
+/// The built-in encoding of Symbol from code 32 (Annex D.6), parallel to the
+/// glyph names in `std14.rs`.
+const SYMBOL_CHARACTERS: &str = "\
+    \x20!∀#∃%&∋()∗+,−./0123456789:;<=>?≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_‾αβχ\
+    δεφγηιϕκλμνοπθρστυϖωξψζ{|}∼□□□□□□□□□□□□□□□□□□□□□□□□□□□□□□□□□€ϒ′≤⁄∞ƒ♣\
+    ♦♥♠↔←↑→↓°±″≥×∝∂•÷≠≡≈…⏐⎯↵ℵℑℜ℘⊗⊕∅∩∪⊃⊇⊄⊂⊆∈∉∠∇®©™∏√⋅¬∧∨⇔⇐⇑⇒⇓◊〈®©™∑⎛⎜⎝⎡⎢⎣\
+    ⎧⎨⎩⎪□〉∫⌠⎮⌡⎞⎟⎠⎤⎥⎦⎫⎬⎭";
+
+/// The built-in encoding of ZapfDingbats (Annex D.7). Unicode laid its
+/// Dingbats block out by it and left out what it had already.
+fn dingbat_byte_to_char(byte: u8) -> Option<char> {
+    let code = u32::from(byte);
+    char::from_u32(match byte {
+        0x20 => 0x20,
+        0x25 => 0x260E,
+        0x2A => 0x261B,
+        0x2B => 0x261E,
+        0x48 => 0x2605,
+        0x6C => 0x25CF,
+        0x6E => 0x25A0,
+        0x73 => 0x25B2,
+        0x74 => 0x25BC,
+        0x75 => 0x25C6,
+        0x77 => 0x25D7,
+        0x21..=0x7E => 0x2701 + code - 0x21,
+        0x80..=0x8D => 0x2768 + code - 0x80,
+        0xA8 => 0x2663,
+        0xA9 => 0x2666,
+        0xAA => 0x2665,
+        0xAB => 0x2660,
+        0xAC..=0xB5 => 0x2460 + code - 0xAC,
+        0xD5 => 0x2192,
+        0xD6 | 0xD7 => 0x2194 + code - 0xD6,
+        0xF0 | 0xFF => return None,
+        0xA1..=0xFE => 0x2761 + code - 0xA1,
+        _ => return None,
+    })
+}
+
+/// The text a glyph name stands for: the names of [`glyph_name_to_char`] and
+/// of the symbolic fonts, and the rules of the Adobe Glyph List for the
+/// rest: a suffix after a full stop is dropped, `_` joins the parts of a
+/// ligature, `uni` and `u` spell the code point. Small capitals and old-style
+/// figures read as the plain character.
+fn glyph_name_to_text(name: &str, glyph_set: GlyphSet) -> Option<String> {
+    if let Some(character) = glyph_name_to_char(name)
+        .or_else(|| {
+            let code = symbol_glyph_code(name)?;
+            GlyphSet::Symbol.byte_to_char(code)
+        })
+        .or_else(|| {
+            let code =
+                (glyph_set == GlyphSet::ZapfDingbats).then(|| dingbat_glyph_code(name))??;
+            dingbat_byte_to_char(code)
+        })
+        .or_else(|| code_point_of_name(name))
+    {
+        return Some(character.to_string());
+    }
+    let resolve = |part: &str| glyph_name_to_text(part, glyph_set);
+    if let Some((base, _)) = name.split_once('.') {
+        return resolve(base);
+    }
+    if name.contains('_') {
+        return name.split('_').map(resolve).collect();
+    }
+    match name {
+        "nbspace" | "nonbreakingspace" => return Some(' '.to_string()),
+        "sfthyphen" | "softhyphen" => return Some('\u{AD}'.to_string()),
+        "dotlessj" => return Some('\u{237}'.to_string()),
+        _ => {}
+    }
+    ["small", "oldstyle", "superior", "inferior"]
+        .iter()
+        // One style and no more: a hostile name could hold a million.
+        .find_map(|style| glyph_name_to_char(name.strip_suffix(style)?))
         .map(|character| character.to_string())
-        .unwrap_or_else(|| '\u{FFFD}'.to_string())
+}
+
+/// `uni0041` and `u1F600`.
+fn code_point_of_name(name: &str) -> Option<char> {
+    let digits = match name.strip_prefix("uni") {
+        Some(digits) if digits.len() == 4 => digits,
+        _ => name
+            .strip_prefix('u')
+            .filter(|digits| (4..=6).contains(&digits.len()))?,
+    };
+    let is_hex = digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+    char::from_u32(u32::from_str_radix(digits, 16).ok().filter(|_| is_hex)?)
 }
 
 fn identity_byte_to_char(byte: u8) -> Option<char> {
