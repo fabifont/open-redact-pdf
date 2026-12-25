@@ -590,6 +590,49 @@ fn character_band(character: char) -> Option<(f64, f64)> {
     })
 }
 
+/// The tallest band [`character_band`] gives a letter, in em, and a little
+/// for rounding.
+const TALLEST_LETTER_BAND: f64 = 1.48;
+
+impl Glyph {
+    /// Whether the ink reaches through most of `selection` from bottom to
+    /// top, so that a target cannot cover all of it and only little of the
+    /// box.
+    ///
+    /// True for Latin, Greek and Cyrillic letters and for digits: they are
+    /// at least as high as an "x", in a box that is made for a letter. Also
+    /// for a space, which has no ink to cover. False for punctuation,
+    /// accents and signs, which can be a sliver at the edge of their box,
+    /// for scripts with letters like that, for codes without a character,
+    /// and for fonts of large delimiters, whose box is as high as the
+    /// tallest sign in the font.
+    pub fn ink_fills_selection(&self) -> bool {
+        // Without the signs and combining marks between the letters.
+        let is_letter_or_space = matches!(
+            self.text,
+            ' ' | '\u{A0}'
+                | '0'..='9'
+                | 'A'..='Z'
+                | 'a'..='z'
+                | '\u{C0}'..='\u{D6}'
+                | '\u{D8}'..='\u{F6}'
+                | '\u{F8}'..='\u{24F}'
+                | '\u{386}'
+                | '\u{388}'..='\u{3F5}'
+                | '\u{3F7}'..='\u{481}'
+                | '\u{48A}'..='\u{52F}'
+                | '\u{1E00}'..='\u{1EFF}'
+                | '\u{FB00}'..='\u{FB06}'
+        );
+        let height = |quad: &Quad| {
+            let [bottom, _, _, top] = quad.points;
+            (top.x - bottom.x).hypot(top.y - bottom.y)
+        };
+        let em = height(&self.quad) / (LAYOUT_BAND.1 - LAYOUT_BAND.0);
+        self.has_text && is_letter_or_space && height(&self.selection) <= TALLEST_LETTER_BAND * em
+    }
+}
+
 /// Width, in em, of the layout box of a glyph whose advance width is zero
 /// or negative. Enough for the box to have a direction and to be hit by a
 /// target made from it, and far too little to be seen.
@@ -869,5 +912,93 @@ fn operand_string(operation: &Operation, index: usize) -> PdfResult<&pdf_objects
         _ => Err(PdfError::Corrupt(format!(
             "operand {index} is not a string"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pdf_graphics::Rect;
+
+    use super::{Glyph, GlyphLocation, LAYOUT_BAND, character_band};
+
+    /// A glyph of 10 pt type on a baseline at 0, its selection as high as
+    /// `band`.
+    fn glyph(text: char, has_text: bool, band: (f64, f64)) -> Glyph {
+        let quad = |(bottom, top): (f64, f64)| {
+            Rect {
+                x: 0.0,
+                y: bottom * 10.0,
+                width: 6.0,
+                height: (top - bottom) * 10.0,
+            }
+            .to_quad()
+        };
+        Glyph {
+            text,
+            bbox: quad(LAYOUT_BAND).bounding_rect(),
+            quad: quad(LAYOUT_BAND),
+            selection: quad(band),
+            operation_index: 0,
+            location: GlyphLocation::Direct {
+                operand_index: 0,
+                byte_start: 0,
+                byte_end: 1,
+            },
+            visible: true,
+            width_units: 600.0,
+            advance_units: 600.0,
+            trailing_gap: 0.0,
+            has_text,
+            source_form: None,
+            invocation: Arc::from([]),
+        }
+    }
+
+    #[test]
+    fn letters_and_digits_fill_their_selection_and_signs_do_not() {
+        let fills = |character: char| {
+            let band = character_band(character).unwrap_or(LAYOUT_BAND);
+            glyph(character, true, band).ink_fills_selection()
+        };
+        for character in "aglQ07éÅģſỆжЩλΩ \u{FB03}".chars() {
+            assert!(fills(character), "{character:?}");
+        }
+        for character in "_-.,;:'\"*~^·¨´¸ªº²¯×÷–—’…€ͺ·϶יー一\u{301}\u{483}".chars()
+        {
+            assert!(!fills(character), "{character:?}");
+        }
+    }
+
+    /// More than half of the band, the most `minGlyphOverlap` can ask for,
+    /// lies under a target that covers all of a letter, whichever way it
+    /// comes in. The lowest letter stands on the baseline and is as high as
+    /// the "x" of a font with a small one, 0.4 em. A band above 0.76 em is
+    /// for accents and ascenders, which reach at least 0.6 em.
+    #[test]
+    fn a_target_over_a_whole_letter_covers_more_than_half_of_its_band() {
+        for code in 0x30..=0x1EFF {
+            let Some(character) = char::from_u32(code) else {
+                continue;
+            };
+            let Some((bottom, top)) = character_band(character) else {
+                continue;
+            };
+            if character == '\u{A0}' || !glyph(character, true, (bottom, top)).ink_fills_selection()
+            {
+                continue;
+            }
+            let half = (top - bottom) / 2.0;
+            assert!(top > half, "{character:?} from above");
+            let ink_top = if top > 0.76 { 0.6 } else { 0.4 };
+            assert!(ink_top - bottom > half, "{character:?} from below");
+        }
+    }
+
+    #[test]
+    fn a_letter_of_a_font_of_large_delimiters_does_not_fill_its_selection() {
+        assert!(!glyph('P', true, (-2.96, 0.76)).ink_fills_selection());
+        assert!(!glyph('P', false, LAYOUT_BAND).ink_fills_selection());
     }
 }

@@ -162,8 +162,9 @@ impl Quad {
         (1.0 - left / area).clamp(0.0, 1.0)
     }
 
-    /// The convex outline, or the bounding rectangle's when there is none.
-    fn outline(self) -> [Point; 4] {
+    /// The convex outline, counter-clockwise, or the bounding rectangle's
+    /// when there is none.
+    pub fn outline(self) -> [Point; 4] {
         self.convex_outline()
             .unwrap_or_else(|| self.bounding_rect().to_quad().points)
     }

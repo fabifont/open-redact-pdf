@@ -30,7 +30,12 @@ pub(crate) fn collect_glyph_removals(
     let mut removed = Vec::new();
     let mut output: GlyphRemovalMap = BTreeMap::new();
     for glyph in glyphs {
-        if targets_select_glyph(targets, &glyph.selection, min_glyph_overlap) {
+        if targets_select_glyph(
+            targets,
+            &glyph.selection,
+            glyph.ink_fills_selection(),
+            min_glyph_overlap,
+        ) {
             removed.push(glyph.clone());
             let entry = output.entry(glyph.operation_index).or_default();
             match glyph.location {

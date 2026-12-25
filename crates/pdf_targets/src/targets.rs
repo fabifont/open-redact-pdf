@@ -245,6 +245,7 @@ const MAX_SIDE_BEARING: f64 = 0.05;
 pub fn targets_select_glyph(
     targets: &[&NormalizedPageTarget],
     selection: &Quad,
+    _ink_fills_quad: bool,
     min_glyph_overlap: f64,
 ) -> bool {
     let core = inset(selection, SIDE_BEARING);
@@ -512,6 +513,7 @@ mod tests {
         targets_select_glyph(
             &targets.iter().collect::<Vec<_>>(),
             &quad([0.0, -1.2, 6.0, 8.0]),
+            true,
             min_glyph_overlap,
         )
     }
@@ -548,7 +550,10 @@ mod tests {
         let ink = target(&[[0.67, 0.0, 0.88, 7.2]]);
         for spacing in [0.0, 10.0, 30.0, 300.0] {
             let selection = quad([0.0, -1.2, 2.22 + spacing, 8.0]);
-            assert!(targets_select_glyph(&[&ink], &selection, 0.0), "{spacing}");
+            assert!(
+                targets_select_glyph(&[&ink], &selection, true, 0.0),
+                "{spacing}"
+            );
         }
     }
 
