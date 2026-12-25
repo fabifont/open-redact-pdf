@@ -112,6 +112,8 @@ The main dispatch method. Peeks at the first non-whitespace byte and routes to t
 
 Reads a `/`-prefixed PDF name. Handles `#XX` hex escapes: a `#` followed by two hex digits is decoded to the corresponding byte value. This allows names to contain bytes that would otherwise be syntactically significant (e.g., `/Type#20Name` → `/Type Name`).
 
+The decoded bytes become a `String` through `decode_name` (`serializer.rs`), which the content-stream parser uses too. A name is bytes, and UTF-8 only by convention, so bytes that are not UTF-8 are held as code points of a private block (`U+10FE00` + byte) that the writer turns back into the same bytes. A lossy conversion would fold `/T#E8` and `/T#E9` into one key and lose a resource.
+
 ### `parse_literal_string`
 
 Reads a `(`...`)` string with the following escape handling:

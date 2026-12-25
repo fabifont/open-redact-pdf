@@ -466,24 +466,7 @@ pub fn serialize_value(value: &PdfValue) -> String {
                 number
             }
         }
-        PdfValue::Name(name) => {
-            let mut encoded = String::from("/");
-            for byte in name.bytes() {
-                if byte == b'#'
-                    || byte <= b' '
-                    || byte >= 0x7F
-                    || matches!(
-                        byte,
-                        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-                    )
-                {
-                    encoded.push_str(&format!("#{:02X}", byte));
-                } else {
-                    encoded.push(byte as char);
-                }
-            }
-            encoded
-        }
+        PdfValue::Name(name) => serialize_name(name),
         PdfValue::String(string) => serialize_string(string),
         PdfValue::Array(values) => format!(
             "[{}]",
@@ -497,6 +480,86 @@ pub fn serialize_value(value: &PdfValue) -> String {
         PdfValue::Reference(object_ref) => {
             format!("{} {} R", object_ref.object_number, object_ref.generation)
         }
+    }
+}
+
+/// First code point of the block (in Supplementary Private Use Area B) that
+/// stands for name bytes which are not valid UTF-8: byte `b` is held as
+/// `RAW_NAME_BYTE + b`.
+const RAW_NAME_BYTE: u32 = 0x10_FE00;
+
+/// The text of a name, given its bytes with every `#xx` already resolved.
+///
+/// A name is a sequence of bytes (ISO 32000-1 §7.3.5), UTF-8 only by
+/// convention: font names in a legacy CJK or Latin-1 encoding are common.
+/// Bytes that are not UTF-8 are held as private code points, so two names
+/// that differ stay different and [`serialize_value`] writes back the bytes
+/// that were read. Every parser that builds a [`PdfValue::Name`] or a
+/// dictionary key has to use this function: a resource is found by comparing
+/// the name in a content stream with the key in a dictionary.
+pub fn decode_name(raw: &[u8]) -> String {
+    let mut name = String::with_capacity(raw.len());
+    for chunk in raw.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            if raw_name_byte(character).is_some() {
+                // The file really holds a code point of the block. Taken byte
+                // by byte it cannot be mistaken for a stand-in.
+                let mut buffer = [0; 4];
+                push_raw_name_bytes(&mut name, character.encode_utf8(&mut buffer).as_bytes());
+            } else {
+                name.push(character);
+            }
+        }
+        push_raw_name_bytes(&mut name, chunk.invalid());
+    }
+    name
+}
+
+fn push_raw_name_bytes(name: &mut String, bytes: &[u8]) {
+    name.extend(
+        bytes
+            .iter()
+            .filter_map(|byte| char::from_u32(RAW_NAME_BYTE + u32::from(*byte))),
+    );
+}
+
+/// The byte a code point of the [`RAW_NAME_BYTE`] block stands for.
+fn raw_name_byte(character: char) -> Option<u8> {
+    u32::from(character)
+        .checked_sub(RAW_NAME_BYTE)
+        .and_then(|byte| u8::try_from(byte).ok())
+}
+
+fn serialize_name(name: &str) -> String {
+    let mut encoded = String::from("/");
+    for character in name.chars() {
+        let mut buffer = [0; 4];
+        match raw_name_byte(character) {
+            Some(byte) => push_name_byte(&mut encoded, byte),
+            None => {
+                for byte in character.encode_utf8(&mut buffer).bytes() {
+                    push_name_byte(&mut encoded, byte);
+                }
+            }
+        }
+    }
+    encoded
+}
+
+/// Writes one byte of a name: itself when it is a regular character in
+/// `!`..`~` other than `#`, and `#xx` otherwise (ISO 32000-1 §7.3.5).
+fn push_name_byte(encoded: &mut String, byte: u8) {
+    if byte == b'#'
+        || byte <= b' '
+        || byte >= 0x7F
+        || matches!(
+            byte,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
+    {
+        write!(encoded, "#{byte:02X}").expect("string writes should succeed");
+    } else {
+        encoded.push(byte as char);
     }
 }
 
@@ -535,6 +598,7 @@ pub fn serialize_string(string: &PdfString) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn xref_entry_widths_picks_minimal_field_widths() {
@@ -869,5 +933,35 @@ mod tests {
         assert_eq!(&data[4..8], &[1, 0x12, 0x34, 0]);
         // InObjStm row: type=2, stream_objnum=5, index=3.
         assert_eq!(&data[8..12], &[2, 0, 5, 3]);
+    }
+
+    #[test]
+    fn name_bytes_that_are_not_utf8_keep_their_value() {
+        // Latin-1 "caf\xe9" and "caf\xe8" used to become one name.
+        assert_ne!(decode_name(b"caf\xe9"), decode_name(b"caf\xe8"));
+        assert_eq!(serialize_name(&decode_name(b"caf\xe9")), "/caf#E9");
+        // UTF-8 stays readable in memory.
+        assert_eq!(decode_name(b"caf\xc3\xa9"), "caf\u{e9}");
+        assert_eq!(serialize_name("caf\u{e9}"), "/caf#C3#A9");
+        // A code point of the stand-in block that the file itself holds.
+        let own = "\u{10FEE9}";
+        assert_ne!(decode_name(own.as_bytes()), decode_name(b"\xe9"));
+        assert_eq!(
+            serialize_name(&decode_name(own.as_bytes())),
+            "/#F4#8F#BB#A9"
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn any_name_is_written_with_the_bytes_it_was_read_from(
+            raw in proptest::collection::vec(any::<u8>(), 0..24)
+        ) {
+            let expected: String = raw.iter().fold(String::from("/"), |mut text, byte| {
+                push_name_byte(&mut text, *byte);
+                text
+            });
+            prop_assert_eq!(serialize_name(&decode_name(&raw)), expected);
+        }
     }
 }

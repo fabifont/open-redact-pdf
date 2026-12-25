@@ -4,6 +4,7 @@ use crate::crypto::{BytesKind, StandardSecurityHandler};
 use crate::document::build_document;
 use crate::error::{PdfError, PdfResult};
 use crate::pubsec::{PubSecCredential, open_pubsec};
+use crate::serializer::decode_name;
 use crate::stream::decode_stream;
 use crate::types::{
     ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfStream, PdfString, PdfValue, XrefEntry,
@@ -964,7 +965,7 @@ impl<'a> Cursor<'a> {
                 self.position += 1;
             }
         }
-        Ok(PdfValue::Name(String::from_utf8_lossy(&raw).to_string()))
+        Ok(PdfValue::Name(decode_name(&raw)))
     }
 
     fn parse_literal_string(&mut self) -> PdfResult<PdfValue> {

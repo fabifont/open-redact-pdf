@@ -1,6 +1,6 @@
 use pdf_graphics::{Matrix, Point, Rect};
 use pdf_objects::{
-    PageInfo, PdfError, PdfFile, PdfResult, PdfString, PdfValue, decode_stream,
+    PageInfo, PdfError, PdfFile, PdfResult, PdfString, PdfValue, decode_name, decode_stream,
     document::get_stream,
 };
 use serde::{Deserialize, Serialize};
@@ -282,7 +282,7 @@ impl<'a> ContentParser<'a> {
                 self.position += 1;
             }
         }
-        Ok(PdfValue::Name(String::from_utf8_lossy(&raw).to_string()))
+        Ok(PdfValue::Name(decode_name(&raw)))
     }
 
     fn parse_literal_string(&mut self) -> PdfResult<PdfValue> {
@@ -595,5 +595,22 @@ mod tests {
                 0x00, 0x01, 0x00, 0x02, 0x00, 0x20, 0x00, 0x43, 0xff,
             ]))
         );
+    }
+
+    #[test]
+    fn a_name_matches_the_dictionary_key_with_the_same_bytes() {
+        // The key of a resource comes from the object parser. Neither
+        // spelling here is UTF-8, and the two are one name.
+        let parsed = parse_content_stream(b"/T#E9 24 Tf\n/T\xE9 24 Tf\n/T#E8 24 Tf\n")
+            .expect("should parse names");
+        let names: Vec<_> = parsed
+            .operations
+            .iter()
+            .map(|operation| operation.operands[0].as_name().unwrap())
+            .collect();
+        assert_eq!(names[0], pdf_objects::decode_name(b"T\xE9"));
+        assert_eq!(names[0], names[1]);
+        assert_ne!(names[0], names[2]);
+        assert_eq!(serialize_value(&parsed.operations[0].operands[0]), "/T#E9");
     }
 }
