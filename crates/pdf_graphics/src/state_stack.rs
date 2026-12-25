@@ -1,32 +1,23 @@
 /// The `q` / `Q` save stack every content-stream walker uses, whatever
 /// state that walker tracks.
 ///
-/// The one question the walkers used to answer separately is what an
-/// unmatched `Q` does. [`StateStack::resetting_to`] records the answer the
-/// content-stream walkers give today, a jump back to a fixed state;
-/// [`StateStack::new`] leaves the current state alone, which is what
-/// renderers do (PDF 32000-1 § 8.4.2).
+/// Each content stream gets a stack of its own, a Form XObject included, so
+/// a stream can only restore what it saved itself. An unmatched `Q` is not
+/// legal (ISO 32000-1 8.4.2). Ghostscript, poppler and pdf.js all ignore it,
+/// and so does this stack.
 #[derive(Debug, Clone)]
 pub struct StateStack<T> {
     saved: Vec<T>,
-    underflow: Option<T>,
 }
 
-impl<T: Clone> StateStack<T> {
-    /// An empty stack on which an unmatched `Q` changes nothing.
+impl<T> StateStack<T> {
     pub fn new() -> Self {
-        Self {
-            saved: Vec::new(),
-            underflow: None,
-        }
+        Self { saved: Vec::new() }
     }
 
-    /// An empty stack on which an unmatched `Q` yields `state`.
-    pub fn resetting_to(state: T) -> Self {
-        Self {
-            saved: Vec::new(),
-            underflow: Some(state),
-        }
+    /// The same as [`StateStack::new`]; `state` is not used.
+    pub fn resetting_to(_state: T) -> Self {
+        Self::new()
     }
 
     /// `q`: saves `state`.
@@ -36,11 +27,11 @@ impl<T: Clone> StateStack<T> {
 
     /// `Q`: the state to restore, or `None` when the current one stays.
     pub fn pop(&mut self) -> Option<T> {
-        self.saved.pop().or_else(|| self.underflow.clone())
+        self.saved.pop()
     }
 }
 
-impl<T: Clone> Default for StateStack<T> {
+impl<T> Default for StateStack<T> {
     fn default() -> Self {
         Self::new()
     }
@@ -51,22 +42,14 @@ mod tests {
     use super::StateStack;
 
     #[test]
-    fn restores_in_reverse_order() {
+    fn restores_in_reverse_order_and_ignores_an_unmatched_restore() {
         let mut stack = StateStack::new();
         stack.push(1);
         stack.push(2);
         assert_eq!(stack.pop(), Some(2));
         assert_eq!(stack.pop(), Some(1));
-    }
-
-    #[test]
-    fn underflow_keeps_the_current_state_unless_a_reset_was_asked_for() {
-        assert_eq!(StateStack::<i32>::new().pop(), None);
-
-        let mut resetting = StateStack::resetting_to(0);
-        resetting.push(1);
-        assert_eq!(resetting.pop(), Some(1));
-        assert_eq!(resetting.pop(), Some(0));
-        assert_eq!(resetting.pop(), Some(0));
+        assert_eq!(stack.pop(), None);
+        stack.push(3);
+        assert_eq!(stack.pop(), Some(3));
     }
 }

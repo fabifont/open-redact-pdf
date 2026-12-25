@@ -120,6 +120,10 @@ The rule is simple: **always pre-multiply when applying `cm`**.
 
 The `q` operator saves a snapshot of the graphics state. `Q` restores it.
 
+Every content-stream walker keeps its snapshots in a `StateStack` (`pdf_graphics`). An unmatched `Q` changes nothing, which is what Ghostscript, poppler and pdf.js do, and each Form XObject gets a stack of its own.
+
+One case has no common answer: `q` and `Q` inside `BT … ET`, which the specification does not allow. After the `Q`, pdf.js returns to the text position saved by `q`, Ghostscript and poppler go on from the current one. The engine does what pdf.js does.
+
 In `pdf_text`, the full text state is saved alongside the CTM because the PDF specification includes the text state as part of the graphics state:
 
 ```rust
