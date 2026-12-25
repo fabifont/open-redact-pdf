@@ -334,7 +334,7 @@ pub fn normalize_plan(
                     height,
                 }
                 .normalize();
-                validate_rect(page_index, rect, page_sizes)?;
+                validate_extent(rect)?;
                 NormalizedPageTarget {
                     page_index,
                     quads: vec![rect.to_quad()],
@@ -351,7 +351,7 @@ pub fn normalize_plan(
                 validate_page(page_index, page_sizes)?;
                 validate_label(label.as_deref(), plan_mode)?;
                 let quad = Quad { points };
-                validate_rect(page_index, quad.bounding_rect(), page_sizes)?;
+                validate_extent(quad.bounding_rect())?;
                 NormalizedPageTarget {
                     page_index,
                     quads: vec![quad],
@@ -380,7 +380,7 @@ pub fn normalize_plan(
                 for quad in &quads[1..] {
                     bounds = bounds.union(&quad.bounding_rect());
                 }
-                validate_rect(page_index, bounds, page_sizes)?;
+                validate_extent(bounds)?;
                 NormalizedPageTarget {
                     page_index,
                     quads,
@@ -443,26 +443,20 @@ fn validate_label(label: Option<&str>, plan_mode: Option<RedactionMode>) -> PdfR
     Ok(())
 }
 
-fn validate_rect(
-    page_index: usize,
-    rect: Rect,
-    page_sizes: &[pdf_graphics::Size],
-) -> PdfResult<()> {
-    let size = page_sizes[page_index];
-    let page_rect = Rect {
-        x: 0.0,
-        y: 0.0,
-        width: size.width,
-        height: size.height,
-    };
+/// A target may lie outside the page: what it covers there is removed too,
+/// and the apply says so in a warning.
+fn validate_extent(rect: Rect) -> PdfResult<()> {
+    if ![rect.x, rect.y, rect.max_x(), rect.max_y()]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return Err(PdfError::Parse(
+            "redaction target coordinates must be finite".to_string(),
+        ));
+    }
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return Err(PdfError::Parse(
             "redaction target dimensions must be positive".to_string(),
-        ));
-    }
-    if !page_rect.intersects(&rect) {
-        return Err(PdfError::Parse(
-            "redaction target does not intersect the page bounds".to_string(),
         ));
     }
     Ok(())
@@ -556,6 +550,29 @@ mod tests {
         let between = quad([2.0, 15.0, 5.0, 5.0]);
         assert!(!group.intersects_quad(&between));
         assert!(!group.intersects_rect(&between.bounding_rect()));
+    }
+
+    #[test]
+    fn targets_outside_the_page_normalize_and_broken_ones_do_not() {
+        let plan = |x: f64, width: f64| RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x,
+                y: 0.0,
+                width,
+                height: 10.0,
+                label: None,
+            }],
+            ..Default::default()
+        };
+        let sizes = [Size {
+            width: 100.0,
+            height: 100.0,
+        }];
+        assert!(normalize_plan(plan(-50.0, 10.0), &sizes).is_ok());
+        assert!(normalize_plan(plan(0.0, 0.0), &sizes).is_err());
+        assert!(normalize_plan(plan(f64::NAN, 10.0), &sizes).is_err());
+        assert!(normalize_plan(plan(0.0, f64::INFINITY), &sizes).is_err());
     }
 
     #[test]

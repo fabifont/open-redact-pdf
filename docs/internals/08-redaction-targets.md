@@ -47,7 +47,7 @@ Anonymising several distinct values in one pass is the reason the field is per t
 User-facing `RedactionPlan` values are converted to `NormalizedRedactionPlan` before any engine work begins. Normalization:
 
 - Validates page indices against the document page count.
-- Validates that `Rect` dimensions are positive and finite.
+- Validates that every target is finite and has a positive extent. It need not lie on the page.
 - Validates that `min_glyph_overlap` is between 0 and 0.5.
 - Validates that `QuadGroup` lists are non-empty.
 - Converts each `Rect` to a single-quad `NormalizedPageTarget` (four corners derived from x, y, width, height).
@@ -85,6 +85,10 @@ Image masking still clips each target quad to its bounding box before mapping it
 By default any contact selects, with one exception: the outer twentieth of the advance at either end does not count. That is the white space a letter keeps beside its strokes, and without the exception a box around one word would take the first letter of the next as soon as it was a hair too wide. There is no such allowance above and below, since an underscore or a macron is a sliver of ink at the very edge of the quad. Checked against 4,051 glyphs of 16 AFM files: a box drawn tightly around the ink still selects all but one of the glyphs it selected before, a tie accent whose ink lies almost entirely outside its own advance.
 
 The plan option `minGlyphOverlap` asks for more: the targets of the page must together cover that share of the quad's area, from 0 to 0.5. `Quad::covered_fraction` measures it exactly, by cutting every target out of the quad and adding up what is left, so overlapping targets do not count twice. It exists for hand-drawn boxes: with 10 pt type on 11 pt leading, a box 2 pt too tall on each side grazes the rows above and below. The default does not spare them, because the engine cannot tell a graze from a deliberate box around a comma, and removing too much is the mistake that does not leak.
+
+### Targets outside the page
+
+A target may lie outside the visible area. Search finds text there, since it is in the file and any extractor prints it, and one such match must not stop the rest of the plan. The target is applied like any other and the report carries a warning. Another warning counts the characters that stay outside the visible area of a touched page.
 
 ## 5. The three redaction modes
 

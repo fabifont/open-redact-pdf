@@ -103,6 +103,13 @@ export default function ({ writeFixture }) {
   page("user-unit-third.pdf", { page: { UserUnit: 3 } });
   page("user-unit-rotate-crop.pdf", { page: { UserUnit: 2, Rotate: 90, CropBox } });
 
+  // A second "Rossi" lies below the crop box, followed by text no target
+  // names.
+  page("text-outside-crop.pdf", {
+    page: { CropBox },
+    contents: [`${PAGE_CONTENT}BT /F1 12 Tf 30 10 Td (Rossi hidden margin) Tj ET\n`],
+  });
+
   page("annots-indirect.pdf", {
     page: { Annots: ref(8) },
     extra: [{ id: 8, value: [ref(7)] }],

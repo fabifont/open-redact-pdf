@@ -60,7 +60,8 @@ Normalization is handled by `pdf_targets`.
 The normalization layer:
 
 - validates page indices
-- rejects empty or non-intersecting targets
+- rejects empty targets and coordinates that are not finite
+- accepts targets outside the visible page; the apply removes what they cover and adds a warning
 - rejects a `minGlyphOverlap` outside 0 to 0.5
 - converts rectangles to canonical quads
 - preserves quad groups as independent geometry regions

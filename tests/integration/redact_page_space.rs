@@ -19,7 +19,7 @@
 
 mod common;
 
-use common::{assert_redacted, fixture, rect};
+use common::{assert_redacted, fixture, rect, search_targets};
 use open_redact_pdf::{
     ApplyReport, PdfDocument, PdfError, Point, RedactionMode, RedactionPlan, RedactionTarget,
 };
@@ -410,4 +410,47 @@ fn min_glyph_overlap_is_range_checked() {
         assert!(matches!(error, PdfError::UnsupportedOption(_)), "{error}");
         assert!(error.to_string().contains("minGlyphOverlap"), "{error}");
     }
+}
+
+#[test]
+fn a_match_outside_the_visible_area_is_removed_with_a_warning() {
+    // The second "Rossi" is on a baseline 20 pt below the visible area.
+    let original = fixture("text-outside-crop.pdf");
+    let targets = search_targets(&original, "Rossi");
+    assert_eq!(targets.len(), 2);
+    let redacted = assert_redacted(
+        &original,
+        erase(targets),
+        "Rossi",
+        &["Pay Mario", "4711 today", "hidden margin"],
+    );
+    let warnings = &redacted.report.warnings;
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("target 1 lies outside the visible page area")),
+        "{warnings:?}"
+    );
+    // "hiddenmargin" is twelve letters.
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("12 character(s) outside the visible page area")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn text_that_stays_outside_the_visible_area_is_reported() {
+    let (report, saved) = apply(
+        "text-outside-crop.pdf",
+        erase(vec![rect(0, 87.9, 170.0, 33.0, 9.0)]),
+    );
+    assert_eq!(count(&saved, "Rossi hidden margin"), 1);
+    // "Rossihiddenmargin" is seventeen letters. The warning must not quote
+    // them.
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains("17 character(s)"));
+    assert!(!report.warnings[0].contains("margin"));
 }
