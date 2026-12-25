@@ -1,10 +1,12 @@
 //! Shared by the `redact_<area>` test binaries.
 #![allow(dead_code)] // Each binary uses its own part of this module.
 
-use open_redact_pdf::{ApplyReport, PdfDocument, RedactionPlan, RedactionTarget, TextMatch};
+use open_redact_pdf::{
+    ApplyReport, GlyphInfo, PdfDocument, RedactionPlan, RedactionTarget, TextMatch,
+};
 use pdf_objects::{PdfObject, PdfValue, decode_stream, parse_pdf};
 
-/// How far a neighbour's corner may move, in points.
+/// How far a surviving glyph's corner may move, in points.
 const NEIGHBOUR_TOLERANCE: f64 = 0.05;
 
 pub fn fixture(name: &str) -> Vec<u8> {
@@ -54,11 +56,15 @@ pub struct Redacted {
 ///   the engine extracts it from no page;
 /// - each of `neighbours` is found as often as before, with every corner
 ///   within 0.05 pt of where it was;
+/// - the glyphs that went spell `word` and nothing else, once per place it
+///   was found or more often (an invisible or doubled copy may go too), and
+///   every other glyph is still there and in its place;
 /// - the file opens again and every page extracts.
 ///
 /// `word` has to be extractable before the apply and must not be part of a
-/// neighbour or appear anywhere else in the document. Use a mode that
-/// holds positions: strip mode moves neighbours by design.
+/// neighbour or appear anywhere else in the document. The plan has to target
+/// `word` alone; spaces beside it may go with it. Use a mode that holds
+/// positions: strip mode moves neighbours by design.
 pub fn assert_redacted(
     original: &[u8],
     plan: RedactionPlan,
@@ -66,8 +72,10 @@ pub fn assert_redacted(
     neighbours: &[&str],
 ) -> Redacted {
     let mut document = PdfDocument::open(original).expect("the original should open");
+    let occurrences = find(&document, word).len();
+    let glyphs_before = glyphs(&document);
     assert!(
-        !find(&document, word).is_empty(),
+        occurrences > 0,
         "{word:?} is not in the original, so its absence would prove nothing"
     );
     let before: Vec<_> = neighbours
@@ -105,7 +113,88 @@ pub fn assert_redacted(
             assert_same_place(neighbour, old, new);
         }
     }
+    assert_only_word_removed(
+        &glyphs_before,
+        &glyphs(&reopened),
+        word,
+        occurrences,
+        report.overlay_labels_applied > 0,
+    );
     Redacted { report, saved }
+}
+
+/// Every glyph of each page, in the order the content streams draw them.
+fn glyphs(document: &PdfDocument) -> Vec<Vec<GlyphInfo>> {
+    (0..document.page_count())
+        .map(|page_index| {
+            document
+                .page_glyphs(page_index)
+                .unwrap_or_else(|error| panic!("page {page_index} does not extract: {error}"))
+        })
+        .collect()
+}
+
+/// Fails unless `after` is `before` with whole copies of `word` taken out.
+/// That a search no longer finds `word` does not say so: it finds nothing
+/// either when a shifted box took three of its six letters.
+fn assert_only_word_removed(
+    before: &[Vec<GlyphInfo>],
+    after: &[Vec<GlyphInfo>],
+    word: &str,
+    occurrences: usize,
+    labelled: bool,
+) {
+    let mut removed = String::new();
+    for (page_index, (before, after)) in before.iter().zip(after).enumerate() {
+        let mut survivors = after.iter().peekable();
+        for glyph in before {
+            if survivors
+                .next_if(|survivor| is_same_glyph(glyph, survivor))
+                .is_none()
+            {
+                removed.push_str(&glyph.text);
+            }
+        }
+        // An overlay label is drawn after everything the page had.
+        assert!(
+            labelled || survivors.peek().is_none(),
+            "page {page_index} shows a glyph that is new, or not where it was"
+        );
+    }
+    let (letters, gone) = (sorted_letters(word), sorted_letters(&removed));
+    let copies = gone.len() / letters.len();
+    let mut expected = letters.repeat(copies);
+    expected.sort_unstable();
+    assert!(
+        copies >= occurrences && gone == expected,
+        "the removed glyphs are {removed:?}, not {occurrences} time(s) {word:?}"
+    );
+}
+
+fn is_same_glyph(old: &GlyphInfo, new: &GlyphInfo) -> bool {
+    old.text == new.text
+        && old.quad.points.iter().zip(&new.quad.points).all(|(a, b)| {
+            (a.x - b.x).abs() <= NEIGHBOUR_TOLERANCE && (a.y - b.y).abs() <= NEIGHBOUR_TOLERANCE
+        })
+}
+
+/// The characters of `text` without spaces, case or Latin ligatures, which
+/// search does not tell apart either or will not.
+fn sorted_letters(text: &str) -> Vec<char> {
+    let mut letters = Vec::new();
+    for character in text.chars().filter(|character| !character.is_whitespace()) {
+        match character {
+            '\u{FB00}' => letters.extend("ff".chars()),
+            '\u{FB01}' => letters.extend("fi".chars()),
+            '\u{FB02}' => letters.extend("fl".chars()),
+            '\u{FB03}' => letters.extend("ffi".chars()),
+            '\u{FB04}' => letters.extend("ffl".chars()),
+            '\u{FB05}' | '\u{FB06}' => letters.extend("st".chars()),
+            _ => letters.extend(character.to_lowercase()),
+        }
+    }
+    letters.sort_unstable();
+    letters
 }
 
 /// Fails when `word` is in any string, any decoded stream, or the text any
