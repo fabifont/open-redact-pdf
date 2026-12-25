@@ -483,8 +483,9 @@ fn is_large_operator(character: char) -> bool {
 }
 
 /// `None` for a character outside the Latin text repertoire. The figures
-/// are rounded up from the outlines of 48 Latin text fonts (Helvetica,
-/// Times and Courier clones, DejaVu, Noto, Palatino and others).
+/// come from the outlines of 98 Latin text fonts (Helvetica, Times and
+/// Courier clones, DejaVu, Noto, Palatino, programming fonts and others).
+/// Ink that still sticks out does so by less than 0.1 em, swashes aside.
 fn character_band(character: char) -> Option<(f64, f64)> {
     const TAIL: f64 = -0.24;
     const TALL: f64 = 0.76;
@@ -496,12 +497,18 @@ fn character_band(character: char) -> Option<(f64, f64)> {
         'a' | 'c' | 'e' | 'm' | 'n' | 'o' | 'r' | 's' | 'u' | 'v' | 'w' | 'x' | 'z' | '.' | ':'
         | '+' | '-' | '<' | '=' | '>' | '~' => LAYOUT_BAND,
         'g' | 'p' | 'q' | 'y' => (TAIL, high),
+        // An italic f has a tail.
+        'f' => (-0.28, TALL),
         ',' | ';' => (-0.18, high),
-        'j' | 'J' | 'Q' | '(' | ')' | '[' | ']' | '{' | '|' | '}' | '@' => (TAIL, TALL),
-        '$' | '/' => (-0.15, TALL),
+        'j' | 'J' | 'Q' | '(' | ')' | '[' | ']' | '{' | '}' | '@' => (TAIL, TALL),
+        '|' => (-0.28, 0.96),
+        '$' => (-0.15, 0.88),
+        '/' => (-0.15, TALL),
         // Underlines are drawn at very different depths.
         '_' | '\u{2017}' => (-0.35, high),
         '!'..='~' => (low, TALL),
+        // An accent on top of an ascender.
+        'ĥ' | 'ĺ' => (low, 1.02),
         '\u{A1}'..='\u{17F}' => (
             // Cedillas and commas below reach 0.34 em.
             if LOW_LETTERS.contains(character) {
