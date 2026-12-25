@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use crate::display::PendingTextItem;
-use crate::font::scope::{ResourceScopes, SelectedFont};
+use crate::font::scope::{ResourceScopes, ScopedFont, SelectedFont, descent_ascent};
 use crate::font::{decode_font_glyphs, resolved_entry};
 use crate::text::{ExtractedPageText, Glyph, GlyphLocation, InvocationPath};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
@@ -424,6 +424,81 @@ impl TextContext {
 /// tallest letters so that the boxes of adjacent rows stay apart.
 const LAYOUT_BAND: (f64, f64) = (-0.12, 0.68);
 
+/// Ink of a character this module knows nothing about: other scripts,
+/// symbols, and codes without a character.
+const UNKNOWN_BAND: (f64, f64) = (-0.3, 1.0);
+
+/// The vertical extent a glyph's ink can have, in em from the baseline. It
+/// always contains [`LAYOUT_BAND`].
+///
+/// It is told by the character, because one band for the whole font would
+/// have to hold the tallest accent and the lowest tail, and a target would
+/// then remove letters of the rows above and below that it does not touch.
+fn ink_band(text: &str, font: &ScopedFont) -> (f64, f64) {
+    let mut band = LAYOUT_BAND;
+    let mut cover = |(bottom, top): (f64, f64)| {
+        band = (band.0.min(bottom), band.1.max(top));
+    };
+    let mut unknown = text.is_empty();
+    for character in text.chars() {
+        match character_band(character) {
+            Some(known) => cover(known),
+            None => unknown = true,
+        }
+    }
+    if unknown {
+        cover(UNKNOWN_BAND);
+        if let Some(metrics) = descent_ascent(&font.font) {
+            cover(metrics);
+        }
+    }
+    if let Some(tall) = font.tall_ink {
+        cover(tall);
+    }
+    band
+}
+
+/// Accented and special letters from U+00A1 to U+017F that go below the
+/// baseline.
+const LOW_LETTERS: &str = "¡¦§µ¶¸¿ÇßçýþÿĄąĘęĜĝĞğĠġĢģĮį\u{132}\u{133}ĴĵĶķĻļŅņŊŋŖŗŞşŢţŲųŶŷſ";
+
+/// `None` for a character outside the Latin text repertoire. The figures
+/// are rounded up from the outlines of 48 Latin text fonts (Helvetica,
+/// Times and Courier clones, DejaVu, Noto, Palatino and others).
+fn character_band(character: char) -> Option<(f64, f64)> {
+    const TAIL: f64 = -0.24;
+    const TALL: f64 = 0.76;
+    let (low, high) = LAYOUT_BAND;
+    Some(match character {
+        ' ' | '\u{A0}' | '\u{AD}' | '\u{2000}'..='\u{200B}' | '\u{2010}'..='\u{2015}' => {
+            LAYOUT_BAND
+        }
+        'a' | 'c' | 'e' | 'm' | 'n' | 'o' | 'r' | 's' | 'u' | 'v' | 'w' | 'x' | 'z' | '.' | ':'
+        | '+' | '-' | '<' | '=' | '>' | '~' => LAYOUT_BAND,
+        'g' | 'p' | 'q' | 'y' => (TAIL, high),
+        ',' | ';' => (-0.18, high),
+        'j' | 'J' | 'Q' | '(' | ')' | '[' | ']' | '{' | '|' | '}' | '@' => (TAIL, TALL),
+        '$' | '/' => (-0.15, TALL),
+        // Underlines are drawn at very different depths.
+        '_' | '\u{2017}' => (-0.35, high),
+        '!'..='~' => (low, TALL),
+        '\u{A1}'..='\u{17F}' => (
+            // Cedillas and commas below reach 0.34 em.
+            if LOW_LETTERS.contains(character) {
+                -0.34
+            } else {
+                low
+            },
+            if character.is_uppercase() { 1.0 } else { 0.86 },
+        ),
+        '\u{1E00}'..='\u{1EFF}' => (-0.34, 1.1),
+        '\u{2018}'..='\u{201F}' | '\u{2020}'..='\u{2026}' | '\u{20AC}' => (TAIL, TALL),
+        // Combining marks go above a capital or below a tail.
+        '\u{300}'..='\u{36F}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' => (-0.5, 1.2),
+        _ => return None,
+    })
+}
+
 /// Width, in em, of the layout box of a glyph whose advance width is zero
 /// or negative. Enough for the box to have a direction and to be hit by a
 /// target made from it, and far too little to be seen.
@@ -457,6 +532,7 @@ fn place_glyph(
     text_state: &RuntimeTextState,
     width_units: f64,
     advance: f64,
+    ink_band: (f64, f64),
     text_to_page: Matrix,
 ) -> GlyphBoxes {
     let em_height = text_state.font_size;
@@ -494,7 +570,7 @@ fn place_glyph(
     let gap = (advance - layout_extent.1 * em_width) * if em_width < 0.0 { -1.0 } else { 1.0 };
     GlyphBoxes {
         quad: page_quad(layout_extent, LAYOUT_BAND),
-        selection: with_min_extent(page_quad(selection_extent, LAYOUT_BAND)),
+        selection: with_min_extent(page_quad(selection_extent, ink_band)),
         trailing_gap: gap.max(0.0) * text_to_page.a.hypot(text_to_page.b),
     }
 }
@@ -546,7 +622,7 @@ fn show_text(
     let item_glyph_start = context.glyphs.len();
     let mut item_quad: Option<Rect> = None;
     let mut item_text = String::new();
-    let decoded_glyphs = decode_font_glyphs(font, &string.0)?;
+    let decoded_glyphs = decode_font_glyphs(&font.font, &string.0)?;
 
     for decoded in decoded_glyphs {
         let spacing = text_state.character_spacing
@@ -565,7 +641,13 @@ fn show_text(
             .text_matrix
             .multiply(ctm)
             .multiply(page_transform);
-        let boxes = place_glyph(text_state, decoded.width_units, advance, text_to_page);
+        let boxes = place_glyph(
+            text_state,
+            decoded.width_units,
+            advance,
+            ink_band(&decoded.text, font),
+            text_to_page,
+        );
         let bbox = boxes.quad.bounding_rect();
         item_quad = Some(match item_quad {
             Some(existing) => existing.union(&bbox),

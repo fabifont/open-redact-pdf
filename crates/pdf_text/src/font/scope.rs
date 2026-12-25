@@ -7,14 +7,30 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use crate::font::{LoadedFont, load_single_font};
+use crate::font::{LoadedFont, load_single_font, resolved_entry};
 use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
 
 /// A font as the graphics state holds it: the font itself and not its
 /// resource name, because the same name can mean another font in a Form. A
 /// font that cannot be loaded is held as its error, which is raised when
 /// text is shown with it.
-pub(crate) type SelectedFont = Rc<PdfResult<LoadedFont>>;
+pub(crate) type SelectedFont = Rc<PdfResult<ScopedFont>>;
+
+#[derive(Debug)]
+pub(crate) struct ScopedFont {
+    pub(crate) font: LoadedFont,
+    /// The lowest and highest ink of the font, in em, when its descriptor
+    /// says that glyphs reach far out of the usual band.
+    pub(crate) tall_ink: Option<(f64, f64)>,
+}
+
+/// A `/FontBBox` that goes beyond this, in em, belongs to a font of large
+/// delimiters and integrals and not to a text font. Text fonts for Latin,
+/// Greek and Cyrillic stay well within it, stacked accents included.
+const USUAL_FONT_BBOX: (f64, f64) = (-1.0, 1.5);
+
+/// The same for `/Descent` and `/Ascent`, which text fonts set tighter.
+const USUAL_DESCENT_ASCENT: (f64, f64) = (-0.5, 1.2);
 
 /// The resource dictionaries of the page and of the Forms being drawn,
 /// innermost last, and the fonts loaded from them so far.
@@ -106,12 +122,79 @@ impl<'a> ResourceScopes<'a> {
             Ok(dict) => self
                 .fonts
                 .entry(std::ptr::from_ref(dict))
-                .or_insert_with(|| Rc::new(load_single_font(file, dict)))
+                .or_insert_with(|| {
+                    Rc::new(load_single_font(file, dict).map(|font| ScopedFont {
+                        tall_ink: tall_ink(font_bbox(file, dict), descent_ascent(&font)),
+                        font,
+                    }))
+                })
                 .clone(),
             Err(PdfError::MissingObject(_)) => Rc::new(Err(PdfError::Unsupported(format!(
                 "the font that resource /{name} selects is not in the file"
             )))),
             Err(error) => Rc::new(Err(error)),
         }
+    }
+}
+
+fn tall_ink(bbox: Option<(f64, f64)>, metrics: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    let bbox = bbox.filter(|bbox| reaches_beyond(*bbox, USUAL_FONT_BBOX));
+    let metrics = metrics.filter(|band| reaches_beyond(*band, USUAL_DESCENT_ASCENT));
+    match (bbox, metrics) {
+        (Some(bbox), Some(metrics)) => Some((bbox.0.min(metrics.0), bbox.1.max(metrics.1))),
+        (bbox, metrics) => bbox.or(metrics),
+    }
+}
+
+/// `/Descent` and `/Ascent` in em. Some producers write the descent without
+/// its sign.
+pub(crate) fn descent_ascent(font: &LoadedFont) -> Option<(f64, f64)> {
+    let (ascent, descent) = match font {
+        LoadedFont::Simple(font) => (font.ascent, font.descent),
+        LoadedFont::Composite(font) => (font.ascent, font.descent),
+    };
+    if ascent.is_none() && descent.is_none() {
+        return None;
+    }
+    Some((
+        -descent.unwrap_or(0.0).abs() / 1000.0,
+        ascent.unwrap_or(0.0) / 1000.0,
+    ))
+}
+
+fn reaches_beyond(band: (f64, f64), usual: (f64, f64)) -> bool {
+    band.0 < usual.0 || band.1 > usual.1
+}
+
+/// Bottom and top of the descriptor's `/FontBBox`, in em. A Type0 font has
+/// its descriptor on the descendant.
+fn font_bbox(file: &PdfFile, dict: &PdfDictionary) -> Option<(f64, f64)> {
+    let holder = match resolved_entry(file, dict, "DescendantFonts").and_then(PdfValue::as_array) {
+        Some(descendants) => file.resolve_dict(descendants.first()?).ok()?,
+        None => dict,
+    };
+    let descriptor = file.resolve_dict(holder.get("FontDescriptor")?).ok()?;
+    let [_, bottom, _, top] = resolved_entry(file, descriptor, "FontBBox")?.as_array()? else {
+        return None;
+    };
+    let em = |value| Some(file.resolve(value).ok()?.as_number()? / 1000.0);
+    let (bottom, top) = (em(bottom)?, em(top)?);
+    Some((bottom.min(top), bottom.max(top)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tall_ink;
+
+    #[test]
+    fn only_a_font_that_reaches_far_out_widens_the_band() {
+        // Arial: bounding box and metrics of a text font.
+        assert_eq!(tall_ink(Some((-0.325, 1.04)), Some((-0.212, 0.905))), None);
+        // CMEX10 as pdfTeX describes it, whole and without one of the two.
+        let (bbox, metrics) = (Some((-2.96, 0.772)), Some((-0.6, 0.04)));
+        assert_eq!(tall_ink(bbox, metrics), Some((-2.96, 0.772)));
+        assert_eq!(tall_ink(bbox, None), bbox);
+        assert_eq!(tall_ink(None, metrics), metrics);
+        assert_eq!(tall_ink(None, None), None);
     }
 }

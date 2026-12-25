@@ -142,6 +142,11 @@ advance = ((width_units / 1000.0) * font_size + char_spacing + word_spacing_if_s
 
 `quad` covers the band from 12% below to 68% above the baseline. The band keeps the boxes of adjacent rows apart without needing the font's metrics.
 
+`selection` is as high as the ink can be. `ink_band` tells the height by the character: the tail of a `g` reaches 24% below the baseline, a capital 76% above it, an accented capital 100%, an underscore 35% below. The figures were rounded up from the outlines of 48 Latin text fonts. One band for the whole font would have to hold all of these, and a target would then remove letters from the rows above and below. Two cases get more:
+
+- A character outside the Latin repertoire, or a code without a character, gets 30% below to 100% above, widened to the font's `/Descent` and `/Ascent` when they are known.
+- Every glyph of a font with an unusual depth or height gets the font's whole extent. That is a `/FontBBox` beyond -1.0 or 1.5 em, or a `/Descent` or `/Ascent` beyond -0.5 or 1.2 em. The integrals of the TeX font CMEX10 hang 2.2 em below the baseline.
+
 The signs of the font size and of `Tz` are kept. A negative size turns the glyph around, so its box lies on the other side of the origin, and the first edge of `quad` still runs in the writing direction.
 
 An advance width of zero or less says nothing about the ink. Accents have one, and so do fonts that leave all movement to `TJ`. Such a glyph gets a hairline `quad` that ends at its origin, which has a direction and can be hit by a target made from it, and a wide `selection`. A selection box also has a minimum extent of 0.1 pt in page space, so text of size 0 can be removed: it draws nothing, but other readers still extract it.
@@ -257,7 +262,7 @@ All other operators are ignored. Unknown operators do not produce errors; conten
 
 **`q`/`Q` save and restore text state.** The PDF specification (ISO 32000-1 §8.4.2) includes the text state parameters as part of the graphics state saved by `q` and restored by `Q`. Not saving them means a font or size change inside a `q`/`Q` block leaks out, or a font set before `q` is lost after `Q`. Either corruption produces wrong glyphs or missing text in extraction output.
 
-**80%/12% heuristic for ascent/descent.** The geometrically correct approach would parse the font's `hhea`, `OS/2`, or `FontBBox` entries and use actual ascender/descender values. This is complex, requires handling multiple font formats (Type1, TrueType, CFF), and has a high implementation cost relative to MVP goals. The heuristic produces bounding boxes that are correct enough for search intersection and redaction coverage without false overlaps into adjacent lines for normal body text.
+**A fixed band for layout, a band by character for removal.** Line clustering and search need boxes that stay apart, and removal needs boxes that miss no ink. No single band does both. The figures for removal were measured on common Latin text fonts, not on the embedded font program, which is not parsed.
 
 **The text state holds a font and not a name.** A name means something only inside one resource dictionary. Looking it up again inside a Form gives another font, other widths, and a target that misses the text.
 

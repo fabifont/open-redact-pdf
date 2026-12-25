@@ -77,8 +77,9 @@ pub struct Glyph {
     /// negative gets a hairline that ends at its origin.
     pub quad: Quad,
     /// The region redaction tests against the targets. It covers `quad`,
-    /// always has an area, and is wider than `quad` where the advance width
-    /// says nothing about the ink.
+    /// always has an area, is as high as the ink of its character can be,
+    /// and is wider than `quad` where the advance width says nothing about
+    /// the ink.
     pub selection: Quad,
     pub operation_index: usize,
     pub location: GlyphLocation,

@@ -279,3 +279,46 @@ fn text_below_the_nesting_limit_is_refused_and_not_skipped() {
         "unsupported feature: Form XObjects nested more than 16 deep"
     );
 }
+
+/// Each strip lies outside -0.12 to 0.68 em, on ink of the word alone: an
+/// underscore about 0.2 em deep, the tails of "gyp", the tops of "HEB".
+#[test]
+fn ink_outside_the_layout_band_is_removed() {
+    let original = fixture("ink-outside-the-band.pdf");
+    for (word, target) in [
+        ("____", rect(0, 91.5, 235.7, 43.6, 0.8)),
+        ("gyp", rect(0, 91.5, 216.0, 31.4, 1.4)),
+        ("HEB", rect(0, 91.5, 213.8, 40.3, 0.5)),
+    ] {
+        assert_redacted(&original, plan(vec![target]), word, &["Dock", "Nine"]);
+    }
+}
+
+/// The rows are one font size apart. A target as high as the capitals
+/// leaves the tails above it and the capitals below it alone.
+#[test]
+fn a_selection_box_does_not_reach_into_a_tight_row() {
+    assert_redacted(
+        &fixture("ink-outside-the-band.pdf"),
+        plan(vec![word_box(41.12, 0.0, 200.0)]),
+        "HEB",
+        &["gyp", "Dock", "Nine"],
+    );
+    assert_redacted(
+        &fixture("ink-outside-the-band.pdf"),
+        plan(vec![rect(0, 91.5, 215.7, 31.4, 15.0)]),
+        "gyp",
+        &["HEB", "____", "Dock", "Nine"],
+    );
+}
+
+/// 40 pt below the baseline is 2 em.
+#[test]
+fn a_font_with_deep_glyphs_is_selected_over_its_whole_depth() {
+    assert_redacted(
+        &fixture("deep-font.pdf"),
+        plan(vec![rect(0, 91.5, 200.0, 10.0, 5.0)]),
+        "Z",
+        &["Dock", "Nine"],
+    );
+}

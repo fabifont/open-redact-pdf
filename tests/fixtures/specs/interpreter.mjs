@@ -341,4 +341,45 @@ Q
           }),
     ),
   });
+
+  // Ink outside the usual band: an underscore, tails, capital tops. The
+  // rows are 20 pt apart, no more than the font size.
+  // ____ 2224, gyp 1612, HEB 2056.
+  page(
+    "ink-outside-the-band.pdf",
+    `BT
+/F1 20 Tf
+40 240 Td
+(Dock ____ Nine) Tj
+0 -20 Td
+(Dock gyp Nine) Tj
+0 -20 Td
+(Dock HEB Nine) Tj
+ET
+`,
+  );
+
+  // The font of the "Z" has the bounding box of a TeX extension font, whose
+  // integrals hang 2.2 em below the baseline.
+  page(
+    "deep-font.pdf",
+    "BT\n/F1 20 Tf\n40 240 Td\n(Dock ) Tj\n/F2 20 Tf\n(Z) Tj\n/F1 20 Tf\n( Nine) Tj\nET\n",
+    {
+      fonts: { F2: ref(6) },
+      objects: [
+        font(6, "/Extension", Array(95).fill(556), { FontDescriptor: ref(7) }),
+        {
+          id: 7,
+          value: {
+            Type: "/FontDescriptor",
+            FontName: "/Extension",
+            Flags: 4,
+            FontBBox: [-24, -2960, 1454, 772],
+            ItalicAngle: 0,
+            StemV: 47,
+          },
+        },
+      ],
+    },
+  );
 }
