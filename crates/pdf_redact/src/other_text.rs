@@ -1,22 +1,34 @@
 //! Content of the document that is not a glyph on a page: metadata,
 //! attachments, and the other channels that can repeat a page's text.
 
+mod marks;
 mod navigation;
 mod removed_text;
+mod structure;
 
 use std::collections::BTreeSet;
 
+use crate::content::serialize_operations;
 use crate::objects::{
     DictLocation, catalog_ref, dict_at, dict_at_mut, prune_unreachable_objects, push_direct_refs,
+    remove_ref_from_array, write_page_resources_inline,
 };
 use crate::removed::{PageRemovals, RemovedContent};
 use crate::text_ops::GlyphRemovalMap;
-use pdf_content::Operation;
+use marks::{ChangedStream, clean_stream, is_same_draw};
+use pdf_content::{Operation, parse_content_stream, parse_page_contents};
+use pdf_graphics::Rect;
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
-    PdfValue,
+    PdfValue, decode_stream, document::get_stream, flate_encode,
 };
 use removed_text::RemovedText;
+use structure::{ChangedForm, PageChanges, clean_structure};
+
+/// The entries of a property list or a structure element that stand for its
+/// content: what to read out or copy instead (ISO 32000-1 14.9.3 to 14.9.5),
+/// and `/Phoneme` of ISO 32000-2.
+const REPLACEMENT_TEXT: &[&str] = &["ActualText", "Alt", "E", "Phoneme"];
 
 /// Removes `/Info` and every XMP stream, the document's and those of single
 /// pages, images, Forms and fonts.
@@ -104,14 +116,10 @@ pub(crate) fn strip_attachments(file: &mut PdfFile) -> PdfResult<()> {
     Ok(())
 }
 
-/// Cleans the marked-content properties that can repeat a removed glyph:
-/// `/ActualText`, `/Alt` and `/E` on the `BDC` operators enclosing it.
-/// Nothing is cleaned yet.
-///
 /// Called for the page and for each rewritten Form, before
-/// `rewrite_text_operations`, because the keys of `removals` index
-/// `operations` as extraction walked them and later steps may move them.
-/// `resources` are those of the same content stream.
+/// `rewrite_text_operations`. Marked content is cleaned at the end of the
+/// page instead, in [`clean_page`]: only then is it known what the other
+/// steps took out, and what is left inside the Forms it draws.
 pub(crate) fn clean_marked_content(
     _file: &PdfFile,
     _resources: &PdfDictionary,
@@ -122,21 +130,235 @@ pub(crate) fn clean_marked_content(
     Ok(())
 }
 
-/// Cleans what a touched page carries outside its content stream: the
-/// structure elements that own a removed glyph, and the page `/Thumb`.
-/// Nothing is cleaned yet.
+/// Removes from a touched page what repeats the content the apply took out:
+///
+/// - the replacement text of marked content that changed, on the page and in
+///   its Forms, and of the structure elements that own it;
+/// - the text of annotations that lie on removed glyphs, when the plan keeps
+///   them;
+/// - `/Thumb`, a picture of the page as it was, and `/PieceInfo`, the
+///   private copy of an authoring program.
 ///
 /// Called at the end of each page. `original_operations` is the page's
-/// content as it was before any step rewrote it, which is what the byte
-/// ranges in `removals.page` index; `removals.forms` has the Forms.
+/// content as it was before any step rewrote it.
 pub(crate) fn clean_page(
-    _file: &mut PdfFile,
-    _page: &PageInfo,
-    _original_operations: &[Operation],
-    _removals: &PageRemovals,
-    _warnings: &mut Vec<String>,
+    file: &mut PdfFile,
+    page: &PageInfo,
+    original_operations: &[Operation],
+    removals: &PageRemovals,
+    warnings: &mut Vec<String>,
 ) -> PdfResult<()> {
+    let mut detached = Vec::new();
+    let forms = clean_forms(file, page, removals, &mut detached)?;
+    let changed = clean_page_content(file, page, original_operations, &forms, &mut detached)?;
+    if let Some(dictionary) = dict_at_mut(file, DictLocation::Object(page.page_ref)) {
+        detach(dictionary, &["Thumb", "PieceInfo"], &mut detached);
+    }
+    let annotations = clean_annotations(file, page, removals, &mut detached)?;
+    clean_structure(
+        file,
+        &PageChanges {
+            page_ref: page.page_ref,
+            page: &changed,
+            forms: &forms,
+            annotations: &annotations,
+            removed_text: &RemovedText::of([removals]),
+        },
+        &mut detached,
+        warnings,
+    );
+    drop_detached(file, &detached);
     Ok(())
+}
+
+/// Cleans the redacted copies. A Form nested in another is listed before it,
+/// so whether an inner one changed is known when the outer one is compared.
+fn clean_forms(
+    file: &mut PdfFile,
+    page: &PageInfo,
+    removals: &PageRemovals,
+    detached: &mut Vec<PdfValue>,
+) -> PdfResult<Vec<ChangedForm>> {
+    let mut copies = Vec::new();
+    let mut forms: Vec<ChangedForm> = Vec::new();
+    for form in &removals.forms {
+        let parse = |form_ref| {
+            let stream = get_stream(file, form_ref)?;
+            Ok((
+                stream.dict.clone(),
+                parse_content_stream(&decode_stream(stream)?)?.operations,
+            ))
+        };
+        let (_, before) = parse(form.original_ref)?;
+        let (mut dict, mut after) = parse(form.copy_ref)?;
+        let own = dict.get("Resources").map(|value| file.resolve_dict(value));
+        let mut resources = own.transpose()?.unwrap_or(&page.resources).clone();
+        let draws = resources.clone();
+        let (stream, edited) = clean_stream(
+            file,
+            &before,
+            &mut after,
+            &mut resources,
+            &|old, new| is_same_draw(file, &draws, &copies, old, new),
+            detached,
+        );
+        let private = detach(&mut dict, &["PieceInfo"], detached);
+        if edited {
+            if dict.contains_key("Resources") {
+                let resources = PdfValue::Dictionary(resources);
+                detached.extend(dict.insert("Resources".to_string(), resources));
+            }
+            write_stream(file, form.copy_ref, dict, &after);
+        } else if private {
+            if let PdfObject::Stream(stream) = file.get_object_mut(form.copy_ref)? {
+                stream.dict = dict;
+            }
+        }
+        copies.push((form.copy_ref, stream.changed));
+        let mut known = forms.iter_mut();
+        match known.find(|known| known.original == form.original_ref) {
+            // Two copies of one Form, for two places on the page.
+            Some(known) => {
+                known.stream.changed |= stream.changed;
+                known.stream.mcids.extend(stream.mcids);
+            }
+            None => forms.push(ChangedForm {
+                original: form.original_ref,
+                copy: form.copy_ref,
+                stream,
+            }),
+        }
+    }
+    Ok(forms)
+}
+
+fn clean_page_content(
+    file: &mut PdfFile,
+    page: &PageInfo,
+    before: &[Operation],
+    forms: &[ChangedForm],
+    detached: &mut Vec<PdfValue>,
+) -> PdfResult<ChangedStream> {
+    let mut after = parse_page_contents(file, page)?.operations;
+    let mut resources = page.resources.clone();
+    let copies: Vec<_> = forms
+        .iter()
+        .map(|form| (form.copy, form.stream.changed))
+        .collect();
+    let (changed, edited) = clean_stream(
+        file,
+        before,
+        &mut after,
+        &mut resources,
+        &|old, new| is_same_draw(file, &page.resources, &copies, old, new),
+        detached,
+    );
+    if edited {
+        let mut stale = BTreeSet::new();
+        write_page_resources_inline(file, page.page_ref, resources, &mut stale)?;
+        detached.extend(stale.into_iter().map(PdfValue::Reference));
+        // The page's step wrote one stream; see `write_page_contents_without_removal`.
+        if let [content_ref] = page.content_refs[..] {
+            write_stream(file, content_ref, PdfDictionary::new(), &after);
+        }
+    }
+    Ok(changed)
+}
+
+fn write_stream(
+    file: &mut PdfFile,
+    stream_ref: ObjectRef,
+    mut dict: PdfDictionary,
+    operations: &[Operation],
+) {
+    let serialized = serialize_operations(operations);
+    for key in ["Length", "Filter", "DecodeParms"] {
+        dict.remove(key);
+    }
+    let data = match flate_encode(&serialized) {
+        Ok(compressed) => {
+            dict.insert("Filter".to_string(), PdfValue::Name("FlateDecode".into()));
+            compressed
+        }
+        Err(_) => serialized,
+    };
+    file.insert_object(stream_ref, PdfObject::Stream(PdfStream { dict, data }));
+}
+
+/// Cleans the annotations the page still has, and returns them.
+///
+/// An annotation on removed glyphs, kept because the plan says so, loses
+/// `/Contents` and `/RC`: highlighting tools copy the text there. A pop-up
+/// whose annotation was removed goes too, and a reply lets go of it, because
+/// either would keep the removed one in the file (ISO 32000-1 12.5.6.2,
+/// 12.5.6.14).
+fn clean_annotations(
+    file: &mut PdfFile,
+    page: &PageInfo,
+    removals: &PageRemovals,
+    detached: &mut Vec<PdfValue>,
+) -> PdfResult<BTreeSet<ObjectRef>> {
+    let at = DictLocation::Object(page.page_ref);
+    let entries = dict_at(file, at).and_then(|page| file.resolve(page.get("Annots")?).ok());
+    let mut live = BTreeSet::new();
+    for entry in entries.and_then(PdfValue::as_array).unwrap_or_default() {
+        if let PdfValue::Reference(annotation_ref) = entry {
+            live.insert(*annotation_ref);
+        }
+    }
+
+    let page_transform = page.page_box.normalized_transform();
+    let in_forms = removals.forms.iter().flat_map(|form| &form.stream.glyphs);
+    let removed_glyphs: Vec<_> = removals.page.glyphs.iter().chain(in_forms).collect();
+    for annotation_ref in live.clone() {
+        let Some(annotation) = dict_at(file, DictLocation::Object(annotation_ref)) else {
+            continue;
+        };
+        let points_at_removed = |key| match annotation.get(key) {
+            Some(PdfValue::Reference(other)) => !live.contains(other),
+            _ => false,
+        };
+        let subtype = annotation.get("Subtype").and_then(PdfValue::as_name);
+        if subtype == Some("Popup") && points_at_removed("Parent") {
+            remove_ref_from_array(file, at, "Annots", annotation_ref)?;
+            live.remove(&annotation_ref);
+            detached.push(PdfValue::Reference(annotation_ref));
+            continue;
+        }
+        let orphan = points_at_removed("IRT");
+        // One without a readable /Rect could be anywhere.
+        let area = rect(file, annotation).map(|area| page_transform.transform_rect(area));
+        let covered = removed_glyphs
+            .iter()
+            .any(|glyph| area.is_none_or(|area| glyph.selection.intersects_rect(&area)));
+        if let Some(annotation) = dict_at_mut(file, DictLocation::Object(annotation_ref)) {
+            if orphan {
+                detach(annotation, &["IRT"], detached);
+            }
+            if covered {
+                detach(annotation, &["Contents", "RC"], detached);
+            }
+        }
+    }
+    Ok(live)
+}
+
+fn rect(file: &PdfFile, annotation: &PdfDictionary) -> Option<Rect> {
+    let corners = file.resolve(annotation.get("Rect")?).ok()?.as_array()?;
+    let mut numbers = corners
+        .iter()
+        .map(|value| file.resolve(value).ok()?.as_number());
+    let [x, y, right, top] = std::array::from_fn(|_| numbers.next().flatten());
+    let (x, y) = (x?, y?);
+    Some(
+        Rect {
+            x,
+            y,
+            width: right? - x,
+            height: top? - y,
+        }
+        .normalize(),
+    )
 }
 
 /// The document-level text about the pages: outline titles, destination

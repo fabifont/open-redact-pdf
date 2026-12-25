@@ -72,6 +72,191 @@ fn keys(list: &PdfValue) -> Vec<&str> {
     entries.keys().map(String::as_str).collect()
 }
 
+// --- marked content -----------------------------------------------------
+
+#[test]
+fn a_removed_name_leaves_the_property_list_around_it() {
+    let original = fixture("replacement-text.pdf");
+    let redacted = assert_redacted(
+        &original,
+        plan(vec![over_name(0, 240.0)]),
+        "Nora",
+        &["Otto", "Ivan", "Vera", "Emil"],
+    );
+    let lists = property_lists(&redacted.saved);
+    assert_eq!(keys(&lists[0]), ["Lang"]);
+    // The next one covers nothing that went.
+    assert_eq!(keys(&lists[1]), ["ActualText"]);
+    assert_eq!(lists[2], PdfValue::Name("P0".into()));
+}
+
+#[test]
+fn a_named_property_list_goes_with_the_text_it_repeats() {
+    let original = fixture("replacement-text.pdf");
+    let redacted = assert_redacted(
+        &original,
+        plan(vec![over_name(0, 160.0)]),
+        "Ivan",
+        &["Nora", "Otto", "Vera", "Emil"],
+    );
+    let parsed = parse_pdf(&redacted.saved).unwrap();
+    assert!(!has_object(&parsed, 10), "the list was an object");
+    let lists = parsed.pages[0].resources["Properties"].as_dictionary();
+    let names: Vec<_> = lists.unwrap().keys().cloned().collect();
+    assert_eq!(names, ["P1", "P2"]);
+    assert_eq!(keys(&property_lists(&redacted.saved)[2]), ["Lang"]);
+}
+
+#[test]
+fn marked_content_around_a_form_covers_what_the_form_draws() {
+    let original = fixture("replacement-text.pdf");
+    let redacted = assert_redacted(
+        &original,
+        plan(vec![over_name(0, 120.0)]),
+        "Vera",
+        &["Nora", "Otto", "Ivan", "Emil"],
+    );
+    let lists = property_lists(&redacted.saved);
+    assert!(keys(&lists[3]).is_empty(), "/Alt of the outer mark");
+    // A list in a content stream cannot hold the reference the named one did.
+    assert!(keys(&lists[4]).is_empty(), "/ActualText of the inner mark");
+}
+
+#[test]
+fn marked_content_around_a_removed_drawing_loses_its_description() {
+    let original = fixture("replacement-text.pdf");
+    let (_, saved) = apply(&original, plan(vec![rect(0, 195.0, 75.0, 30.0, 30.0)]));
+    let lists = property_lists(&saved);
+    assert!(keys(&lists[5]).is_empty());
+    assert_eq!(keys(&lists[3]), ["Alt"], "the figure above is untouched");
+}
+
+#[test]
+fn marked_content_around_a_partly_covered_image_loses_its_description() {
+    let original = fixture("replacement-text.pdf");
+    let (report, saved) = apply(&original, plan(vec![rect(0, 300.0, 80.0, 10.0, 10.0)]));
+    assert_eq!(report.image_draws_masked, 1);
+    let lists = property_lists(&saved);
+    assert!(keys(&lists[6]).is_empty());
+    assert_eq!(keys(&lists[5]), ["Alt"]);
+}
+
+#[test]
+fn a_second_apply_does_not_bring_a_named_list_back() {
+    let mut document = PdfDocument::open(&fixture("replacement-text.pdf")).unwrap();
+    for y in [160.0, 240.0] {
+        document
+            .apply_redactions(plan(vec![over_name(0, y)]))
+            .unwrap();
+    }
+    let saved = document.save().unwrap();
+    assert_absent_from_bytes(&saved, "Ivan");
+    assert_absent_from_bytes(&saved, "Nora");
+}
+
+// --- structure tree -----------------------------------------------------
+
+#[test]
+fn the_element_of_a_removed_name_and_its_ancestors_lose_their_text() {
+    let original = fixture("structure-text.pdf");
+    let redacted = assert_redacted(
+        &original,
+        plan(vec![over_name(0, 240.0)]),
+        "Nora",
+        &["Otto", "Ivan", "Vera"],
+    );
+    let parsed = parse_pdf(&redacted.saved).unwrap();
+    let (section, span) = (dictionary(&parsed, 21), dictionary(&parsed, 24));
+    assert!(!section.contains_key("Alt"), "it stood for the name too");
+    assert!(!section.contains_key("T"), "a title that quotes the name");
+    assert_eq!(text(span.get("T")).as_deref(), Some("Payee"));
+    assert_eq!(span["K"], PdfValue::Integer(0), "the element still exists");
+    // The section beside it is as it was.
+    assert_same_elements(&original, &redacted.saved, &[22, 23, 25, 26, 27]);
+    assert!(redacted.report.warnings.is_empty());
+}
+
+#[test]
+fn a_mark_of_a_form_leads_to_its_element_and_to_the_redacted_copy() {
+    let original = fixture("structure-text.pdf");
+    let redacted = assert_redacted(
+        &original,
+        plan(vec![over_name(0, 160.0)]),
+        "Ivan",
+        &["Nora", "Otto", "Vera"],
+    );
+    let parsed = parse_pdf(&redacted.saved).unwrap();
+    assert!(!has_object(&parsed, 12), "the original Form is gone");
+    let xobjects = parsed.pages[0].resources["XObject"].as_dictionary();
+    let mark = dictionary(&parsed, 26)["K"]
+        .as_dictionary()
+        .unwrap()
+        .clone();
+    assert_eq!(mark["Stm"], xobjects.unwrap()["X1"]);
+    assert!(redacted.report.warnings.is_empty());
+}
+
+#[test]
+fn an_element_that_only_the_parent_tree_knows_is_cleaned() {
+    assert_redacted(
+        &fixture("structure-text.pdf"),
+        plan(vec![over_name(0, 120.0)]),
+        "Vera",
+        &["Nora", "Otto", "Ivan"],
+    );
+}
+
+#[test]
+fn a_mark_without_an_element_anywhere_costs_every_replacement_text() {
+    // The parent tree has no entry for the page, and no element names the
+    // last mark.
+    let original = replaced("structure-text.pdf", "/Nums [0 [", "/Nums [7 [");
+    let (report, saved) = apply(&original, plan(vec![over_name(0, 120.0)]));
+    assert_absent_from_bytes(&saved, "Vera");
+    let parsed = parse_pdf(&saved).unwrap();
+    assert!(!dictionary(&parsed, 25).contains_key("ActualText"));
+    let warning = &report.warnings[0];
+    assert!(warning.contains("structure tree"), "{warning}");
+    assert!(!warning.contains("Vera"));
+}
+
+#[test]
+fn a_page_the_apply_does_not_change_keeps_its_replacement_text() {
+    let original = fixture("structure-text.pdf");
+    let (_, saved) = apply(&original, plan(vec![rect(0, 300.0, 20.0, 10.0, 10.0)]));
+    assert_same_elements(&original, &saved, &[21, 22, 23, 24, 25, 26, 27]);
+}
+
+/// Every entry but the `/Stm` of object 26, which has to name the copy of
+/// the Form that the box of the Form had rewritten.
+fn assert_same_elements(original: &[u8], saved: &[u8], numbers: &[u32]) {
+    let elements = |bytes: &[u8]| -> Vec<PdfDictionary> {
+        let parsed = parse_pdf(bytes).unwrap();
+        let element = |number: &u32| {
+            let mut element = dictionary(&parsed, *number);
+            if let Some(PdfValue::Dictionary(mark)) = element.get_mut("K") {
+                mark.remove("Stm");
+            }
+            element
+        };
+        numbers.iter().map(element).collect()
+    };
+    assert_eq!(elements(saved), elements(original));
+}
+
+/// The fixture with `from`, which it holds once, replaced by text of the
+/// same length, so that the offsets still hold.
+fn replaced(name: &str, from: &str, to: &str) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let mut bytes = fixture(name);
+    let places: Vec<usize> = (0..bytes.len() - from.len())
+        .filter(|start| bytes[*start..].starts_with(from.as_bytes()))
+        .collect();
+    assert_eq!(places.len(), 1, "{from:?} in {name}");
+    bytes[places[0]..places[0] + to.len()].copy_from_slice(to.as_bytes());
+    bytes
+}
+
 // --- navigation ---------------------------------------------------------
 
 #[test]
@@ -190,4 +375,47 @@ fn stripping_metadata_reaches_the_metadata_of_a_page() {
     let parsed = parse_pdf(&saved).unwrap();
     assert!(!dictionary(&parsed, 3).contains_key("Metadata"));
     assert!(!has_object(&parsed, xmp.object_number));
+}
+
+// --- the page's own extras ----------------------------------------------
+
+#[test]
+fn a_touched_page_loses_its_thumbnail_and_private_data() {
+    let original = fixture("page-extras.pdf");
+    let (_, saved) = apply(&original, plan(vec![over_name(0, 240.0)]));
+    let parsed = parse_pdf(&saved).unwrap();
+    let page = dictionary(&parsed, 3);
+    assert!(!page.contains_key("Thumb") && !page.contains_key("PieceInfo"));
+    assert!(!has_object(&parsed, 20) && !has_object(&parsed, 21));
+}
+
+#[test]
+fn a_removed_annotation_is_not_held_by_its_popup_or_a_reply() {
+    let original = fixture("page-extras.pdf");
+    let (report, saved) = apply(&original, plan(vec![over_name(0, 240.0)]));
+    assert_eq!(report.annotations_removed, 1);
+    let parsed = parse_pdf(&saved).unwrap();
+    let left = [32, 33].map(|number| PdfValue::Reference(ObjectRef::new(number, 0)));
+    assert_eq!(
+        dictionary(&parsed, 3)["Annots"],
+        PdfValue::Array(left.into())
+    );
+    let reply = dictionary(&parsed, 32);
+    assert!(!reply.contains_key("IRT"));
+    assert_eq!(text(reply.get("Contents")).as_deref(), Some("Agreed"));
+}
+
+#[test]
+fn an_annotation_that_is_kept_loses_its_copy_of_the_removed_name() {
+    let original = fixture("page-extras.pdf");
+    let keeping = RedactionPlan {
+        remove_intersecting_annotations: Some(false),
+        ..plan(vec![over_name(0, 240.0)])
+    };
+    let redacted = assert_redacted(&original, keeping, "Nora", &["Otto"]);
+    let parsed = parse_pdf(&redacted.saved).unwrap();
+    let highlight = dictionary(&parsed, 30);
+    assert!(!highlight.contains_key("Contents") && !highlight.contains_key("RC"));
+    let other = dictionary(&parsed, 33);
+    assert_eq!(text(other.get("Contents")).as_deref(), Some("Otto"));
 }

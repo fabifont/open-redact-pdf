@@ -67,11 +67,13 @@ Running before the per-page loop is what makes `signatures_removed` and `annotat
 
 ### `strip_metadata`
 
-Removes the `Info` dictionary from the trailer and the `Metadata` stream from the document catalog. Both can contain author names, creation timestamps, software identifiers, and other identifying information.
+Removes `/Info` from the trailer and every XMP `/Metadata` stream: the catalog's, and those of single pages, images, Forms and fonts. Both can contain author names, titles, creation timestamps and software identifiers. An entry called `Metadata` is only taken when it names a metadata stream, because it can also be the name of a resource.
 
 ### `strip_attachments`
 
-Walks the `Names/EmbeddedFiles` name tree via depth-first search with cycle detection (to handle malformed PDFs with circular references). Removes all reachable embedded file objects. Attached files can contain the original unredacted source document or other sensitive material.
+Removes the attached files: the `/EmbeddedFiles` tree under the catalog's `/Names`, the `/Collection` that presents it, and every `/AF` list of associated files, which usually names the same files. The other trees under `/Names`, destinations above all, stay. `/Names` goes only when nothing is left in it.
+
+A file is deleted when nothing else in the document reaches it. One that a file attachment annotation also uses stays with that annotation. On a page the plan touches, the annotation step removes every file attachment annotation.
 
 ## 3. Phase 2: Per-page processing
 
@@ -255,6 +257,24 @@ Before any page is touched, `validate_overlay_labels` runs `overlay_label::encod
 If the clamped size still overflows the local width, or if its AFM-derived glyph ink height still overflows the local height, the fit is marked clipped. Per-byte y-bounds include descenders and accented caps; the baseline is chosen to center the combined ink box vertically. The concrete quad's `W n` clip means an overflowing label is visually truncated rather than painted outside the redacted area, and each clipped target is reported as an `OverlayLabelClip { page_index, target_index }` where `target_index` is the target's `plan_index`, its position in the caller's original `targets` vector. The clip is a visual bound only: the full label string is in the `Tj` operand, so it extracts and searches in full.
 
 Per-byte advance widths come from the AFM table that extraction uses for standard Helvetica (`pdf_text::helvetica_winansi_width`), vertical ink bounds from the same AFM file. Euro, whose original AFM entry has no ink box, uses the full Helvetica font bounding box conservatively. Undefined cp1252 slots are not emitted by the encoder and use the same fallback.
+
+## 8b. Text beside the glyphs
+
+`other_text.rs` and the modules under `other_text/` deal with the copies of a page's text that no text-showing operator draws.
+
+**Marked content and the page, `clean_page`, after the new content stream is written.** The stream of the page and of each rewritten Form is compared with its original, mark by mark (`marks.rs`). It does not matter which step made a difference: a removed glyph, path or image, a masked image, or a change inside a Form that is drawn there. Every `BDC` around a difference loses `/ActualText`, `/Alt`, `/E` and `/Phoneme` (ISO 32000-1 14.9.3 to 14.9.5). A named property list is written into the content stream without them, and dropped from the page's own copy of `/Properties` when no mark uses the name any more.
+
+**The structure tree, `structure.rs`.** The `/MCID` of each changed mark is looked up twice, through the `/K` entries from the root and through the `/ParentTree`, and the elements of both answers lose the same four entries. So do all their ancestors, whose text stands for everything below. The title `/T` goes only when it quotes removed text. An `/MCR /Stm` or `/OBJR` that names a rewritten Form is pointed at the copy; otherwise it would keep the original in the file. The `/OBJR` of an annotation the page no longer has is dropped. A page or Form with `/StructParents` that the parent tree has no entry for, or a tree nested more than 128 deep, cannot be read: then every element of the document loses its replacement text and a warning says so.
+
+**Annotations.** A pop-up whose annotation was removed goes too, and a reply loses its `/IRT`, because either would keep the removed annotation in the file. When the plan keeps annotations, one that lies on a removed glyph loses `/Contents` and `/RC`. Its appearance stays.
+
+**The page dictionary.** `/Thumb`, a picture of the page as it was, and `/PieceInfo`, the private data of the program that made it, are removed from every touched page.
+
+**Navigation, `clean_navigation`, once after the last page.** With `strip_navigation`, `/Outlines`, both kinds of named destinations and `/PageLabels` are removed. Links and actions that used a name are given the destination itself first, so they still work. Without it, titles, names and label prefixes are compared with the removed text, and one warning names the kinds that quote it, never the text. A word counts from four bytes up wherever it occurs, and one of three only when it stands alone.
+
+**Patterns and soft masks, `refuse_text_behind_paint`.** The vector step asks first. A path painted with a tiling pattern whose cell shows text is refused when its bounds meet a target, wherever in the cell the text is. The text of a soft mask is placed where the mask puts it, and refused when a target meets one of its glyphs, whether or not anything is painted through it there, because poppler extracts it either way. `paint_source_contains_text` is the same question without the geometry, for a step that wants to cut a paint.
+
+What a step unlinks here is deleted by `prune_unreachable_objects`, so an object that something else uses stays.
 
 ## 9. Annotation removal
 
