@@ -142,27 +142,25 @@ advance = ((width_units / 1000.0) * font_size + char_spacing + word_spacing_if_s
 
 `word_spacing` is added only for the single-byte character code 32, per PDF 32000-1 §9.3.3. The rule keys on the *code*, not on the decoded character: a simple font whose `/Differences` array remaps code 32 to some other glyph still receives word spacing, and a composite glyph never does, because all three supported CMaps (`Identity-H`, `*-UCS2-H`, `*-UTF16-H`) are two-byte. Each `DecodedGlyph` carries this as an `applies_word_spacing` flag set at decode time, so the advance expression never has to inspect the decoded text.
 
-**2. Build the local rectangle.**
+**2. Build the boxes.** `place_glyph` keeps three things apart that look like one rectangle.
 
-```
-local_rect = Rect {
-    x:      0.0,
-    y:      text_rise - font_size * 0.12,
-    width:  advance,
-    height: font_size * 0.8,
-}
-```
+| Field | Question it answers | Extent along the writing direction |
+|---|---|---|
+| `quad` | Where is the letter, for search, line clustering and callers? | the font's advance width, without `Tc` and `Tw` |
+| `selection` | Does a target remove it? | the same, or 0.5 em to each side of the origin when the advance width is under 0.1 em |
+| `trailing_gap` | Where is the pen afterwards? | from the end of `quad` to the next pen position: `Tc`, `Tw`, and the whole advance of a glyph without a usable width. Zero when a negative `Tc` leaves the pen inside `quad`, because a word break is measured from the ink |
 
-The height covers 80% of the font size, starting 12% below the baseline. This heuristic keeps bounding boxes from overlapping adjacent lines without requiring actual ascender/descender metrics from the font file. Parsing font metric tables (head, hhea, OS/2) is outside MVP scope.
+`quad` covers the band from 12% below to 68% above the baseline. The band keeps the boxes of adjacent rows apart without needing the font's metrics.
+
+The signs of the font size and of `Tz` are kept. A negative size turns the glyph around, so its box lies on the other side of the origin, and the first edge of `quad` still runs in the writing direction.
+
+An advance width of zero or less says nothing about the ink. Accents have one, and so do fonts that leave all movement to `TJ`. Such a glyph gets a hairline `quad` that ends at its origin, which has a direction and can be hit by a target made from it, and a wide `selection`. A selection box also has a minimum extent of 0.1 pt in page space, so text of size 0 can be removed: it draws nothing, but other readers still extract it.
+
+A code whose `/ToUnicode` entry is empty gets one glyph with `has_text: false`. Display and search leave it out. Redaction removes it, because it still draws.
 
 **3. Transform to page space.**
 
-```rust
-let text_to_page = text_state.text_matrix.multiply(ctm).multiply(page_transform);
-let quad = local_rect.to_quad().transform(text_to_page);
-```
-
-`text_to_page` is computed once per text-showing operation (not per glyph), since `text_matrix` and `ctm` are constant across a single `Tj` or `TJ` call.
+The corners go through `text_matrix × ctm × page_transform`. They are not normalized, so rotation, skew and mirroring survive.
 
 **4. Advance the text matrix.**
 

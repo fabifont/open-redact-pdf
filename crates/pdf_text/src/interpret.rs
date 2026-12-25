@@ -8,7 +8,7 @@ use crate::font::scope::{ExtGStateFontMap, load_fonts};
 use crate::font::{LoadedFont, decode_font_glyphs, resolved_entry};
 use crate::text::{ExtractedPageText, Glyph, GlyphLocation, InvocationPath};
 use pdf_content::{Operation, ParsedPageContent, parse_content_stream, parse_page_contents};
-use pdf_graphics::{Matrix, Rect, StateStack};
+use pdf_graphics::{Matrix, Point, Quad, Rect, StateStack};
 use pdf_objects::document::get_stream;
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue, decode_stream,
@@ -491,6 +491,102 @@ impl TextContext {
     }
 }
 
+/// The layout band every glyph gets, in em from the baseline. Search
+/// highlights and line clustering are measured on it. It is lower than the
+/// tallest letters so that the boxes of adjacent rows stay apart.
+const LAYOUT_BAND: (f64, f64) = (-0.12, 0.68);
+
+/// Width, in em, of the layout box of a glyph whose advance width is zero
+/// or negative. Enough for the box to have a direction and to be hit by a
+/// target made from it, and far too little to be seen.
+const HAIRLINE_WIDTH: f64 = 0.001;
+
+/// Below this advance width, in 1/1000 em, the width says nothing about
+/// where the ink is: a combining accent, or a font that leaves all movement
+/// to `TJ`.
+const MIN_INK_WIDTH_UNITS: f64 = 100.0;
+
+/// How far such a glyph's selection box reaches to each side of its
+/// origin, in em.
+const UNKNOWN_INK_REACH: f64 = 0.5;
+
+/// The least extent of a selection box in page space, in points. A font
+/// size or a scale of zero draws nothing, but the text is still there to be
+/// copied, so a target has to be able to hit it.
+const MIN_SELECTION_EXTENT: f64 = 0.1;
+
+/// The three things a glyph's place is used for, apart from moving the pen.
+struct GlyphBoxes {
+    quad: Quad,
+    selection: Quad,
+    trailing_gap: f64,
+}
+
+/// `advance` is the whole pen movement in text space, spacing included
+/// (ISO 32000-1 9.4.4). Font size and horizontal scaling keep their signs:
+/// with a negative one the glyph really extends the other way.
+fn place_glyph(
+    text_state: &RuntimeTextState,
+    width_units: f64,
+    advance: f64,
+    text_to_page: Matrix,
+) -> GlyphBoxes {
+    let em_height = text_state.font_size;
+    let em_width = em_height * text_state.horizontal_scaling / 100.0;
+    // Not normalised: the first edge runs in the writing direction, which
+    // is what line clustering reads from it.
+    let page_quad = |(left, right): (f64, f64), (bottom, top): (f64, f64)| {
+        let (left, right) = (left * em_width, right * em_width);
+        let bottom = text_state.text_rise + bottom * em_height;
+        let top = text_state.text_rise + top * em_height;
+        Quad {
+            points: [
+                Point::new(left, bottom),
+                Point::new(right, bottom),
+                Point::new(right, top),
+                Point::new(left, top),
+            ],
+        }
+        .transform(text_to_page)
+    };
+
+    let width = width_units / 1000.0;
+    let layout_extent = if width >= HAIRLINE_WIDTH {
+        (0.0, width)
+    } else {
+        (-HAIRLINE_WIDTH, 0.0)
+    };
+    let selection_extent = if width_units >= MIN_INK_WIDTH_UNITS {
+        (0.0, width)
+    } else {
+        let reach = width.abs().max(UNKNOWN_INK_REACH);
+        (-reach, reach)
+    };
+
+    let gap = (advance - layout_extent.1 * em_width) * if em_width < 0.0 { -1.0 } else { 1.0 };
+    GlyphBoxes {
+        quad: page_quad(layout_extent, LAYOUT_BAND),
+        selection: with_min_extent(page_quad(selection_extent, LAYOUT_BAND)),
+        trailing_gap: gap.max(0.0) * text_to_page.a.hypot(text_to_page.b),
+    }
+}
+
+/// `quad`, or its bounding rect grown to [`MIN_SELECTION_EXTENT`] when it
+/// is too flat for any target to intersect.
+fn with_min_extent(quad: Quad) -> Quad {
+    let mut bounds = quad.bounding_rect();
+    if bounds.width >= MIN_SELECTION_EXTENT && bounds.height >= MIN_SELECTION_EXTENT {
+        return quad;
+    }
+    let pad_x = (MIN_SELECTION_EXTENT - bounds.width).max(0.0) / 2.0;
+    let pad_y = (MIN_SELECTION_EXTENT - bounds.height).max(0.0) / 2.0;
+    bounds.x -= pad_x;
+    bounds.y -= pad_y;
+    bounds.width += 2.0 * pad_x;
+    bounds.height += 2.0 * pad_y;
+    bounds.to_quad()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_text(
     context: &mut TextContext,
@@ -536,28 +632,26 @@ fn show_text(
             .text_matrix
             .multiply(ctm)
             .multiply(page_transform);
-        // Use heuristic ascent/descent (80%/12% of em-square) instead of the
-        // full font_size to avoid bboxes that span into adjacent text lines.
-        let font_size = text_state.font_size.max(0.0);
-        let local_rect = Rect {
-            x: 0.0,
-            y: text_state.text_rise - font_size * 0.12,
-            width: advance.max(0.0),
-            height: font_size * 0.8,
-        };
-        let quad = local_rect.to_quad().transform(text_to_page);
-        let bbox = quad.bounding_rect();
+        let boxes = place_glyph(text_state, decoded.width_units, advance, text_to_page);
+        let bbox = boxes.quad.bounding_rect();
         item_quad = Some(match item_quad {
             Some(existing) => existing.union(&bbox),
             None => bbox,
         });
-        for character in decoded.text.chars() {
+        // A code that decodes to nothing still draws, so it still gets a
+        // glyph; its character is a placeholder nobody reads.
+        let has_text = !decoded.text.is_empty();
+        let characters = decoded
+            .text
+            .chars()
+            .chain((!has_text).then_some(char::REPLACEMENT_CHARACTER));
+        for character in characters {
             let visible = text_state.text_render_mode != 3;
             context.glyphs.push(Glyph {
                 text: character,
                 bbox,
-                quad,
-                selection: quad,
+                quad: boxes.quad,
+                selection: boxes.selection,
                 operation_index,
                 source_form: context.current_form,
                 location: match show_operand {
@@ -579,11 +673,11 @@ fn show_text(
                 visible,
                 width_units: decoded.width_units,
                 advance_units,
-                trailing_gap: 0.0,
-                has_text: true,
+                trailing_gap: boxes.trailing_gap,
+                has_text,
                 invocation: context.invocation.clone(),
             });
-            if visible {
+            if visible && has_text {
                 context.text.push(character);
                 item_text.push(character);
             }

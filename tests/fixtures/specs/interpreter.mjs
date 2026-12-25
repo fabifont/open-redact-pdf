@@ -16,6 +16,8 @@ const HELVETICA = [
   222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
 ];
 
+const COURIER = Array(95).fill(600);
+
 const ref = (id) => ({ ref: [id, 0] });
 
 function font(id, baseFont, widths, extra = {}) {
@@ -35,6 +37,9 @@ function font(id, baseFont, widths, extra = {}) {
 }
 
 const helvetica = font(5, "/Helvetica", HELVETICA);
+
+// A TJ array that moves the pen by `pitch` thousandths after each character.
+const spaced = (text, pitch) => `[${[...text].map((c) => `(${c}) ${-pitch}`).join(" ")}] TJ`;
 
 function form(id, data, dict = {}) {
   return {
@@ -89,6 +94,114 @@ export default function ({ writeFixture }) {
         form(11, "BT\n/F1 20 Tf\n91.12 240 Td\n(Harbor) Tj\nET\n", {
           Resources: { Font: { F1: ref(5) } },
         }),
+      ],
+    },
+  );
+
+  // Upright text from a negative size in a half-turned matrix and from a
+  // negative scaling in a mirrored one, then upside-down text from a
+  // negative size alone, which runs to the left from x = 300.
+  // Meadow 3779, Quartz 3001.
+  page(
+    "negative-text-scale.pdf",
+    `BT
+/F1 -20 Tf
+-1 0 0 -1 40 240 Tm
+(Dock Harbor Nine) Tj
+/F1 20 Tf
+-100 Tz
+-1 0 0 1 40 180 Tm
+(Dock Meadow Nine) Tj
+100 Tz
+/F1 -20 Tf
+1 0 0 1 300 60 Tm
+(Dock Quartz Nine) Tj
+ET
+`,
+  );
+
+  // Glyphs that do not move the pen, placed 12 pt apart by TJ numbers. In
+  // the first line -12 Tc cancels the 12 pt advance of Courier, in the
+  // second every width of the font is 0.
+  page(
+    "zero-advance.pdf",
+    `BT
+/F2 20 Tf
+-12 Tc
+40 240 Td
+${spaced("Dock Harbor Nine", 600)}
+0 Tc
+/F3 20 Tf
+0 -60 Td
+${spaced("Dock Meadow Nine", 600)}
+ET
+`,
+    {
+      fonts: { F2: ref(6), F3: ref(7) },
+      objects: [
+        font(6, "/Courier", COURIER),
+        font(7, "/Courier", Array(95).fill(0)),
+      ],
+    },
+  );
+
+  // Text of size 0: nothing is drawn, and poppler still extracts it.
+  page(
+    "zero-size-text.pdf",
+    "BT\n/F1 20 Tf\n40 200 Td\n(Dock Nine) Tj\n/F1 0 Tf\n100 -100 Td\n(Hidden) Tj\nET\n",
+  );
+
+  // A composite font whose /ToUnicode maps the code of "b" to an empty
+  // string. Codes are the ASCII ones in two bytes, widths are Helvetica's.
+  page(
+    "tounicode-empty-entry.pdf",
+    `BT\n/F1 20 Tf\n40 200 Td\n<${Buffer.from("Dock Harbor Nine", "utf16le").swap16().toString("hex")}> Tj\nET\n`,
+    {
+      fonts: { F1: ref(6) },
+      objects: [
+        {
+          id: 6,
+          value: {
+            Type: "/Font",
+            Subtype: "/Type0",
+            BaseFont: "/Helvetica",
+            Encoding: "/Identity-H",
+            DescendantFonts: [ref(8)],
+            ToUnicode: ref(7),
+          },
+        },
+        {
+          id: 7,
+          stream: {
+            dict: {},
+            data: `/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+1 beginbfrange
+<0020> <007E> <0020>
+endbfrange
+1 beginbfchar
+<0062> <>
+endbfchar
+endcmap
+end
+end
+`,
+          },
+        },
+        {
+          id: 8,
+          value: {
+            Type: "/Font",
+            Subtype: "/CIDFontType2",
+            BaseFont: "/Helvetica",
+            CIDSystemInfo: { Registry: "Adobe", Ordering: "Identity", Supplement: 0 },
+            W: [32, HELVETICA],
+          },
+        },
       ],
     },
   );
