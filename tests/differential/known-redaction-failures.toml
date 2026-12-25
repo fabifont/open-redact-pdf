@@ -18,218 +18,116 @@
 #   RC14  dictionary keys are written without escaping
 # "oracle:" and "design:" entries are meant to stay.
 #
-# Measured with poppler 26.12, Ghostscript 10.08 and qpdf on version 0.11.0.
-
-["angled-text.pdf"]
-cause = "RC1"
-tight = { ink_new = 2, lost = 1, moved = 1, text = 1, text_gs = 1 }
-loose = { ink_new = 2, lost = 1, moved = 1, text = 1, text_gs = 1 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 1, search_off = 2 }
-
-["annotations.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-loose = { ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 1, search_off = 2 }
-
-["bx-ex-compat.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 5, lost = 2, moved = 4, text = 2, text_gs = 2 }
-loose = { ink_left = 1, ink_new = 5, lost = 2, moved = 4, text = 2, text_gs = 2 }
-pair = { ink_new = 3, lost = 1, moved = 1, text = 3, text_gs = 3 }
-search = { ink_new = 3, moved = 2, search_off = 5 }
+# Measured with poppler 26.12, Ghostscript 10.08 and qpdf. The fixtures with
+# the fixes of RC1 to RC5, RC11 and RC14 in, the four local documents at the
+# end still on version 0.11.0.
 
 ["cff-truncated-program.pdf"]
 cause = "oracle: the font program is cut short on purpose and poppler reads other letters"
 search = { search_none = 1 }
 
+["deep-font.pdf"]
+cause = "oracle: poppler takes the height of the word from the descriptor, search reports a fixed band"
+search = { search_off = 1 }
+
 ["dense-layout.pdf"]
-cause = "RC1, RC13"
-tight = { ink_new = 12, lost = 16, moved = 24, text = 12, text_gs = 12 }
-loose = { ink_new = 12, moved = 16, text = 4, text_gs = 4 }
-pair = { ink_new = 3, lost = 6, moved = 3, text = 3, text_gs = 3 }
-search = { ink_new = 8, lost = 15, moved = 19, search_off = 9 }
-every = { ink_new = 1, moved = 8, text = 1, text_gs = 1 }
+cause = "RC13"
+tight = { lost = 6 }
+pair = { lost = 2 }
+search = { lost = 6 }
 
 ["diagonal-text.pdf"]
-cause = "RC1, RC13, oracle: poppler cuts 45-degree text into pieces whose boxes overlap"
-tight = { ink_left = 2, ink_new = 9, lost = 22, moved = 26, text = 5, text_gs = 5 }
-loose = { ink_left = 2, ink_new = 9, lost = 25, moved = 21, text = 4, text_gs = 4 }
-pair = { ink_new = 1, lost = 4, text = 1, text_gs = 1 }
-search = { ink_new = 7, lost = 9, moved = 23, search_off = 9, text = 1 }
+cause = "oracle: poppler cuts 45-degree text into upright boxes that overlap their neighbours"
+tight = { lost = 9 }
+loose = { lost = 9 }
+search = { ink_left = 5, lost = 2, search_off = 8, text = 1 }
 
 ["encoding-differences.pdf"]
-cause = "RC1, RC12"
-tight = { ink_new = 3, moved = 3, text = 1, text_gs = 1 }
-loose = { ink_new = 3, moved = 3, text = 1, text_gs = 1 }
-pair = { ink_new = 1, moved = 1, text = 1, text_gs = 1 }
-search = { ink_new = 1, moved = 2, search_none = 1, search_off = 2 }
+cause = "RC12"
+search = { search_none = 1 }
 
-["extgstate-font.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 4, lost = 2, moved = 2, text = 3, text_gs = 3 }
-loose = { ink_new = 4, lost = 2, moved = 2, text = 2, text_gs = 2 }
-pair = { ink_new = 2, text = 2, text_gs = 2 }
-search = { ink_new = 2, search_off = 4 }
+["form-invocations.pdf"]
+cause = "RC7"
+tight = { lost = 4 }
+loose = { lost = 4 }
+pair = { lost = 4 }
+search = { lost = 4 }
 
-["form-xobject-nested.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 6, lost = 2, moved = 3, text = 4, text_gs = 4 }
-loose = { ink_left = 1, ink_new = 6, lost = 2, moved = 3, text = 3, text_gs = 3 }
-pair = { ink_new = 3, text = 3, text_gs = 3 }
-search = { ink_new = 3, moved = 1, search_off = 6 }
-
-["form-xobject-text.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 5, lost = 1, moved = 4, text = 3, text_gs = 3 }
-loose = { ink_left = 1, ink_new = 5, lost = 1, moved = 4, text = 3, text_gs = 3 }
-pair = { ink_new = 3, moved = 1, text = 3, text_gs = 3 }
-search = { ink_new = 3, moved = 3, search_off = 4 }
+["form-xobject-of-the-page.pdf"]
+cause = "RC7: a Form that uses an XObject only its caller names is refused"
+tight = { refused = 3 }
+loose = { refused = 3 }
+pair = { refused = 2 }
+search = { refused = 3 }
 
 ["hyphen-join.pdf"]
 cause = "design: search joins a word across a soft hyphen that poppler prints"
 search = { search_none = 1 }
 
 ["image-xobject.pdf"]
-cause = "RC1, design: a masked image loses whole pixels, and these are larger than the box"
-tight = { graphics = 2, ink_left = 1, ink_new = 2, moved = 1, text = 1, text_gs = 1 }
-loose = { graphics = 2, ink_new = 2, lost = 1, moved = 1, text = 1, text_gs = 1 }
-pair = { graphics = 1, ink_new = 1, text = 1, text_gs = 1 }
-search = { graphics = 2, ink_new = 1, moved = 1, search_off = 2 }
+cause = "design: a masked image loses whole pixels, and these are larger than the box"
+tight = { graphics = 2 }
+loose = { graphics = 2 }
+pair = { graphics = 1 }
+search = { graphics = 2 }
 
-["incremental-update.pdf"]
-cause = "RC1"
-tight = { ink_new = 2, lost = 1, moved = 1, text = 1, text_gs = 1 }
-loose = { ink_new = 2, lost = 1, moved = 1, text = 1, text_gs = 1 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 1, search_off = 2 }
-
-["inline-image.pdf"]
-cause = "RC1"
-tight = { ink_left = 3, ink_new = 5, lost = 3, moved = 4, text = 5, text_gs = 5 }
-loose = { ink_left = 3, ink_new = 5, lost = 3, moved = 4, text = 5, text_gs = 5 }
-pair = { ink_left = 1, ink_new = 3, lost = 1, moved = 1, text = 3, text_gs = 3 }
-search = { ink_new = 3, moved = 1, search_off = 5 }
-every = { ink_left = 1, ink_new = 1, lost = 2, moved = 1, text = 1, text_gs = 1 }
-
-["lzw-content.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 5, lost = 2, moved = 4, text = 2, text_gs = 2 }
-loose = { ink_left = 1, ink_new = 5, lost = 2, moved = 4, text = 2, text_gs = 2 }
-pair = { ink_new = 3, lost = 1, moved = 1, text = 2, text_gs = 2 }
-search = { ink_new = 2, moved = 2, search_off = 5 }
-
-["mac-roman-encoding.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-loose = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 1, search_off = 2 }
-
-["metadata-attachments.pdf"]
-cause = "RC1"
-tight = { ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-loose = { ink_new = 2, lost = 1, moved = 1, text = 1, text_gs = 1 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 1, search_off = 2 }
-
-["multi-page.pdf"]
-cause = "RC1"
-tight = { ink_new = 6, lost = 2, moved = 6, text = 2, text_gs = 2 }
-loose = { ink_new = 6, lost = 2, moved = 6, text = 2, text_gs = 2 }
-pair = { ink_new = 4, moved = 2, text = 2, text_gs = 2 }
-search = { ink_new = 4, moved = 4, search_off = 6 }
-every = { ink_new = 2, moved = 4 }
-
-["nested-cm.pdf"]
-cause = "RC1"
-tight = { ink_left = 2, ink_new = 4, lost = 3, moved = 3, text = 2, text_gs = 2 }
-loose = { ink_left = 1, ink_new = 4, lost = 3, moved = 3, text = 2, text_gs = 2 }
-pair = { ink_left = 1, ink_new = 3, lost = 1, moved = 1, text = 2, text_gs = 2 }
-search = { ink_new = 3, moved = 1, search_off = 5 }
-
-["ocg-base-state-off.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-loose = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 1, search_off = 2 }
-
-["ocg-hidden-content.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-loose = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 1, search_off = 2 }
-
-["ocg-hidden-layer.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-loose = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 1, search_off = 2 }
-
-["positional-word-gaps.pdf"]
-cause = "RC1"
-search = { search_off = 3 }
-
-["rotated-text.pdf"]
-cause = "RC1"
-tight = { ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-loose = { ink_new = 2, lost = 1, moved = 1, text = 1, text_gs = 1 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 1, search_off = 2 }
-
-["run-length-content.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 5, lost = 2, moved = 4, text = 3, text_gs = 3 }
-loose = { ink_left = 1, ink_new = 5, lost = 2, moved = 4, text = 2, text_gs = 2 }
-pair = { ink_new = 3, lost = 1, moved = 1, text = 3, text_gs = 3 }
-search = { ink_new = 3, moved = 2, search_off = 5 }
+["ink-outside-the-band.pdf"]
+cause = "RC13"
+tight = { lost = 1 }
+loose = { lost = 10 }
+pair = { lost = 2 }
+search = { lost = 2 }
+every = { lost = 1 }
 
 ["signed-approval.pdf"]
-cause = "RC1, design: the signature the plan consents to lose has a visible frame"
-tight = { graphics = 4, ink_new = 3, lost = 2, moved = 2, text = 1, text_gs = 1 }
-loose = { graphics = 4, ink_new = 3, lost = 2, moved = 2, text = 1, text_gs = 1 }
-pair = { graphics = 2, ink_new = 1, text = 1, text_gs = 1 }
-search = { graphics = 4, ink_new = 2, search_off = 4 }
+cause = "design: the signature the plan consents to lose has a visible frame"
+tight = { graphics = 4 }
+loose = { graphics = 4 }
+pair = { graphics = 2 }
+search = { graphics = 4 }
 
-["simple-text.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 3, lost = 2, moved = 2, text = 2, text_gs = 2 }
-loose = { ink_left = 1, ink_new = 3, lost = 2, moved = 2, text = 2, text_gs = 2 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 2, search_off = 4 }
-
-["standard-encoding.pdf"]
-cause = "RC1"
-tight = { ink_new = 1, text = 1, text_gs = 1 }
-loose = { ink_new = 1, text = 1, text_gs = 1 }
-search = { search_off = 1 }
+["slanted-lines.pdf"]
+cause = "oracle: poppler cuts 45-degree text into upright boxes that overlap their neighbours"
+tight = { lost = 55 }
+loose = { lost = 59, moved = 1 }
+pair = { lost = 40 }
+search = { ink_left = 24, lost = 18, search_off = 32, text = 11 }
 
 ["sub-pt-dense-layout.pdf"]
-cause = "RC1"
-tight = { ink_new = 3, moved = 13 }
-loose = { ink_new = 4, moved = 3 }
-pair = { moved = 2 }
-search = { ink_new = 1, moved = 15 }
+cause = "RC13"
+tight = { lost = 2 }
 
-["tc-spread-items.pdf"]
-cause = "RC3, RC6"
-tight = { ink_left = 1, ink_new = 3, lost = 3, moved = 3 }
-loose = { ink_left = 1, ink_new = 2, lost = 5, moved = 3 }
-pair = { ink_left = 1, ink_new = 1, lost = 1, moved = 2 }
-search = { ink_new = 1, lost = 3, moved = 3, search_off = 6 }
+["text-font-large-bbox.pdf"]
+cause = "RC13"
+loose = { lost = 1 }
 
-["tj-kerned-words.pdf"]
-cause = "RC1"
-tight = { ink_new = 1, moved = 1, text = 1, text_gs = 1 }
-loose = { ink_new = 1, moved = 1, text = 1, text_gs = 1 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 1, moved = 1, search_off = 3 }
-every = { text = 1, text_gs = 1 }
+["tight-leading.pdf"]
+cause = "RC13"
+loose = { lost = 12 }
+
+["tounicode-empty-entry.pdf"]
+cause = "oracle: Ghostscript replaces the font that is not embedded by one with other glyphs or widths, so ink of a neighbour lies in the box"
+tight = { ink_left = 3, ink_new = 3 }
+loose = { ink_left = 3, ink_new = 3 }
+pair = { ink_left = 2, ink_new = 2 }
+search = { ink_new = 3 }
+unread = { ink_left = 6 }
+
+["tounicode-layouts.pdf"]
+cause = "oracle: Ghostscript replaces the font that is not embedded by one with other glyphs or widths, so ink of a neighbour lies in the box"
+tight = { ink_left = 4 }
+loose = { ink_left = 4 }
+pair = { ink_left = 4 }
+every = { ink_left = 4 }
+
+["type0-embedded-cmap.pdf"]
+cause = "oracle: Ghostscript replaces the font that is not embedded by one with other glyphs or widths, so ink of a neighbour lies in the box"
+tight = { ink_left = 4, ink_new = 4 }
+loose = { ink_left = 4, ink_new = 4 }
+pair = { ink_left = 3, ink_new = 3 }
+search = { ink_left = 1, ink_new = 4 }
+unread = { ink_left = 6 }
+every = { ink_left = 2, ink_new = 2 }
 
 ["type0-utf16-h.pdf"]
 cause = "oracle: poppler drops one letter and Ghostscript places the font that is not embedded elsewhere"
@@ -237,69 +135,37 @@ tight = { ink_left = 1 }
 unread = { ink_left = 1 }
 
 ["ultra-dense-layout.pdf"]
-cause = "RC1, RC13"
-tight = { ink_new = 7, lost = 4, moved = 12 }
-loose = { ink_new = 7, lost = 3, moved = 17, text = 2 }
-pair = { ink_new = 1, moved = 3 }
-search = { ink_new = 6, lost = 1, moved = 16, text = 1 }
-every = { ink_new = 1, moved = 6 }
+cause = "RC13"
+tight = { lost = 7 }
 
-["unsigned-sig-field.pdf"]
-cause = "RC1"
-tight = { ink_new = 3, lost = 2, moved = 2, text = 1, text_gs = 1 }
-loose = { ink_new = 3, lost = 2, moved = 2, text = 1, text_gs = 1 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 2, search_off = 4 }
-
-["usage-rights-ur3.pdf"]
-cause = "RC1"
-tight = { ink_left = 1, ink_new = 4, lost = 2, moved = 4, text = 2, text_gs = 2 }
-loose = { ink_left = 1, ink_new = 4, lost = 2, moved = 4, text = 2, text_gs = 2 }
-pair = { ink_new = 2, moved = 1, text = 2, text_gs = 2 }
-search = { ink_new = 3, moved = 2, search_off = 5 }
-
-["vector-heavy.pdf"]
-cause = "RC1"
-tight = { ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-loose = { ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-pair = { ink_new = 1, text = 1, text_gs = 1 }
-search = { ink_new = 1, search_off = 2 }
+["unmatched-q.pdf"]
+cause = "RC4: in redact mode the q ... Q around the page content does not balance it"
+search = { lost = 6 }
 
 ["vector-vy-curves.pdf"]
-cause = "RC1, RC8"
-tight = { graphics = 2, ink_new = 2, lost = 1, moved = 1, text = 1, text_gs = 1 }
-loose = { graphics = 2, ink_new = 2, lost = 1, moved = 1, text = 1, text_gs = 1 }
-pair = { graphics = 1, ink_new = 1, text = 1, text_gs = 1 }
-search = { graphics = 2, ink_new = 2, search_off = 2 }
-
-["winansi-font.pdf"]
-cause = "RC1"
-tight = { ink_left = 2, ink_new = 4, lost = 3, moved = 6, text = 3, text_gs = 3 }
-loose = { ink_left = 2, ink_new = 4, lost = 4, moved = 6, text = 3, text_gs = 3 }
-pair = { ink_left = 1, ink_new = 3, lost = 2, moved = 3, text = 3, text_gs = 3 }
-search = { ink_new = 2, moved = 3, search_off = 3, text = 1 }
+cause = "RC8"
+tight = { graphics = 2, ink_new = 2 }
+loose = { graphics = 2, ink_new = 2 }
+pair = { graphics = 1 }
+search = { graphics = 2, ink_new = 2 }
 
 ["word-spacing-tw.pdf"]
-cause = "RC1, RC6, oracle: Ghostscript places the font that is not embedded elsewhere"
-tight = { ink_new = 2, moved = 1 }
-loose = { ink_new = 2, moved = 1 }
-search = { ink_new = 2, moved = 1, search_off = 1 }
+cause = "oracle: Ghostscript places the font that is not embedded elsewhere"
+tight = { ink_new = 1 }
+loose = { ink_new = 1 }
+search = { ink_new = 1 }
 unread = { ink_left = 1 }
 
-["xref-object-stream.pdf"]
-cause = "RC1"
-tight = { ink_new = 2, lost = 1, moved = 2 }
-loose = { ink_new = 2, lost = 1, moved = 2 }
-search = { ink_left = 1, ink_new = 2, moved = 1, search_off = 4 }
+["zero-advance.pdf"]
+cause = "oracle: poppler gives these letters boxes without a width, which are no target; design: a glyph without a width is selected half an em to each side"
+tight = { refused = 14 }
+unread = { lost = 27 }
 
-["xref-stream-no-objstm.pdf"]
-cause = "RC1"
-tight = { ink_left = 2, ink_new = 3, lost = 2, moved = 3, text = 3, text_gs = 3 }
-loose = { ink_left = 2, ink_new = 3, lost = 2, moved = 3, text = 3, text_gs = 3 }
-pair = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
-search = { ink_new = 2, moved = 1, search_off = 3 }
-
-# The local corpus: 40 words of each document.
+["zero-size-text.pdf"]
+cause = "design: text of size 0 has no box, so what search returns is no target; oracle: Ghostscript never reads it and other words share its letters"
+tight = { refused = 1 }
+loose = { text_gs = 1 }
+search = { refused = 1, search_off = 1 }
 
 ["Buddy.pdf"]
 cause = "RC6, RC8, RC10, design: the description of a figure contains a word of the page"
