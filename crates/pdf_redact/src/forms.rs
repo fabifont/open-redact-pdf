@@ -12,7 +12,7 @@ use crate::objects::write_page_resources_inline;
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
 use crate::vector::neutralize_vector_operations_with_ctm;
 use pdf_content::Operation;
-use pdf_graphics::{Color, Matrix, Rect};
+use pdf_graphics::{Color, Matrix, Rect, StateStack};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue,
@@ -212,11 +212,15 @@ pub(crate) fn redact_intersecting_forms(
     // MAX_FORM_REDACTION_DEPTH.
     let mut intersecting: Vec<(String, ObjectRef)> = Vec::new();
     let mut ctm = Matrix::identity();
-    let mut ctm_stack: Vec<Matrix> = Vec::new();
+    let mut ctm_stack = StateStack::resetting_to(Matrix::identity());
     for operation in operations {
         match operation.operator.as_str() {
             "q" => ctm_stack.push(ctm),
-            "Q" => ctm = ctm_stack.pop().unwrap_or(Matrix::identity()),
+            "Q" => {
+                if let Some(saved) = ctm_stack.pop() {
+                    ctm = saved;
+                }
+            }
             "cm" => ctm = matrix_from_operands(&operation.operands)?.multiply(ctm),
             "Do" => {
                 let name = operand_name(operation, 0)?;
@@ -242,12 +246,16 @@ pub(crate) fn redact_intersecting_forms(
     // We do the walk again because the mutable recursive calls below require
     // exclusive &mut to file.
     let mut walk_ctm = Matrix::identity();
-    let mut walk_stack: Vec<Matrix> = Vec::new();
+    let mut walk_stack = StateStack::resetting_to(Matrix::identity());
     let mut invocation_ctms: BTreeMap<ObjectRef, Matrix> = BTreeMap::new();
     for operation in operations {
         match operation.operator.as_str() {
             "q" => walk_stack.push(walk_ctm),
-            "Q" => walk_ctm = walk_stack.pop().unwrap_or(Matrix::identity()),
+            "Q" => {
+                if let Some(saved) = walk_stack.pop() {
+                    walk_ctm = saved;
+                }
+            }
             "cm" => walk_ctm = matrix_from_operands(&operation.operands)?.multiply(walk_ctm),
             "Do" => {
                 let name = operand_name(operation, 0)?;
@@ -359,11 +367,15 @@ fn redact_form_xobject(
     let mut inner_invocation_ctms: BTreeMap<ObjectRef, Matrix> = BTreeMap::new();
     {
         let mut ctm = form_invocation_ctm;
-        let mut stack: Vec<Matrix> = Vec::new();
+        let mut stack = StateStack::resetting_to(form_invocation_ctm);
         for operation in &parsed.operations {
             match operation.operator.as_str() {
                 "q" => stack.push(ctm),
-                "Q" => ctm = stack.pop().unwrap_or(form_invocation_ctm),
+                "Q" => {
+                    if let Some(saved) = stack.pop() {
+                        ctm = saved;
+                    }
+                }
                 "cm" => ctm = matrix_from_operands(&operation.operands)?.multiply(ctm),
                 "Do" => {
                     let name = operand_name(operation, 0)?;

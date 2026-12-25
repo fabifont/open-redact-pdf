@@ -8,7 +8,7 @@ use crate::font::scope::{ExtGStateFontMap, load_fonts};
 use crate::font::{LoadedFont, decode_font_glyphs, resolved_entry};
 use crate::text::{ExtractedPageText, Glyph, GlyphLocation};
 use pdf_content::{Operation, ParsedPageContent, parse_content_stream, parse_page_contents};
-use pdf_graphics::{Matrix, Rect};
+use pdf_graphics::{Matrix, Rect, StateStack};
 use pdf_objects::document::get_stream;
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue, decode_stream,
@@ -39,7 +39,7 @@ fn interpret_page_text(
     let page_transform = page.page_box.normalized_transform();
     let mut context = TextContext::new(page_index);
     let mut ctm = Matrix::identity();
-    let mut ctm_stack: Vec<(Matrix, RuntimeTextState)> = Vec::new();
+    let mut ctm_stack = StateStack::resetting_to((Matrix::identity(), RuntimeTextState::default()));
     let mut text_state = RuntimeTextState::default();
     let mut xobject_stack: BTreeSet<ObjectRef> = BTreeSet::new();
 
@@ -75,7 +75,7 @@ fn run_operations(
     resources: &PdfDictionary,
     page_transform: Matrix,
     ctm: &mut Matrix,
-    ctm_stack: &mut Vec<(Matrix, RuntimeTextState)>,
+    ctm_stack: &mut StateStack<(Matrix, RuntimeTextState)>,
     text_state: &mut RuntimeTextState,
     context: &mut TextContext,
     xobject_stack: &mut BTreeSet<ObjectRef>,
@@ -85,11 +85,10 @@ fn run_operations(
         match operation.operator.as_str() {
             "q" => ctm_stack.push((*ctm, text_state.clone())),
             "Q" => {
-                let (saved_ctm, saved_text_state) = ctm_stack
-                    .pop()
-                    .unwrap_or((Matrix::identity(), RuntimeTextState::default()));
-                *ctm = saved_ctm;
-                *text_state = saved_text_state;
+                if let Some((saved_ctm, saved_text_state)) = ctm_stack.pop() {
+                    *ctm = saved_ctm;
+                    *text_state = saved_text_state;
+                }
             }
             "gs" => {
                 let gs_name = operand_name(operation, 0)?;
@@ -271,7 +270,7 @@ fn enter_form_xobject(
     outer_resources: &PdfDictionary,
     page_transform: Matrix,
     ctm: &mut Matrix,
-    ctm_stack: &mut Vec<(Matrix, RuntimeTextState)>,
+    ctm_stack: &mut StateStack<(Matrix, RuntimeTextState)>,
     text_state: &mut RuntimeTextState,
     context: &mut TextContext,
     xobject_stack: &mut BTreeSet<ObjectRef>,

@@ -2,7 +2,7 @@
 
 use crate::content::{matrix_from_operands, operand_number};
 use pdf_content::{Operation, PaintOperator, PathSegment};
-use pdf_graphics::{Matrix, Point, Rect};
+use pdf_graphics::{Matrix, Point, Rect, StateStack};
 use pdf_objects::{PdfError, PdfResult, PdfValue};
 use pdf_targets::NormalizedPageTarget;
 
@@ -22,7 +22,7 @@ pub(crate) fn neutralize_vector_operations_with_ctm(
 ) -> PdfResult<usize> {
     let mut removed = 0usize;
     let mut ctm = base_ctm;
-    let mut ctm_stack = Vec::new();
+    let mut ctm_stack = StateStack::new();
     let mut stroke_width = 1.0f64;
     let mut path_segments = Vec::<PathSegment>::new();
 

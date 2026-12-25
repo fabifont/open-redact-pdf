@@ -7,7 +7,7 @@ use crate::content::{matrix_from_operands, operand_name};
 use crate::forms::{XObjectKind, load_xobjects};
 use crate::objects::write_page_resources_inline;
 use pdf_content::{Operation, parse_page_contents};
-use pdf_graphics::{Color, Matrix, Rect};
+use pdf_graphics::{Color, Matrix, Rect, StateStack};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue,
@@ -670,11 +670,15 @@ fn walk_image_invocations<'a>(
     visit: &mut dyn FnMut(DoEvent<'a>) -> PdfResult<()>,
 ) -> PdfResult<()> {
     let mut ctm = base_ctm;
-    let mut ctm_stack = Vec::new();
+    let mut ctm_stack = StateStack::resetting_to(Matrix::identity());
     for (op_index, operation) in operations.iter().enumerate() {
         match operation.operator.as_str() {
             "q" => ctm_stack.push(ctm),
-            "Q" => ctm = ctm_stack.pop().unwrap_or(Matrix::identity()),
+            "Q" => {
+                if let Some(saved) = ctm_stack.pop() {
+                    ctm = saved;
+                }
+            }
             "cm" => ctm = matrix_from_operands(&operation.operands)?.multiply(ctm),
             "Do" => {
                 let name = operand_name(operation, 0)?;
