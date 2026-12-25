@@ -1,4 +1,5 @@
 mod cff_encoding;
+mod display;
 mod font;
 mod search;
 #[cfg(test)]

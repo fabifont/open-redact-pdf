@@ -2,9 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::text::{
-    ExtractedPageText, SearchOptions, TextMatch, glyph_along_extent, glyph_perp_extent,
-};
+use crate::display::{glyph_along_extent, glyph_perp_extent};
+use crate::text::{ExtractedPageText, SearchOptions, TextMatch};
 use pdf_graphics::{Point, Quad};
 use pdf_objects::{PdfError, PdfResult};
 use regex::RegexBuilder;
