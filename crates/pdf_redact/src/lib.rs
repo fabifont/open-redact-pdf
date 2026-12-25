@@ -2,6 +2,7 @@ mod content;
 mod image_mask;
 mod image_spec;
 mod objects;
+mod ocg;
 mod overlay_label;
 mod overlay_metrics;
 pub mod redact;
