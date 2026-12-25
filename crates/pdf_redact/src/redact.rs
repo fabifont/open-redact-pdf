@@ -1,13 +1,20 @@
+//! The apply pipeline: the report types and the order of the steps. The
+//! work of each step lives in the module named after it.
+
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::content::{
+    ContentScope, ensure_supported_operators, format_number, matrix_from_operands, operand_name,
+    operand_number, serialize_operations, write_page_contents_without_removal,
+};
 use pdf_content::{
     Operation, PaintOperator, PathSegment, parse_content_stream, parse_page_contents,
 };
 use pdf_graphics::{Color, Matrix, Point, Quad, Rect};
+use pdf_objects::signatures::{SignatureEntry, SignatureKind, SignatureScan, scan_signatures};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
-    PdfString, PdfValue, decode_stream, flate_encode, serialize_value,
-    signatures::{SignatureEntry, SignatureKind, SignatureScan, scan_signatures},
+    PdfString, PdfValue, decode_stream,
 };
 use pdf_targets::{
     NormalizedPageTarget, NormalizedRedactionPlan, RedactionMode, UnsupportedImageFallback,
@@ -1906,77 +1913,6 @@ fn remove_neutralized_xobjects(
     Ok(())
 }
 
-/// Which content stream [`ensure_supported_operators`] is judging. The
-/// two differ over exactly one operator, `BI`.
-///
-/// A page stream round-trips an inline image: the parser captures the
-/// whole `BI ... ID ... EI` run verbatim, [`serialize_operations`] emits
-/// those bytes back unchanged, and an inline image under a target is
-/// refused by name during the image walk.
-///
-/// A Form stream gets no such promise. A Form is only re-serialized when
-/// it has to be rewritten, and that rewrite already refuses every
-/// intersecting Image XObject it meets rather than trust the nested
-/// resource handling. An inline image inside a Form would round-trip
-/// through the same serializer the page path uses, but no test pins
-/// that combination and no geometry check guards it there, so it stays
-/// out of the Form allowlist: a coverage decision, not a mechanical
-/// necessity, and one a future task can lift by pinning the path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContentScope {
-    Page,
-    Form,
-}
-
-fn ensure_supported_operators(operations: &[Operation], scope: ContentScope) -> PdfResult<()> {
-    // PDF § 7.8.2 lets a BX/EX compatibility section enclose operators that
-    // a conforming reader may ignore. Within such a section we still require
-    // every operator we recognize to be one we can redact safely, but any
-    // unrecognized operator is passed through — matching what a viewer does
-    // — so a page that is otherwise supported isn't rejected outright.
-    let mut compat_depth: u32 = 0;
-    for operation in operations {
-        let op = operation.operator.as_str();
-        if op == "BX" {
-            compat_depth = compat_depth.saturating_add(1);
-            continue;
-        }
-        if op == "EX" {
-            compat_depth = compat_depth.saturating_sub(1);
-            continue;
-        }
-        let supported = matches!(
-            op,
-            // Graphics state
-            "q" | "Q" | "cm" | "gs" | "w" | "J" | "j" | "M" | "d" | "ri" | "i"
-            // Text state & operators
-            | "BT" | "ET" | "Tf" | "Tm" | "Td" | "TD" | "T*"
-            | "Tc" | "Tw" | "TL" | "Ts" | "Tz" | "Tr"
-            | "Tj" | "TJ" | "'" | "\""
-            // Path construction
-            | "m" | "l" | "c" | "v" | "y" | "h" | "re"
-            // Path painting
-            | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n"
-            // Clipping
-            | "W" | "W*"
-            // Color (device + general)
-            | "rg" | "RG" | "g" | "G" | "k" | "K"
-            | "cs" | "CS" | "sc" | "SC" | "scn" | "SCN"
-            // XObjects
-            | "Do"
-            // Marked content (safe passthrough)
-            | "BMC" | "BDC" | "EMC" | "MP" | "DP"
-        ) || (op == "BI" && scope == ContentScope::Page);
-        if !supported && compat_depth == 0 {
-            return Err(PdfError::Unsupported(format!(
-                "operator {} is not supported on redacted pages",
-                operation.operator
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn load_xobjects(
     file: &PdfFile,
     resources: &PdfDictionary,
@@ -2493,28 +2429,28 @@ fn neutralize_vector_operations_with_ctm(
 /// recorded as [`PendingImageMask`] entries to be applied via
 /// copy-on-write so multi-page-shared images don't leak across pages.
 #[derive(Debug, Default)]
-struct NeutralizationOutcome {
+pub(crate) struct NeutralizationOutcome {
     /// Names of XObjects whose `Do` was replaced with `n` (full drop).
-    neutralized_names: Vec<String>,
+    pub(crate) neutralized_names: Vec<String>,
     /// Image XObjects whose underlying stream needs to be rewritten in
     /// place with a masked copy (partial overlap).
-    partial_masks: Vec<PendingImageMask>,
+    pub(crate) partial_masks: Vec<PendingImageMask>,
     /// Count of full-drop replacements.
-    removed_count: usize,
+    pub(crate) removed_count: usize,
     /// Count of full-drop replacements forced by an overlap that could
     /// not be masked (format or geometry outside the supported subset).
-    removed_unsupported_count: usize,
+    pub(crate) removed_unsupported_count: usize,
     /// Names of the XObjects counted in `removed_unsupported_count`.
-    unsupported_names: Vec<String>,
+    pub(crate) unsupported_names: Vec<String>,
     /// Count of partial-mask rewrites.
-    masked_count: usize,
+    pub(crate) masked_count: usize,
 }
 
 #[derive(Debug)]
-struct PendingImageMask {
-    xobject_name: String,
-    original_ref: ObjectRef,
-    pixel_rect: crate::image_mask::ImagePixelRect,
+pub(crate) struct PendingImageMask {
+    pub(crate) xobject_name: String,
+    pub(crate) original_ref: ObjectRef,
+    pub(crate) pixel_rect: crate::image_mask::ImagePixelRect,
 }
 
 fn neutralize_image_operations(
@@ -3059,38 +2995,6 @@ fn remove_annotations(
     Ok(removed)
 }
 
-fn write_page_contents_without_removal(
-    file: &mut PdfFile,
-    pages: &mut [PageInfo],
-    page_index: usize,
-    bytes: Vec<u8>,
-) -> PdfResult<()> {
-    let page = pages
-        .get_mut(page_index)
-        .ok_or(PdfError::InvalidPageIndex(page_index))?;
-
-    let content_ref = file.allocate_object_ref();
-    let mut dict = PdfDictionary::new();
-    // FlateDecode-compress the rewritten content stream so the saved PDF does
-    // not bloat with plaintext bytes. If compression fails for any reason,
-    // fall back to writing the raw bytes.
-    let (data, filter) = match flate_encode(&bytes) {
-        Ok(compressed) => (compressed, true),
-        Err(_) => (bytes, false),
-    };
-    if filter {
-        dict.insert("Filter".to_string(), PdfValue::Name("FlateDecode".into()));
-    }
-    file.insert_object(content_ref, PdfObject::Stream(PdfStream { dict, data }));
-    if let PdfObject::Value(PdfValue::Dictionary(dictionary)) =
-        file.get_object_mut(page.page_ref)?
-    {
-        dictionary.insert("Contents".to_string(), PdfValue::Reference(content_ref));
-    }
-    page.content_refs = vec![content_ref];
-    Ok(())
-}
-
 /// Label painting inputs for one page: the resource name of the overlay
 /// font and the plan level text used for targets that carry no label of
 /// their own.
@@ -3101,10 +3005,10 @@ struct OverlayParams<'a> {
 
 /// Overlay content stream plus the per-target label outcomes the caller
 /// folds into the `ApplyReport`.
-struct OverlayStream {
-    bytes: Vec<u8>,
-    labels_applied: usize,
-    clipped_plan_indices: Vec<usize>,
+pub(crate) struct OverlayStream {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) labels_applied: usize,
+    pub(crate) clipped_plan_indices: Vec<usize>,
 }
 
 /// A local text coordinate frame contained by one concrete target quad.
@@ -3363,38 +3267,13 @@ fn register_overlay_font_on_page(
     }
 }
 
-fn serialize_operations(operations: &[Operation]) -> Vec<u8> {
-    let mut output: Vec<u8> = Vec::new();
-    for operation in operations {
-        // An inline image is carried verbatim. `parse_content_stream`
-        // captures the whole `BI ... ID ... EI` run as a single opaque
-        // operand precisely because its payload is not a PDF string:
-        // handing it to `serialize_value` would emit it as a string
-        // literal and destroy the image.
-        if operation.operator == "BI" {
-            if let [PdfValue::String(raw)] = &operation.operands[..] {
-                output.extend_from_slice(&raw.0);
-                output.push(b'\n');
-                continue;
-            }
-        }
-        for operand in &operation.operands {
-            output.extend_from_slice(serialize_value(operand).as_bytes());
-            output.push(b' ');
-        }
-        output.extend_from_slice(operation.operator.as_bytes());
-        output.push(b'\n');
-    }
-    output
-}
-
 #[derive(Debug, Clone)]
-struct FormRedaction {
-    name: String,
+pub(crate) struct FormRedaction {
+    pub(crate) name: String,
     /// The Form this copy replaced. Its content stream still carries the
     /// unredacted text and paint, so the caller both proposes it to the
     /// sweep and reports it if the sweep could not collect it.
-    original_ref: ObjectRef,
+    pub(crate) original_ref: ObjectRef,
     /// The originals of every Form nested inside this one that the same
     /// rewrite replaced. They carry the same unredacted content and are
     /// retained by the same shapes, but they answer to no page resource
@@ -3402,9 +3281,9 @@ struct FormRedaction {
     /// separately because an outer original can be collected while an
     /// inner one another page draws directly is not, which would
     /// otherwise leave a retained original with nothing reporting it.
-    nested_originals: Vec<ObjectRef>,
-    new_ref: ObjectRef,
-    glyphs_removed: usize,
+    pub(crate) nested_originals: Vec<ObjectRef>,
+    pub(crate) new_ref: ObjectRef,
+    pub(crate) glyphs_removed: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4221,48 +4100,6 @@ fn transform_point_pair(
     Ok(page_transform.transform_point(ctm.transform_point(Point { x, y })))
 }
 
-fn matrix_from_operands(operands: &[PdfValue]) -> PdfResult<Matrix> {
-    if operands.len() != 6 {
-        return Err(PdfError::Corrupt("cm expects six operands".to_string()));
-    }
-    Ok(Matrix {
-        a: operands[0]
-            .as_number()
-            .ok_or_else(|| PdfError::Corrupt("cm operand is not numeric".to_string()))?,
-        b: operands[1]
-            .as_number()
-            .ok_or_else(|| PdfError::Corrupt("cm operand is not numeric".to_string()))?,
-        c: operands[2]
-            .as_number()
-            .ok_or_else(|| PdfError::Corrupt("cm operand is not numeric".to_string()))?,
-        d: operands[3]
-            .as_number()
-            .ok_or_else(|| PdfError::Corrupt("cm operand is not numeric".to_string()))?,
-        e: operands[4]
-            .as_number()
-            .ok_or_else(|| PdfError::Corrupt("cm operand is not numeric".to_string()))?,
-        f: operands[5]
-            .as_number()
-            .ok_or_else(|| PdfError::Corrupt("cm operand is not numeric".to_string()))?,
-    })
-}
-
-fn operand_number(operation: &Operation, index: usize) -> PdfResult<f64> {
-    operation
-        .operands
-        .get(index)
-        .and_then(PdfValue::as_number)
-        .ok_or_else(|| PdfError::Corrupt(format!("operand {index} is not numeric")))
-}
-
-fn operand_name(operation: &Operation, index: usize) -> PdfResult<&str> {
-    operation
-        .operands
-        .get(index)
-        .and_then(PdfValue::as_name)
-        .ok_or_else(|| PdfError::Corrupt(format!("operand {index} is not a name")))
-}
-
 fn parse_rect(value: &PdfValue) -> PdfResult<Rect> {
     let array = value
         .as_array()
@@ -4295,49 +4132,19 @@ fn parse_rect(value: &PdfValue) -> PdfResult<Rect> {
     .normalize())
 }
 
-fn format_number(value: f64) -> String {
-    if value.fract().abs() < 1e-6 {
-        format!("{:.0}", value)
-    } else {
-        let mut string = format!("{value:.4}");
-        while string.ends_with('0') {
-            string.pop();
-        }
-        if string.ends_with('.') {
-            string.pop();
-        }
-        string
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
-        ContentScope, ImageOverlap, MAX_FORM_REDACTION_DEPTH, OverlayParams,
-        compute_image_pixel_rect, ensure_supported_operators, label_frame, overlay_stream_bytes,
-        redact_form_xobject, rescale_rect,
+        ImageOverlap, MAX_FORM_REDACTION_DEPTH, OverlayParams, compute_image_pixel_rect,
+        label_frame, overlay_stream_bytes, redact_form_xobject, rescale_rect,
     };
     use crate::image_mask::ImagePixelRect;
-    use pdf_content::Operation;
+    use crate::test_targets::target;
     use pdf_graphics::{Color, Matrix, Point, Quad, Rect};
-    use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfString, PdfValue, XrefForm};
-    use pdf_targets::{NormalizedPageTarget, RedactionMode};
-
-    fn target(quads: Vec<Quad>) -> NormalizedPageTarget {
-        let mut bounds = quads[0].bounding_rect();
-        for quad in &quads[1..] {
-            bounds = bounds.union(&quad.bounding_rect());
-        }
-        NormalizedPageTarget {
-            page_index: 0,
-            quads,
-            bounds,
-            label: Some("[SECRET]".to_string()),
-            plan_index: 0,
-        }
-    }
+    use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfValue, XrefForm};
+    use pdf_targets::RedactionMode;
 
     /// The placement of the shared partial-image fixture: a 32x32 image
     /// over page-space (72, 600)..(232, 760), so one pixel is 5pt.
@@ -4517,107 +4324,6 @@ mod tests {
             }
             other => panic!("a rotated corner overlap should mask, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn accepts_common_graphics_state_operators() {
-        let operations = vec![
-            Operation {
-                operator: "j".to_string(),
-                operands: vec![],
-            },
-            Operation {
-                operator: "J".to_string(),
-                operands: vec![],
-            },
-            Operation {
-                operator: "M".to_string(),
-                operands: vec![],
-            },
-            Operation {
-                operator: "d".to_string(),
-                operands: vec![],
-            },
-            Operation {
-                operator: "ri".to_string(),
-                operands: vec![],
-            },
-            Operation {
-                operator: "i".to_string(),
-                operands: vec![],
-            },
-        ];
-
-        ensure_supported_operators(&operations, ContentScope::Page)
-            .expect("operators should be supported");
-    }
-
-    #[test]
-    fn bx_ex_compat_section_masks_unknown_operator() {
-        // Unknown operator `sh` outside a BX/EX section is rejected so the
-        // engine never silently drops a paint call that would leave visible
-        // content behind.
-        let outside = vec![Operation {
-            operator: "sh".to_string(),
-            operands: vec![],
-        }];
-        assert!(ensure_supported_operators(&outside, ContentScope::Page).is_err());
-
-        // Inside a BX/EX compatibility section the same operator is allowed
-        // through, matching the PDF § 7.8.2 rule that conforming readers
-        // may ignore unrecognized operators in that context.
-        let inside = vec![
-            Operation {
-                operator: "BX".to_string(),
-                operands: vec![],
-            },
-            Operation {
-                operator: "sh".to_string(),
-                operands: vec![],
-            },
-            Operation {
-                operator: "EX".to_string(),
-                operands: vec![],
-            },
-        ];
-        ensure_supported_operators(&inside, ContentScope::Page)
-            .expect("unknown operator inside BX/EX should be accepted");
-
-        // Once the BX/EX section closes, the same unknown operator is again
-        // rejected.
-        let after = vec![
-            Operation {
-                operator: "BX".to_string(),
-                operands: vec![],
-            },
-            Operation {
-                operator: "EX".to_string(),
-                operands: vec![],
-            },
-            Operation {
-                operator: "sh".to_string(),
-                operands: vec![],
-            },
-        ];
-        assert!(ensure_supported_operators(&after, ContentScope::Page).is_err());
-    }
-
-    #[test]
-    fn inline_images_are_supported_on_pages_but_not_inside_forms() {
-        let operations = vec![Operation {
-            operator: "BI".to_string(),
-            operands: vec![PdfValue::String(PdfString(b"BI /W 1 ID \xff EI".to_vec()))],
-        }];
-        // A page re-serializes the captured run verbatim, so the image
-        // survives a redaction that does not touch it.
-        ensure_supported_operators(&operations, ContentScope::Page)
-            .expect("a page round-trips an inline image");
-        // A Form rewrite has no such pinned path, so it refuses rather
-        // than emit bytes nothing checks.
-        assert!(
-            ensure_supported_operators(&operations, ContentScope::Form).is_err(),
-            "a Form that has to be rewritten must refuse an inline image"
-        );
     }
 
     #[test]
