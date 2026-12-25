@@ -3,3 +3,607 @@
 pub(crate) mod cmap;
 pub(crate) mod encoding;
 pub(crate) mod scope;
+
+use std::collections::BTreeMap;
+
+use crate::font::cmap::{CompositeEncoding, composite_encoding_from_name, load_to_unicode_map};
+use crate::font::encoding::{SimpleEncoding, decode_simple_byte, parse_simple_encoding};
+use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
+
+/// A dictionary entry, resolved through the file when it is an indirect
+/// reference.
+///
+/// Every entry read this way is legal as a direct object or as a
+/// reference, and the reader only ever wants the object behind it. A
+/// reference that cannot be resolved to a value (missing object, or a
+/// stream where a value was due) reads as absent, which is exactly the
+/// answer these call sites already gave an indirect entry.
+pub(crate) fn resolved_entry<'a>(
+    file: &'a PdfFile,
+    dict: &'a PdfDictionary,
+    key: &str,
+) -> Option<&'a PdfValue> {
+    file.resolve(dict.get(key)?).ok()
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SimpleFont {
+    pub(crate) widths: Vec<f64>,
+    pub(crate) first_char: u16,
+    pub(crate) unicode_map: BTreeMap<u16, String>,
+    pub(crate) encoding: SimpleEncoding,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompositeFont {
+    pub(crate) encoding: CompositeEncoding,
+    pub(crate) default_width: f64,
+    pub(crate) widths: BTreeMap<u16, f64>,
+    pub(crate) unicode_map: BTreeMap<u16, String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum LoadedFont {
+    Simple(SimpleFont),
+    Composite(CompositeFont),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DecodedGlyph {
+    pub(crate) text: String,
+    pub(crate) width_units: f64,
+    pub(crate) byte_start: usize,
+    pub(crate) byte_end: usize,
+    /// True only when this glyph came from the single-byte character code
+    /// 32. PDF 32000-1 9.3.3 applies the `Tw` word-spacing parameter to
+    /// that code alone: never to a multi-byte code, and never because the
+    /// decoded text happens to be U+0020.
+    pub(crate) applies_word_spacing: bool,
+}
+
+pub(crate) fn load_single_font(
+    file: &PdfFile,
+    font_dict: &pdf_objects::PdfDictionary,
+) -> PdfResult<LoadedFont> {
+    let subtype = resolved_entry(file, font_dict, "Subtype")
+        .and_then(PdfValue::as_name)
+        .unwrap_or("");
+    match subtype {
+        "Type1" | "TrueType" => {
+            let first_char = resolved_entry(file, font_dict, "FirstChar")
+                .and_then(PdfValue::as_integer)
+                .unwrap_or(0) as u16;
+            // Each element resolves too: a width read as absent silently
+            // becomes 600 units, which moves every glyph after it and
+            // moves the match geometry a redaction rect is derived from
+            // along with them.
+            let widths = resolved_entry(file, font_dict, "Widths")
+                .and_then(PdfValue::as_array)
+                .map(|widths| {
+                    widths
+                        .iter()
+                        .map(|value| {
+                            file.resolve(value)
+                                .ok()
+                                .and_then(PdfValue::as_number)
+                                .unwrap_or(600.0)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let unicode_map = load_to_unicode_map(file, font_dict)?;
+            let encoding = parse_simple_encoding(file, font_dict);
+            Ok(LoadedFont::Simple(SimpleFont {
+                widths,
+                first_char,
+                unicode_map,
+                encoding,
+            }))
+        }
+        "Type0" => Ok(LoadedFont::Composite(load_composite_font(file, font_dict)?)),
+        other => Err(PdfError::Unsupported(format!(
+            "font subtype {other} is not supported"
+        ))),
+    }
+}
+
+pub(crate) fn decode_font_glyphs(font: &LoadedFont, bytes: &[u8]) -> PdfResult<Vec<DecodedGlyph>> {
+    match font {
+        LoadedFont::Simple(font) => Ok(bytes
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(byte_index, byte)| {
+                let width_units = font
+                    .widths
+                    .get(u16::from(byte).saturating_sub(font.first_char) as usize)
+                    .copied()
+                    .unwrap_or(600.0);
+                DecodedGlyph {
+                    text: decode_simple_byte(font, byte),
+                    width_units,
+                    byte_start: byte_index,
+                    byte_end: byte_index + 1,
+                    // Simple-font codes are always single-byte, so the raw
+                    // code alone decides whether `Tw` applies (9.3.3).
+                    applies_word_spacing: byte == 0x20,
+                }
+            })
+            .collect()),
+        LoadedFont::Composite(font) => decode_composite_glyphs(font, bytes),
+    }
+}
+
+/// Reject Type 0 fonts whose descendant `/W` array would silently change
+/// glyph geometry that we cannot resolve. For `Identity-H` the width
+/// table is keyed by the same two-byte code that decode_composite_glyphs
+/// already uses, so any `/W` is supported. For the predefined Unicode-
+/// keyed CMaps (`Ucs2H` / `Utf16H`) the engine decodes bytes directly to
+/// Unicode without computing real CIDs, so `/W` cannot be looked up during
+/// glyph decoding. Rejecting any non-empty `/W` is honest about this
+/// limitation and avoids silent geometry drift (AGENTS.md fail-explicit rule).
+fn reject_unsupported_widths(
+    encoding: CompositeEncoding,
+    widths: &BTreeMap<u16, f64>,
+) -> PdfResult<()> {
+    if matches!(encoding, CompositeEncoding::IdentityH) {
+        return Ok(());
+    }
+    if !widths.is_empty() {
+        return Err(PdfError::Unsupported(
+            "Type0 font with a predefined Unicode CMap and a /W width array is not supported \
+             (per-CID widths cannot be resolved without real CID computation)"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn load_composite_font(
+    file: &PdfFile,
+    font_dict: &pdf_objects::PdfDictionary,
+) -> PdfResult<CompositeFont> {
+    let encoding_name = resolved_entry(file, font_dict, "Encoding")
+        .and_then(PdfValue::as_name)
+        .unwrap_or("Identity-H");
+    let encoding = composite_encoding_from_name(encoding_name)?;
+
+    let descendant = resolved_entry(file, font_dict, "DescendantFonts")
+        .and_then(PdfValue::as_array)
+        .and_then(|fonts| fonts.first())
+        .ok_or_else(|| PdfError::Corrupt("Type0 font is missing DescendantFonts".to_string()))?;
+    let descendant_dict = file.resolve_dict(descendant)?;
+    let descendant_subtype = resolved_entry(file, descendant_dict, "Subtype")
+        .and_then(PdfValue::as_name)
+        .unwrap_or("");
+    if !matches!(descendant_subtype, "CIDFontType0" | "CIDFontType2") {
+        return Err(PdfError::Unsupported(format!(
+            "descendant font subtype {descendant_subtype} is not supported"
+        )));
+    }
+
+    let default_width = resolved_entry(file, descendant_dict, "DW")
+        .and_then(PdfValue::as_number)
+        .unwrap_or(1000.0);
+    // `/W` keeps the explicit-failure path it already had: a present entry
+    // the reader cannot turn into a width array is an error, not silently
+    // uniform default widths, and a reference that does not resolve is
+    // exactly such an entry.
+    //
+    // Its ELEMENTS are deliberately left unresolved, unlike `/Widths` and
+    // `/Differences`. Every element position in `parse_cid_widths` rejects
+    // anything it cannot read with an explicit `Corrupt`, so an indirect
+    // element there fails the page loudly. There is no path by which it
+    // yields a plausible-but-wrong width, which is the only reason those
+    // two needed element resolution.
+    let widths = descendant_dict
+        .get("W")
+        .map(|value| parse_cid_widths(file.resolve(value)?))
+        .transpose()?
+        .unwrap_or_default();
+    reject_unsupported_widths(encoding, &widths)?;
+    let unicode_map = load_to_unicode_map(file, font_dict)?;
+
+    Ok(CompositeFont {
+        encoding,
+        default_width,
+        widths,
+        unicode_map,
+    })
+}
+
+fn parse_cid_widths(value: &PdfValue) -> PdfResult<BTreeMap<u16, f64>> {
+    let array = value
+        .as_array()
+        .ok_or_else(|| PdfError::Corrupt("CID font W entry must be an array".to_string()))?;
+    let mut widths = BTreeMap::new();
+    let mut index = 0usize;
+    while index < array.len() {
+        let start_cid = array[index]
+            .as_integer()
+            .ok_or_else(|| PdfError::Corrupt("CID width entry is invalid".to_string()))?
+            as u16;
+        let next = array
+            .get(index + 1)
+            .ok_or_else(|| PdfError::Corrupt("CID width entry is truncated".to_string()))?;
+        if let Some(width_array) = next.as_array() {
+            for (offset, width) in width_array.iter().enumerate() {
+                let cid = start_cid
+                    .checked_add(offset as u16)
+                    .ok_or_else(|| PdfError::Corrupt("CID width index overflow".to_string()))?;
+                widths.insert(
+                    cid,
+                    width.as_number().ok_or_else(|| {
+                        PdfError::Corrupt("CID width array contains a non-number".to_string())
+                    })?,
+                );
+            }
+            index += 2;
+        } else {
+            let end_cid = next
+                .as_integer()
+                .ok_or_else(|| PdfError::Corrupt("CID width range is invalid".to_string()))?
+                as u16;
+            let width = array
+                .get(index + 2)
+                .and_then(PdfValue::as_number)
+                .ok_or_else(|| PdfError::Corrupt("CID width range is truncated".to_string()))?;
+            for cid in start_cid..=end_cid {
+                widths.insert(cid, width);
+            }
+            index += 3;
+        }
+    }
+    Ok(widths)
+}
+
+/// Every encoding supported here (`Identity-H`, `*-UCS2-H`, `*-UTF16-H`)
+/// is a two-byte CMap, so no glyph produced by this function comes from a
+/// single-byte code and none of them may receive word spacing
+/// (PDF 32000-1 9.3.3). `applies_word_spacing` is therefore `false`
+/// throughout; a future single-byte composite CMap would have to set it
+/// from its own code length.
+fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<DecodedGlyph>> {
+    if bytes.len() % 2 != 0 {
+        return Err(PdfError::Corrupt(
+            "composite font string must contain an even number of bytes".to_string(),
+        ));
+    }
+    let mut glyphs = Vec::new();
+    let mut byte_index = 0usize;
+    while byte_index < bytes.len() {
+        match font.encoding {
+            CompositeEncoding::IdentityH => {
+                let cid = u16::from_be_bytes([bytes[byte_index], bytes[byte_index + 1]]);
+                let text = font
+                    .unicode_map
+                    .get(&cid)
+                    .cloned()
+                    .unwrap_or_else(|| decode_fallback_cid(cid));
+                let width_units = font.widths.get(&cid).copied().unwrap_or(font.default_width);
+                glyphs.push(DecodedGlyph {
+                    text,
+                    width_units,
+                    byte_start: byte_index,
+                    byte_end: byte_index + 2,
+                    applies_word_spacing: false,
+                });
+                byte_index += 2;
+            }
+            CompositeEncoding::Ucs2H => {
+                let code = u16::from_be_bytes([bytes[byte_index], bytes[byte_index + 1]]);
+                // ToUnicode override (PDF 9.10.2) takes precedence when present.
+                let text = font.unicode_map.get(&code).cloned().unwrap_or_else(|| {
+                    if (0xD800..=0xDFFF).contains(&code) {
+                        // Surrogate halves are not valid UCS-2 scalars.
+                        '\u{FFFD}'.to_string()
+                    } else {
+                        char::from_u32(u32::from(code))
+                            .unwrap_or('\u{FFFD}')
+                            .to_string()
+                    }
+                });
+                glyphs.push(DecodedGlyph {
+                    text,
+                    width_units: font.default_width,
+                    byte_start: byte_index,
+                    byte_end: byte_index + 2,
+                    applies_word_spacing: false,
+                });
+                byte_index += 2;
+            }
+            CompositeEncoding::Utf16H => {
+                let code = u16::from_be_bytes([bytes[byte_index], bytes[byte_index + 1]]);
+                if (0xD800..=0xDBFF).contains(&code) {
+                    // High surrogate: must be followed by a low surrogate.
+                    if byte_index + 4 > bytes.len() {
+                        return Err(PdfError::Corrupt(
+                            "truncated UTF-16 surrogate pair in composite font string".to_string(),
+                        ));
+                    }
+                    let low = u16::from_be_bytes([bytes[byte_index + 2], bytes[byte_index + 3]]);
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return Err(PdfError::Corrupt(
+                            "invalid UTF-16 surrogate pair in composite font string".to_string(),
+                        ));
+                    }
+                    let scalar =
+                        0x10000u32 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                    let text = char::from_u32(scalar).unwrap_or('\u{FFFD}').to_string();
+                    glyphs.push(DecodedGlyph {
+                        text,
+                        width_units: font.default_width,
+                        byte_start: byte_index,
+                        byte_end: byte_index + 4,
+                        applies_word_spacing: false,
+                    });
+                    byte_index += 4;
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    // Orphan low surrogate.
+                    glyphs.push(DecodedGlyph {
+                        text: '\u{FFFD}'.to_string(),
+                        width_units: font.default_width,
+                        byte_start: byte_index,
+                        byte_end: byte_index + 2,
+                        applies_word_spacing: false,
+                    });
+                    byte_index += 2;
+                } else {
+                    let text = font.unicode_map.get(&code).cloned().unwrap_or_else(|| {
+                        char::from_u32(u32::from(code))
+                            .unwrap_or('\u{FFFD}')
+                            .to_string()
+                    });
+                    glyphs.push(DecodedGlyph {
+                        text,
+                        width_units: font.default_width,
+                        byte_start: byte_index,
+                        byte_end: byte_index + 2,
+                        applies_word_spacing: false,
+                    });
+                    byte_index += 2;
+                }
+            }
+        }
+    }
+    Ok(glyphs)
+}
+
+fn decode_fallback_cid(cid: u16) -> String {
+    if cid <= 0x7f {
+        char::from_u32(u32::from(cid))
+            .unwrap_or('\u{FFFD}')
+            .to_string()
+    } else {
+        '\u{FFFD}'.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{
+        CompositeFont, DecodedGlyph, LoadedFont, SimpleFont, decode_composite_glyphs,
+        decode_font_glyphs,
+    };
+    use crate::font::cmap::CompositeEncoding;
+    use crate::font::encoding::{SimpleEncoding, SimpleEncodingBase};
+
+    fn empty_composite(encoding: CompositeEncoding) -> CompositeFont {
+        CompositeFont {
+            encoding,
+            default_width: 1000.0,
+            widths: BTreeMap::new(),
+            unicode_map: BTreeMap::new(),
+        }
+    }
+
+    fn simple_font(differences: BTreeMap<u8, String>) -> SimpleFont {
+        SimpleFont {
+            widths: vec![278.0; 256],
+            first_char: 0,
+            unicode_map: BTreeMap::new(),
+            encoding: SimpleEncoding {
+                base: SimpleEncodingBase::WinAnsi,
+                differences,
+                builtin: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn glyph_text(g: &DecodedGlyph) -> &str {
+        g.text.as_str()
+    }
+
+    #[test]
+    fn word_spacing_applies_only_to_single_byte_code_32() {
+        // PDF 32000-1 9.3.3: Tw applies to every occurrence of the
+        // single-byte character code 32, and to nothing else. Neither the
+        // decoded text nor the glyph the code maps to is part of the test.
+        let glyphs = decode_font_glyphs(&LoadedFont::Simple(simple_font(BTreeMap::new())), b"A B")
+            .expect("simple decode");
+        assert_eq!(glyphs.len(), 3);
+        assert!(!glyphs[0].applies_word_spacing, "'A' is not code 32");
+        assert!(glyphs[1].applies_word_spacing, "single-byte code 32");
+        assert!(!glyphs[2].applies_word_spacing, "'B' is not code 32");
+
+        // A /Differences entry that maps some other code to the space glyph
+        // must not pull word spacing along with it.
+        let mut differences = BTreeMap::new();
+        differences.insert(0x41u8, "space".to_string());
+        let mapped = decode_font_glyphs(&LoadedFont::Simple(simple_font(differences)), b"A")
+            .expect("simple decode");
+        assert_eq!(glyph_text(&mapped[0]), " ", "code 0x41 renders as a space");
+        assert!(
+            !mapped[0].applies_word_spacing,
+            "a space glyph at a code other than 32 must not receive Tw"
+        );
+
+        // Identity-H code 0x0020 decodes to U+0020 through the ASCII CID
+        // fallback, but it is a two-byte code, so Tw must not apply.
+        let composite = empty_composite(CompositeEncoding::IdentityH);
+        let wide = decode_composite_glyphs(&composite, &[0x00, 0x20]).expect("composite decode");
+        assert_eq!(wide.len(), 1);
+        assert_eq!(glyph_text(&wide[0]), " ");
+        assert_eq!(wide[0].byte_end - wide[0].byte_start, 2);
+        assert!(
+            !wide[0].applies_word_spacing,
+            "a two-byte composite space must not receive Tw"
+        );
+    }
+
+    #[test]
+    fn word_spacing_survives_a_differences_remap_of_code_32() {
+        // The converse of the /Differences case above: 9.3.3 keys word
+        // spacing on the code, not on the glyph, so code 32 keeps its Tw
+        // even when an /Encoding remaps it to something that is not a space.
+        let mut differences = BTreeMap::new();
+        differences.insert(0x20u8, "bullet".to_string());
+        let glyphs = decode_font_glyphs(&LoadedFont::Simple(simple_font(differences)), b" ")
+            .expect("simple decode");
+        assert_eq!(
+            glyph_text(&glyphs[0]),
+            "\u{2022}",
+            "code 32 renders a bullet"
+        );
+        assert!(
+            glyphs[0].applies_word_spacing,
+            "code 32 must receive Tw whatever glyph it maps to"
+        );
+    }
+
+    #[test]
+    fn ucs2_h_decodes_bmp_codes_directly_to_unicode() {
+        // "中文" as UCS-2 BE = [0x4E,0x2D, 0x65,0x87]. No ToUnicode map.
+        let font = empty_composite(CompositeEncoding::Ucs2H);
+        let bytes = [0x4E, 0x2D, 0x65, 0x87];
+        let glyphs = decode_composite_glyphs(&font, &bytes).expect("decode");
+        assert_eq!(glyphs.len(), 2, "two glyphs");
+        assert_eq!(glyph_text(&glyphs[0]), "中");
+        assert_eq!(glyph_text(&glyphs[1]), "文");
+        assert_eq!(glyphs[0].byte_start, 0);
+        assert_eq!(glyphs[0].byte_end, 2);
+        assert_eq!(glyphs[1].byte_start, 2);
+        assert_eq!(glyphs[1].byte_end, 4);
+        assert_eq!(glyphs[0].width_units, 1000.0);
+        assert_eq!(glyphs[1].width_units, 1000.0);
+    }
+
+    #[test]
+    fn ucs2_h_emits_replacement_for_surrogate_halves() {
+        // 0xD800 is a high-surrogate code unit; invalid in UCS-2.
+        let font = empty_composite(CompositeEncoding::Ucs2H);
+        let bytes = [0xD8, 0x00];
+        let glyphs = decode_composite_glyphs(&font, &bytes).expect("decode");
+        assert_eq!(glyphs.len(), 1);
+        assert_eq!(glyph_text(&glyphs[0]), "\u{FFFD}");
+    }
+
+    #[test]
+    fn ucs2_h_to_unicode_overrides_direct_decode() {
+        let mut font = empty_composite(CompositeEncoding::Ucs2H);
+        // Override the BMP code for U+4E2D ("中") with a Latin string from
+        // a ToUnicode CMap; this is rare but legal per PDF 9.10.2.
+        font.unicode_map.insert(0x4E2D, "Z".to_string());
+        let bytes = [0x4E, 0x2D];
+        let glyphs = decode_composite_glyphs(&font, &bytes).expect("decode");
+        assert_eq!(glyph_text(&glyphs[0]), "Z");
+    }
+
+    #[test]
+    fn utf16_h_decodes_surrogate_pair_then_bmp() {
+        // [0xD840 0xDC00] = U+20000 ("𠀀"); [0x4E 0x2D] = "中".
+        let font = empty_composite(CompositeEncoding::Utf16H);
+        let bytes = [0xD8, 0x40, 0xDC, 0x00, 0x4E, 0x2D];
+        let glyphs = decode_composite_glyphs(&font, &bytes).expect("decode");
+        assert_eq!(glyphs.len(), 2, "two glyphs");
+        assert_eq!(glyph_text(&glyphs[0]), "\u{20000}");
+        assert_eq!(glyphs[0].byte_start, 0);
+        assert_eq!(glyphs[0].byte_end, 4);
+        assert_eq!(glyph_text(&glyphs[1]), "中");
+        assert_eq!(glyphs[1].byte_start, 4);
+        assert_eq!(glyphs[1].byte_end, 6);
+        assert_eq!(glyphs[0].width_units, 1000.0);
+        assert_eq!(glyphs[1].width_units, 1000.0);
+    }
+
+    #[test]
+    fn utf16_h_orphan_low_surrogate_emits_replacement() {
+        let font = empty_composite(CompositeEncoding::Utf16H);
+        let bytes = [0xDC, 0x00];
+        let glyphs = decode_composite_glyphs(&font, &bytes).expect("decode");
+        assert_eq!(glyphs.len(), 1);
+        assert_eq!(glyph_text(&glyphs[0]), "\u{FFFD}");
+        assert_eq!(glyphs[0].byte_end - glyphs[0].byte_start, 2);
+    }
+
+    #[test]
+    fn utf16_h_truncated_surrogate_pair_is_corrupt() {
+        let font = empty_composite(CompositeEncoding::Utf16H);
+        // High surrogate at the very end with no low half to follow.
+        let bytes = [0xD8, 0x40];
+        let err = decode_composite_glyphs(&font, &bytes).expect_err("must fail");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("truncated UTF-16 surrogate pair"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn predefined_cmap_without_widths_is_accepted() {
+        use super::reject_unsupported_widths;
+        // Identity-H always allowed: per-CID widths are looked up directly.
+        reject_unsupported_widths(CompositeEncoding::IdentityH, &{
+            let mut w = BTreeMap::new();
+            w.insert(1, 1000.0);
+            w.insert(2, 500.0);
+            w
+        })
+        .expect("identity-h with /W is supported");
+        // Ucs2-H and Utf16H allowed only with empty /W: no way to look up
+        // widths for non-CID-keyed encodings.
+        reject_unsupported_widths(CompositeEncoding::Ucs2H, &BTreeMap::new())
+            .expect("ucs2-h without /W is supported");
+        reject_unsupported_widths(CompositeEncoding::Utf16H, &BTreeMap::new())
+            .expect("utf16-h without /W is supported");
+    }
+
+    #[test]
+    fn predefined_cmap_with_any_widths_is_rejected() {
+        use super::reject_unsupported_widths;
+        let mut widths = BTreeMap::new();
+        widths.insert(1, 1000.0);
+        for encoding in [CompositeEncoding::Ucs2H, CompositeEncoding::Utf16H] {
+            let err = reject_unsupported_widths(encoding, &widths)
+                .expect_err("any /W must be rejected for predefined CMaps");
+            let msg = format!("{err:?}");
+            assert!(
+                msg.contains("not supported"),
+                "expected unsupported error for {encoding:?}, got: {msg}"
+            );
+        }
+        // Identity-H still OK — it uses /W per CID.
+        reject_unsupported_widths(CompositeEncoding::IdentityH, &widths)
+            .expect("identity-h still uses /W per CID");
+    }
+
+    #[test]
+    fn utf16_h_to_unicode_consulted_for_bmp_only() {
+        let mut font = empty_composite(CompositeEncoding::Utf16H);
+        // ToUnicode entry for the BMP code "中" overrides direct decode.
+        font.unicode_map.insert(0x4E2D, "Z".to_string());
+        // ToUnicode entry for a high surrogate must NOT be consulted —
+        // the SMP scalar is composed from the four raw bytes instead.
+        font.unicode_map.insert(0xD840, "WRONG".to_string());
+        let bytes = [0xD8, 0x40, 0xDC, 0x00, 0x4E, 0x2D];
+        let glyphs = decode_composite_glyphs(&font, &bytes).expect("decode");
+        assert_eq!(
+            glyph_text(&glyphs[0]),
+            "\u{20000}",
+            "SMP must skip ToUnicode"
+        );
+        assert_eq!(glyph_text(&glyphs[1]), "Z", "BMP must use ToUnicode");
+    }
+}

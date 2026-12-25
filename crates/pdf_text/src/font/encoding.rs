@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::cff_encoding;
-use crate::text::{SimpleFont, resolved_entry};
+use crate::font::{SimpleFont, resolved_entry};
 use pdf_objects::document::get_stream;
 use pdf_objects::{PdfFile, PdfValue, decode_stream};
 

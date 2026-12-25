@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::text::{LoadedFont, load_single_font, resolved_entry};
+use crate::font::{LoadedFont, load_single_font, resolved_entry};
 use pdf_objects::{PdfFile, PdfResult, PdfValue};
 
 /// Maps ExtGState resource name → (synthetic font key in the fonts map, font size).
