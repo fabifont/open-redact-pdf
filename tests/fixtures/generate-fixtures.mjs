@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 
 const fixturesDir = path.resolve("tests/fixtures");
@@ -2348,3 +2349,13 @@ writeFixture("usage-rights-ur3.pdf", {
   ],
   trailer: { Root: { ref: [1, 0] } },
 });
+
+// Everything above predates the per-area specs. New fixtures go into
+// tests/fixtures/specs/<area>.mjs, whose default export receives the shared
+// builders, so that areas can add fixtures without editing one file.
+const specsDir = path.join(fixturesDir, "specs");
+for (const file of fs.readdirSync(specsDir).sort()) {
+  if (!file.endsWith(".mjs")) continue;
+  const spec = await import(pathToFileURL(path.join(specsDir, file)));
+  spec.default({ writeFixture, basePageObjects, fontObject, pdfString });
+}

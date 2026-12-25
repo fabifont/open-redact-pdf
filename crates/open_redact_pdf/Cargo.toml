@@ -33,3 +33,47 @@ pdf_objects = { package = "open-redact-pdf-objects", path = "../pdf_objects", ve
 [[test]]
 name = "integration_end_to_end"
 path = "../../tests/integration/end_to_end.rs"
+
+[[test]]
+name = "redact_harness"
+path = "../../tests/integration/redact_harness.rs"
+
+[[test]]
+name = "redact_fonts"
+path = "../../tests/integration/redact_fonts.rs"
+
+[[test]]
+name = "redact_interpreter"
+path = "../../tests/integration/redact_interpreter.rs"
+
+[[test]]
+name = "redact_page_space"
+path = "../../tests/integration/redact_page_space.rs"
+
+[[test]]
+name = "redact_text_rewrite"
+path = "../../tests/integration/redact_text_rewrite.rs"
+
+[[test]]
+name = "redact_vector"
+path = "../../tests/integration/redact_vector.rs"
+
+[[test]]
+name = "redact_forms"
+path = "../../tests/integration/redact_forms.rs"
+
+[[test]]
+name = "redact_other_text"
+path = "../../tests/integration/redact_other_text.rs"
+
+[[test]]
+name = "redact_search"
+path = "../../tests/integration/redact_search.rs"
+
+[[test]]
+name = "redact_serializer"
+path = "../../tests/integration/redact_serializer.rs"
+
+[[test]]
+name = "redact_verify"
+path = "../../tests/integration/redact_verify.rs"
