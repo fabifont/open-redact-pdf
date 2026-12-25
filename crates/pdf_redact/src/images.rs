@@ -671,7 +671,7 @@ fn walk_image_invocations<'a>(
     visit: &mut dyn FnMut(DoEvent<'a>) -> PdfResult<()>,
 ) -> PdfResult<()> {
     let mut ctm = base_ctm;
-    let mut ctm_stack = StateStack::resetting_to(Matrix::identity());
+    let mut ctm_stack = StateStack::new();
     for (op_index, operation) in operations.iter().enumerate() {
         match operation.operator.as_str() {
             "q" => ctm_stack.push(ctm),

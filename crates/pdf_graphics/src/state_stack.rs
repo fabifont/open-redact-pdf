@@ -15,11 +15,6 @@ impl<T> StateStack<T> {
         Self { saved: Vec::new() }
     }
 
-    /// The same as [`StateStack::new`]; `state` is not used.
-    pub fn resetting_to(_state: T) -> Self {
-        Self::new()
-    }
-
     /// `q`: saves `state`.
     pub fn push(&mut self, state: T) {
         self.saved.push(state);
