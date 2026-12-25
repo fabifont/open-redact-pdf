@@ -12,6 +12,7 @@ pub mod redact;
 mod signatures;
 #[cfg(test)]
 mod test_targets;
+mod vector;
 
 pub use redact::{
     ApplyReport, OverlayLabelClip, PageRedactionPlan, RemovedSignature, apply_redactions,
