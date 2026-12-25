@@ -480,7 +480,7 @@ impl PdfDocument {
 pub use pdf_graphics::{Point, Quad, Rect};
 pub use pdf_objects::PdfError;
 pub use pdf_objects::signatures::SignatureKind;
-pub use pdf_redact::{ApplyReport, OverlayLabelClip, RemovedSignature};
+pub use pdf_redact::{ApplyReport, OverlayLabelClip, RemovedSignature, TargetReport};
 pub use pdf_targets::{
     FillColor, RedactionMode, RedactionPlan, RedactionTarget, UnsupportedImageFallback,
 };

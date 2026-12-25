@@ -202,6 +202,7 @@ pub(crate) fn redact_intersecting_forms(
     xobjects: &BTreeMap<String, XObjectKind>,
     form_glyph_groups: &BTreeMap<ObjectRef, Vec<Glyph>>,
     mode: RedactionMode,
+    min_glyph_overlap: f64,
     warnings: &mut Vec<String>,
     displaced: &mut BTreeSet<ObjectRef>,
 ) -> PdfResult<Vec<FormRedaction>> {
@@ -283,6 +284,7 @@ pub(crate) fn redact_intersecting_forms(
             page_transform,
             base_ctm,
             mode,
+            min_glyph_overlap,
             warnings,
             displaced,
             &mut nested_originals,
@@ -325,6 +327,7 @@ fn redact_form_xobject(
     page_transform: Matrix,
     base_ctm: Matrix,
     mode: RedactionMode,
+    min_glyph_overlap: f64,
     warnings: &mut Vec<String>,
     displaced: &mut BTreeSet<ObjectRef>,
     nested_originals: &mut Vec<ObjectRef>,
@@ -412,6 +415,7 @@ fn redact_form_xobject(
             page_transform,
             invocation_ctm,
             mode,
+            min_glyph_overlap,
             warnings,
             displaced,
             nested_originals,
@@ -423,7 +427,7 @@ fn redact_form_xobject(
 
     let empty = Vec::new();
     let own_glyphs = form_glyphs_by_ref.get(&form_ref).unwrap_or(&empty);
-    let removals = collect_glyph_removals(own_glyphs, targets);
+    let removals = collect_glyph_removals(own_glyphs, targets, min_glyph_overlap);
     glyphs_removed_total += count_removed_glyphs(&removals);
     let mut new_ops = parsed.operations.clone();
     rewrite_text_operations(&mut new_ops, &removals, mode, warnings);
@@ -627,6 +631,7 @@ pub(crate) fn redact_page_forms(
         xobjects,
         form_glyph_groups,
         plan.mode,
+        plan.min_glyph_overlap,
         &mut report.warnings,
         &mut displaced.cowed_originals,
     )?;
@@ -690,6 +695,7 @@ mod tests {
             Matrix::identity(),
             Matrix::identity(),
             RedactionMode::Redact,
+            0.0,
             &mut warnings,
             &mut displaced,
             &mut nested,

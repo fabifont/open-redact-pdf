@@ -18,5 +18,6 @@ mod text_ops;
 mod vector;
 
 pub use redact::{
-    ApplyReport, OverlayLabelClip, PageRedactionPlan, RemovedSignature, apply_redactions,
+    ApplyReport, OverlayLabelClip, PageRedactionPlan, RemovedSignature, TargetReport,
+    apply_redactions,
 };

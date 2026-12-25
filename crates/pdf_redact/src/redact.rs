@@ -63,7 +63,27 @@ pub struct ApplyReport {
     /// sees them.
     #[serde(default)]
     pub signatures_removed: Vec<RemovedSignature>,
+    /// What each target removed, one entry per plan target. Not filled in
+    /// yet: always empty, which says nothing about what was removed. It is
+    /// left out of the serialized report while it is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<TargetReport>,
     pub warnings: Vec<String>,
+}
+
+/// What one target of the plan removed, so a caller can compare it with
+/// what its own viewer shows under the box.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetReport {
+    /// Position of the target in the plan's `targets` vector.
+    pub plan_index: usize,
+    pub glyphs_removed: usize,
+    /// The removed text itself. This is the sensitive content the caller
+    /// asked to be rid of: it must not be logged or stored.
+    pub removed_text: String,
+    pub paths_removed: usize,
+    pub images_removed: usize,
+    pub annotations_removed: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,7 +216,7 @@ pub fn apply_redactions(
             &mut displaced,
         )?;
 
-        let glyph_removals = collect_glyph_removals(&page_glyphs, &targets);
+        let glyph_removals = collect_glyph_removals(&page_glyphs, &targets, plan.min_glyph_overlap);
         let mut operations = parsed.operations.clone();
         let text_removed = count_removed_glyphs(&glyph_removals);
         rewrite_text_operations(

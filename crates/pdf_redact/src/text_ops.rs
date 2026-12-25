@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pdf_content::Operation;
 use pdf_objects::{PdfString, PdfValue};
-use pdf_targets::{NormalizedPageTarget, RedactionMode};
+use pdf_targets::{NormalizedPageTarget, RedactionMode, targets_select_glyph};
 use pdf_text::{Glyph, GlyphLocation};
 
 type GlyphRemovalMap = BTreeMap<usize, Vec<GlyphByteRef>>;
@@ -22,13 +22,11 @@ pub(crate) struct GlyphByteRef {
 pub(crate) fn collect_glyph_removals(
     glyphs: &[Glyph],
     targets: &[&NormalizedPageTarget],
+    min_glyph_overlap: f64,
 ) -> GlyphRemovalMap {
     let mut output: GlyphRemovalMap = BTreeMap::new();
     for glyph in glyphs {
-        if targets
-            .iter()
-            .any(|target| target.intersects_quad(&glyph.selection))
-        {
+        if targets_select_glyph(targets, &glyph.selection, min_glyph_overlap) {
             let entry = output.entry(glyph.operation_index).or_default();
             match glyph.location {
                 GlyphLocation::Direct {

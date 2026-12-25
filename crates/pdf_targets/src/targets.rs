@@ -172,6 +172,21 @@ pub struct RedactionPlan {
     /// removing. Defaults to refusing (`None` / `Some(false)`).
     #[serde(rename = "allowInvalidatingSignatures")]
     pub allow_invalidating_signatures: Option<bool>,
+    /// Share of a glyph the targets of its page must cover together before
+    /// it is removed, from 0 (any contact, the default) to 0.5. Raising it
+    /// spares the neighbouring rows a loosely drawn box grazes.
+    ///
+    /// Accepted and carried to [`targets_select_glyph`], which does not
+    /// honour it yet: every value behaves as 0, and none is rejected.
+    #[serde(rename = "minGlyphOverlap")]
+    pub min_glyph_overlap: Option<f64>,
+    /// When `Some(true)`, remove the document-level text that can repeat
+    /// what a page says: outline titles, destination names and page
+    /// labels. Defaults to leaving them (`None` / `Some(false)`).
+    ///
+    /// Accepted but not honoured yet: they stay whatever the value.
+    #[serde(rename = "stripNavigation")]
+    pub strip_navigation: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +212,23 @@ impl NormalizedPageTarget {
     }
 }
 
+/// Whether the targets of one page select a glyph for removal, given the
+/// glyph's selection quad. The one rule for that question, on the page
+/// and inside Forms alike.
+///
+/// `min_glyph_overlap` is the plan option of that name, measured on the
+/// union of `targets`, which is why the question is asked of all of them
+/// at once. It is not honoured yet: any contact with any target selects.
+pub fn targets_select_glyph(
+    targets: &[&NormalizedPageTarget],
+    selection: &Quad,
+    _min_glyph_overlap: f64,
+) -> bool {
+    targets
+        .iter()
+        .any(|target| target.intersects_quad(selection))
+}
+
 #[derive(Debug, Clone)]
 pub struct NormalizedRedactionPlan {
     pub targets: Vec<NormalizedPageTarget>,
@@ -209,6 +241,8 @@ pub struct NormalizedRedactionPlan {
     pub sanitize_hidden_ocgs: bool,
     pub unsupported_image_fallback: UnsupportedImageFallback,
     pub allow_invalidating_signatures: bool,
+    pub min_glyph_overlap: f64,
+    pub strip_navigation: bool,
 }
 
 pub fn normalize_plan(
@@ -320,6 +354,8 @@ pub fn normalize_plan(
         sanitize_hidden_ocgs: plan.sanitize_hidden_ocgs.unwrap_or(false),
         unsupported_image_fallback: plan.unsupported_image_fallback.unwrap_or_default(),
         allow_invalidating_signatures: plan.allow_invalidating_signatures.unwrap_or(false),
+        min_glyph_overlap: plan.min_glyph_overlap.unwrap_or(0.0),
+        strip_navigation: plan.strip_navigation.unwrap_or(false),
     })
 }
 
@@ -491,6 +527,20 @@ mod tests {
             ..Default::default()
         };
         assert!(normalize_plan(plan, &[]).is_ok());
+    }
+
+    #[test]
+    fn glyph_overlap_and_navigation_options_parse_and_default() {
+        let json = r#"{"targets": [], "minGlyphOverlap": 0.25, "stripNavigation": true}"#;
+        let plan: RedactionPlan = serde_json::from_str(json).unwrap();
+        let normalized = normalize_plan(plan, &[]).unwrap();
+        assert_eq!(normalized.min_glyph_overlap, 0.25);
+        assert!(normalized.strip_navigation);
+
+        let plan: RedactionPlan = serde_json::from_str(r#"{"targets": []}"#).unwrap();
+        let normalized = normalize_plan(plan, &[]).unwrap();
+        assert_eq!(normalized.min_glyph_overlap, 0.0);
+        assert!(!normalized.strip_navigation);
     }
 
     #[test]
