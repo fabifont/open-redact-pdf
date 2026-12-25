@@ -11,6 +11,8 @@ oracles = ["pymupdf>=1.24"]
 testpaths = ["."]
 markers = [
     "poppler: requires the pdftotext binary",
+    "ghostscript: requires the gs binary",
+    "qpdf: requires the qpdf binary",
     "pymupdf: requires the PyMuPDF module",
     "local_corpus: requires the gitignored real PDFs in the repo root",
 ]

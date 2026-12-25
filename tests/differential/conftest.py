@@ -16,7 +16,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 import devtool  # noqa: E402
-from oracles import HAVE_PDFTOTEXT, HAVE_PYMUPDF  # noqa: E402
+from oracles import (  # noqa: E402
+    HAVE_GHOSTSCRIPT,
+    HAVE_PDFTOTEXT,
+    HAVE_PYMUPDF,
+    HAVE_QPDF,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LOCAL_CORPUS = ["Buddy.pdf", "ING.pdf", "marzo.pdf", "sanitized-4.pdf"]
@@ -24,6 +29,8 @@ LOCAL_CORPUS = ["Buddy.pdf", "ING.pdf", "marzo.pdf", "sanitized-4.pdf"]
 # Marker name, availability flag, and the reason shown when it is missing.
 ORACLES = (
     ("poppler", HAVE_PDFTOTEXT, "pdftotext not installed"),
+    ("ghostscript", HAVE_GHOSTSCRIPT, "gs not installed"),
+    ("qpdf", HAVE_QPDF, "qpdf not installed"),
     ("pymupdf", HAVE_PYMUPDF, "PyMuPDF not installed"),
 )
 
@@ -31,28 +38,70 @@ ORACLES = (
 def pytest_addoption(parser):
     parser.addoption("--corpus", default="fixtures", choices=["fixtures", "local", "all"])
     parser.addoption("--strict-oracles", action="store_true", default=False)
+    parser.addoption(
+        "--devtool",
+        metavar="PATH",
+        help="grade this orp-devtool binary instead of building one",
+    )
+    parser.addoption(
+        "--local-corpus",
+        metavar="DIR",
+        type=Path,
+        default=REPO_ROOT,
+        help="where the gitignored PDFs are; they are only read",
+    )
 
 
-def _devtool_path():
+def pytest_configure(config):
+    """Tracebacks without the arguments and variables of the frames.
+
+    Those hold words of the documents, which must never be printed. This
+    overrides --tb, --showlocals and --full-trace on purpose.
+    """
+    if config.option.tbstyle in ("auto", "long"):
+        config.option.tbstyle = "short"
+    config.option.showlocals = False
+    config.option.fulltrace = False
+
+
+def local_pdf(config, name):
+    """One PDF of the local corpus, or a skip."""
+    path = config.getoption("--local-corpus").resolve() / name
+    if not path.exists():
+        pytest.skip(f"{name} absent from {path.parent}")
+    return path
+
+
+def _given_devtool(config):
+    """The binary the caller chose, as an absolute path, or None.
+
+    A bare file name would be looked up on PATH.
+    """
+    given = config.getoption("--devtool") or os.environ.get("ORP_DEVTOOL")
+    return Path(given).resolve() if given else None
+
+
+def _devtool_path(config):
     """Where the binary is, without building it. Used during collection."""
-    override = os.environ.get("ORP_DEVTOOL")
-    if override:
-        return Path(override)
+    given = _given_devtool(config)
+    if given:
+        return given
     target_dir = os.environ.get("CARGO_TARGET_DIR")
     root = Path(target_dir) if target_dir else REPO_ROOT / "target"
     return root / "release" / "orp-devtool"
 
 
 @pytest.fixture(scope="session")
-def devtool_bin():
-    """The devtool binary, built once per session unless ORP_DEVTOOL points at one."""
-    if not os.environ.get("ORP_DEVTOOL"):
+def devtool_bin(pytestconfig):
+    """The devtool binary, built once per session unless --devtool or
+    ORP_DEVTOOL points at one."""
+    if _given_devtool(pytestconfig) is None:
         subprocess.run(
             ["cargo", "build", "--release", "-p", "orp-devtool"],
             cwd=REPO_ROOT,
             check=True,
         )
-    return _devtool_path()
+    return _devtool_path(pytestconfig)
 
 
 def corpus_files(config):
@@ -61,7 +110,8 @@ def corpus_files(config):
     if choice in ("fixtures", "all"):
         files += sorted((REPO_ROOT / "tests" / "fixtures").glob("*.pdf"))
     if choice in ("local", "all"):
-        files += [REPO_ROOT / name for name in LOCAL_CORPUS if (REPO_ROOT / name).exists()]
+        root = config.getoption("--local-corpus").resolve()
+        files += [root / name for name in LOCAL_CORPUS if (root / name).exists()]
     return files
 
 
@@ -73,7 +123,7 @@ def pytest_generate_tests(metafunc):
     """
     if "pdf_page" not in metafunc.fixturenames:
         return
-    binary = _devtool_path()
+    binary = _devtool_path(metafunc.config)
     corpus = corpus_files(metafunc.config)
     params, ids = [], []
     for pdf in corpus:
@@ -97,8 +147,8 @@ def pytest_generate_tests(metafunc):
         raise pytest.UsageError(
             f"no devtool output for any of the {len(corpus)} corpus files; "
             f"tried {binary}. Build it with "
-            "`cargo build --release -p orp-devtool` or point ORP_DEVTOOL at "
-            "an existing binary."
+            "`cargo build --release -p orp-devtool` or pass --devtool with "
+            "an existing one."
         )
     metafunc.parametrize("pdf_page", params, ids=ids)
 

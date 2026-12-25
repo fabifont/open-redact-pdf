@@ -58,7 +58,7 @@ Core product rules:
 - When redaction behavior changes, prefer adding or updating integration coverage in `tests/integration/end_to_end.rs`.
 - Fixture PDFs are generated from `tests/fixtures/generate-fixtures.mjs`; regenerate them when the fixture corpus changes.
 - When a change touches the wasm bundle or its dependencies, run `just check-wasm-size`. The same check is a blocking step in CI and in the demo deploy.
-- The differential harness under `tests/differential` needs `python3` and `poppler-utils` and is developer-only. It runs advisory-only in CI; run `just test-diff` locally on any extraction or search change and read the result.
+- The differential harness under `tests/differential` needs `python3`, `poppler-utils`, `ghostscript` and `qpdf` and is developer-only. It runs advisory-only in CI; run `just test-diff` locally on any extraction, search or redaction change and read the result.
 
 ## Documentation instructions
 

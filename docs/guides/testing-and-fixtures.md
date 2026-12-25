@@ -83,7 +83,7 @@ The partial-image-masking corpus lives in `tests/integration/end_to_end.rs` as p
 
 ## Differential extraction harness
 
-A developer-only pytest suite under `tests/differential/` grades text extraction and search against independent PDF text extractors. It is not part of the shipped engine and is not run by `just test`, CI's Rust job, or the release verification job, all of which stay Python-free.
+A developer-only pytest suite under `tests/differential/` grades text extraction, search and redaction against independent PDF programs. It is not part of the shipped engine and is not run by `just test`, CI's Rust job, or the release verification job, all of which stay Python-free.
 
 ### How it runs in CI
 
@@ -91,23 +91,30 @@ CI runs it in a job of its own, `differential`, after the Rust job, over the com
 
 It is advisory rather than blocking because its oracle moves independently of this repository. `pdftotext` comes from the runner image and its version is not pinned, so a poppler release that changes word segmentation would fail these gates without anything in this engine having changed. A gate that a third party can turn red is a gate that gets ignored or disabled, and either outcome is worse than an honest advisory. Anything that must never regress silently belongs in the Rust suite, which is blocking.
 
-The job installs `poppler-utils` and `pytest`, builds `orp-devtool` in release mode, and runs `pytest tests/differential --corpus fixtures -q`. Those are the two steps of the `just test-diff` recipe inlined, so that CI needs no extra tooling; keep the workflow and the justfile in step. The local corpus is never available on a runner, so the local-corpus pins skip there.
+The job installs `poppler-utils`, `ghostscript`, `qpdf` and `pytest`, builds `orp-devtool` in release mode, and runs `pytest tests/differential --corpus fixtures -q`. Those are the two steps of the `just test-diff` recipe inlined, so that CI needs no extra tooling; keep the workflow and the justfile in step. The local corpus is never available on a runner, so the local-corpus pins skip there.
 
 The harness drives the `orp-devtool` JSON CLI one page at a time and compares the extracted text against an oracle using order-insensitive metrics. Sequence diffs are never used, because oracles reorder lines on dense pages.
 
 ### Oracles
 
 - **poppler** (`pdftotext`) is the primary oracle. Install `poppler-utils`. Tests marked `poppler` skip when the binary is missing.
+- **Ghostscript** (`gs`) and **qpdf** serve gate R only: a second text extractor, a renderer that can leave the text out, and a list of every decoded stream and string. Tests marked `ghostscript` or `qpdf` skip when the binary is missing.
 - **PyMuPDF** is an optional secondary oracle. Tests marked `pymupdf` skip when the module is missing.
 
-Both are copyleft and neither is shipped. `pdftotext` is invoked as a subprocess with no linking, and PyMuPDF is imported only inside `tests/differential/oracles/`. See `tests/differential/README.md` for the full licensing note.
+None is shipped, and all but qpdf are copyleft. The command-line tools are invoked as subprocesses with no linking, and PyMuPDF is imported only inside `tests/differential/oracles/`. See `tests/differential/README.md` for the full licensing note.
 
 ### Running it
 
 ```bash
 just test-diff        # committed fixture corpus
 just test-diff-local  # fixtures plus the gitignored local corpus
+
+just test-diff-redaction                # gate R alone
+just test-diff-redaction --devtool PATH # gate R on another build of orp-devtool
+just grade-redaction PATH FILE_OR_DIR   # gate R's counts for any PDFs
 ```
+
+`--devtool PATH` works with every recipe above and grades that binary instead of the one in the build directory. `--local-corpus DIR` says where the gitignored documents are when that is not the repository root.
 
 `just test-diff` forwards extra arguments, so `just test-diff -k gate_c -q` works. When invoking pytest directly, always name the `tests/differential` path so that pytest picks up that directory's `pyproject.toml` as its rootdir and registers the markers.
 
@@ -122,6 +129,7 @@ just test-diff-local  # fixtures plus the gitignored local corpus
 | G | token count, ORP over oracle | in `[0.90, 1.10]` |
 | E | count of U+FFFD replacement characters | `== 0`, no oracle needed |
 | F | share of oracle-derived queries that search finds | single words `>= 1.0`, adjacent pairs `>= 0.98` |
+| R | what is left of a word after redacting it, and what else changed | every count `== 0`; other words lost to a loose box: see below |
 
 Thresholds live in `tests/differential/thresholds.toml` and were measured, not guessed.
 
@@ -141,6 +149,27 @@ Gate F carries three registries. `ORACLE_DIVERGENT_F` exempts the pair half of `
 
 Gate D never skips. On an exempt page it drops its upper bound and still enforces its lower bound. That is sound because the three content-dropping divergences all run one way: poppler losing content can only make extraction look richer than the oracle, never poorer, so keeping the lower bound means losing the hidden optional-content block or the surrogate pair is still caught. The shredding divergence does not push gate D at all, since fragmenting a line changes token shape but not the non-space character count; gate D measures exactly that count, sits in band at 1.0000 on `diagonal-text.pdf`, and stays fully graded there. Only the gates that compare token shape (A, C, and G) are silenced on that page, and gate G is the one that lands *below* its band, at 0.2500, because this engine emits the two real tokens while the oracle emits eight false ones.
 
+### Gate R: redaction correctness
+
+The other gates compare what the engine *reads*. Gate R compares what it *did*. For every word poppler reads on a page, it draws a target over the word, applies the plan with `orp-devtool`, and lets poppler, Ghostscript and qpdf read the saved file. The engine's own extraction has no say in this, because a wrong glyph position is wrong before and after and agrees with itself.
+
+Four questions are asked per document and kind of target:
+
+1. The word is gone: no letter of it is left for poppler or Ghostscript, and it is not spelled in the decoded streams and strings. A string outside the text, such as an `/ActualText`, is not excused because the page shows the same word elsewhere.
+2. The picture is clean: in erase mode no ink of the word is left, none appeared elsewhere, no line is left under the target, and nothing but text changed outside it. In redact mode the box is painted on the target and nowhere else. Every other page looks as before.
+3. The rest is kept: every other word of the document has its text and its place (0.3 pt), and the file can be read again.
+4. Search agreed beforehand: the engine's box for the word matches poppler's within 1 pt along the line.
+
+The kinds of target are the word itself, the word plus 2 pt, two adjacent words, the engine's own search quads, any sign that is drawn as text but that poppler reads no word for, and all occurrences of a repeated word in one plan. Every word of a fixture is a target. From a local document a fixed set of 40 is drawn.
+
+All limits are zero except one. A box drawn 2 pt too large may touch the lines above and below, and the engine then removes what it touches. How many words that may cost is measured for each local document and listed as `loose_lost_max` in `thresholds.toml`. On the fixtures it is zero, and a fixture that loses one has an entry in the registry.
+
+`known-redaction-failures.toml` lists the failures that are known, each with its cause and measured counts, and follows the convention above: a listed test xfails only while it is out of bounds. A higher count than the listed one fails. After a fix, print the new entries with `redaction.py --toml` and remove what is gone.
+
+The harness is tested too. Engines that are broken on purpose have to fail on files the real engine handles correctly: one that removes nothing, one that removes the whole page, one that leaves a repeated name in `/ActualText`, one whose black box is too large, one that loses a logo on another page, one that shifts a word by half a point, and one that takes a neighbour with every loose box.
+
+`tests/differential/README.md` explains each count and what the gate cannot see.
+
 ### Producer-pattern fixtures
 
 The committed corpus used to be unable to detect the word-break defect at all: every fixture wrote explicit space glyphs, so extraction that inferred no word breaks still scored well on them, and only the local corpus exposed it. Two fixtures close that gap by reproducing the producer patterns that emit no space glyph:
@@ -150,9 +179,11 @@ The committed corpus used to be unable to detect the word-break defect at all: e
 
 ### Gate status
 
-`python3 -m pytest tests/differential --corpus all` reports **479 passed, 38 skipped, 2 xfailed**. Every gate in `test_extract_spacing.py` and `test_encoding.py` is a plain assertion, so a regression there fails rather than quietly returning to xfail. Gate E's last holdout was the encoding hole in `sanitized-4.pdf`, closed by reading the built-in encoding of embedded Type1C font programs; `KNOWN_ENCODING_HOLE` is now an empty registry kept for the next one. Gate E also carries a second, inverted registry: `DELIBERATELY_UNDECODABLE` names fixtures whose bytes have no decodable source by construction, where the gate asserts that the replacement characters are *present* so the fixture cannot silently stop reproducing what it was built for.
+Gate R has its own status, because its xfails are engine defects that are being fixed. On version 0.11.0 and the committed fixtures it reports **228 passed, 261 skipped, 403 xfailed**, its self-tests included. 38 of the 45 fixtures have an entry in the registry that names a root cause in the engine, nearly all because their fonts have no `/Widths`. A skip is a document without a target of that kind, mostly `unread` and `every`. These numbers go down as entries leave the registry, so read them from a run rather than from here.
 
-Both remaining xfails belong to gate F, and they are two different defects rather than one. `ING.pdf` on the pair half is the superscript line split: a glyph raised far enough above its neighbours leaves the visual line, which is the line-detection limitation already recorded in `docs/internals/13-limitations.md`, and `sanitized-4.pdf` page 0 misses its two pairs the same way while staying in band. The cluster-split pin on `Buddy.pdf` is a genuine table-row merge, where two rows are clustered into one visual line and cells from one row end up spliced between the two halves of a cell in the other, so a query spanning either row's own text is not found. Fixing either one leaves the other. Of the 38 skips, 14 are the `ORACLE_DIVERGENT` entries above minus the gate D ones, which never skip; the other 24 are gate F, 23 of them files that produce no bank of one kind or the other and one the `ORACLE_DIVERGENT_F` ligature entry.
+Without gate R (`--deselect tests/differential/test_redaction.py`), `python3 -m pytest tests/differential --corpus all` reports **479 passed, 38 skipped, 2 xfailed**. Every gate in `test_extract_spacing.py` and `test_encoding.py` is a plain assertion, so a regression there fails rather than quietly returning to xfail. Gate E's last holdout was the encoding hole in `sanitized-4.pdf`, closed by reading the built-in encoding of embedded Type1C font programs; `KNOWN_ENCODING_HOLE` is now an empty registry kept for the next one. Gate E also carries a second, inverted registry: `DELIBERATELY_UNDECODABLE` names fixtures whose bytes have no decodable source by construction, where the gate asserts that the replacement characters are *present* so the fixture cannot silently stop reproducing what it was built for.
+
+Both of these xfails belong to gate F, and they are two different defects rather than one. `ING.pdf` on the pair half is the superscript line split: a glyph raised far enough above its neighbours leaves the visual line, which is the line-detection limitation already recorded in `docs/internals/13-limitations.md`, and `sanitized-4.pdf` page 0 misses its two pairs the same way while staying in band. The cluster-split pin on `Buddy.pdf` is a genuine table-row merge, where two rows are clustered into one visual line and cells from one row end up spliced between the two halves of a cell in the other, so a query spanning either row's own text is not found. Fixing either one leaves the other. Of the 38 skips, 14 are the `ORACLE_DIVERGENT` entries above minus the gate D ones, which never skip; the other 24 are gate F, 23 of them files that produce no bank of one kind or the other and one the `ORACLE_DIVERGENT_F` ligature entry.
 
 Gate F scores, measured per document:
 
@@ -164,7 +195,7 @@ Gate F scores, measured per document:
 | `marzo.pdf` | 360/360 | 359/360 |
 | `sanitized-4.pdf` | 644/644 | 658/660 |
 
-`just test-diff` does not parametrize the gates over the local corpus, but the pins run whenever those files are present, so on a machine that has them it reports **322 passed, 38 skipped, 1 xfailed**, the xfail being the cluster-split pin. On a checkout without them the pins skip and it is **317 passed, 44 skipped, 0 xfailed**.
+`just test-diff` does not parametrize the gates over the local corpus, but the pins run whenever those files are present, so on a machine that has them it reports, again without gate R, **322 passed, 38 skipped, 1 xfailed**, the xfail being the cluster-split pin. On a checkout without them the pins skip and it is **317 passed, 44 skipped, 0 xfailed**.
 
 ### Local corpus privacy
 
@@ -194,4 +225,4 @@ just check-wasm-size
 
 `just check-wasm-size` rebuilds the wasm bundle and gzips it against the budget in `scripts/wasm-size-budget.json`. It is blocking in CI, in the demo deploy, and in the release build immediately before the npm publish, so a change that grows the browser download past the budget fails there whether or not it was run locally. Raising the budget is a deliberate act: put the new measurement and the reason for the growth in the same commit.
 
-`just test-diff` is not on this list. It is advisory (see above), and it needs `python3` and `poppler-utils` that a contributor may not have. Run it anyway for any change to extraction or search.
+`just test-diff` is not on this list. It is advisory (see above), and it needs `python3`, `poppler-utils`, `ghostscript` and `qpdf`, which a contributor may not have. Run it anyway for any change to extraction, search or redaction.

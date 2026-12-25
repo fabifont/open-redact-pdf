@@ -69,10 +69,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install poppler and pytest
+      - name: Install the oracles and pytest
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends poppler-utils
+          sudo apt-get install -y --no-install-recommends poppler-utils ghostscript qpdf
           python3 -m pip install --upgrade "pytest>=8"
 
       # The two steps of the `just test-diff` recipe, inlined so CI needs no
@@ -81,7 +81,7 @@ jobs:
         run: cargo build --release -p orp-devtool
       - name: Differential harness (committed fixtures only)
         # --strict-oracles turns a missing pdftotext into a failure instead
-        # of a silent skip, so a broken poppler install cannot print green.
+        # of a silent skip, so a broken oracle install cannot print green.
         run: python3 -m pytest tests/differential --corpus fixtures --strict-oracles -q
 
   web:
