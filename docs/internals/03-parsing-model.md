@@ -144,6 +144,8 @@ PDF's indirect reference syntax (`N G R`) is ambiguous at the point of reading t
 5. If all three succeed → return `PdfValue::Reference(N, G)`.
 6. Otherwise → restore the saved position and return `PdfValue::Integer(N)` (or `PdfValue::Number` if a decimal point was present).
 
+A number has digits, a sign and a point (§7.3.3). `parse_number` refuses the spellings Rust would also accept, `1e3`, `inf` and `nan`, and a number too long for an `f64`. Renderers disagree about them: for `1e2` in a matrix Ghostscript takes 100, poppler and pdf.js 1 followed by a stray `e2`.
+
 The rollback is cheap (one integer assignment) and avoids the need for a lookahead buffer or a separate tokenization pass.
 
 ---

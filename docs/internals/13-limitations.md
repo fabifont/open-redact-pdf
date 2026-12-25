@@ -13,6 +13,8 @@ This page documents the current known limitations of the engine, organized by su
 - _(resolved)_ TIFF predictor (`/Predictor 2`) is now supported for 8-bit components; other bit depths still error explicitly.
 - **Stream Length indirect references:** The parser resolves indirect `/Length` references against the xref table at parse time, so `<< /Length 5 0 R >>` streams whose resolved length points at a plain non-negative integer are framed exactly per the PDF spec. Lengths that point at compressed (ObjStm-backed) integers, or lengths whose resolved object is not a simple integer, still fall back to scanning forward for the `endstream` keyword.
 
+- **Numbers with an exponent, `inf` and `nan` are refused:** PDF has none of them (ISO 32000-1 §7.3.3) and viewers read them differently, so one anywhere in the document fails the open, also in an object no page uses. In page content `1e5` is the number 1 and an unknown operator `e5`, which fails that page.
+
 ### Font System
 
 - **Unknown advance widths are refused:** a page that shows text in a font whose advance widths cannot be known (an embedded program or an unknown font without `/Widths`, a null or non-numeric element, a glyph name the standard font does not have) fails with `Unsupported`, for extraction, search and redaction. A guess would put the redaction beside the word. The renderers disagree with each other about most of these, so there is no right answer to copy. A font like that in the resources of a page that never shows it changes nothing.

@@ -514,3 +514,77 @@ fn a_small_scale_keeps_its_value() {
     ]);
     assert_redacted(&original, secret(), "Secret", &["Alpha"]);
 }
+
+/// A page whose only text, "Secret Alpha", is in a Form with this `/Matrix`.
+fn form_with_matrix(matrix: &str) -> Vec<u8> {
+    let content = "BT /F1 24 Tf 0 0 Td (Secret Alpha) Tj ET";
+    assemble(&[
+        catalog(),
+        pages(),
+        (
+            3,
+            0,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject << /X 6 0 R >> >> >>"
+                .to_string(),
+        ),
+        (4, 0, stream("/X Do")),
+        (5, 0, font()),
+        (
+            6,
+            0,
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 -10 600 50] /Matrix [{matrix}] /Resources << /Font << /F1 5 0 R >> >> /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ),
+    ])
+}
+
+/// 7.3.3: PDF has no exponents, no infinity and no "not a number". For `1e2`
+/// Ghostscript takes 100, poppler and pdf.js 1 and a stray `e2`. The engine
+/// read 100, so the box around the word as pdf.js draws it removed nothing.
+/// `inf` and `NaN` were written back as such.
+#[test]
+fn a_number_pdf_does_not_have_is_refused() {
+    let nines = "9".repeat(400);
+    for token in [
+        "1e2",
+        "1E2",
+        "1e+2",
+        "1.5e2",
+        "7e-05",
+        "1e999",
+        "-1e999",
+        "inf",
+        "-inf",
+        "nan",
+        "NaN",
+        "Infinity",
+        &nines,
+        &format!("{nines}.5"),
+    ] {
+        let error = PdfDocument::open(&form_with_matrix(&format!("1 0 0 1 {token} 600")))
+            .err()
+            .unwrap_or_else(|| panic!("{token:.20} is no number"))
+            .to_string();
+        assert!(error.contains("not a number in PDF"), "{error}");
+        assert!(error.len() < 200, "the token is cut short in the message");
+    }
+    for (token, x) in [
+        ("72", 72.0),
+        ("+72", 72.0),
+        ("72.", 72.0),
+        ("00072.000", 72.0),
+    ] {
+        assert_redacted(
+            &form_with_matrix(&format!("1.0 0 -.0 1 {token} 600")),
+            RedactionPlan {
+                targets: vec![rect(0, x + 1.0, 601.0, 84.4, 12.0)],
+                mode: Some(RedactionMode::Erase),
+                ..Default::default()
+            },
+            "Secret",
+            &["Alpha"],
+        );
+    }
+}

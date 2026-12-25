@@ -1233,11 +1233,8 @@ impl<'a> Cursor<'a> {
 
     fn parse_number_or_reference(&mut self) -> PdfResult<PdfValue> {
         let first_token = self.parse_token()?;
-        if first_token.contains('.') || first_token.contains(['e', 'E']) {
-            return first_token
-                .parse::<f64>()
-                .map(PdfValue::Number)
-                .map_err(|_| PdfError::Parse(format!("invalid number token: {first_token}")));
+        if !first_token.bytes().all(|byte| byte.is_ascii_digit()) {
+            return parse_number(&first_token);
         }
 
         let checkpoint = self.position;
@@ -1261,12 +1258,36 @@ impl<'a> Cursor<'a> {
             }
         }
         self.position = checkpoint;
-        first_token
-            .parse::<i64>()
-            .map(PdfValue::Integer)
-            .or_else(|_| first_token.parse::<f64>().map(PdfValue::Number))
-            .map_err(|_| PdfError::Parse(format!("invalid number token: {first_token}")))
+        parse_number(&first_token)
     }
+}
+
+/// A number as ISO 32000-1 7.3.3 spells it: digits, a sign, a point.
+///
+/// Rust also reads `1e3`, `inf` and `nan`. PDF has none of them, and what a
+/// renderer makes of one is an accident: for `1e2` in a matrix, Ghostscript
+/// takes 100 while poppler and pdf.js take 1 and then trip over `e2`. A page
+/// the engine laid out one way and the reader sees another is not one to draw
+/// targets on. So the document is refused, as it is for any other token that
+/// is no PDF value. So is a number too long for an `f64`, which would be
+/// infinite.
+fn parse_number(token: &str) -> PdfResult<PdfValue> {
+    let is_spelled_as_pdf = token
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.'));
+    if is_spelled_as_pdf {
+        if let Ok(value) = token.parse::<i64>() {
+            return Ok(PdfValue::Integer(value));
+        }
+        if let Some(value) = token.parse::<f64>().ok().filter(|value| value.is_finite()) {
+            return Ok(PdfValue::Number(value));
+        }
+    }
+    let shown: String = token.chars().take(40).collect();
+    Err(PdfError::Parse(match token.parse::<f64>() {
+        Ok(_) => format!("{shown} is not a number in PDF, which has no exponents and no infinity"),
+        Err(_) => format!("invalid number token: {shown}"),
+    }))
 }
 
 fn is_whitespace(byte: u8) -> bool {

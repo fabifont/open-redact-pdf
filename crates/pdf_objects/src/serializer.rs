@@ -482,7 +482,15 @@ pub fn serialize_value(value: &PdfValue) -> String {
 /// cut to 0.000488 moves the far side of a page by a third of a point.
 /// Nothing on a page is as small as 1e-15, so the digits end there; PDF has
 /// no exponent notation (ISO 32000-1 §7.3.3).
+///
+/// Nor does it have an infinity or a "not a number". The parsers refuse both,
+/// so only arithmetic can make one, and it is written as `null`: the file
+/// stays a PDF file, and the entry counts as missing (§7.3.7) instead of
+/// taking a value nobody chose.
 fn serialize_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "null".to_string();
+    }
     if value.fract() == 0.0 {
         return format!("{value:.0}");
     }
@@ -967,6 +975,13 @@ mod tests {
             (1e-20, "0"),
         ] {
             assert_eq!(serialize_number(value), text);
+        }
+    }
+
+    #[test]
+    fn a_number_that_is_not_finite_is_written_as_null() {
+        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(serialize_value(&PdfValue::Number(value)), "null");
         }
     }
 
