@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use crate::display::PendingTextItem;
 use crate::font::scope::{ResourceScopes, ScopedFont, SelectedFont};
 use crate::font::{decode_font_glyphs, resolved_entry};
+use crate::form::{form_matrix, form_resources};
 use crate::text::{ExtractedPageText, Glyph, GlyphLocation, InvocationPath};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::{Matrix, Point, Quad, Rect, StateStack};
@@ -255,12 +256,7 @@ fn enter_form_xobject<'a>(
             )));
         }
 
-        let form_matrix = resolved_entry(file, &stream.dict, "Matrix")
-            .and_then(PdfValue::as_array)
-            .map(matrix_from_pdf_values)
-            .transpose()?
-            .unwrap_or_else(Matrix::identity);
-
+        let form_matrix = form_matrix(file, &stream.dict)?;
         let decoded = decode_stream(stream)?;
         let form_operations = parse_content_stream(&decoded)?.operations;
 
@@ -270,11 +266,7 @@ fn enter_form_xobject<'a>(
         // the difference between glyphs produced by the page's own content
         // stream and glyphs produced inside this Form — their
         // operation_index and location refer to different byte streams.
-        let form_resources = stream
-            .dict
-            .get("Resources")
-            .map(|value| file.resolve_dict(value))
-            .transpose()?;
+        let form_resources = form_resources(file, &stream.dict)?;
         let form_invocation: InvocationPath = context
             .invocation
             .iter()
@@ -307,28 +299,6 @@ fn enter_form_xobject<'a>(
 
     xobject_stack.remove(&xobject_ref);
     result
-}
-
-fn matrix_from_pdf_values(values: &[PdfValue]) -> PdfResult<Matrix> {
-    if values.len() != 6 {
-        return Err(PdfError::Corrupt(
-            "Matrix array must have six numeric entries".to_string(),
-        ));
-    }
-    let mut numbers = [0.0; 6];
-    for (slot, value) in numbers.iter_mut().zip(values.iter()) {
-        *slot = value
-            .as_number()
-            .ok_or_else(|| PdfError::Corrupt("Matrix entry is not a number".to_string()))?;
-    }
-    Ok(Matrix {
-        a: numbers[0],
-        b: numbers[1],
-        c: numbers[2],
-        d: numbers[3],
-        e: numbers[4],
-        f: numbers[5],
-    })
 }
 
 #[derive(Debug, Clone, Copy)]

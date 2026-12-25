@@ -78,7 +78,9 @@ Each glyph records the Form that shows it (`source_form`) and the placement: `in
 
 Cycles — a Form `Do`-ing itself, or two Forms referencing each other — are broken by a `BTreeSet<ObjectRef>` of Forms currently being rendered. Forms nested more than `MAX_FORM_XOBJECT_DEPTH = 16` deep are refused with an `Unsupported` error, because text that was skipped could be neither found nor removed.
 
-Image XObjects and XObjects with an unknown subtype are skipped silently at this layer — they carry no text.
+Image XObjects and XObjects with an unknown subtype are skipped silently at this layer — they carry no text. An XObject whose object is not in the file is null (ISO 32000-1 7.3.10): it draws nothing, and the page is not refused for it.
+
+`form_matrix` and `form_resources` in `form.rs` read a Form's `/Matrix` and `/Resources`, for this layer and for the redaction pipeline.
 
 ### Indirect references on the extraction path
 

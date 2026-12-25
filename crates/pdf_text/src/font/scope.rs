@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::font::{LoadedFont, load_single_font, resolved_entry};
-use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
+use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
 
 /// A font as the graphics state holds it: the font itself and not its
 /// resource name, because the same name can mean another font in a Form. A
@@ -105,6 +105,10 @@ impl<'a> ResourceScopes<'a> {
     /// (ISO 32000-1 7.8.3), but poppler and Ghostscript do it, so what it
     /// draws is on the page.
     ///
+    /// A reference to an object that is not in the file is null, which is
+    /// the same as no entry (7.3.7, 7.3.10). A missing font is still found,
+    /// so that the refusal can name it.
+    ///
     /// A category that is present but unreadable is an error rather than an
     /// empty one: answering "this scope has no XObjects" would drop every
     /// Form behind it out of extraction and search silently.
@@ -113,8 +117,19 @@ impl<'a> ResourceScopes<'a> {
             let Some(entries) = scope.get(category) else {
                 continue;
             };
-            match self.file.resolve_dict(entries)?.get(name) {
+            let entries = match self.file.resolve(entries) {
+                Ok(PdfValue::Null) | Err(PdfError::MissingObject(_)) => continue,
+                _ => self.file.resolve_dict(entries)?,
+            };
+            match entries.get(name) {
                 None | Some(PdfValue::Null) => {}
+                // Nothing is painted for an XObject that is not in the file.
+                Some(PdfValue::Reference(target))
+                    if category == "XObject"
+                        && matches!(
+                            self.file.objects.get(target),
+                            None | Some(PdfObject::Value(PdfValue::Null))
+                        ) => {}
                 found => return Ok(found),
             }
         }
