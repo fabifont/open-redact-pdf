@@ -61,7 +61,7 @@ The `mode` field on `RedactionPlan` controls the visual and structural output:
 
 - text glyphs a target touches are removed or replaced according to the selected mode; `minGlyphOverlap` can require more than a touch, see the [target model](../reference/target-model.md#what-a-target-covers)
 - a target outside the visible page area is applied and reported in `warnings`; text that stays there on a touched page is reported too
-- intersecting path paints are neutralized
+- paths are cut: what they paint under a target goes, what they paint beside it stays. A target over a letter drawn as an outline removes the whole letter
 - image draws fully covered by targets are removed at invocation level; partial overlaps are masked pixel-wise inside a copy-on-write copy of the image stream, alpha channels included, and the pixel subset the masker covers is listed in the [supported subset](../reference/supported-subset.md)
 - an image the masker cannot rewrite is a policy decision, not a silent one. `unsupportedImageFallback` defaults to `"error"`, which refuses the apply, with a read-only pre-flight catching the blockers the image dictionaries can answer (filter chain, colour space, bit depth, `/Decode`, the `/DecodeParms` shape, and the same checks on an `/SMask` or stencil `/Mask`) before any page is modified. Set it to `"remove"` to drop such invocations instead, counted in `imageDrawsRemovedUnsupported` with a warning naming the image and the blocker. This is the setting a scanned-document workflow wants when finishing the job matters more than keeping an image the engine cannot read
 - a partial overlap whose pixel geometry cannot be computed removes the whole invocation whatever the policy says, and so does a full cover, because neither reads any samples

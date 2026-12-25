@@ -35,7 +35,7 @@ title: Roadmap
 - Three redaction modes: `strip` (remove bytes), `redact` (blank space + overlay), `erase` (blank space, no overlay)
 - Overlay labels stamped in `redact` mode, oriented and clipped inside one concrete target quad, auto-sized with exact Helvetica WinAnsi advances and AFM-derived vertical ink metrics, and coloured for contrast against the fill. Each target can carry its own `label` that overrides the plan-level `overlayText`; anything outside `WinAnsiEncoding`, or labelled geometry without a non-degenerate parallelogram quad, is rejected with `UnsupportedOption`. Labels that still overflow at the smallest allowed size are listed in the report, with the full text preserved in the text layer
 - Tighter glyph bounding boxes (80% em-square height) to reduce adjacent-line false positives
-- Vector path bounds include the `v` and `y` curve shorthands so paths built only from those are still covered
+- Targets are cut out of filled and stroked paths, curves included, so table rows, frames and covers beside a target stay
 - Deterministic full-save rewrite with FlateDecode-compressed content streams
 - WASM bindings and a browser demo
 - Demo UI with zoom controls, collapsible pages, search-driven redaction, Form-rewrite count in the report, and in-app error reporting

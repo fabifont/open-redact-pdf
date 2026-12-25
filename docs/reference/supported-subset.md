@@ -27,7 +27,7 @@ This project intentionally targets a narrow, explicit MVP.
 - Common path, paint, and graphics-state operators (`q`, `Q`, `cm`, `gs`, `w`, `J`, `j`, `M`, `d`, `ri`, `i`)
 - Clipping path operators (`W`, `W*`)
 - Color operators for device and general color spaces (`rg`/`RG`, `g`/`G`, `k`/`K`, `cs`/`CS`, `sc`/`SC`, `scn`/`SCN`)
-- Curve segment operators (`c`, `v`, `y`) — all three are included in path bounds used by vector paint neutralization
+- Paths of lines, rectangles and curves (`m`, `l`, `c`, `v`, `y`, `re`, `h`), filled by either rule, stroked and dashed: a target is cut out of them exactly, whatever the matrix and line width
 - Marked-content operators as safe pass-through (`BMC`, `BDC`, `EMC`, `MP`, `DP`)
 - Compatibility sections (`BX` / `EX`) — recognized operators inside the section are processed normally, and unrecognized operators are passed through per PDF § 7.8.2 instead of rejecting the page
 - ExtGState font entries (fonts set via `gs` operator). Text shown with an entry whose font cannot be loaded is refused

@@ -279,7 +279,7 @@ A **redaction mode** in which targeted glyph bytes are physically removed from t
 The collection of text-rendering parameters that persist across text objects: font, font size, character spacing, word spacing, horizontal scaling, leading, text rise, and text rendering mode. Part of the graphics state; saved and restored by `q`/`Q`. Represented as **`RuntimeTextState`** in `pdf_text`. See `06-text-system.md §2`.
 
 ### Vector neutralization
-The process of replacing path-painting operators (`S`, `f`, `B`, etc.) with `n` (no-paint) when the path's bounding box intersects a redaction target. The engine simulates the CTM through the content stream to compute path positions in page space. See `09-redaction-pipeline.md §5`.
+Cutting the area of the targets out of the paths that paint there. A path outside every target is written back untouched, one inside goes completely, and of any other the part outside stays. The engine follows the graphics state through the content stream to know where a path is and how wide its strokes are. See `09-redaction-pipeline.md §5`.
 
 ### Visual reading order
 The order extracted glyphs are assembled in so that they form the sequence a human would read: clustered into lines along each glyph's own baseline direction, ordered down the page in one common frame, with word breaks inferred from inter-glyph gaps. It is the default extraction order and the order the search index operates on, and it is computed once per page at assembly rather than separately by each consumer. Contrast **content-stream order**, the order the operators draw in, which `TextOrder::ContentStream` still exposes for debugging. See `06-text-system.md §5` and `07-search-geometry.md`.
@@ -292,7 +292,7 @@ The rule that inserts a synthetic space between two glyphs on the same visual li
 ## Rust Types
 
 ### `ApplyReport`
-A summary of the operations performed by one successful call to `apply_redactions`. Fields: `pages_touched`, `text_glyphs_removed`, `path_paints_removed`, `image_draws_removed`, `image_draws_masked`, `image_draws_removed_unsupported`, `annotations_removed`, `form_xobjects_rewritten`, `overlay_labels_applied`, `overlay_labels_clipped`, `signatures_removed`, `warnings`. The three page-level image counters are disjoint: full-coverage removals, partial overlaps masked pixel-wise, and partial overlaps that could not be masked and were dropped whole. The third has two sources, and only the codec one is governed by the **unsupported image fallback**; under its `Error` default there is no report at all, because the apply returns. Intersecting images inside Forms fail the apply instead of producing a report. `signatures_removed` is a `Vec<`**`RemovedSignature`**`>` rather than a counter, and is disjoint from `annotations_removed` by construction: the strip runs before the per-page loop, so the annotation sweep never sees a signature widget. Defined in `crates/pdf_redact/src/redact.rs`.
+A summary of the operations performed by one successful call to `apply_redactions`. Fields: `pages_touched`, `text_glyphs_removed`, `path_paints_removed`, `image_draws_removed`, `image_draws_masked`, `image_draws_removed_unsupported`, `annotations_removed`, `form_xobjects_rewritten`, `overlay_labels_applied`, `overlay_labels_clipped`, `signatures_removed`, `warnings`. `path_paints_removed` counts painted paths that lost all or part of their paint. The three page-level image counters are disjoint: full-coverage removals, partial overlaps masked pixel-wise, and partial overlaps that could not be masked and were dropped whole. The third has two sources, and only the codec one is governed by the **unsupported image fallback**; under its `Error` default there is no report at all, because the apply returns. Intersecting images inside Forms fail the apply instead of producing a report. `signatures_removed` is a `Vec<`**`RemovedSignature`**`>` rather than a counter, and is disjoint from `annotations_removed` by construction: the strip runs before the per-page loop, so the annotation sweep never sees a signature widget. Defined in `crates/pdf_redact/src/redact.rs`.
 
 ### `Color`
 An RGB triple (`r: u8, g: u8, b: u8`) used for the fill color of the **overlay stream**. `Color::BLACK` is the default redaction color. Defined in `crates/pdf_graphics/src/geometry.rs`.
@@ -355,10 +355,10 @@ The top-level result of parsing a PDF file: a `PdfFile`, a `DocumentCatalog`, an
 The result of decoding and tokenizing one page's content stream(s): raw bytes and a `Vec<Operation>`. Produced by `parse_page_contents`. Defined in `crates/pdf_content/src/content.rs`.
 
 ### `PaintOperator`
-An enum of path-painting operators: `Stroke`, `Fill`, `FillEvenOdd`, `StrokeFill`, `StrokeFillEvenOdd`, `CloseStroke`, `CloseFill`, `CloseFillEvenOdd`, `NoPaint`. Used by vector neutralization to identify paint commands and replace them with `n`. Defined in `crates/pdf_content/src/content.rs`.
+An enum of path-painting operators: `Stroke`, `Fill`, `FillEvenOdd`, `StrokeFill`, `StrokeFillEvenOdd`, `CloseStroke`, `CloseFill`, `CloseFillEvenOdd`, `NoPaint`. `CloseFill` and `CloseFillEvenOdd` stand for `b` and `b*`, which also stroke. Vector neutralization reads the operators themselves and does not use it. Defined in `crates/pdf_content/src/content.rs`.
 
 ### `PathSegment`
-An enum of path construction commands: `MoveTo`, `LineTo`, `CurveTo`, `Rect`, `ClosePath`. Accumulated during vector neutralization to compute a path's bounding box. Defined in `crates/pdf_content/src/content.rs`.
+An enum of path construction commands: `MoveTo`, `LineTo`, `CurveTo`, `Rect`, `ClosePath`. Vector neutralization has a segment type of its own, in `crates/pdf_redact/src/vector/cut.rs`. Defined in `crates/pdf_content/src/content.rs`.
 
 ### `PdfDictionary`
 A type alias for `BTreeMap<String, PdfValue>`. Keys are PDF names without the leading `/`, as `decode_name` returns them. Deterministic key ordering (from `BTreeMap`) is important for reproducible serialization. Defined in `crates/pdf_objects/src/types.rs`.

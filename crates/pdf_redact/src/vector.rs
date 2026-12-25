@@ -1,10 +1,26 @@
 //! Vector paint that meets a redaction target.
+//!
+//! A path keeps its paint outside the targets and loses what it paints and
+//! what it says about its shape inside them.
+
+mod cut;
 
 use crate::content::{matrix_from_operands, operand_number};
-use pdf_content::{Operation, PaintOperator, PathSegment};
-use pdf_graphics::{Matrix, Point, Rect, StateStack};
+use crate::other_text::{PaintSource, paint_source_contains_text};
+use cut::{Blade, Pen, Segment, Stroke, bounds};
+use pdf_content::Operation;
+use pdf_graphics::{Matrix, Point, Quad, Rect, StateStack};
 use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
 use pdf_targets::NormalizedPageTarget;
+
+/// From this share of its bounding box on, a shape that is no rectangle goes
+/// whole. A letter drawn as an outline is such a shape, and what sticks out
+/// of the target could still tell which letter it was.
+const WHOLE_SHAPE_SHARE: f64 = 0.25;
+
+/// What a target leaves of the width of a thick line is kept from this many
+/// points on.
+const NARROWEST_BAND: f64 = 0.5;
 
 pub(crate) fn neutralize_vector_operations(
     file: &PdfFile,
@@ -26,171 +42,828 @@ pub(crate) fn neutralize_vector_operations(
 }
 
 /// `resources` are those of the content stream `operations` came from.
-/// They, `file` and `warnings` are here for the graphics-state, pattern
-/// and soft-mask lookups the step does not make yet.
-#[allow(clippy::ptr_arg)] // A step may replace one operation by several.
+///
+/// The stream starts with the default line width, pen, colours and no soft
+/// mask. [`neutralize_vector_operations_in_state`] takes the ones a Form
+/// inherits from the place it is drawn at.
 pub(crate) fn neutralize_vector_operations_with_ctm(
-    _file: &PdfFile,
-    _resources: &PdfDictionary,
+    file: &PdfFile,
+    resources: &PdfDictionary,
     operations: &mut Vec<Operation>,
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
     base_ctm: Matrix,
-    _warnings: &mut Vec<String>,
+    warnings: &mut Vec<String>,
 ) -> PdfResult<usize> {
-    let mut removed = 0usize;
-    // The bounds are in page space, which `/UserUnit` scales.
-    let page_scale = page_transform.a.hypot(page_transform.b);
-    let mut ctm = base_ctm;
-    let mut ctm_stack = StateStack::new();
-    let mut stroke_width = 1.0f64;
-    let mut path_segments = Vec::<PathSegment>::new();
+    neutralize_vector_operations_in_state(
+        file,
+        resources,
+        operations,
+        targets,
+        page_transform,
+        PaintState::new(base_ctm),
+        warnings,
+    )
+}
 
-    for operation in operations.iter_mut() {
+/// Returns how many painted paths lost all or part of their paint.
+pub(crate) fn neutralize_vector_operations_in_state<'a>(
+    file: &PdfFile,
+    resources: &'a PdfDictionary,
+    operations: &mut Vec<Operation>,
+    targets: &[&NormalizedPageTarget],
+    page_transform: Matrix,
+    state: PaintState<'a>,
+    warnings: &mut Vec<String>,
+) -> PdfResult<usize> {
+    let targets: Vec<Quad> = targets
+        .iter()
+        .flat_map(|target| target.quads.iter().copied())
+        .collect();
+    let mut walk = PaintWalk::new(state);
+    let mut path = Path::default();
+    let mut changed = 0usize;
+    let mut reaches_outside = 0usize;
+    // The operations of a changed path, and what the last one becomes.
+    let mut rewrites: Vec<(Vec<usize>, Vec<Operation>)> = Vec::new();
+
+    // A path that nothing paints before the stream ends is dropped by the
+    // reader, but its shape is in the file.
+    let end = operation("n", &[]);
+    for (index, operation) in operations.iter().chain([&end]).enumerate() {
+        walk.step(file, resources, operation)?;
+        if !path.build(operation)? {
+            continue;
+        }
+        path.operations.push(index);
+        if !matches!(
+            operation.operator.as_str(),
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n"
+        ) {
+            continue;
+        }
+        let mut path = std::mem::take(&mut path);
+        path.operations.retain(|index| *index < operations.len());
+        let job = PaintJob {
+            file,
+            state: &walk.state,
+            operator: &operation.operator,
+            page_transform,
+            targets: &targets,
+        };
+        if let Some(outcome) = job.redact(&path)? {
+            changed += usize::from(operation.operator != "n");
+            reaches_outside += usize::from(outcome.reaches_outside);
+            rewrites.push((path.operations, outcome.operations));
+        }
+    }
+
+    if !rewrites.is_empty() {
+        let mut replaced: Vec<Option<Vec<Operation>>> = operations
+            .drain(..)
+            .map(|operation| Some(vec![operation]))
+            .collect();
+        for (indices, new) in rewrites {
+            for index in &indices {
+                replaced[*index] = None;
+            }
+            if let Some(last) = indices.last() {
+                replaced[*last] = Some(new);
+            }
+        }
+        operations.extend(replaced.into_iter().flatten().flatten());
+    }
+    if reaches_outside > 0 {
+        warnings.push(format!(
+            "{reaches_outside} drawn path(s) lost a whole shape that a target covers only in part"
+        ));
+    }
+    Ok(changed)
+}
+
+/// Where a colour or a soft mask comes from: its name, and the resources to
+/// look the name up in, which inside a Form can be those of a caller.
+type Source<'a> = Option<(&'a PdfDictionary, String)>;
+
+/// The graphics state a path is painted in, as far as it decides what the
+/// paint covers. A Form starts with the state at its `Do` (ISO 32000-1
+/// 8.10.1).
+#[derive(Debug, Clone)]
+pub(crate) struct PaintState<'a> {
+    pub(crate) ctm: Matrix,
+    line_width: f64,
+    has_caps: bool,
+    has_miter_joins: bool,
+    miter_limit: f64,
+    /// The dash array and phase, unless the line is solid.
+    dash: Option<(Vec<PdfValue>, f64)>,
+    fill_pattern: Source<'a>,
+    stroke_pattern: Source<'a>,
+    soft_mask: Source<'a>,
+}
+
+impl PaintState<'_> {
+    pub(crate) fn new(ctm: Matrix) -> Self {
+        Self {
+            ctm,
+            line_width: 1.0,
+            has_caps: false,
+            has_miter_joins: true,
+            miter_limit: 10.0,
+            dash: None,
+            fill_pattern: None,
+            stroke_pattern: None,
+            soft_mask: None,
+        }
+    }
+
+    fn set_dash(&mut self, array: Option<&PdfValue>, phase: Option<&PdfValue>) {
+        let Some(array) = array.and_then(PdfValue::as_array) else {
+            return;
+        };
+        let is_dashed = array
+            .iter()
+            .any(|length| length.as_number().is_some_and(|length| length > 0.0));
+        let phase = phase.and_then(PdfValue::as_number).unwrap_or(0.0);
+        self.dash = is_dashed.then(|| (array.to_vec(), phase));
+    }
+}
+
+/// Follows a content stream and keeps the [`PaintState`] current.
+pub(crate) struct PaintWalk<'a> {
+    pub(crate) state: PaintState<'a>,
+    saved: StateStack<PaintState<'a>>,
+}
+
+impl<'a> PaintWalk<'a> {
+    pub(crate) fn new(state: PaintState<'a>) -> Self {
+        Self {
+            state,
+            saved: StateStack::new(),
+        }
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        file: &PdfFile,
+        resources: &'a PdfDictionary,
+        operation: &Operation,
+    ) -> PdfResult<()> {
+        let state = &mut self.state;
+        let number = || operation.operands.first().and_then(PdfValue::as_number);
+        let pattern = || match operation.operands.last() {
+            Some(PdfValue::Name(name)) => Some((resources, name.clone())),
+            _ => None,
+        };
         match operation.operator.as_str() {
-            "q" => ctm_stack.push((ctm, stroke_width)),
+            "q" => self.saved.push(state.clone()),
             "Q" => {
-                if let Some((saved_ctm, saved_width)) = ctm_stack.pop() {
-                    ctm = saved_ctm;
-                    stroke_width = saved_width;
+                if let Some(saved) = self.saved.pop() {
+                    self.state = saved;
                 }
             }
-            "cm" => ctm = matrix_from_operands(&operation.operands)?.multiply(ctm),
-            "w" => stroke_width = operand_number(operation, 0)?,
-            "m" => path_segments.push(PathSegment::MoveTo(transform_point_pair(
-                &operation.operands,
-                0,
-                ctm,
-                page_transform,
-            )?)),
-            "l" => path_segments.push(PathSegment::LineTo(transform_point_pair(
-                &operation.operands,
-                0,
-                ctm,
-                page_transform,
-            )?)),
-            "c" => {
-                let first = transform_point_pair(&operation.operands, 0, ctm, page_transform)?;
-                let second = transform_point_pair(&operation.operands, 2, ctm, page_transform)?;
-                let third = transform_point_pair(&operation.operands, 4, ctm, page_transform)?;
-                path_segments.push(PathSegment::CurveTo(first, second, third));
-            }
-            "v" => {
-                // v x2 y2 x3 y3: the first control point is the current point;
-                // the second control point and endpoint come from the operands.
-                let current =
-                    current_path_point(&path_segments).unwrap_or(Point { x: 0.0, y: 0.0 });
-                let second = transform_point_pair(&operation.operands, 0, ctm, page_transform)?;
-                let third = transform_point_pair(&operation.operands, 2, ctm, page_transform)?;
-                path_segments.push(PathSegment::CurveTo(current, second, third));
-            }
-            "y" => {
-                // y x1 y1 x3 y3: the second control point is the endpoint.
-                let first = transform_point_pair(&operation.operands, 0, ctm, page_transform)?;
-                let third = transform_point_pair(&operation.operands, 2, ctm, page_transform)?;
-                path_segments.push(PathSegment::CurveTo(first, third, third));
-            }
-            "h" => path_segments.push(PathSegment::ClosePath),
-            "re" => {
-                let rect = Rect {
-                    x: operand_number(operation, 0)?,
-                    y: operand_number(operation, 1)?,
-                    width: operand_number(operation, 2)?,
-                    height: operand_number(operation, 3)?,
+            "cm" => state.ctm = matrix_from_operands(&operation.operands)?.multiply(state.ctm),
+            "w" => state.line_width = operand_number(operation, 0)?,
+            "J" => state.has_caps = number().is_some_and(|cap| cap != 0.0),
+            "j" => state.has_miter_joins = number().is_none_or(|join| join == 0.0),
+            "M" => state.miter_limit = number().unwrap_or(state.miter_limit),
+            "d" => state.set_dash(operation.operands.first(), operation.operands.get(1)),
+            "g" | "rg" | "k" | "cs" | "sc" => state.fill_pattern = None,
+            "G" | "RG" | "K" | "CS" | "SC" => state.stroke_pattern = None,
+            "scn" => state.fill_pattern = pattern(),
+            "SCN" => state.stroke_pattern = pattern(),
+            "gs" => {
+                let Some((_, name)) = pattern() else {
+                    return Ok(());
+                };
+                let Some(entries) = named_resource(file, resources, "ExtGState", &name) else {
+                    return Ok(());
+                };
+                let entry = |key: &str| entries.get(key).and_then(|value| file.resolve(value).ok());
+                let number = |key: &str| entry(key).and_then(PdfValue::as_number);
+                if let Some(width) = number("LW") {
+                    state.line_width = width;
                 }
-                .normalize();
-                let transformed = ctm.transform_rect(rect);
-                path_segments.push(PathSegment::Rect(
-                    page_transform.transform_rect(transformed),
-                ));
-            }
-            operator if PaintOperator::from_operator(operator).is_some() => {
-                if PaintOperator::from_operator(operator) != Some(PaintOperator::NoPaint) {
-                    if let Some(bounds) = path_bounds(&path_segments, stroke_width * page_scale) {
-                        if targets.iter().any(|target| target.intersects_rect(&bounds)) {
-                            operation.operator = "n".to_string();
-                            operation.operands.clear();
-                            removed += 1;
-                        }
-                    }
+                if let Some(cap) = number("LC") {
+                    state.has_caps = cap != 0.0;
                 }
-                path_segments.clear();
+                if let Some(join) = number("LJ") {
+                    state.has_miter_joins = join == 0.0;
+                }
+                if let Some(limit) = number("ML") {
+                    state.miter_limit = limit;
+                }
+                if let Some([array, phase]) = entry("D").and_then(PdfValue::as_array) {
+                    state.set_dash(file.resolve(array).ok(), file.resolve(phase).ok());
+                }
+                match entry("SMask") {
+                    Some(PdfValue::Dictionary(_)) => state.soft_mask = Some((resources, name)),
+                    Some(PdfValue::Name(_)) => state.soft_mask = None,
+                    _ => {}
+                }
             }
             _ => {}
         }
+        Ok(())
     }
-
-    Ok(removed)
 }
 
-fn current_path_point(path_segments: &[PathSegment]) -> Option<Point> {
-    for segment in path_segments.iter().rev() {
-        match segment {
-            PathSegment::MoveTo(point) | PathSegment::LineTo(point) => return Some(*point),
-            PathSegment::CurveTo(_, _, endpoint) => return Some(*endpoint),
-            PathSegment::Rect(rect) => {
-                return Some(Point {
-                    x: rect.x,
-                    y: rect.y,
-                });
-            }
-            PathSegment::ClosePath => continue,
+/// The dictionary of a named resource, whether it stands alone or belongs
+/// to a stream.
+fn named_resource<'a>(
+    file: &'a PdfFile,
+    resources: &'a PdfDictionary,
+    category: &str,
+    name: &str,
+) -> Option<&'a PdfDictionary> {
+    let value = file
+        .resolve_dict(resources.get(category)?)
+        .ok()?
+        .get(name)?;
+    if let PdfValue::Reference(object_ref) = value {
+        if let Ok(pdf_objects::PdfObject::Stream(stream)) = file.get_object(*object_ref) {
+            return Some(&stream.dict);
         }
     }
-    None
+    file.resolve_dict(value).ok()
 }
 
-fn path_bounds(path_segments: &[PathSegment], stroke_width: f64) -> Option<Rect> {
-    let mut bounds: Option<Rect> = None;
-    for segment in path_segments {
-        let rect = match segment {
-            PathSegment::MoveTo(point) | PathSegment::LineTo(point) => Rect {
-                x: point.x,
-                y: point.y,
-                width: 0.0,
-                height: 0.0,
-            },
-            PathSegment::CurveTo(first, second, third) => {
-                let min_x = first.x.min(second.x).min(third.x);
-                let min_y = first.y.min(second.y).min(third.y);
-                let max_x = first.x.max(second.x).max(third.x);
-                let max_y = first.y.max(second.y).max(third.y);
-                Rect {
-                    x: min_x,
-                    y: min_y,
-                    width: max_x - min_x,
-                    height: max_y - min_y,
+#[derive(Debug, Clone)]
+struct Subpath {
+    start: Point,
+    segments: Vec<Segment>,
+    closed: bool,
+    /// The operands of the `re` that drew it.
+    rectangle: Option<[f64; 4]>,
+}
+
+impl Subpath {
+    fn new(start: Point) -> Self {
+        Self {
+            start,
+            segments: Vec::new(),
+            closed: false,
+            rectangle: None,
+        }
+    }
+
+    fn on_grid(mut segments: Vec<Segment>, closed: bool, grid: f64) -> Option<Self> {
+        for point in segments.iter_mut().flat_map(|s| &mut s.points) {
+            point.x = (point.x * grid).round() / grid;
+            point.y = (point.y * grid).round() / grid;
+        }
+        Some(Self {
+            start: segments.first()?.start(),
+            segments,
+            closed,
+            rectangle: None,
+        })
+    }
+
+    fn end(&self) -> Point {
+        match self.segments.last() {
+            Some(last) if !self.closed => last.end(),
+            _ => self.start,
+        }
+    }
+
+    /// The segments with the one that closes the outline spelled out.
+    fn outline(&self) -> Vec<Segment> {
+        let mut outline = self.segments.clone();
+        if let Some(last) = outline.last().map(Segment::end) {
+            if last != self.start {
+                outline.push(Segment::line(last, self.start));
+            }
+        }
+        outline
+    }
+
+    /// What a pen follows. Segments without a length only count when there
+    /// is nothing else: they are dots.
+    fn line(&self) -> Vec<Segment> {
+        let line = if self.closed {
+            self.outline()
+        } else {
+            self.segments.clone()
+        };
+        let has_length = |segment: &Segment| segment.points.iter().any(|p| *p != segment.start());
+        if line.iter().any(has_length) {
+            line.into_iter().filter(has_length).collect()
+        } else {
+            line.into_iter().take(1).collect()
+        }
+    }
+
+    /// Whether every side runs along an axis, and how many there are.
+    fn upright_sides(outline: &[Segment]) -> Option<usize> {
+        let mut sides = 0;
+        for segment in outline {
+            let (from, to) = (segment.start(), segment.end());
+            if segment.is_curve || (from.x != to.x && from.y != to.y) {
+                return None;
+            }
+            sides += usize::from(from != to);
+        }
+        Some(sides)
+    }
+
+    fn is_rectangle(&self) -> bool {
+        self.rectangle.is_some()
+            || Self::upright_sides(&self.outline()).is_some_and(|sides| sides <= 4)
+    }
+
+    fn write(&self, output: &mut Vec<Operation>) {
+        if let Some(rectangle) = self.rectangle {
+            output.push(operation("re", &rectangle));
+            return;
+        }
+        let Some(last) = self.segments.len().checked_sub(1) else {
+            return;
+        };
+        output.push(operation("m", &[self.start.x, self.start.y]));
+        for (index, segment) in self.segments.iter().enumerate() {
+            let [_, b, c, d] = segment.points;
+            if segment.is_curve {
+                output.push(operation("c", &[b.x, b.y, c.x, c.y, d.x, d.y]));
+            } else if !(self.closed && index == last && index > 0 && d == self.start) {
+                output.push(operation("l", &[d.x, d.y]));
+            }
+        }
+        if self.closed {
+            output.push(operation("h", &[]));
+        }
+    }
+}
+
+fn operation(operator: &str, operands: &[f64]) -> Operation {
+    Operation {
+        operator: operator.to_string(),
+        operands: operands.iter().copied().map(PdfValue::Number).collect(),
+    }
+}
+
+/// The current path, in user space. When the matrix changes while a path is
+/// built, which is not legal, renderers draw all of it with the matrix at
+/// the paint.
+#[derive(Debug, Default)]
+struct Path {
+    subpaths: Vec<Subpath>,
+    /// Its operators, from the first construction to the paint.
+    operations: Vec<usize>,
+    /// The clipping operator that waits for the paint.
+    clip: Option<&'static str>,
+}
+
+impl Path {
+    /// Takes one operator in. Returns whether it belongs to the path.
+    fn build(&mut self, operation: &Operation) -> PdfResult<bool> {
+        let operator = operation.operator.as_str();
+        let count = match operator {
+            "m" | "l" => 2,
+            "v" | "y" | "re" => 4,
+            "c" => 6,
+            "h" => {
+                if let Some(last) = self.subpaths.last_mut() {
+                    if last.segments.is_empty() {
+                        last.segments.push(Segment::line(last.start, last.start));
+                    }
+                    last.closed = true;
+                }
+                return Ok(true);
+            }
+            "W" | "W*" => {
+                self.clip = Some(if operator == "W" { "W" } else { "W*" });
+                return Ok(true);
+            }
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => return Ok(true),
+            _ => return Ok(false),
+        };
+        // Renderers read the operands an operator needs from the end.
+        let numbers = operation
+            .operands
+            .iter()
+            .skip(operation.operands.len().saturating_sub(count))
+            .map(|operand| operand.as_number().filter(|number| number.is_finite()))
+            .collect::<Option<Vec<f64>>>()
+            .filter(|numbers| numbers.len() == count)
+            .ok_or_else(|| PdfError::Corrupt("path operand is not numeric".to_string()))?;
+        let point = |index: usize| Point::new(numbers[2 * index], numbers[2 * index + 1]);
+        if operator == "m" {
+            self.subpaths.push(Subpath::new(point(0)));
+            return Ok(true);
+        }
+        if operator == "re" {
+            let [x, y, width, height] = [numbers[0], numbers[1], numbers[2], numbers[3]];
+            let corners = [
+                Point::new(x, y),
+                Point::new(x + width, y),
+                Point::new(x + width, y + height),
+                Point::new(x, y + height),
+            ];
+            self.subpaths.push(Subpath {
+                start: corners[0],
+                segments: corners
+                    .windows(2)
+                    .map(|side| Segment::line(side[0], side[1]))
+                    .collect(),
+                closed: true,
+                rectangle: Some([x, y, width, height]),
+            });
+            return Ok(true);
+        }
+        // A line that starts nowhere starts at its first point. After a
+        // closed subpath a new one begins where that one did.
+        let current = self.subpaths.last().map_or(point(0), Subpath::end);
+        if self.subpaths.last().is_none_or(|last| last.closed) {
+            self.subpaths.push(Subpath::new(current));
+        }
+        let segment = match operator {
+            "l" => Segment::line(current, point(0)),
+            "c" => Segment::curve([current, point(0), point(1), point(2)]),
+            // The omitted control point is the current point in `v` and the
+            // end point in `y`.
+            "v" => Segment::curve([current, current, point(0), point(1)]),
+            _ => Segment::curve([current, point(0), point(1), point(1)]),
+        };
+        if let Some(last) = self.subpaths.last_mut() {
+            last.segments.push(segment);
+        }
+        Ok(true)
+    }
+}
+
+struct PaintJob<'a> {
+    file: &'a PdfFile,
+    state: &'a PaintState<'a>,
+    operator: &'a str,
+    page_transform: Matrix,
+    targets: &'a [Quad],
+}
+
+impl PaintJob<'_> {
+    /// What to write in place of the path and its paint, or `None` when it
+    /// stays as it is.
+    fn redact(&self, path: &Path) -> PdfResult<Option<Outcome>> {
+        let fills = !matches!(self.operator, "S" | "s" | "n");
+        let strokes = matches!(self.operator, "S" | "s" | "B" | "B*" | "b" | "b*");
+        let even_odd = self.operator.ends_with('*');
+        let mut subpaths: Vec<Subpath> = path
+            .subpaths
+            .iter()
+            .filter(|subpath| !subpath.segments.is_empty())
+            .cloned()
+            .collect();
+        if matches!(self.operator, "s" | "b" | "b*") {
+            if let Some(last) = subpaths.last_mut() {
+                last.closed = true;
+            }
+        }
+
+        let matrix = self.state.ctm.multiply(self.page_transform);
+        let scale = matrix.a.hypot(matrix.b).hypot(matrix.c.hypot(matrix.d));
+        let pen = Pen {
+            half: 0.5 * self.state.line_width.abs(),
+            has_caps: self.state.has_caps,
+            miter_limit: self.state.has_miter_joins.then_some(self.state.miter_limit),
+            // `scale` counts both axes.
+            narrowest: NARROWEST_BAND * std::f64::consts::SQRT_2 / scale,
+        };
+        // Everything the path can paint lies in this box.
+        let reach = if strokes {
+            pen.half * scale * pen.miter_limit.unwrap_or(0.0).max(std::f64::consts::SQRT_2)
+        } else {
+            0.0
+        };
+        let Some(area) = bounds(subpaths.iter().flat_map(|subpath| &subpath.segments)) else {
+            return Ok(None);
+        };
+        let area = matrix.transform_rect(area);
+        let area = Rect {
+            x: area.x - reach,
+            y: area.y - reach,
+            width: area.width + 2.0 * reach,
+            height: area.height + 2.0 * reach,
+        };
+        if !(area.width + area.height + area.max_x() + area.max_y()).is_finite() {
+            return Err(PdfError::Corrupt(
+                "path coordinates are out of range".to_string(),
+            ));
+        }
+        let near: Vec<Quad> = self
+            .targets
+            .iter()
+            .filter(|target| target.bounding_rect().intersects(&area))
+            .copied()
+            .collect();
+        if near.is_empty() {
+            return Ok(None);
+        }
+        let blades = Blades::new(&near, matrix, scale);
+        // Without an inverse matrix the path is a line or a dot on the page,
+        // and nothing can be cut out of it.
+        let all_gone = near.iter().any(|target| {
+            let (_, target) = Blade::pair(target, Matrix::identity());
+            area.to_quad()
+                .points
+                .iter()
+                .all(|point| target.holds(*point))
+        }) || blades.tight.is_empty();
+
+        let outlines: Vec<Vec<Segment>> = subpaths.iter().map(Subpath::outline).collect();
+        let mut in_fill = vec![all_gone; subpaths.len()];
+        let mut fill_met = all_gone;
+        if !strokes || fills || path.clip.is_some() {
+            for blade in &blades.tight {
+                let mut turns = 0;
+                for (outline, met) in outlines.iter().zip(&mut in_fill) {
+                    let (has_edge, around) = blade.probe(outline);
+                    fill_met |= has_edge;
+                    *met |= has_edge;
+                    turns += around;
+                }
+                fill_met |= turns != 0 && !(even_odd && turns % 2 == 0);
+            }
+        }
+        if self.operator == "n" && path.clip.is_none() {
+            // It paints nothing, but its shape is in the file.
+            return Ok(fill_met.then(Outcome::default));
+        }
+        let fill_met = fills && fill_met;
+        let dashed = self.state.dash.is_some();
+        let lines: Vec<Vec<Segment>> = subpaths.iter().map(Subpath::line).collect();
+        let in_stroke: Vec<bool> = subpaths
+            .iter()
+            .zip(&lines)
+            .map(|(subpath, line)| {
+                strokes
+                    && (all_gone
+                        || pen
+                            .cut(line, subpath.closed, dashed, &blades.tight)
+                            .is_some())
+            })
+            .collect();
+        let stroke_met = in_stroke.contains(&true);
+        // Clipping to a rectangle says no more than that something was
+        // drawn there. Any other outline can be that of a letter.
+        let in_clip: Vec<bool> = subpaths
+            .iter()
+            .zip(&in_fill)
+            .map(|(subpath, met)| path.clip.is_some() && *met && !subpath.is_rectangle())
+            .collect();
+        if !fill_met && !stroke_met && !in_clip.contains(&true) {
+            return Ok(None);
+        }
+        self.refuse_text(fill_met, stroke_met)?;
+
+        let mut outcome = Outcome::default();
+        let cut = |index: usize| {
+            let subpath: &Subpath = &subpaths[index];
+            if all_gone {
+                Vec::new()
+            } else {
+                blades.cut_area(subpath, &outlines[index])
+            }
+        };
+        if fills {
+            let mut painted = subpaths.clone();
+            if fill_met {
+                let whole = outcome.whole_shapes(&subpaths, &in_fill, matrix, &near, |subpath| {
+                    subpath.is_rectangle()
+                });
+                painted = (0..subpaths.len())
+                    .filter(|index| !whole[*index])
+                    .flat_map(cut)
+                    .collect();
+            }
+            outcome.write_path(&painted, if even_odd { "f*" } else { "f" });
+        }
+        if strokes {
+            let whole = outcome.whole_shapes(&subpaths, &in_stroke, matrix, &near, |subpath| {
+                subpath.segments.len() == 1 || Subpath::upright_sides(&subpath.outline()).is_some()
+            });
+            let mut kept = Vec::new();
+            let mut pieces = Vec::new();
+            for (index, subpath) in subpaths.iter().enumerate() {
+                if whole[index] || all_gone {
+                    continue;
+                }
+                let cut = in_stroke[index]
+                    .then(|| pen.cut(&lines[index], subpath.closed, dashed, &blades.wide));
+                match cut.flatten() {
+                    Some(cut) => pieces.extend(cut),
+                    None => kept.push(subpath.clone()),
                 }
             }
-            PathSegment::Rect(rect) => *rect,
-            PathSegment::ClosePath => continue,
-        };
-        bounds = Some(match bounds {
-            Some(existing) => existing.union(&rect),
-            None => rect,
-        });
+            outcome.write_strokes(kept, pieces, blades.grid, self.state.dash.as_ref());
+        }
+        if let Some(clip) = path.clip {
+            let mut outline: Vec<Subpath> = Vec::new();
+            for (index, subpath) in subpaths.iter().enumerate() {
+                if in_clip[index] {
+                    outline.extend(cut(index));
+                } else {
+                    outline.push(subpath.clone());
+                }
+            }
+            if outline.is_empty() {
+                // Without any outline there would be no clipping at all.
+                outline.push(Subpath {
+                    rectangle: Some([0.0; 4]),
+                    ..Subpath::new(Point::new(0.0, 0.0))
+                });
+            }
+            outcome.write_path(&outline, clip);
+            outcome.operations.push(operation("n", &[]));
+        }
+        Ok(Some(outcome))
     }
-    bounds.map(|rect| Rect {
-        x: rect.x - stroke_width / 2.0,
-        y: rect.y - stroke_width / 2.0,
-        width: rect.width + stroke_width,
-        height: rect.height + stroke_width,
-    })
+
+    /// Fails when what is painted under a target shows text of its own, or
+    /// cannot be checked for it: a cut would leave that text in the file.
+    fn refuse_text(&self, fill_met: bool, stroke_met: bool) -> PdfResult<()> {
+        let mut sources = Vec::new();
+        for (met, pattern) in [
+            (fill_met, &self.state.fill_pattern),
+            (stroke_met, &self.state.stroke_pattern),
+        ] {
+            let Some((resources, name)) = pattern.as_ref().filter(|_| met) else {
+                continue;
+            };
+            let kind = named_resource(self.file, resources, "Pattern", name)
+                .and_then(|pattern| self.file.resolve(pattern.get("PatternType")?).ok())
+                .and_then(PdfValue::as_number);
+            // A shading has no content stream.
+            if kind != Some(2.0) {
+                sources.push((resources, PaintSource::TilingPattern(name)));
+            }
+        }
+        if let Some((resources, name)) = self.state.soft_mask.as_ref() {
+            if fill_met || stroke_met {
+                sources.push((resources, PaintSource::SoftMask(name)));
+            }
+        }
+        for (resources, source) in sources {
+            if paint_source_contains_text(self.file, resources, source)? {
+                return Err(PdfError::Unsupported(format!(
+                    "{source:?} shows text and is painted under a redaction target"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
-fn transform_point_pair(
-    operands: &[PdfValue],
-    start: usize,
-    ctm: Matrix,
-    page_transform: Matrix,
-) -> PdfResult<Point> {
-    let x = operands
-        .get(start)
-        .and_then(PdfValue::as_number)
-        .ok_or_else(|| PdfError::Corrupt("path operand is not numeric".to_string()))?;
-    let y = operands
-        .get(start + 1)
-        .and_then(PdfValue::as_number)
-        .ok_or_else(|| PdfError::Corrupt("path operand is not numeric".to_string()))?;
-    Ok(page_transform.transform_point(ctm.transform_point(Point { x, y })))
+/// The targets near one path, in its user space.
+struct Blades {
+    /// The targets themselves decide what is met.
+    tight: Vec<Blade>,
+    /// Slightly larger ones cut.
+    wide: Vec<Blade>,
+    /// What the coordinates of a cut are rounded to: a hundredth of the
+    /// margin between the two, or less.
+    grid: f64,
+}
+
+impl Blades {
+    fn new(targets: &[Quad], matrix: Matrix, scale: f64) -> Self {
+        let inverse = matrix.inverse();
+        let (tight, wide) = targets
+            .iter()
+            .filter_map(|target| Some(Blade::pair(target, inverse?)))
+            .unzip();
+        Self {
+            tight,
+            wide,
+            grid: 10f64.powf(5.0 + scale.log10().ceil()),
+        }
+    }
+
+    /// `subpath` without the area of the targets that meet it.
+    fn cut_area(&self, subpath: &Subpath, outline: &[Segment]) -> Vec<Subpath> {
+        let mut pieces = vec![outline.to_vec()];
+        let mut is_cut = false;
+        for (tight, wide) in self.tight.iter().zip(&self.wide) {
+            if tight.probe(outline) != (false, 0) {
+                is_cut = true;
+                pieces = pieces
+                    .into_iter()
+                    .flat_map(|piece| wide.cut_area(piece))
+                    .collect();
+            }
+        }
+        if !is_cut {
+            return vec![subpath.clone()];
+        }
+        pieces
+            .into_iter()
+            .filter_map(|piece| Subpath::on_grid(piece, true, self.grid))
+            .collect()
+    }
+}
+
+/// What a path becomes.
+#[derive(Default)]
+struct Outcome {
+    operations: Vec<Operation>,
+    /// Whether a shape went whole although a part of it was in the clear.
+    reaches_outside: bool,
+}
+
+impl Outcome {
+    /// Which of the subpaths go as a whole, with the holes in them. Those
+    /// `is_plain` accepts are cut however little a target leaves of them.
+    fn whole_shapes(
+        &mut self,
+        subpaths: &[Subpath],
+        met: &[bool],
+        matrix: Matrix,
+        targets: &[Quad],
+        is_plain: impl Fn(&Subpath) -> bool,
+    ) -> Vec<bool> {
+        let boxes: Vec<Option<Rect>> = subpaths
+            .iter()
+            .map(|subpath| bounds(&subpath.segments))
+            .collect();
+        let holds = |outer: &Rect, inner: &Rect| {
+            let slack = 1e-9 * (outer.width + outer.height);
+            inner.x >= outer.x - slack
+                && inner.y >= outer.y - slack
+                && inner.max_x() <= outer.max_x() + slack
+                && inner.max_y() <= outer.max_y() + slack
+        };
+        let mut whole = vec![false; subpaths.len()];
+        for (index, inner) in boxes.iter().enumerate() {
+            let Some(inner) = inner.filter(|_| met[index] && !whole[index]) else {
+                continue;
+            };
+            if is_plain(&subpaths[index]) {
+                continue;
+            }
+            let mut outer = inner;
+            for (candidate, subpath) in boxes.iter().zip(subpaths) {
+                if let Some(candidate) = candidate {
+                    if holds(candidate, &outer) && !is_plain(subpath) {
+                        outer = *candidate;
+                    }
+                }
+            }
+            let covered = outer.to_quad().transform(matrix).covered_fraction(targets);
+            if covered < WHOLE_SHAPE_SHARE {
+                continue;
+            }
+            self.reaches_outside |= covered < 1.0 - 1e-6;
+            for (whole, inner) in whole.iter_mut().zip(&boxes) {
+                *whole |= inner.is_some_and(|inner| holds(&outer, &inner));
+            }
+        }
+        whole
+    }
+
+    fn write_path(&mut self, subpaths: &[Subpath], operator: &str) {
+        for subpath in subpaths {
+            subpath.write(&mut self.operations);
+        }
+        if !subpaths.is_empty() {
+            self.operations.push(operation(operator, &[]));
+        }
+    }
+
+    /// `kept` lines are as they were, `pieces` are what is left of others.
+    fn write_strokes(
+        &mut self,
+        mut kept: Vec<Subpath>,
+        pieces: Vec<Stroke>,
+        grid: f64,
+        dash: Option<&(Vec<PdfValue>, f64)>,
+    ) {
+        let on_grid = |segments| Subpath::on_grid(segments, false, grid);
+        let (own, plain): (Vec<Stroke>, Vec<Stroke>) = pieces
+            .into_iter()
+            .partition(|piece| dash.is_some() || piece.half.is_some());
+        kept.extend(
+            plain
+                .into_iter()
+                .filter_map(|piece| on_grid(piece.segments)),
+        );
+        self.write_path(&kept, "S");
+        for piece in own {
+            self.operations.push(operation("q", &[]));
+            if let Some(half) = piece.half {
+                let width = (2.0 * half * grid).round() / grid;
+                self.operations.push(operation("w", &[width]));
+                self.operations.push(operation("J", &[0.0]));
+            }
+            // Every subpath starts the dashes anew, so a piece from the
+            // middle of a line needs a phase of its own to keep them where
+            // they were.
+            if let Some((array, phase)) = dash {
+                let phase = ((phase + piece.offset) * grid).round() / grid;
+                let mut dash = operation("d", &[phase]);
+                dash.operands.insert(0, PdfValue::Array(array.clone()));
+                self.operations.push(dash);
+            }
+            self.write_path(on_grid(piece.segments).as_slice(), "S");
+            self.operations.push(operation("Q", &[]));
+        }
+    }
 }
