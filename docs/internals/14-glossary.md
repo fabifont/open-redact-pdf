@@ -52,7 +52,7 @@ The `Encoding` table inside a font program rather than inside the PDF font dicti
 The mapping from byte values in a string operand to glyph codes. Simple fonts use a single-byte encoding; this engine supports `WinAnsiEncoding`, `MacRomanEncoding`, and `StandardEncoding` fully, plus `/Encoding` dictionaries with a `/Differences` array resolved through an Adobe Glyph List subset, plus the **built-in encoding** of an embedded Type1C font program when the font dictionary names no base encoding. Composite fonts use multi-byte encodings; this engine supports `Identity-H` only.
 
 ### ExtGState
-A named graphics state parameter dictionary stored in the page's `/Resources/ExtGState` subdictionary. Applied with the `gs` operator. Can carry a `Font` array that sets the current font and size; the engine pre-loads these fonts at page initialization. See `06-text-system.md §1`.
+A named graphics state parameter dictionary stored in the page's `/Resources/ExtGState` subdictionary. Applied with the `gs` operator. Can carry a `Font` array that sets the current font and size; the engine loads the font when `gs` selects it. See `06-text-system.md §1`.
 
 ### Filter
 A compression or encoding algorithm applied to a **stream**'s raw bytes. Multiple filters can be chained (e.g. `[/ASCII85Decode /FlateDecode]`). The engine supports `FlateDecode`, `ASCII85Decode`, `ASCIIHexDecode`, `LZWDecode` (with `DecodeParms /EarlyChange`), and `RunLengthDecode` in any order, plus `CCITTFaxDecode` as the last filter of such a chain; any other filter causes `decode_stream` to return an explicit `PdfError::Unsupported`. `DCTDecode` is the one codec read outside `decode_stream`, by the image mask path over the raw stream bytes.
@@ -274,9 +274,6 @@ The read-only refusal that runs before any mutation in `apply_redactions`: `scan
 
 ### Strip mode
 A **redaction mode** in which targeted glyph bytes are physically removed from the content stream with no kern compensation and no overlay. Surrounding text shifts left to fill the gap. Use only when layout preservation is not required.
-
-### Synthetic font key
-The font map key format `__gs:NAME` used for fonts loaded via **ExtGState** entries, where `NAME` is the ExtGState resource name. The `__gs:` prefix prevents collision with normal font resource names. See `06-text-system.md §1`.
 
 ### Text state
 The collection of text-rendering parameters that persist across text objects: font, font size, character spacing, word spacing, horizontal scaling, leading, text rise, and text rendering mode. Part of the graphics state; saved and restored by `q`/`Q`. Represented as **`RuntimeTextState`** in `pdf_text`. See `06-text-system.md §2`.

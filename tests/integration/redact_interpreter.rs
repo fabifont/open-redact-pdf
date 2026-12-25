@@ -188,3 +188,86 @@ fn a_glyph_without_text_is_removed() {
     );
     assert_eq!(redacted.report.text_glyphs_removed, 6);
 }
+
+/// The box of "Harbor", "Meadow" or "Quartz" in the usual Helvetica line
+/// on `baseline`, moved right by `dx`: the ink without its side bearings.
+fn word_box(width: f64, dx: f64, baseline: f64) -> RedactionTarget {
+    rect(0, 91.5 + dx, baseline, width - 0.8, 14.4)
+}
+
+#[test]
+fn an_unmatched_restore_changes_nothing() {
+    let redacted = assert_redacted(
+        &fixture("unmatched-q.pdf"),
+        plan(vec![word_box(61.12, 0.0, 200.0)]),
+        "Harbor",
+        &["Dock", "Nine"],
+    );
+    assert_eq!(redacted.report.text_glyphs_removed, 6);
+}
+
+#[test]
+fn a_form_cannot_unbalance_the_page_or_be_unbalanced_by_it() {
+    let original = fixture("form-unbalanced-q.pdf");
+    for (word, target) in [
+        ("Harbor", word_box(61.12, 0.0, 220.0)),
+        ("Meadow", word_box(75.58, 0.0, 140.0)),
+        ("Quartz", word_box(60.02, 20.0, 60.0)),
+    ] {
+        let redacted = assert_redacted(&original, plan(vec![target]), word, &["Dock", "Nine"]);
+        assert_eq!(redacted.report.text_glyphs_removed, 6, "{word}");
+    }
+}
+
+/// Helvetica's Harbor starts at 91.12; Courier's sixth letter at
+/// 40 + 5 * 12 = 100, and six letters are 72 pt wide.
+#[test]
+fn a_form_uses_the_font_that_was_selected_and_not_one_of_the_same_name() {
+    let original = fixture("form-font-scope.pdf");
+    for (word, target) in [
+        ("Harbor", word_box(61.12, 0.0, 220.0)),
+        ("Meadow", rect(0, 100.5, 140.0, 71.0, 13.0)),
+        ("Quartz", word_box(60.02, 0.0, 60.0)),
+    ] {
+        let redacted = assert_redacted(&original, plan(vec![target]), word, &["Dock", "Nine"]);
+        assert_eq!(redacted.report.text_glyphs_removed, 6, "{word}");
+    }
+}
+
+fn extraction_error(name: &str) -> String {
+    PdfDocument::open(&fixture(name))
+        .expect("the file should open")
+        .extract_text(0)
+        .expect_err("the page should be refused")
+        .to_string()
+}
+
+#[test]
+fn text_in_a_graphics_state_font_that_cannot_be_loaded_is_refused() {
+    assert_eq!(
+        extraction_error("extgstate-font-missing.pdf"),
+        "unsupported feature: the font that resource /G selects is not in the file"
+    );
+    let mut document = PdfDocument::open(&fixture("extgstate-font-missing.pdf")).expect("opens");
+    document
+        .apply_redactions(plan(vec![rect(0, 80.0, 200.0, 80.0, 14.0)]))
+        .expect_err("the apply should be refused");
+}
+
+#[test]
+fn a_font_that_shows_nothing_does_not_refuse_the_page() {
+    assert_redacted(
+        &fixture("type3-unused.pdf"),
+        plan(vec![word_box(61.12, 0.0, 200.0)]),
+        "Harbor",
+        &["Dock", "Nine"],
+    );
+}
+
+/// Extraction only: the Form rewrite does not follow the name yet.
+#[test]
+fn a_form_name_missing_in_a_form_is_looked_up_in_the_page() {
+    let glyphs = page_glyphs(&fixture("form-xobject-of-the-page.pdf"));
+    assert_eq!(glyphs.len(), 16);
+    assert_near(glyphs[5].bbox.x, 91.12, "Harbor starts");
+}

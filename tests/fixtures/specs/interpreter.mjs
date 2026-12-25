@@ -205,4 +205,126 @@ end
       ],
     },
   );
+
+  // The first Q has no q. Renderers ignore it, so the half scale stays and
+  // the line is where the usual one is.
+  page(
+    "unmatched-q.pdf",
+    "0.5 0 0 0.5 0 0 cm\nQ\nBT\n/F1 40 Tf\n80 400 Td\n(Dock Harbor Nine) Tj\nET\n",
+  );
+
+  // Forms that do not balance q and Q. /Closes has two Q too many, /Opens
+  // leaves a q open after moving, /Inside starts with a Q and then shows
+  // text, 20 pt to the right of the usual place.
+  page(
+    "form-unbalanced-q.pdf",
+    `q
+1 0 0 1 20 0 cm
+q
+/Closes Do
+Q
+BT
+/F1 20 Tf
+20 220 Td
+(Dock Harbor Nine) Tj
+ET
+Q
+q
+1 0 0 1 20 0 cm
+/Opens Do
+Q
+BT
+/F1 20 Tf
+40 140 Td
+(Dock Meadow Nine) Tj
+ET
+q
+1 0 0 1 20 0 cm
+/Inside Do
+Q
+`,
+    {
+      resources: { XObject: { Closes: ref(10), Opens: ref(11), Inside: ref(12) } },
+      objects: [
+        form(10, "Q\nQ\n"),
+        form(11, "q\n1 0 0 1 70 0 cm\nq\n"),
+        form(12, "Q\nBT\n/F1 20 Tf\n40 60 Td\n(Dock Quartz Nine) Tj\nET\n", {
+          Resources: { Font: { F1: ref(5) } },
+        }),
+      ],
+    },
+  );
+
+  // The page's /F1 is Helvetica, the Forms' /F1 is Courier with a pitch of
+  // 12 pt. /Inherits shows text with the font the page selected; /Selects
+  // selects its own /F1; /Hides has an entry /G without a font, so the
+  // page's /G, which selects Courier, is out of reach.
+  page(
+    "form-font-scope.pdf",
+    "BT\n/F1 20 Tf\nET\n/Inherits Do\n/Selects Do\n/Hides Do\n",
+    {
+      resources: {
+        ExtGState: { G: { Type: "/ExtGState", Font: [ref(6), 20] } },
+        XObject: { Inherits: ref(10), Selects: ref(11), Hides: ref(12) },
+      },
+      objects: [
+        font(6, "/Courier", COURIER),
+        form(10, "BT\n40 220 Td\n(Dock Harbor Nine) Tj\nET\n", {
+          Resources: { Font: { F1: ref(6) } },
+        }),
+        form(11, "BT\n/F1 20 Tf\n40 140 Td\n(Dock Meadow Nine) Tj\nET\n", {
+          Resources: { Font: { F1: ref(6) } },
+        }),
+        form(12, "BT\n/G gs\n40 60 Td\n(Dock Quartz Nine) Tj\nET\n", {
+          Resources: { ExtGState: { G: { Type: "/ExtGState", CA: 1 } } },
+        }),
+      ],
+    },
+  );
+
+  // A graphics state whose font is not in the file, and text shown with it.
+  page(
+    "extgstate-font-missing.pdf",
+    "BT\n/F1 20 Tf\n40 200 Td\n(Dock ) Tj\n/G gs\n(Harbor) Tj\nET\n",
+    { resources: { ExtGState: { G: { Type: "/ExtGState", Font: [ref(99), 20] } } } },
+  );
+
+  // A Type3 font that is selected twice and never shows anything.
+  page(
+    "type3-unused.pdf",
+    "BT\n/T3 20 Tf\n() Tj\n/G gs\n/F1 20 Tf\n40 200 Td\n(Dock Harbor Nine) Tj\nET\n",
+    {
+      fonts: { T3: ref(6) },
+      resources: { ExtGState: { G: { Type: "/ExtGState", Font: [ref(6), 20] } } },
+      objects: [
+        {
+          id: 6,
+          value: {
+            Type: "/Font",
+            Subtype: "/Type3",
+            FontBBox: [0, 0, 700, 700],
+            FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
+            CharProcs: { square: ref(7) },
+            Encoding: { Type: "/Encoding", Differences: [97, "/square"] },
+            FirstChar: 97,
+            LastChar: 97,
+            Widths: [700],
+          },
+        },
+        { id: 7, stream: { dict: {}, data: "700 0 0 0 700 700 d1\n0 0 700 700 re f\n" } },
+      ],
+    },
+  );
+
+  // /Outer has resources of its own without /Inner, which only the page
+  // names. poppler and Ghostscript draw the text, pdf.js does not.
+  page("form-xobject-of-the-page.pdf", "/Outer Do\n", {
+    resources: { XObject: { Outer: ref(10), Inner: ref(11) } },
+    objects: [
+      form(10, "/Inner Do\n", { Resources: { Font: { F1: ref(5) } } }),
+      form(11, "BT\n/F1 20 Tf\n40 200 Td\n(Dock Harbor Nine) Tj\nET\n", {
+        Resources: { Font: { F1: ref(5) } },
+      }),
+    ],
+  });
 }

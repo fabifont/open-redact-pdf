@@ -1,18 +1,16 @@
 //! The content-stream interpreter: walks operators, tracks graphics and
 //! text state, and places every glyph a page shows.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::display::PendingTextItem;
-use crate::font::scope::{ExtGStateFontMap, load_fonts};
-use crate::font::{LoadedFont, decode_font_glyphs, resolved_entry};
+use crate::font::scope::{ResourceScopes, SelectedFont};
+use crate::font::{decode_font_glyphs, resolved_entry};
 use crate::text::{ExtractedPageText, Glyph, GlyphLocation, InvocationPath};
-use pdf_content::{Operation, ParsedPageContent, parse_content_stream, parse_page_contents};
+use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::{Matrix, Point, Quad, Rect, StateStack};
 use pdf_objects::document::get_stream;
-use pdf_objects::{
-    ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue, decode_stream,
-};
+use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfResult, PdfValue, decode_stream};
 
 /// Maximum Form XObject recursion depth. Prevents pathological or adversarial
 /// PDFs from driving the interpreter into unbounded recursion.
@@ -24,37 +22,16 @@ pub fn analyze_page_text(
     page: &PageInfo,
 ) -> PdfResult<ExtractedPageText> {
     let parsed = parse_page_contents(file, page)?;
-    let (fonts, extgstate_fonts) = load_fonts(file, &page.resources)?;
-    interpret_page_text(file, page_index, page, &parsed, &fonts, &extgstate_fonts)
-}
-
-fn interpret_page_text(
-    file: &PdfFile,
-    page_index: usize,
-    page: &PageInfo,
-    parsed: &ParsedPageContent,
-    fonts: &BTreeMap<String, LoadedFont>,
-    extgstate_fonts: &ExtGStateFontMap,
-) -> PdfResult<ExtractedPageText> {
-    let page_transform = page.page_box.normalized_transform();
     let mut context = TextContext::new(page_index);
-    let mut ctm = Matrix::identity();
-    let mut ctm_stack = StateStack::resetting_to((Matrix::identity(), RuntimeTextState::default()));
-    let mut text_state = RuntimeTextState::default();
-    let mut xobject_stack: BTreeSet<ObjectRef> = BTreeSet::new();
-
     run_operations(
         file,
         &parsed.operations,
-        fonts,
-        extgstate_fonts,
-        &page.resources,
-        page_transform,
-        &mut ctm,
-        &mut ctm_stack,
-        &mut text_state,
+        &mut ResourceScopes::new(file, &page.resources),
+        page.page_box.normalized_transform(),
+        Matrix::identity(),
+        RuntimeTextState::default(),
         &mut context,
-        &mut xobject_stack,
+        &mut BTreeSet::new(),
         0,
     )?;
 
@@ -66,40 +43,42 @@ fn interpret_page_text(
     ))
 }
 
+/// Walks one content stream. The graphics state comes in by value and the
+/// save stack is made here, so nothing a Form does to either, an unbalanced
+/// `q` or `Q` included, reaches the stream that draws it
+/// (ISO 32000-1 8.10.1).
 #[allow(clippy::too_many_arguments)]
-fn run_operations(
-    file: &PdfFile,
+fn run_operations<'a>(
+    file: &'a PdfFile,
     operations: &[Operation],
-    fonts: &BTreeMap<String, LoadedFont>,
-    extgstate_fonts: &ExtGStateFontMap,
-    resources: &PdfDictionary,
+    resources: &mut ResourceScopes<'a>,
     page_transform: Matrix,
-    ctm: &mut Matrix,
-    ctm_stack: &mut StateStack<(Matrix, RuntimeTextState)>,
-    text_state: &mut RuntimeTextState,
+    mut ctm: Matrix,
+    mut text_state: RuntimeTextState,
     context: &mut TextContext,
     xobject_stack: &mut BTreeSet<ObjectRef>,
     depth: usize,
 ) -> PdfResult<()> {
+    let mut saved_states: StateStack<(Matrix, RuntimeTextState)> = StateStack::new();
     for (operation_index, operation) in operations.iter().enumerate() {
         match operation.operator.as_str() {
-            "q" => ctm_stack.push((*ctm, text_state.clone())),
+            "q" => saved_states.push((ctm, text_state.clone())),
             "Q" => {
-                if let Some((saved_ctm, saved_text_state)) = ctm_stack.pop() {
-                    *ctm = saved_ctm;
-                    *text_state = saved_text_state;
+                if let Some((saved_ctm, saved_text_state)) = saved_states.pop() {
+                    ctm = saved_ctm;
+                    text_state = saved_text_state;
                 }
             }
             "gs" => {
                 let gs_name = operand_name(operation, 0)?;
-                if let Some((font_key, font_size)) = extgstate_fonts.get(gs_name) {
-                    text_state.font = Some(font_key.clone());
-                    text_state.font_size = *font_size;
+                if let Some((font, font_size)) = resources.graphics_state_font(gs_name) {
+                    text_state.font = Some(font);
+                    text_state.font_size = font_size;
                 }
             }
             "cm" => {
                 let matrix = matrix_from_operands(&operation.operands)?;
-                *ctm = matrix.multiply(*ctm);
+                ctm = matrix.multiply(ctm);
             }
             "BT" => {
                 text_state.text_matrix = Matrix::identity();
@@ -108,7 +87,7 @@ fn run_operations(
             "ET" => {}
             "Tf" => {
                 let resource_name = operand_name(operation, 0)?;
-                text_state.font = Some(resource_name.to_string());
+                text_state.font = Some(resources.font(resource_name));
                 text_state.font_size = operand_number(operation, 1)?;
             }
             "Tm" => {
@@ -162,9 +141,8 @@ fn run_operations(
                     operation_index,
                     ShowOperand::Direct { operand_index: 0 },
                     string,
-                    text_state,
-                    fonts,
-                    *ctm,
+                    &mut text_state,
+                    ctm,
                     page_transform,
                 )?;
             }
@@ -179,9 +157,8 @@ fn run_operations(
                     operation_index,
                     ShowOperand::Direct { operand_index: 0 },
                     string,
-                    text_state,
-                    fonts,
-                    *ctm,
+                    &mut text_state,
+                    ctm,
                     page_transform,
                 )?;
             }
@@ -198,9 +175,8 @@ fn run_operations(
                     operation_index,
                     ShowOperand::Direct { operand_index: 2 },
                     string,
-                    text_state,
-                    fonts,
-                    *ctm,
+                    &mut text_state,
+                    ctm,
                     page_transform,
                 )?;
             }
@@ -220,9 +196,8 @@ fn run_operations(
                                 element_index,
                             },
                             string,
-                            text_state,
-                            fonts,
-                            *ctm,
+                            &mut text_state,
+                            ctm,
                             page_transform,
                         )?,
                         value => {
@@ -244,13 +219,10 @@ fn run_operations(
                     file,
                     name,
                     operation_index,
-                    fonts,
-                    extgstate_fonts,
                     resources,
                     page_transform,
                     ctm,
-                    ctm_stack,
-                    text_state,
+                    &text_state,
                     context,
                     xobject_stack,
                     depth,
@@ -263,27 +235,24 @@ fn run_operations(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn enter_form_xobject(
-    file: &PdfFile,
+fn enter_form_xobject<'a>(
+    file: &'a PdfFile,
     name: &str,
     operation_index: usize,
-    outer_fonts: &BTreeMap<String, LoadedFont>,
-    outer_extgstate: &ExtGStateFontMap,
-    outer_resources: &PdfDictionary,
+    resources: &mut ResourceScopes<'a>,
     page_transform: Matrix,
-    ctm: &mut Matrix,
-    ctm_stack: &mut StateStack<(Matrix, RuntimeTextState)>,
-    text_state: &mut RuntimeTextState,
+    ctm: Matrix,
+    text_state: &RuntimeTextState,
     context: &mut TextContext,
     xobject_stack: &mut BTreeSet<ObjectRef>,
     depth: usize,
 ) -> PdfResult<()> {
-    if depth + 1 > MAX_FORM_XOBJECT_DEPTH {
-        return Ok(());
-    }
-    let Some(xobject_ref) = lookup_xobject_ref(file, outer_resources, name)? else {
+    // An XObject is a stream, and a stream is only ever an indirect object
+    // (ISO 32000-1 7.3.8).
+    let Some(PdfValue::Reference(xobject_ref)) = resources.entry("XObject", name)? else {
         return Ok(());
     };
+    let xobject_ref = *xobject_ref;
     if !xobject_stack.insert(xobject_ref) {
         // Cycle detected — bail out of this branch without an error.
         return Ok(());
@@ -296,6 +265,9 @@ fn enter_form_xobject(
             // Image XObjects (or unknown subtypes) carry no text — skip silently.
             return Ok(());
         }
+        if depth >= MAX_FORM_XOBJECT_DEPTH {
+            return Ok(());
+        }
 
         let form_matrix = resolved_entry(file, &stream.dict, "Matrix")
             .and_then(PdfValue::as_array)
@@ -303,40 +275,20 @@ fn enter_form_xobject(
             .transpose()?
             .unwrap_or_else(Matrix::identity);
 
-        let form_resources_owned: PdfDictionary = stream
-            .dict
-            .get("Resources")
-            .map(|value| file.resolve_dict(value).cloned())
-            .transpose()?
-            .unwrap_or_else(|| outer_resources.clone());
-
-        let (form_fonts, form_extgstate) = load_fonts(file, &form_resources_owned)?;
-        // Inherit from the caller's maps when the Form's own Resources did not
-        // declare a given resource name. This matches PDF 32000-1 § 7.8.3: the
-        // Form's Resources are preferred, but the parent scope is a fall-back
-        // when the Form omits an entry.
-        let mut effective_fonts: BTreeMap<String, LoadedFont> = outer_fonts.clone();
-        for (key, value) in form_fonts {
-            effective_fonts.insert(key, value);
-        }
-        let mut effective_extgstate: ExtGStateFontMap = outer_extgstate.clone();
-        for (key, value) in form_extgstate {
-            effective_extgstate.insert(key, value);
-        }
-
         let decoded = decode_stream(stream)?;
         let form_operations = parse_content_stream(&decoded)?.operations;
 
-        // Form invocation is bracketed by an implicit q/Q. Save CTM and
-        // text_state, pre-multiply the Form's /Matrix into the CTM, and
-        // restore both on exit. The current_form marker on the context lets
-        // callers (redact) tell the difference between glyphs produced by
-        // the page's own content stream and glyphs produced inside this
-        // Form — their operation_index and location refer to different
-        // byte streams.
-        let saved_ctm = *ctm;
-        let saved_text_state = text_state.clone();
-        let saved_form = context.current_form;
+        // The Form starts from the caller's graphics state with its /Matrix
+        // in front of the CTM. A Form without /Resources uses the caller's.
+        // The current_form marker on the context lets callers (redact) tell
+        // the difference between glyphs produced by the page's own content
+        // stream and glyphs produced inside this Form — their
+        // operation_index and location refer to different byte streams.
+        let form_resources = stream
+            .dict
+            .get("Resources")
+            .map(|value| file.resolve_dict(value))
+            .transpose()?;
         let form_invocation: InvocationPath = context
             .invocation
             .iter()
@@ -344,57 +296,31 @@ fn enter_form_xobject(
             .chain([operation_index])
             .collect();
         let saved_invocation = std::mem::replace(&mut context.invocation, form_invocation);
-        *ctm = form_matrix.multiply(saved_ctm);
-        context.current_form = Some(xobject_ref);
-
-        run_operations(
+        let saved_form = context.current_form.replace(xobject_ref);
+        if let Some(form_resources) = form_resources {
+            resources.enter(form_resources);
+        }
+        let outcome = run_operations(
             file,
             &form_operations,
-            &effective_fonts,
-            &effective_extgstate,
-            &form_resources_owned,
+            resources,
             page_transform,
-            ctm,
-            ctm_stack,
-            text_state,
+            form_matrix.multiply(ctm),
+            text_state.clone(),
             context,
             xobject_stack,
             depth + 1,
-        )?;
-
-        *ctm = saved_ctm;
-        *text_state = saved_text_state;
+        );
+        if form_resources.is_some() {
+            resources.leave();
+        }
         context.current_form = saved_form;
         context.invocation = saved_invocation;
-        Ok(())
+        outcome
     })();
 
     xobject_stack.remove(&xobject_ref);
     result
-}
-
-/// The object a `Do` operand names, or `None` when this scope's
-/// resources do not name it.
-///
-/// A `/XObject` map that is present but unreadable is an error rather
-/// than an empty map: answering "this scope has no XObjects" would drop
-/// every Form behind it out of extraction and search silently. This
-/// mirrors the redact-side twin, `pdf_redact`'s `lookup_form_ref`.
-fn lookup_xobject_ref(
-    file: &PdfFile,
-    resources: &PdfDictionary,
-    name: &str,
-) -> PdfResult<Option<ObjectRef>> {
-    let Some(xobjects_value) = resources.get("XObject") else {
-        return Ok(None);
-    };
-    let xobjects = file.resolve_dict(xobjects_value)?;
-    // The entry itself is always a reference: an XObject is a stream, and
-    // a stream is only ever an indirect object (PDF 32000-1 § 7.3.8).
-    match xobjects.get(name) {
-        Some(PdfValue::Reference(object_ref)) => Ok(Some(*object_ref)),
-        _ => Ok(None),
-    }
 }
 
 fn matrix_from_pdf_values(values: &[PdfValue]) -> PdfResult<Matrix> {
@@ -440,7 +366,7 @@ struct RuntimeTextState {
     text_rise: f64,
     horizontal_scaling: f64,
     leading: f64,
-    font: Option<String>,
+    font: Option<SelectedFont>,
     /// PDF text rendering mode. Mode 3 = invisible (used in OCR/PDF-A).
     text_render_mode: i64,
 }
@@ -594,7 +520,6 @@ fn show_text(
     show_operand: ShowOperand,
     string: &pdf_objects::PdfString,
     text_state: &mut RuntimeTextState,
-    fonts: &BTreeMap<String, LoadedFont>,
     ctm: Matrix,
     page_transform: Matrix,
 ) -> PdfResult<()> {
@@ -603,12 +528,18 @@ fn show_text(
         context.pending_line_break = false;
     }
 
-    let font_name = text_state.font.clone().ok_or_else(|| {
-        PdfError::Unsupported("text-showing operator used without selected font".to_string())
-    })?;
-    let font = fonts.get(&font_name).ok_or_else(|| {
-        PdfError::Unsupported(format!("font resource /{font_name} could not be resolved"))
-    })?;
+    if string.0.is_empty() {
+        return Ok(());
+    }
+    let font = match text_state.font.as_deref() {
+        Some(Ok(font)) => font,
+        Some(Err(error)) => return Err(error.clone()),
+        None => {
+            return Err(PdfError::Unsupported(
+                "text-showing operator used without selected font".to_string(),
+            ));
+        }
+    };
     let scaling = text_state.horizontal_scaling / 100.0;
     let item_glyph_start = context.glyphs.len();
     let mut item_quad: Option<Rect> = None;

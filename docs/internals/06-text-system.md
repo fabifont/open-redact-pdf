@@ -6,19 +6,9 @@ This document describes how this engine loads fonts, tracks text state, computes
 
 ## 1. Font loading
 
-Font loading is performed once per page before content stream interpretation begins. The entry point is:
+A font is loaded when `Tf` or `gs` selects it. `ResourceScopes` (`font/scope.rs`) holds the resource dictionaries of the page and of the Forms being drawn, and finds the font a name means at that point. Each font dictionary is loaded once per page, whatever names and references lead to it.
 
-```rust
-pub fn load_fonts(
-    file: &PdfFile,
-    resources: &PdfDictionary,
-) -> (BTreeMap<String, LoadedFont>, ExtGStateFontMap)
-```
-
-The function returns two maps:
-
-- **`BTreeMap<String, LoadedFont>`**: the primary font map, keyed by the font resource name as it appears in the content stream (e.g., `"F1"`).
-- **`ExtGStateFontMap`**: a secondary map for fonts referenced through ExtGState entries, described below.
+The text state then holds the font itself (`SelectedFont`), not its name, because `/F1` of a Form and `/F1` of the page can be different fonts. A font that cannot be loaded is held as its error. The error is raised when text is shown with the font, so an unsupported font that shows nothing does not refuse the page.
 
 ### Simple fonts (Type1, TrueType)
 
@@ -49,17 +39,17 @@ Vertical-mode CMaps (`-V` variants) and registry-keyed CMaps such as `90ms-RKSJ-
 
 ### ExtGState fonts
 
-The `gs` operator in a content stream sets the current graphics state from a named ExtGState resource. ExtGState entries can include a `Font` array that overrides the current font and size. Because `gs` can appear anywhere in the stream — including before `BT` — fonts referenced this way must be pre-loaded.
-
-At load time, the engine scans all ExtGState entries in the page resources. For each entry that contains a `Font` array, it loads the referenced font and stores it under a synthetic key of the form `"__gs:GS1"` (where `GS1` is the ExtGState resource name). The `__gs:` prefix guarantees no collision with normal font resource names.
-
-At interpretation time, when a `gs` operator is encountered, the engine looks up the ExtGState font map by the ExtGState name and, if a font entry is found, sets `text_state.font` to the synthetic key.
+An ExtGState entry can carry a `/Font` array with a font and a size, and `gs` then selects both. An entry without `/Font` leaves the current font alone. An entry whose font is missing, unsupported or malformed selects an unusable font: text shown with it is refused. Ghostscript and poppler keep the previous font in some of these cases and pdf.js uses a substitute, so there is no position the engine could rely on.
 
 ### Form XObjects
 
-When the interpreter hits a `Do` operator naming an XObject with `/Subtype /Form`, it recurses into the Form's own content stream. The Form is treated as an implicit `q/Q` pair: the current CTM and text state are saved, the Form's `Matrix` is pre-multiplied into the CTM, the Form's own `Resources.Font` and `Resources.ExtGState` are loaded (falling back to the caller's `Resources` for any names the Form does not declare), and the Form's operations are fed through the same per-operator match used for the page. When the Form returns, the saved CTM and text state are restored.
+When the interpreter hits a `Do` operator naming an XObject with `/Subtype /Form`, it runs the Form's content stream with a copy of the graphics state, the Form's `/Matrix` in front of the CTM, and a save stack of its own. Nothing the Form changes reaches the caller, and an unbalanced `q` or `Q` on either side stays there (ISO 32000-1 §8.10.1). Text the Form shows without a `Tf` uses the font the caller selected.
 
-Cycles — a Form `Do`-ing itself, or two Forms referencing each other — are broken by a `BTreeSet<ObjectRef>` of Forms currently being rendered. Recursion is additionally capped at `MAX_FORM_XOBJECT_DEPTH = 16` to keep pathological or adversarial documents from driving the interpreter into unbounded recursion.
+Names are looked up in the Form's `/Resources` first and then in its callers'. A Form's own entry hides the caller's, even when it lacks the part that is asked for. The fallback is not legal (§7.8.3), but Ghostscript and poppler draw what it finds; pdf.js does not. A Form without `/Resources` uses the caller's.
+
+Each glyph records the Form that shows it (`source_form`) and the placement: `invocation` lists the operation index of every `Do` on the way, outermost first.
+
+Cycles — a Form `Do`-ing itself, or two Forms referencing each other — are broken by a `BTreeSet<ObjectRef>` of Forms currently being rendered. Recursion is capped at `MAX_FORM_XOBJECT_DEPTH = 16`.
 
 Image XObjects and XObjects with an unknown subtype are skipped silently at this layer — they carry no text.
 
@@ -93,14 +83,14 @@ The `RuntimeTextState` struct holds all text-related parameters that affect glyp
 | `text_rise` | `f64` | Baseline shift for superscripts/subscripts |
 | `horizontal_scaling` | `f64` | Horizontal stretch factor, percent (default 100) |
 | `leading` | `f64` | Line spacing used by `T*` and `TD` |
-| `font` | `Option<String>` | Current font resource name |
+| `font` | `Option<SelectedFont>` | Current font, or the error that loading it gave |
 | `text_render_mode` | `i64` | Rendering mode (3 = invisible) |
 
 ### Operator effects on text state
 
 **`BT` (Begin Text):** Resets `text_matrix` and `line_matrix` to the identity matrix. **Does not reset font, size, spacing, or any other field.** This is the behavior specified in ISO 32000. Many implementations incorrectly reset the full text state on `BT`; this engine does not, because fonts set via `gs` before `BT` must survive into the text block.
 
-**`Tf /FontName size`:** Sets `font` to `FontName` and `font_size` to `size`.
+**`Tf /FontName size`:** Sets `font` to the font `FontName` means in the current scope and `font_size` to `size`.
 
 **`Tm a b c d e f`:** Sets both `text_matrix` and `line_matrix` to the given matrix. This is an absolute assignment, not a relative advance. Both matrices become equal.
 
@@ -269,7 +259,7 @@ All other operators are ignored. Unknown operators do not produce errors; conten
 
 **80%/12% heuristic for ascent/descent.** The geometrically correct approach would parse the font's `hhea`, `OS/2`, or `FontBBox` entries and use actual ascender/descender values. This is complex, requires handling multiple font formats (Type1, TrueType, CFF), and has a high implementation cost relative to MVP goals. The heuristic produces bounding boxes that are correct enough for search intersection and redaction coverage without false overlaps into adjacent lines for normal body text.
 
-**Synthetic `__gs:` prefix for ExtGState fonts.** The `Font` resources and ExtGState resources in a PDF share no namespace collision in practice, but the engine uses a single font map. A string prefix is the simplest mechanism that avoids any possible collision with a real font name of the form `GS1` (which a PDF generator could produce).
+**The text state holds a font and not a name.** A name means something only inside one resource dictionary. Looking it up again inside a Form gives another font, other widths, and a target that misses the text.
 
 ---
 
