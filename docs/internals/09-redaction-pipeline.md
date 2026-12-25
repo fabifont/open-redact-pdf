@@ -254,7 +254,7 @@ Before any page is touched, `validate_overlay_labels` runs `overlay_label::encod
 
 If the clamped size still overflows the local width, or if its AFM-derived glyph ink height still overflows the local height, the fit is marked clipped. Per-byte y-bounds include descenders and accented caps; the baseline is chosen to center the combined ink box vertically. The concrete quad's `W n` clip means an overflowing label is visually truncated rather than painted outside the redacted area, and each clipped target is reported as an `OverlayLabelClip { page_index, target_index }` where `target_index` is the target's `plan_index`, its position in the caller's original `targets` vector. The clip is a visual bound only: the full label string is in the `Tj` operand, so it extracts and searches in full.
 
-Per-byte advance widths and vertical ink bounds come from Helvetica AFM metrics. Euro, whose original AFM entry has no ink box, uses the full Helvetica font bounding box conservatively. Undefined cp1252 slots are not emitted by the encoder and use the same fallback.
+Per-byte advance widths come from the AFM table that extraction uses for standard Helvetica (`pdf_text::helvetica_winansi_width`), vertical ink bounds from the same AFM file. Euro, whose original AFM entry has no ink box, uses the full Helvetica font bounding box conservatively. Undefined cp1252 slots are not emitted by the encoder and use the same fallback.
 
 ## 9. Annotation removal
 

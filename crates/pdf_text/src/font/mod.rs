@@ -3,12 +3,13 @@
 pub(crate) mod cmap;
 pub(crate) mod encoding;
 pub(crate) mod scope;
-mod std14;
+pub(crate) mod std14;
 
 use std::collections::BTreeMap;
 
-use crate::font::cmap::{CompositeEncoding, composite_encoding_from_name, load_to_unicode_map};
+use crate::font::cmap::{CodeMap, CompositeEncoding, load_composite_encoding, load_to_unicode_map};
 use crate::font::encoding::{SimpleEncoding, decode_simple_byte, parse_simple_encoding};
+use crate::font::std14::StandardFont;
 use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
 
 /// A dictionary entry, resolved through the file when it is an indirect
@@ -29,12 +30,18 @@ pub(crate) fn resolved_entry<'a>(
 
 #[derive(Debug, Clone)]
 pub(crate) struct SimpleFont {
-    pub(crate) widths: Vec<f64>,
-    pub(crate) first_char: u16,
+    /// `/BaseFont`, for error messages.
+    pub(crate) name: String,
+    /// The advance of each of the 256 codes, in 1/1000 em. `None` means it
+    /// is not known, and then showing the code is an error: there is no
+    /// number that would not move the rest of the line away from its ink.
+    pub(crate) widths: Vec<Option<f64>>,
+    /// Why a `None` in `widths` is one, for error messages.
+    pub(crate) unknown_width: &'static str,
     pub(crate) unicode_map: BTreeMap<u16, String>,
     pub(crate) encoding: SimpleEncoding,
-    /// `/Ascent` and `/Descent` of the font descriptor, in
-    /// 1/1000 em. Not read yet: always `None`.
+    /// `/Ascent` and `/Descent` of the font descriptor as written, in
+    /// 1/1000 em. `None` when the font has no descriptor or it does not say.
     #[allow(dead_code)] // The interpreter does not ask yet.
     pub(crate) ascent: Option<f64>,
     #[allow(dead_code)]
@@ -43,12 +50,14 @@ pub(crate) struct SimpleFont {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CompositeFont {
+    /// `/BaseFont`, for error messages.
+    pub(crate) name: String,
     pub(crate) encoding: CompositeEncoding,
     pub(crate) default_width: f64,
     pub(crate) widths: BTreeMap<u16, f64>,
     pub(crate) unicode_map: BTreeMap<u16, String>,
-    /// `/Ascent` and `/Descent` of the descendant font descriptor, in
-    /// 1/1000 em. Not read yet: always `None`.
+    /// `/Ascent` and `/Descent` of the descendant font descriptor as
+    /// written, in 1/1000 em. `None` when it does not say.
     #[allow(dead_code)] // The interpreter does not ask yet.
     pub(crate) ascent: Option<f64>,
     #[allow(dead_code)]
@@ -59,6 +68,10 @@ pub(crate) struct CompositeFont {
 pub(crate) enum LoadedFont {
     Simple(SimpleFont),
     Composite(CompositeFont),
+    /// A font this engine cannot lay out, and why. A page may name such a
+    /// font without ever showing text in it, so the error waits for the
+    /// first code that is shown.
+    Refused(PdfError),
 }
 
 #[derive(Debug, Clone)]
@@ -74,67 +87,175 @@ pub(crate) struct DecodedGlyph {
     pub(crate) applies_word_spacing: bool,
 }
 
-pub(crate) fn load_single_font(
-    file: &PdfFile,
-    font_dict: &pdf_objects::PdfDictionary,
-) -> PdfResult<LoadedFont> {
+/// Loads one font dictionary. A font that cannot be laid out loads as
+/// [`LoadedFont::Refused`]: it is showing text with it that fails, not
+/// having it in the resources.
+pub(crate) fn load_single_font(file: &PdfFile, font_dict: &PdfDictionary) -> PdfResult<LoadedFont> {
+    let name = resolved_entry(file, font_dict, "BaseFont")
+        .and_then(PdfValue::as_name)
+        .unwrap_or("");
+    Ok(read_font(file, font_dict, name)
+        .unwrap_or_else(|error| LoadedFont::Refused(name_the_font(name, error))))
+}
+
+fn name_the_font(name: &str, error: PdfError) -> PdfError {
+    match error {
+        PdfError::Unsupported(message) if !name.is_empty() => {
+            PdfError::Unsupported(format!("font {name}: {message}"))
+        }
+        PdfError::Corrupt(message) if !name.is_empty() => {
+            PdfError::Corrupt(format!("font {name}: {message}"))
+        }
+        other => other,
+    }
+}
+
+fn read_font(file: &PdfFile, font_dict: &PdfDictionary, name: &str) -> PdfResult<LoadedFont> {
     let subtype = resolved_entry(file, font_dict, "Subtype")
         .and_then(PdfValue::as_name)
         .unwrap_or("");
     match subtype {
-        "Type1" | "TrueType" => {
-            let first_char = resolved_entry(file, font_dict, "FirstChar")
-                .and_then(PdfValue::as_integer)
-                .unwrap_or(0) as u16;
-            // Each element resolves too: a width read as absent silently
-            // becomes 600 units, which moves every glyph after it and
-            // moves the match geometry a redaction rect is derived from
-            // along with them.
-            let widths = resolved_entry(file, font_dict, "Widths")
-                .and_then(PdfValue::as_array)
-                .map(|widths| {
-                    widths
-                        .iter()
-                        .map(|value| {
-                            file.resolve(value)
-                                .ok()
-                                .and_then(PdfValue::as_number)
-                                .unwrap_or(600.0)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let unicode_map = load_to_unicode_map(file, font_dict)?;
+        // A multiple master instance is a Type1 font in everything read
+        // here (9.6.2.3).
+        "Type1" | "MMType1" | "TrueType" => {
             let encoding = parse_simple_encoding(file, font_dict);
+            let descriptor = font_descriptor(file, font_dict);
+            let (widths, unknown_width) =
+                simple_widths(file, font_dict, descriptor, name, &encoding);
+            let (ascent, descent) = vertical_extent(file, descriptor);
             Ok(LoadedFont::Simple(SimpleFont {
+                name: name.to_string(),
                 widths,
-                first_char,
-                unicode_map,
+                unknown_width,
+                unicode_map: load_to_unicode_map(file, font_dict)?,
                 encoding,
-                ascent: None,
-                descent: None,
+                ascent,
+                descent,
             }))
         }
-        "Type0" => Ok(LoadedFont::Composite(load_composite_font(file, font_dict)?)),
+        "Type0" => Ok(LoadedFont::Composite(load_composite_font(
+            file, font_dict, name,
+        )?)),
         other => Err(PdfError::Unsupported(format!(
             "font subtype {other} is not supported"
         ))),
     }
 }
 
+fn font_descriptor<'a>(
+    file: &'a PdfFile,
+    font_dict: &'a PdfDictionary,
+) -> Option<&'a PdfDictionary> {
+    resolved_entry(file, font_dict, "FontDescriptor").and_then(PdfValue::as_dictionary)
+}
+
+/// `/Ascent` and `/Descent` of a font descriptor.
+fn vertical_extent(
+    file: &PdfFile,
+    descriptor: Option<&PdfDictionary>,
+) -> (Option<f64>, Option<f64>) {
+    let entry = |key| resolved_entry(file, descriptor?, key).and_then(PdfValue::as_number);
+    (entry("Ascent"), entry("Descent"))
+}
+
+/// The advance of each code of a simple font, and the reason to give when a
+/// code without one is shown.
+///
+/// There are three sources and no fallback: the `/Widths` array, the
+/// descriptor's `/MissingWidth` for a code outside it (9.8.1, 0 when
+/// absent), and the AFM widths of a standard font that leaves `/Widths` out
+/// (9.6.2.2).
+fn simple_widths(
+    file: &PdfFile,
+    font_dict: &PdfDictionary,
+    descriptor: Option<&PdfDictionary>,
+    name: &str,
+    encoding: &SimpleEncoding,
+) -> (Vec<Option<f64>>, &'static str) {
+    // Something that is not an array is no `/Widths` to Ghostscript,
+    // poppler and pdf.js alike.
+    let Some(elements) = resolved_entry(file, font_dict, "Widths").and_then(PdfValue::as_array)
+    else {
+        if descriptor.is_some_and(|descriptor| has_font_program(file, descriptor)) {
+            return (
+                vec![None; 256],
+                "it embeds a font program but has no /Widths",
+            );
+        }
+        return match StandardFont::from_base_font(name) {
+            Some(standard) => (
+                standard.widths(encoding),
+                "it has no /Widths, and under its /Encoding the code has no known glyph of the \
+                 standard font",
+            ),
+            None => (
+                vec![None; 256],
+                "it has no /Widths and is not one of the standard 14 fonts",
+            ),
+        };
+    };
+
+    let number = |value: &PdfValue| file.resolve(value).ok().and_then(PdfValue::as_number);
+    let missing_width = match descriptor.and_then(|own| resolved_entry(file, own, "MissingWidth")) {
+        None | Some(PdfValue::Null) => Some(0.0),
+        Some(value) => value.as_number(),
+    };
+    let bound = |key, default| match resolved_entry(file, font_dict, key) {
+        None | Some(PdfValue::Null) => Some(default),
+        Some(value) => value.as_integer(),
+    };
+    let unreadable = "its /Widths gives the code no usable number";
+    let (Some(first_char), Some(last_char)) = (bound("FirstChar", 0), bound("LastChar", i64::MAX))
+    else {
+        return (vec![None; 256], unreadable);
+    };
+    let widths = (0..256i64)
+        .map(|code| {
+            let element = usize::try_from(code.saturating_sub(first_char))
+                .ok()
+                .and_then(|index| elements.get(index));
+            match element {
+                Some(element) if code <= last_char => number(element),
+                // The array runs past `/LastChar`. Ghostscript and poppler
+                // go by `/LastChar`, pdf.js by the array, so the two have to
+                // agree.
+                Some(element) => missing_width.filter(|width| number(element) == Some(*width)),
+                // pdf.js and poppler lay an empty array out at zero,
+                // Ghostscript by the font.
+                None if elements.is_empty() => None,
+                None => missing_width,
+            }
+        })
+        .collect();
+    (widths, unreadable)
+}
+
+fn has_font_program(file: &PdfFile, descriptor: &PdfDictionary) -> bool {
+    ["FontFile", "FontFile2", "FontFile3"]
+        .iter()
+        .any(|key| match descriptor.get(*key) {
+            // A reference to a missing object is null (7.3.10).
+            Some(PdfValue::Reference(reference)) => file.get_object(*reference).is_ok(),
+            Some(value) => *value != PdfValue::Null,
+            None => false,
+        })
+}
+
 pub(crate) fn decode_font_glyphs(font: &LoadedFont, bytes: &[u8]) -> PdfResult<Vec<DecodedGlyph>> {
     match font {
-        LoadedFont::Simple(font) => Ok(bytes
+        LoadedFont::Simple(font) => bytes
             .iter()
             .copied()
             .enumerate()
             .map(|(byte_index, byte)| {
-                let width_units = font
-                    .widths
-                    .get(u16::from(byte).saturating_sub(font.first_char) as usize)
-                    .copied()
-                    .unwrap_or(600.0);
-                DecodedGlyph {
+                let width_units = font.widths[usize::from(byte)].ok_or_else(|| {
+                    let message = format!(
+                        "text is shown whose advance width is not known: {}",
+                        font.unknown_width
+                    );
+                    name_the_font(&font.name, PdfError::Unsupported(message))
+                })?;
+                Ok(DecodedGlyph {
                     text: decode_simple_byte(font, byte),
                     width_units,
                     byte_start: byte_index,
@@ -142,26 +263,29 @@ pub(crate) fn decode_font_glyphs(font: &LoadedFont, bytes: &[u8]) -> PdfResult<V
                     // Simple-font codes are always single-byte, so the raw
                     // code alone decides whether `Tw` applies (9.3.3).
                     applies_word_spacing: byte == 0x20,
-                }
+                })
             })
-            .collect()),
+            .collect(),
         LoadedFont::Composite(font) => decode_composite_glyphs(font, bytes),
+        LoadedFont::Refused(error) => Err(error.clone()),
     }
 }
 
 /// Reject Type 0 fonts whose descendant `/W` array would silently change
-/// glyph geometry that we cannot resolve. For `Identity-H` the width
-/// table is keyed by the same two-byte code that decode_composite_glyphs
-/// already uses, so any `/W` is supported. For the predefined Unicode-
-/// keyed CMaps (`Ucs2H` / `Utf16H`) the engine decodes bytes directly to
-/// Unicode without computing real CIDs, so `/W` cannot be looked up during
-/// glyph decoding. Rejecting any non-empty `/W` is honest about this
+/// glyph geometry that we cannot resolve. For `Identity-H` and an embedded
+/// CMap decode_composite_glyphs knows the CID, so any `/W` is supported. For
+/// the predefined Unicode-keyed CMaps (`Ucs2H` / `Utf16H`) the engine decodes
+/// bytes directly to Unicode without computing real CIDs, so `/W` cannot be
+/// looked up during glyph decoding. Rejecting any non-empty `/W` is honest about this
 /// limitation and avoids silent geometry drift (AGENTS.md fail-explicit rule).
 fn reject_unsupported_widths(
-    encoding: CompositeEncoding,
+    encoding: &CompositeEncoding,
     widths: &BTreeMap<u16, f64>,
 ) -> PdfResult<()> {
-    if matches!(encoding, CompositeEncoding::IdentityH) {
+    if matches!(
+        encoding,
+        CompositeEncoding::IdentityH | CompositeEncoding::Embedded(_)
+    ) {
         return Ok(());
     }
     if !widths.is_empty() {
@@ -176,12 +300,10 @@ fn reject_unsupported_widths(
 
 fn load_composite_font(
     file: &PdfFile,
-    font_dict: &pdf_objects::PdfDictionary,
+    font_dict: &PdfDictionary,
+    name: &str,
 ) -> PdfResult<CompositeFont> {
-    let encoding_name = resolved_entry(file, font_dict, "Encoding")
-        .and_then(PdfValue::as_name)
-        .unwrap_or("Identity-H");
-    let encoding = composite_encoding_from_name(encoding_name)?;
+    let encoding = load_composite_encoding(file, font_dict)?;
 
     let descendant = resolved_entry(file, font_dict, "DescendantFonts")
         .and_then(PdfValue::as_array)
@@ -197,9 +319,12 @@ fn load_composite_font(
         )));
     }
 
-    let default_width = resolved_entry(file, descendant_dict, "DW")
-        .and_then(PdfValue::as_number)
-        .unwrap_or(1000.0);
+    let default_width = match resolved_entry(file, descendant_dict, "DW") {
+        None | Some(PdfValue::Null) => 1000.0,
+        Some(value) => value
+            .as_number()
+            .ok_or_else(|| PdfError::Corrupt("CID font DW entry is not a number".to_string()))?,
+    };
     // `/W` keeps the explicit-failure path it already had: a present entry
     // the reader cannot turn into a width array is an error, not silently
     // uniform default widths, and a reference that does not resolve is
@@ -216,16 +341,18 @@ fn load_composite_font(
         .map(|value| parse_cid_widths(file.resolve(value)?))
         .transpose()?
         .unwrap_or_default();
-    reject_unsupported_widths(encoding, &widths)?;
+    reject_unsupported_widths(&encoding, &widths)?;
     let unicode_map = load_to_unicode_map(file, font_dict)?;
+    let (ascent, descent) = vertical_extent(file, font_descriptor(file, descendant_dict));
 
     Ok(CompositeFont {
+        name: name.to_string(),
         encoding,
         default_width,
         widths,
         unicode_map,
-        ascent: None,
-        descent: None,
+        ascent,
+        descent,
     })
 }
 
@@ -274,13 +401,54 @@ fn parse_cid_widths(value: &PdfValue) -> PdfResult<BTreeMap<u16, f64>> {
     Ok(widths)
 }
 
-/// Every encoding supported here (`Identity-H`, `*-UCS2-H`, `*-UTF16-H`)
-/// is a two-byte CMap, so no glyph produced by this function comes from a
-/// single-byte code and none of them may receive word spacing
-/// (PDF 32000-1 9.3.3). `applies_word_spacing` is therefore `false`
-/// throughout; a future single-byte composite CMap would have to set it
-/// from its own code length.
+/// Decodes a string under a font's embedded CMap.
+///
+/// A code the CMap does not map is refused: Ghostscript and poppler advance
+/// it by CID 0, pdf.js by the default width.
+fn decode_embedded_glyphs(
+    font: &CompositeFont,
+    code_map: &CodeMap,
+    bytes: &[u8],
+) -> PdfResult<Vec<DecodedGlyph>> {
+    let mut glyphs = Vec::new();
+    let mut byte_start = 0usize;
+    while byte_start < bytes.len() {
+        let (length, code, cid) = code_map.next_code(&bytes[byte_start..]).ok_or_else(|| {
+            let message = "text is shown with a code its /Encoding CMap does not map";
+            name_the_font(&font.name, PdfError::Unsupported(message.to_string()))
+        })?;
+        let text = u16::try_from(code)
+            .ok()
+            .filter(|_| length <= 2)
+            .and_then(|code| font.unicode_map.get(&code).cloned())
+            .unwrap_or_else(|| {
+                if u32::from(cid) == code {
+                    decode_fallback_cid(cid)
+                } else {
+                    '\u{FFFD}'.to_string()
+                }
+            });
+        glyphs.push(DecodedGlyph {
+            text,
+            width_units: font.widths.get(&cid).copied().unwrap_or(font.default_width),
+            byte_start,
+            byte_end: byte_start + length,
+            // 9.3.3: a single-byte code 32, in a composite font too.
+            applies_word_spacing: length == 1 && code == 32,
+        });
+        byte_start += length;
+    }
+    Ok(glyphs)
+}
+
+/// Apart from an embedded CMap, every encoding supported here
+/// (`Identity-H`, `*-UCS2-H`, `*-UTF16-H`) is a two-byte CMap, so no glyph
+/// of theirs comes from a single-byte code and none may receive word spacing
+/// (PDF 32000-1 9.3.3).
 fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<DecodedGlyph>> {
+    if let CompositeEncoding::Embedded(code_map) = &font.encoding {
+        return decode_embedded_glyphs(font, code_map, bytes);
+    }
     if bytes.len() % 2 != 0 {
         return Err(PdfError::Corrupt(
             "composite font string must contain an even number of bytes".to_string(),
@@ -290,7 +458,7 @@ fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<
     let mut byte_index = 0usize;
     while byte_index < bytes.len() {
         match font.encoding {
-            CompositeEncoding::IdentityH => {
+            CompositeEncoding::IdentityH | CompositeEncoding::Embedded(_) => {
                 let cid = u16::from_be_bytes([bytes[byte_index], bytes[byte_index + 1]]);
                 let text = font
                     .unicode_map
@@ -402,13 +570,15 @@ mod tests {
 
     use super::{
         CompositeFont, DecodedGlyph, LoadedFont, SimpleFont, decode_composite_glyphs,
-        decode_font_glyphs,
+        decode_font_glyphs, load_single_font,
     };
     use crate::font::cmap::CompositeEncoding;
     use crate::font::encoding::{SimpleEncoding, SimpleEncodingBase};
+    use pdf_objects::{PdfDictionary, PdfFile, PdfValue, XrefForm};
 
     fn empty_composite(encoding: CompositeEncoding) -> CompositeFont {
         CompositeFont {
+            name: String::new(),
             encoding,
             default_width: 1000.0,
             widths: BTreeMap::new(),
@@ -420,13 +590,14 @@ mod tests {
 
     fn simple_font(differences: BTreeMap<u8, String>) -> SimpleFont {
         SimpleFont {
-            widths: vec![278.0; 256],
-            first_char: 0,
+            name: String::new(),
+            widths: vec![Some(278.0); 256],
+            unknown_width: "",
             unicode_map: BTreeMap::new(),
             encoding: SimpleEncoding {
                 base: SimpleEncodingBase::WinAnsi,
                 differences,
-                builtin: BTreeMap::new(),
+                ..SimpleEncoding::default()
             },
             ascent: None,
             descent: None,
@@ -576,7 +747,7 @@ mod tests {
     fn predefined_cmap_without_widths_is_accepted() {
         use super::reject_unsupported_widths;
         // Identity-H always allowed: per-CID widths are looked up directly.
-        reject_unsupported_widths(CompositeEncoding::IdentityH, &{
+        reject_unsupported_widths(&CompositeEncoding::IdentityH, &{
             let mut w = BTreeMap::new();
             w.insert(1, 1000.0);
             w.insert(2, 500.0);
@@ -585,9 +756,9 @@ mod tests {
         .expect("identity-h with /W is supported");
         // Ucs2-H and Utf16H allowed only with empty /W: no way to look up
         // widths for non-CID-keyed encodings.
-        reject_unsupported_widths(CompositeEncoding::Ucs2H, &BTreeMap::new())
+        reject_unsupported_widths(&CompositeEncoding::Ucs2H, &BTreeMap::new())
             .expect("ucs2-h without /W is supported");
-        reject_unsupported_widths(CompositeEncoding::Utf16H, &BTreeMap::new())
+        reject_unsupported_widths(&CompositeEncoding::Utf16H, &BTreeMap::new())
             .expect("utf16-h without /W is supported");
     }
 
@@ -597,7 +768,7 @@ mod tests {
         let mut widths = BTreeMap::new();
         widths.insert(1, 1000.0);
         for encoding in [CompositeEncoding::Ucs2H, CompositeEncoding::Utf16H] {
-            let err = reject_unsupported_widths(encoding, &widths)
+            let err = reject_unsupported_widths(&encoding, &widths)
                 .expect_err("any /W must be rejected for predefined CMaps");
             let msg = format!("{err:?}");
             assert!(
@@ -606,7 +777,7 @@ mod tests {
             );
         }
         // Identity-H still OK — it uses /W per CID.
-        reject_unsupported_widths(CompositeEncoding::IdentityH, &widths)
+        reject_unsupported_widths(&CompositeEncoding::IdentityH, &widths)
             .expect("identity-h still uses /W per CID");
     }
 
@@ -626,5 +797,85 @@ mod tests {
             "SMP must skip ToUnicode"
         );
         assert_eq!(glyph_text(&glyphs[1]), "Z", "BMP must use ToUnicode");
+    }
+
+    fn widths_of(font: &[(&str, PdfValue)], descriptor: &[(&str, PdfValue)]) -> Vec<Option<f64>> {
+        let dictionary = |entries: &[(&str, PdfValue)]| -> PdfDictionary {
+            entries
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.clone()))
+                .collect()
+        };
+        let file = PdfFile {
+            version: "1.7".to_string(),
+            objects: BTreeMap::new(),
+            trailer: BTreeMap::new(),
+            max_object_number: 0,
+            xref_form: XrefForm::Classic,
+        };
+        let mut font = dictionary(font);
+        for (key, name) in [("Subtype", "Type1"), ("BaseFont", "Helvetica")] {
+            font.insert(key.to_string(), PdfValue::Name(name.to_string()));
+        }
+        let descriptor = PdfValue::Dictionary(dictionary(descriptor));
+        font.insert("FontDescriptor".to_string(), descriptor);
+        match load_single_font(&file, &font) {
+            Ok(LoadedFont::Simple(font)) => font.widths,
+            other => panic!("not a simple font: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_widths_array_answers_only_for_the_codes_it_covers() {
+        use PdfValue::{Array, Integer, Name, Null};
+        let array = || Array(vec![Integer(100), Null, Integer(300), Integer(400)]);
+        // Codes 65 to 67, and an element too many.
+        let codes = [
+            ("Widths", array()),
+            ("FirstChar", Integer(65)),
+            ("LastChar", Integer(67)),
+        ];
+        let widths = widths_of(&codes, &[]);
+        assert_eq!(
+            widths[64..70],
+            [Some(0.0), Some(100.0), None, Some(300.0), None, Some(0.0)]
+        );
+        // The element too many says what /MissingWidth says.
+        let widths = widths_of(&codes, &[("MissingWidth", Integer(400))]);
+        assert_eq!(widths[67..70], [Some(300.0), Some(400.0), Some(400.0)]);
+
+        let name = || Name("x".to_string());
+        // Unreadable bounds leave every code open, an unreadable
+        // /MissingWidth the codes outside the array.
+        for key in ["FirstChar", "LastChar"] {
+            let widths = widths_of(&[("Widths", array()), (key, name())], &[]);
+            assert!(widths.iter().all(Option::is_none), "{key}");
+        }
+        let widths = widths_of(&codes[..2], &[("MissingWidth", name())]);
+        assert_eq!(widths[64..66], [None, Some(100.0)]);
+        // An empty array is not read alike by the renderers, something that
+        // is no array counts as no /Widths, and an embedded program rules the
+        // AFM out.
+        assert_eq!(widths_of(&[("Widths", Array(vec![]))], &[])[65], None);
+        assert_eq!(widths_of(&[("Widths", name())], &[])[65], Some(667.0));
+        assert_eq!(widths_of(&[], &[("FontFile3", name())])[65], None);
+    }
+
+    #[test]
+    fn the_vertical_extent_comes_from_the_descriptor() {
+        let entry = |value| PdfValue::Dictionary(BTreeMap::from([("Descent".to_string(), value)]));
+        let file = PdfFile {
+            version: "1.7".to_string(),
+            objects: BTreeMap::new(),
+            trailer: BTreeMap::new(),
+            max_object_number: 0,
+            xref_form: XrefForm::Classic,
+        };
+        let descriptor = entry(PdfValue::Integer(-2959));
+        assert_eq!(
+            super::vertical_extent(&file, descriptor.as_dictionary()),
+            (None, Some(-2959.0))
+        );
+        assert_eq!(super::vertical_extent(&file, None), (None, None));
     }
 }

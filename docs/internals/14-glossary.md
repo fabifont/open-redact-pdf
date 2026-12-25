@@ -19,13 +19,13 @@ An array of four integers in a **signature dictionary**, `[a b c d]`, naming the
 A numeric index into a **composite font**'s character set. With `Identity-H` encoding, the CID is the two-byte big-endian integer read directly from the string operand. CIDs are mapped to Unicode via the **ToUnicode** CMap.
 
 ### CMap
-A PostScript-derived mapping structure that translates character codes to Unicode scalar values or glyph names. In PDF, CMaps appear as stream objects and are referenced from a font's `ToUnicode` entry. See `02-pdf-primer.md §11`.
+A PostScript-derived mapping structure that translates character codes to Unicode scalar values or glyph names. In PDF, CMaps appear as stream objects and are referenced from a font's `ToUnicode` entry, or from the `Encoding` entry of a composite font, where they map codes to CIDs. See `02-pdf-primer.md §11`.
 
 ### cm operator
 A content stream operator that concatenates a new affine matrix onto the **CTM**. Takes six numbers `a b c d e f`. The new matrix is **pre-multiplied**: `CTM' = M_new * CTM_old`. See `05-graphics-state.md §4` for why the multiplication order is critical.
 
 ### Composite font (Type0)
-A font that uses variable-width glyph codes (**CIDs**) instead of single-byte codes. Type0 fonts carry a `DescendantFonts` array and a `ToUnicode` CMap. This engine supports Type0 only with `Identity-H` encoding.
+A font that uses variable-width glyph codes (**CIDs**) instead of single-byte codes. Type0 fonts carry a `DescendantFonts` array and a `ToUnicode` CMap. See `06-text-system.md §1` for the encodings this engine supports.
 
 ### Content stream
 A **stream** object (or array of stream objects) attached to a page via its `/Contents` entry. It contains a sequence of **operators** and **operands** in postfix notation that instruct a renderer how to draw the page. See `02-pdf-primer.md §8`.
@@ -121,7 +121,7 @@ The value of a **signature field**'s `/V`: the dictionary holding the signature 
 An interactive form field whose effective `/FT` is `/Sig`, reached from the catalog's `/AcroForm /Fields` and possibly nested under parent fields. `/FT` is inheritable through `/Parent`, so a terminal signature field may carry no `/FT` of its own. The field may be *merged* with its widget annotation into one dictionary or *split* from it through `/Kids`. A field with no `/V` has never been signed and protects nothing. The engine walks these in `crates/pdf_objects/src/signatures.rs`; see `04-object-model.md §6`.
 
 ### Simple font (Type1, TrueType)
-A font that uses one byte per glyph code. Width data comes from the `Widths` array indexed by `code - FirstChar`. This engine decodes simple font text as ASCII; non-ASCII codes without a `ToUnicode` map produce replacement characters.
+A font that uses one byte per glyph code. Width data comes from the `Widths` array indexed by `code - FirstChar`, or from the built-in AFM table for a standard 14 font without one. See `06-text-system.md §1`.
 
 ### Stream
 A PDF object consisting of a dictionary followed by a sequence of bytes (possibly compressed). Streams are used for page content, images, fonts, and the xref table itself. Represented as **`PdfStream`** in the codebase. See `02-pdf-primer.md §3`.
@@ -145,7 +145,7 @@ A text-showing operator that accepts an array of strings and numeric kern adjust
 A text-showing operator that accepts a single byte string. Each byte is one glyph code for simple fonts; two-byte pairs are CIDs for composite fonts.
 
 ### ToUnicode CMap
-A CMap stream in a font object that maps glyph codes to Unicode scalar values. Without it, non-ASCII text in composite fonts cannot be decoded. The engine parses `ToUnicode` into a `BTreeMap<u16, char>`. See `02-pdf-primer.md §11`.
+A CMap stream in a font object that maps glyph codes to Unicode scalar values. Without it, non-ASCII text in composite fonts cannot be decoded. The engine parses `ToUnicode` into a `BTreeMap<u16, String>`. See `02-pdf-primer.md §11`.
 
 ### Trailer dictionary
 A dictionary at the end of each PDF revision that provides the root entries: `/Root` (document catalog reference), `/Size` (total object count), and optionally `/Prev` (byte offset of previous xref) and `/Encrypt`. The engine reads the trailer to bootstrap document parsing. See `02-pdf-primer.md §1`.
@@ -154,7 +154,7 @@ A dictionary at the end of each PDF revision that provides the root entries: `/R
 The coordinate system in which a page's content stream is written. Origin is conventionally at the bottom-left; y increases upward. All drawing operators express coordinates in user space. Units are points (1 point = 1/72 inch). See `05-graphics-state.md §1`.
 
 ### Width units
-Glyph advance width expressed in 1/1000 em (text units). Looked up from the font's `Widths` array (simple fonts) or `DW`/`W` entries (composite fonts). Used to advance the **text matrix** after each glyph and to compute kern compensation during redaction.
+Glyph advance width expressed in 1/1000 em (text units). Looked up from the font's `Widths` array or the AFM table of the standard 14 fonts (simple fonts), or `DW`/`W` entries (composite fonts). Used to advance the **text matrix** after each glyph and to compute kern compensation during redaction.
 
 ### XObject
 A self-contained reusable content unit referenced by name and invoked with the `Do` operator. Two subtypes are relevant: **Image XObject** (raster pixels) and **Form XObject** (arbitrary operators). See `02-pdf-primer.md §13`.

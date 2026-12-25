@@ -307,7 +307,7 @@ The rendering mode controls how glyphs are painted:
 
 ### Simple fonts (Type1, TrueType)
 
-Simple fonts use **one byte per glyph code**. The glyph code is looked up in the font's encoding to determine which glyph to draw. The `/Widths` array (indexed from `/FirstChar`) gives the advance width of each glyph in **1/1000 em** units.
+Simple fonts use **one byte per glyph code**. The glyph code is looked up in the font's encoding to determine which glyph to draw. The `/Widths` array (indexed from `/FirstChar`) gives the advance width of each glyph in **1/1000 em** units. Only the 14 standard fonts (Helvetica, Times, Courier, Symbol, ZapfDingbats) may leave it out; their widths are published in Adobe's AFM files.
 
 Decoding text: each byte in the string operand is one glyph code. Without a `ToUnicode` map, ASCII-range codes are usually their ASCII characters, but non-ASCII codes are unreliable.
 
@@ -317,7 +317,7 @@ Composite fonts use **variable-width glyph codes called CIDs** (Character IDs). 
 
 Type0 fonts carry a `DescendantFonts` array with one CIDFont object that provides widths via the `/W` array (a compact run-length format). They also carry a `ToUnicode` CMap stream.
 
-This engine supports Type1, TrueType, and Type0 fonts with Identity-H encoding. Other Type0 encodings are rejected with `PdfError::Unsupported`.
+This engine supports Type1, TrueType, and Type0 fonts with `Identity-H`, a horizontal embedded CMap, or one of four Unicode-keyed CJK CMaps. Text in any other font is rejected with `PdfError::Unsupported`.
 
 ### ToUnicode CMap
 

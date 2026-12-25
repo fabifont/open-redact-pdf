@@ -20,14 +20,40 @@ The function returns two maps:
 - **`BTreeMap<String, LoadedFont>`**: the primary font map, keyed by the font resource name as it appears in the content stream (e.g., `"F1"`).
 - **`ExtGStateFontMap`**: a secondary map for fonts referenced through ExtGState entries, described below.
 
-### Simple fonts (Type1, TrueType)
+A font that cannot be laid out loads as `LoadedFont::Refused`, which holds the error. Showing text with it raises that error; having it in the resources does not. Browsers write Type3 fonts into the resources of pages that hardly use them, so refusing on load would refuse pages the engine can redact.
 
-Simple fonts use a single byte per glyph code. The engine reads the `FirstChar` entry and the `Widths` array from the font dictionary. Glyph widths are indexed as `Widths[code - FirstChar]`.
+### Simple fonts (Type1, MMType1, TrueType)
+
+Simple fonts use a single byte per glyph code. `simple_widths` works out the advance of all 256 codes when the font loads and stores them as `Option<f64>`. `None` means the advance is not known, and showing such a code is an `Unsupported` error that names the font. No advance is ever guessed: a wrong one moves every later glyph of the line, and a box drawn on a word then removes its neighbours and leaves the word.
+
+| The font dictionary has | Advance of a code |
+|---|---|
+| `/Widths`, code inside `/FirstChar`..`/LastChar` | that element; unknown if it is null or not a number |
+| `/Widths`, code outside | the descriptor's `/MissingWidth`, 0 without one (PDF 32000-1 § 9.8.1), also for a standard font |
+| `/Widths` that runs past `/LastChar`, code in the excess | `/MissingWidth` if the element says the same, else unknown: Ghostscript and poppler go by `/LastChar`, pdf.js by the array |
+| no `/Widths` array, a standard 14 font, no embedded program | the AFM width of the glyph the encoding names (§ 9.6.2.2) |
+| no `/Widths` array, anything else | unknown |
+
+The AFM widths are in `crates/pdf_text/src/font/std14.rs`, which records where they come from. The glyph is found through `/Differences` by name, else through the base encoding; without `/Encoding` a Latin standard font uses `StandardEncoding`. The aliases (`Arial`, `TimesNewRoman`, `CourierNew` and their style and `PS`/`MT` spellings) are listed name by name: only names that Ghostscript, poppler and pdf.js were all seen to lay out like the standard font, under every form of `/Encoding`, are there, so `Times`, `ArialNarrow` or `Symbol,Bold` is an unknown font. The unused codes of `WinAnsiEncoding` above 32 are bullets (Annex D.2).
+
+In a standard font without `/Widths` the renderers do not always agree. The engine then takes the width that pdf.js shares with Ghostscript or poppler, and calls the width unknown where pdf.js stands alone:
+
+| Case | Ghostscript | poppler | pdf.js | Engine |
+|---|---|---|---|---|
+| code without a glyph (tab, CR, LF, a code the encoding leaves out), Helvetica and Times | 278 or 250 | 0 | 0 | 0 |
+| the same in Courier | 600 | 0 | 600 | 600 |
+| the same in Symbol and ZapfDingbats | 250 or 278 | 0 | 0 | 0 |
+| `/Differences` name that the font does not have, on a code that has a glyph without it | `.notdef` | 0 | that glyph | unknown (Courier: 600) |
+| Symbol, `/Encoding` is the name of a Latin encoding | built-in code | by Latin name, mostly 0 | built-in code | built-in code; unknown above 126 where Symbol has no glyph |
+| Symbol, a Latin `/BaseEncoding` in a dictionary | by Latin name | by Latin name | built-in code | unknown, except the space and `/Differences` names |
+| ZapfDingbats, a `/BaseEncoding` in a dictionary | `.notdef` | built-in code | built-in code | built-in code; unknown for 0x80 to 0x8D |
+
+The first row and the Symbol row are not corner cases: PyMuPDF and fpdf2 write a tab into a string as it is, and PyMuPDF puts `/WinAnsiEncoding` on Symbol. MuPDF advances the tab like Ghostscript and reads Symbol like Ghostscript and pdf.js. A box drawn on a picture from the renderer that disagrees is off by the difference.
 
 Byte-to-Unicode decoding checks four sources, in order:
 
 1. **`ToUnicode` CMap.** Many real-world simple fonts ship a `ToUnicode` stream even though the spec only mandates one for composite fonts. When present, the same CMap parser used for composite fonts produces a `BTreeMap<u16, String>` keyed by the byte value.
-2. **`/Differences` overrides.** When `/Encoding` is a dictionary with a `/Differences` array, the array is walked to produce a `BTreeMap<u8, String>` of byte → PDF glyph name overrides. Matching bytes are looked up through a compact Adobe Glyph List subset (the WinAnsi repertoire plus common Latin-1, Latin Extended-A, and the common Latin ligatures). Names that do not appear in the subset decode to `U+FFFD`.
+2. **`/Differences` overrides.** When `/Encoding` is a dictionary with a `/Differences` array, the array is walked to produce a `BTreeMap<u8, String>` of byte → PDF glyph name overrides. Matching bytes are looked up through a compact Adobe Glyph List subset (every Latin glyph of the standard 14 fonts plus the common Latin ligatures). Names that do not appear in the subset decode to `U+FFFD`.
 3. **The font program's built-in encoding.** PDF 32000-1 § 9.6.6.2 says a simple font whose dictionary names no base encoding — no `/Encoding` name, and no `/BaseEncoding` inside an `/Encoding` dictionary — uses the encoding built into the font program itself. For a bare CFF embedded as `/FontDescriptor /FontFile3` with `/Subtype /Type1C`, `crates/pdf_text/src/cff_encoding.rs` reads that program's header, top-level INDEXes, Top DICT, charset and `Encoding` table to answer code → GID → SID → glyph name, resolving SIDs through the 391 predefined standard strings plus the font's own String INDEX. Names then go through the same AGL subset as `/Differences`, with one deliberate asymmetry: a name the subset does not know falls *through* to the base encoding rather than short-circuiting to `U+FFFD`, because this map is best-effort recovery rather than an author-declared override. A predefined CFF Standard Encoding simply sets the base encoding to `StandardEncoding`. Nothing else in the program is parsed, and a CID-keyed CFF, the predefined Expert encoding, a non-Type1C program, or any malformed buffer leaves decoding exactly as it was.
 4. **Named base encoding.** The remaining bytes decode through the named base encoding. `WinAnsiEncoding` — by far the most common real-world case — covers the full Windows-1252 repertoire, including the Euro sign (`0x80`), smart quotes (`0x91..=0x94`), the bullet (`0x95`), en/em dashes (`0x96`, `0x97`), and ISO-8859-1 accented letters (`0xA0..=0xFF`). `MacRomanEncoding` covers the full Mac Roman repertoire (e.g. `0xD2`/`0xD3` = `U+201C`/`U+201D`, `0xD0`/`0xD1` = en/em dash, `0xCA` = non-breaking space, `0xF0` = the Apple logo mapped to `U+F8FF`). `StandardEncoding` covers Adobe's original PostScript encoding, including its historical treatment of `0x27` as `quoteright` (U+2019) and `0x60` as `quoteleft` (U+2018). `MacExpertEncoding` still falls back to the identity path (printable ASCII stays ASCII; everything else becomes `U+FFFD`).
 
@@ -35,15 +61,18 @@ This covers the large majority of Latin-script PDFs generated by standard tools,
 
 ### Composite fonts (Type0)
 
-Composite fonts use a multi-byte character code per glyph. The supported encodings are:
+Composite fonts select a CID per character code, mostly of two bytes. `/Encoding` is required; a font without one is refused. The supported encodings are:
 
 - `Identity-H` — every two bytes form a big-endian CID. Unicode comes from the optional `ToUnicode` CMap on the Type 0 font dict; CIDs without a mapping fall back to ASCII (CID ≤ 0x7F) or `U+FFFD`.
+- An embedded CMap stream (§ 9.7.5.3). `CodeMap` holds its codespace ranges, `cidrange` and `cidchar` entries, reads codes of one to four bytes and looks widths up by CID. `usecmap` may name `Identity-H` only. `WMode 1`, any other base CMap, and a shown code that the CMap does not map are refused; for the last, Ghostscript and poppler advance by CID 0 and pdf.js by the default width. Unicode comes from `ToUnicode`, else `U+FFFD`, unless the CID equals the code.
 - `UniGB-UCS2-H`, `UniKS-UCS2-H` — Adobe predefined CMaps where each two-byte code is itself a UCS-2 BE Unicode scalar. Decoding bypasses the CID step entirely: the bytes are interpreted directly as a BMP code point (surrogate halves yield `U+FFFD`).
 - `UniJIS-UTF16-H`, `UniCNS-UTF16-H` — same idea, but the byte stream is UTF-16 BE, so a high-surrogate code unit consumes the next two bytes as the low half and composes a single SMP scalar (4 bytes per glyph). Orphaned low surrogates yield `U+FFFD`; truncated high surrogates return a `Corrupt` error.
 
 For all four predefined CMaps a `ToUnicode` map, when present, takes precedence for BMP code units (PDF spec §9.10.2). It is not consulted for surrogate-pair glyphs because the in-tree `ToUnicode` parser only accepts 1- or 2-byte keys; ToUnicode entries with 4-byte source codes (e.g. `<D840DC00>`) are silently skipped during parsing, and the SMP scalar is composed directly from the raw UTF-16 bytes instead. Skipping (rather than failing) keeps the BMP entries usable inside the same map.
 
-The `ToUnicode` CMap is parsed to build a `BTreeMap<u16, String>` used at decode time. Glyph widths come from the descendant `/DW` and `/W` entries; under `Identity-H` the `/W` table is keyed by the (two-byte) CID and is consulted as usual. Under the predefined CMaps no real CID is computed, so every glyph reports `default_width` (the descendant font's `/DW`, typically 1000 = full-em). To avoid silently mis-positioning glyphs when the descendant `/W` would override a CID's width away from `default_width`, the loader rejects predefined-CMap fonts whose `/W` array contains any non-uniform entry (per AGENTS.md: unsupported features must fail explicitly). Empty or all-`DW`-equal `/W` arrays are accepted because they cannot change geometry.
+`read_cmap` in `font/cmap.rs` tokenizes both kinds of CMap. Line ends mean nothing to it, so entries may share a line or an array may span several. A `bfrange` destination is UTF-16BE text whose last unit counts up. The ranges of one CMap may write 1,048,576 UTF-16 units together; a map that asks for more is refused, because a range repeats its text for up to 65,536 codes and a small file could otherwise fill the memory. `/ToUnicode` given as the name `Identity-H` says no more than leaving it out; any other value that is not a stream is refused.
+
+The `ToUnicode` CMap is parsed to build a `BTreeMap<u16, String>` used at decode time. Glyph widths come from the descendant `/DW` and `/W` entries; under `Identity-H` and an embedded CMap the `/W` table is keyed by the CID and is consulted as usual. Under the predefined CMaps no real CID is computed, so every glyph reports `default_width` (the descendant font's `/DW`, typically 1000 = full-em). To avoid silently mis-positioning glyphs when the descendant `/W` would override a CID's width away from `default_width`, the loader rejects predefined-CMap fonts whose `/W` array contains any non-uniform entry (per AGENTS.md: unsupported features must fail explicitly). Empty or all-`DW`-equal `/W` arrays are accepted because they cannot change geometry.
 
 Vertical-mode CMaps (`-V` variants) and registry-keyed CMaps such as `90ms-RKSJ-H` are rejected with an explicit `Unsupported` error rather than silently degrading.
 
@@ -51,7 +80,7 @@ Vertical-mode CMaps (`-V` variants) and registry-keyed CMaps such as `90ms-RKSJ-
 
 The `gs` operator in a content stream sets the current graphics state from a named ExtGState resource. ExtGState entries can include a `Font` array that overrides the current font and size. Because `gs` can appear anywhere in the stream — including before `BT` — fonts referenced this way must be pre-loaded.
 
-At load time, the engine scans all ExtGState entries in the page resources. For each entry that contains a `Font` array, it loads the referenced font and stores it under a synthetic key of the form `"__gs:GS1"` (where `GS1` is the ExtGState resource name). The `__gs:` prefix guarantees no collision with normal font resource names.
+At load time, the engine scans all ExtGState entries in the page resources. For each entry that contains a `Font` array, it loads the referenced font (as an error to raise later, if it cannot be laid out) and stores it under a synthetic key of the form `"__gs:GS1"` (where `GS1` is the ExtGState resource name). The `__gs:` prefix guarantees no collision with normal font resource names.
 
 At interpretation time, when a `gs` operator is encountered, the engine looks up the ExtGState font map by the ExtGState name and, if a font entry is found, sets `text_state.font` to the synthetic key.
 
@@ -65,9 +94,9 @@ Image XObjects and XObjects with an unknown subtype are skipped silently at this
 
 ### Indirect references on the extraction path
 
-Every entry the extraction walk reads may be spelled as a direct object or as an indirect reference, and the choice between them is a writer's habit that says nothing about the page. So the walk resolves each one through the file before reading it: the `Resources.XObject` map and a Form stream dictionary's `/Subtype` and `/Matrix`; a font dictionary's `/Subtype`, `/FirstChar`, `/Widths`, and `/Encoding` (a name and a dictionary are both legal there, behind a reference or not), an encoding dictionary's `/BaseEncoding` and `/Differences`, an ExtGState `/Font` array and the size inside it, a Type 0 font's `/DescendantFonts` and the descendant's `/Subtype`, `/DW`, and `/W`, and a `/FontFile3` program's `/Subtype`.
+Every entry the extraction walk reads may be spelled as a direct object or as an indirect reference, and the choice between them is a writer's habit that says nothing about the page. So the walk resolves each one through the file before reading it: the `Resources.XObject` map and a Form stream dictionary's `/Subtype` and `/Matrix`; a font dictionary's `/Subtype`, `/BaseFont`, `/FirstChar`, `/LastChar`, `/Widths`, `/FontDescriptor` with its `/MissingWidth`, `/Ascent` and `/Descent`, and `/Encoding` (a name and a dictionary are both legal there, behind a reference or not), an encoding dictionary's `/BaseEncoding` and `/Differences`, an ExtGState `/Font` array and the size inside it, a Type 0 font's `/DescendantFonts` and the descendant's `/Subtype`, `/DW`, and `/W`, and a `/FontFile3` program's `/Subtype`.
 
-Resolution reaches inside two arrays as well, because in both of them an element read as absent produces a plausible wrong answer rather than a missing one. A `/Widths` element that does not resolve silently becomes a 600-unit advance, which moves every glyph after it. `/Differences` is worse: the array is positional, so an unreadable element that left the running code untouched would hand every later name to the wrong code and extract a byte the page draws as one character as a different, perfectly searchable one. An element that is still unreadable after resolution therefore ends the run there rather than shifting it.
+Resolution reaches inside two arrays as well. A `/Widths` element behind a reference is legal, and one that is not resolved would refuse a page every viewer shows. `/Differences` is worse: the array is positional, so an unreadable element that left the running code untouched would hand every later name to the wrong code and extract a byte the page draws as one character as a different, perfectly searchable one. An element that is still unreadable after resolution therefore ends the run there rather than shifting it.
 
 `/W` is the deliberate exception on both counts. The entry keeps its explicit-failure path: a present entry the reader cannot turn into a width array is an error rather than silently uniform default widths. Its elements are left unresolved because every element position already rejects what it cannot read with an explicit `Corrupt`, so there is no path by which one yields a plausible wrong width.
 
@@ -138,9 +167,9 @@ advance = ((width_units / 1000.0) * font_size + char_spacing + word_spacing_if_s
           * (horizontal_scaling / 100.0)
 ```
 
-`width_units` is the value from the `Widths` array (in 1/1000 of a text unit). For composite fonts, widths come from the `DW`/`W` entries in the CIDFont dictionary.
+`width_units` is the advance of the code (in 1/1000 of a text unit), worked out as section 1 describes. For composite fonts, widths come from the `DW`/`W` entries in the CIDFont dictionary.
 
-`word_spacing` is added only for the single-byte character code 32, per PDF 32000-1 §9.3.3. The rule keys on the *code*, not on the decoded character: a simple font whose `/Differences` array remaps code 32 to some other glyph still receives word spacing, and a composite glyph never does, because all three supported CMaps (`Identity-H`, `*-UCS2-H`, `*-UTF16-H`) are two-byte. Each `DecodedGlyph` carries this as an `applies_word_spacing` flag set at decode time, so the advance expression never has to inspect the decoded text.
+`word_spacing` is added only for the single-byte character code 32, per PDF 32000-1 §9.3.3. The rule keys on the *code*, not on the decoded character: a simple font whose `/Differences` array remaps code 32 to some other glyph still receives word spacing, and a composite glyph does only when an embedded CMap reads the one byte 32 as a code, because the predefined CMaps (`Identity-H`, `*-UCS2-H`, `*-UTF16-H`) are all two-byte. Each `DecodedGlyph` carries this as an `applies_word_spacing` flag set at decode time, so the advance expression never has to inspect the decoded text.
 
 **2. Build the local rectangle.**
 
@@ -281,6 +310,7 @@ All other operators are ignored. Unknown operators do not produce errors; conten
 |---|---|
 | `BT` resets full text state | Fonts set via `gs` before `BT` are lost. Composite-font PDFs with pre-BT `gs` calls produce no text output. |
 | `Q` does not restore text state | Font state is corrupted across `q`/`Q` blocks. Glyphs after `Q` use whatever font was active inside the block, which may be wrong or absent. |
+| An unknown advance width replaced by any number | Every later glyph of the line is somewhere else than the engine believes. A box on a word removes its neighbours and leaves the word extractable under the box. |
 | Wrong ascent/descent values | Glyph quads extend into adjacent text lines. Search queries match the wrong line; redaction covers text above or below the intended target. |
 | Invisible text (`Tr=3`) excluded from redaction | Searchable OCR text survives under a redaction rectangle. The redacted PDF appears clean visually but the text is extractable — a security defect. |
 | `byte_start`/`byte_end` computed as character offsets instead of byte offsets | Search index byte positions do not align with text item positions. Matches on non-ASCII text point to the wrong items; the wrong quads are highlighted and redacted. This was a real bug fixed in commit `fc85fcf`. |

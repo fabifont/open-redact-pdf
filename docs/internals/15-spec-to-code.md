@@ -34,8 +34,11 @@ Spec references use ISO 32000-1:2008 section numbers.
 | Glyph positioning | ISO 32000 9.4.4 | `crates/pdf_text/src/interpret.rs` | `show_text` advance computation |
 | TJ operator | ISO 32000 9.4.3 | `crates/pdf_text/src/interpret.rs`, `crates/pdf_redact/src/text_ops.rs` | `TJ` handler, `build_compensated_array` |
 | Simple fonts | ISO 32000 9.6 | `crates/pdf_text/src/font/mod.rs` | `SimpleFont`, `load_single_font` |
+| Standard 14 font widths | ISO 32000 9.6.2.2 | `crates/pdf_text/src/font/std14.rs` | `StandardFont` |
+| Glyph widths, `/MissingWidth` | ISO 32000 9.2.4, 9.8.1 | `crates/pdf_text/src/font/mod.rs` | `simple_widths` |
 | Type0 fonts | ISO 32000 9.7 | `crates/pdf_text/src/font/mod.rs` | `CompositeFont`, `load_composite_font` |
 | Built-in font encoding | ISO 32000 9.6.6.2 | `crates/pdf_text/src/cff_encoding.rs` | `parse_builtin_encoding`, `apply_builtin_encoding` |
+| Embedded CMaps | ISO 32000 9.7.5.3, 9.7.6.2 | `crates/pdf_text/src/font/cmap.rs` | `CodeMap`, `read_encoding_cmap` |
 | ToUnicode | ISO 32000 9.10.3 | `crates/pdf_text/src/font/cmap.rs` | `parse_to_unicode_cmap` |
 | CID widths | ISO 32000 9.7.4.3 | `crates/pdf_text/src/font/mod.rs` | `parse_cid_widths` |
 | ExtGState | ISO 32000 8.4.5 | `crates/pdf_text/src/font/scope.rs`, `interpret.rs` | `ExtGStateFontMap`, `gs` operator handler |

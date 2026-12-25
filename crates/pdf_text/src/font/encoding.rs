@@ -12,6 +12,10 @@ pub(crate) struct SimpleEncoding {
     /// Base named encoding. When unset the fallback is the identity path
     /// (ASCII only).
     pub(crate) base: SimpleEncodingBase,
+    /// `base` is the `/BaseEncoding` of an `/Encoding` dictionary, not the
+    /// name `/Encoding` itself. Renderers tell the two apart in the symbolic
+    /// standard fonts.
+    pub(crate) base_in_dictionary: bool,
     /// Byte-level overrides from an `/Encoding` dictionary's `/Differences`
     /// array. Keys are byte codes; values are PDF glyph names (e.g. `"Adieresis"`).
     pub(crate) differences: BTreeMap<u8, String>,
@@ -41,6 +45,10 @@ pub(crate) enum SimpleEncodingBase {
     /// `quoteleft` = U+2018) and continues with a sparse high-bit table of
     /// Latin-1 supplement and ligature glyphs.
     Standard,
+    /// PDF `MacExpertEncoding`. Its characters are not decoded: text falls
+    /// back to the identity path. It is kept apart so that no Latin width is
+    /// taken for one of its glyphs.
+    MacExpert,
 }
 
 pub(crate) fn decode_simple_byte(font: &SimpleFont, byte: u8) -> String {
@@ -69,7 +77,7 @@ pub(crate) fn decode_simple_byte(font: &SimpleFont, byte: u8) -> String {
         SimpleEncodingBase::WinAnsi => winansi_byte_to_char(byte),
         SimpleEncodingBase::MacRoman => mac_roman_byte_to_char(byte),
         SimpleEncodingBase::Standard => standard_byte_to_char(byte),
-        SimpleEncodingBase::Identity => identity_byte_to_char(byte),
+        SimpleEncodingBase::Identity | SimpleEncodingBase::MacExpert => identity_byte_to_char(byte),
     };
     character
         .map(|character| character.to_string())
@@ -87,9 +95,9 @@ fn identity_byte_to_char(byte: u8) -> Option<char> {
 /// Minimal Adobe Glyph List subset: maps PDF glyph names commonly appearing
 /// in `/Encoding` `Differences` arrays to their Unicode equivalents. Covers
 /// the WinAnsi repertoire plus common additions (Latin supplement, Latin
-/// Extended-A, a few math and punctuation glyphs). Names not present here
-/// fall through to `U+FFFD` — the caller handles that.
-fn glyph_name_to_char(name: &str) -> Option<char> {
+/// Extended-A, a few math and punctuation glyphs) and every Latin glyph of
+/// the standard 14 fonts. Names not present here fall through to `U+FFFD` — the caller handles that.
+pub(crate) fn glyph_name_to_char(name: &str) -> Option<char> {
     let mapped = match name {
         "space" => ' ',
         "exclam" => '!',
@@ -277,10 +285,37 @@ fn glyph_name_to_char(name: &str) -> Option<char> {
         "ff" => '\u{FB00}',
         "ffi" => '\u{FB03}',
         "ffl" => '\u{FB04}',
-        _ => return None,
+        _ => {
+            // The rest of the standard Latin glyph set, as name and
+            // character in turn.
+            let mut words = MORE_GLYPH_NAMES.split(' ');
+            while let (Some(known), Some(character)) = (words.next(), words.next()) {
+                if known == name {
+                    return character.chars().next();
+                }
+            }
+            return None;
+        }
     };
     Some(mapped)
 }
+
+const MORE_GLYPH_NAMES: &str = "\
+    Amacron Ā amacron ā Abreve Ă abreve ă Aogonek Ą aogonek ą Cacute Ć \
+    cacute ć Ccaron Č ccaron č Dcaron Ď dcaron ď Dcroat Đ dcroat đ Emacron Ē \
+    emacron ē Edotaccent Ė edotaccent ė Eogonek Ę eogonek ę Ecaron Ě \
+    ecaron ě Gbreve Ğ gbreve ğ Gcommaaccent Ģ gcommaaccent ģ Imacron Ī \
+    imacron ī Iogonek Į iogonek į Kcommaaccent Ķ kcommaaccent ķ Lacute Ĺ \
+    lacute ĺ Lcommaaccent Ļ lcommaaccent ļ Lcaron Ľ lcaron ľ Nacute Ń \
+    nacute ń Ncommaaccent Ņ ncommaaccent ņ Ncaron Ň ncaron ň Omacron Ō \
+    omacron ō Ohungarumlaut Ő ohungarumlaut ő Racute Ŕ racute ŕ \
+    Rcommaaccent Ŗ rcommaaccent ŗ Rcaron Ř rcaron ř Sacute Ś sacute ś \
+    Scedilla Ş scedilla ş Tcommaaccent Ţ tcommaaccent ţ Tcaron Ť tcaron ť \
+    Umacron Ū umacron ū Uring Ů uring ů Uhungarumlaut Ű uhungarumlaut ű \
+    Uogonek Ų uogonek ų Zacute Ź zacute ź Zdotaccent Ż zdotaccent ż \
+    Scommaaccent Ș scommaaccent ș hungarumlaut ˝ fraction ⁄ partialdiff ∂ \
+    Delta ∆ summation ∑ minus − radical √ notequal ≠ lessequal ≤ \
+    greaterequal ≥ lozenge ◊";
 
 /// Decode a single byte under the PDF `WinAnsiEncoding` table.
 ///
@@ -288,7 +323,7 @@ fn glyph_name_to_char(name: &str) -> Option<char> {
 /// Windows-1252 punctuation repertoire (smart quotes, the Euro sign, the
 /// em/en dashes, and so on). Codes `0xA0..=0xFF` are ISO-8859-1.
 /// Undefined codes return `None`, which callers render as `U+FFFD`.
-fn winansi_byte_to_char(byte: u8) -> Option<char> {
+pub(crate) fn winansi_byte_to_char(byte: u8) -> Option<char> {
     match byte {
         0x20..=0x7E => Some(byte as char),
         0x80 => Some('\u{20AC}'),
@@ -330,7 +365,7 @@ fn winansi_byte_to_char(byte: u8) -> Option<char> {
 /// high-bit range is sparse and carries Latin-1 supplement glyphs,
 /// currency, ligatures, and accented-letter bases. Codes not defined in
 /// the encoding return `None`.
-fn standard_byte_to_char(byte: u8) -> Option<char> {
+pub(crate) fn standard_byte_to_char(byte: u8) -> Option<char> {
     match byte {
         0x27 => Some('\u{2019}'),
         0x60 => Some('\u{2018}'),
@@ -376,6 +411,7 @@ fn standard_byte_to_char(byte: u8) -> Option<char> {
         0xCD => Some('\u{02DD}'),
         0xCE => Some('\u{02DB}'),
         0xCF => Some('\u{02C7}'),
+        0xD0 => Some('\u{2014}'),
         0xE1 => Some('\u{00C6}'),
         0xE3 => Some('\u{00AA}'),
         0xE8 => Some('\u{0141}'),
@@ -399,7 +435,7 @@ fn standard_byte_to_char(byte: u8) -> Option<char> {
 /// ligatures, and (at `0xF0`) the Apple logo mapped to the Corporate Use
 /// Area `U+F8FF`. Undefined codes return `None`, which callers render as
 /// `U+FFFD`.
-fn mac_roman_byte_to_char(byte: u8) -> Option<char> {
+pub(crate) fn mac_roman_byte_to_char(byte: u8) -> Option<char> {
     match byte {
         0x20..=0x7E => Some(byte as char),
         0x80 => Some('\u{00C4}'), // Ä
@@ -559,8 +595,7 @@ pub(crate) fn parse_simple_encoding(
     match encoding_value {
         Some(PdfValue::Name(name)) => SimpleEncoding {
             base: simple_encoding_base_from_name(name),
-            differences: BTreeMap::new(),
-            builtin: BTreeMap::new(),
+            ..SimpleEncoding::default()
         },
         Some(PdfValue::Dictionary(dict)) => {
             let named_base = resolved_entry(file, dict, "BaseEncoding")
@@ -572,6 +607,7 @@ pub(crate) fn parse_simple_encoding(
                 .unwrap_or_default();
             let mut encoding = SimpleEncoding {
                 base: named_base.unwrap_or_default(),
+                base_in_dictionary: named_base.is_some(),
                 differences,
                 builtin: BTreeMap::new(),
             };
@@ -634,6 +670,7 @@ fn simple_encoding_base_from_name(name: &str) -> SimpleEncodingBase {
         "WinAnsiEncoding" => SimpleEncodingBase::WinAnsi,
         "MacRomanEncoding" => SimpleEncodingBase::MacRoman,
         "StandardEncoding" => SimpleEncodingBase::Standard,
+        "MacExpertEncoding" => SimpleEncodingBase::MacExpert,
         _ => SimpleEncodingBase::Identity,
     }
 }
