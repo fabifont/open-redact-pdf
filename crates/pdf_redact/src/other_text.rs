@@ -1,13 +1,22 @@
 //! Content of the document that is not a glyph on a page: metadata,
 //! attachments, and the other channels that can repeat a page's text.
 
+mod navigation;
+mod removed_text;
+
 use std::collections::BTreeSet;
 
-use crate::objects::collect_reachable_refs;
+use crate::objects::{
+    DictLocation, catalog_ref, collect_reachable_refs, dict_at, dict_at_mut,
+    prune_unreachable_objects, push_direct_refs,
+};
 use crate::removed::{PageRemovals, RemovedContent};
 use crate::text_ops::GlyphRemovalMap;
 use pdf_content::Operation;
-use pdf_objects::{PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
+use pdf_objects::{
+    ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
+};
+use removed_text::RemovedText;
 
 pub(crate) fn strip_metadata(file: &mut PdfFile) -> PdfResult<()> {
     // Resolve the Info reference before removing it so we can delete the object
@@ -123,19 +132,121 @@ pub(crate) fn clean_page(
     Ok(())
 }
 
-/// Cleans the document-level text that can repeat what a page says:
-/// outline titles, destination names and page labels. Nothing is cleaned
-/// yet, whatever `strip_navigation` says, and no warning is given.
+/// The document-level text about the pages: outline titles, destination
+/// names and page labels. `strip_navigation` removes it; without, a warning
+/// says which of them quote removed text, and never what they say.
 ///
 /// Called once, after the last page and before the displaced objects are
-/// swept. `removed` is what a stronger warning can be decided from.
+/// swept.
 pub(crate) fn clean_navigation(
-    _file: &mut PdfFile,
-    _strip_navigation: bool,
-    _removed: &RemovedContent,
-    _warnings: &mut Vec<String>,
+    file: &mut PdfFile,
+    strip_navigation: bool,
+    removed: &RemovedContent,
+    warnings: &mut Vec<String>,
 ) -> PdfResult<()> {
+    if strip_navigation {
+        let mut detached = Vec::new();
+        navigation::remove_navigation(file, &mut detached)?;
+        drop_detached(file, &detached);
+        return Ok(());
+    }
+    let text = RemovedText::of(removed.values());
+    if !text.is_empty() {
+        let kinds = navigation::quoting_navigation(file, &text)?;
+        if !kinds.is_empty() {
+            warnings.push(format!(
+                "removed text is still quoted in the document's {}; set stripNavigation to \
+                 remove them",
+                kinds.join(", ")
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Takes `keys` out of `dictionary` and hands their values to `detached`.
+/// Says whether there were any.
+fn detach(dictionary: &mut PdfDictionary, keys: &[&str], detached: &mut Vec<PdfValue>) -> bool {
+    let before = detached.len();
+    detached.extend(keys.iter().filter_map(|key| dictionary.remove(*key)));
+    detached.len() > before
+}
+
+/// Takes one tree out of the catalog's `/Names`, and `/Names` itself when
+/// nothing else is in it.
+fn remove_name_tree(
+    file: &mut PdfFile,
+    root_ref: ObjectRef,
+    tree: &str,
+    detached: &mut Vec<PdfValue>,
+) {
+    let catalog = DictLocation::Object(root_ref);
+    let names = match dict_at(file, catalog).and_then(|catalog| catalog.get("Names")) {
+        Some(PdfValue::Reference(names_ref)) => DictLocation::Object(*names_ref),
+        Some(_) => DictLocation::Inline(root_ref, "Names"),
+        None => return,
+    };
+    let Some(trees) = dict_at_mut(file, names) else {
+        return;
+    };
+    if detach(trees, &[tree], detached) && trees.is_empty() {
+        if let Some(catalog) = dict_at_mut(file, catalog) {
+            detach(catalog, &["Names"], detached);
+        }
+    }
+}
+
+/// Every dictionary of the file, nested ones and those of streams included.
+fn each_dictionary(file: &mut PdfFile, visit: &mut dyn FnMut(&mut PdfDictionary)) {
+    fn walk(value: &mut PdfValue, visit: &mut dyn FnMut(&mut PdfDictionary)) {
+        match value {
+            PdfValue::Array(items) => items.iter_mut().for_each(|item| walk(item, visit)),
+            PdfValue::Dictionary(entries) => {
+                visit(entries);
+                entries.values_mut().for_each(|entry| walk(entry, visit));
+            }
+            _ => {}
+        }
+    }
+    for object in file.objects.values_mut() {
+        match object {
+            PdfObject::Value(value) => walk(value, visit),
+            PdfObject::Stream(stream) => {
+                visit(&mut stream.dict);
+                stream
+                    .dict
+                    .values_mut()
+                    .for_each(|entry| walk(entry, visit));
+            }
+        }
+    }
+}
+
+/// Deletes what only the `detached` values led to. An object the document
+/// still reaches some other way is shared, and stays.
+fn drop_detached(file: &mut PdfFile, detached: &[PdfValue]) {
+    let mut queue = Vec::new();
+    for value in detached {
+        push_direct_refs(value, &mut queue);
+    }
+    if queue.is_empty() {
+        return;
+    }
+    let mut candidates = BTreeSet::new();
+    while let Some(object_ref) = queue.pop() {
+        if !candidates.insert(object_ref) {
+            continue;
+        }
+        match file.objects.get(&object_ref) {
+            Some(PdfObject::Value(value)) => push_direct_refs(value, &mut queue),
+            Some(PdfObject::Stream(stream)) => stream
+                .dict
+                .values()
+                .for_each(|value| push_direct_refs(value, &mut queue)),
+            None => {}
+        }
+    }
+    prune_unreachable_objects(file, &candidates);
 }
 
 /// A paint whose appearance comes from a content stream of its own.
