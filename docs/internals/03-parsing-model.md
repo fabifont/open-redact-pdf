@@ -41,11 +41,17 @@ This is the most structurally complex stage. It resolves the entire cross-refere
 
 An entry with `W[0] == 0` defaults to type 1.
 
-**Cycle detection.** A `BTreeSet<usize>` of visited byte offsets is maintained across the chain walk. When a section's trailer carries a `Prev` pointer, or a legacy trailer carries an `XRefStm` pointer at a hybrid form PDF, both offsets are pushed onto a pending stack. Offsets already visited are skipped, so a malformed file with a self-referential `Prev` simply terminates the walk instead of looping forever.
+**Cycle detection.** A `BTreeSet<usize>` of visited byte offsets is maintained across the chain walk. Offsets already visited are skipped, so a malformed file with a self-referential `Prev` simply terminates the walk instead of looping forever.
 
-**Merge policy.** The table is built as a `BTreeMap<ObjectRef, XrefEntry>` using `BTreeMap::entry().or_insert()`. The chain is walked newest-revision-first (from the most recent `startxref` backward through each `Prev` / `XRefStm` pointer), so the first time any given `ObjectRef` is inserted it comes from the newest revision. Subsequent (older) entries for the same ref are ignored. This correctly implements incremental update semantics.
+**Order.** Newest section first: the section at `startxref`, then its `/XRefStm` if it has one, then its `/Prev`, and so on (ISO 32000-1 §7.5.8.4). A `/Prev` inside an `/XRefStm` stream is read after the whole chain.
 
-**Output.** Stage 3 returns the merged `BTreeMap<ObjectRef, XrefEntry>` and the newest trailer dictionary — which, for an xref-stream section, is simply the stream's own dictionary.
+**Merge policy.** The first entry seen for an object *number* decides. The generation is part of the entry, not of the key, and a free entry decides like any other. So an object that a later revision deleted does not come back, although its free entry carries a higher generation than the object had, and when a number is used again only the newer object is loaded. A deleted object that stayed in the object map would be written to the redacted file. Within one section the first entry for a number counts, as in poppler, Ghostscript and qpdf.
+
+One free entry does not decide: a hybrid-reference table marks the objects of its own `/XRefStm` as free to hide them from old readers, and the entry of that stream takes its place.
+
+**References to deleted objects.** A reference to a missing object is the null object (§7.3.10). After loading, `drop_references_to_deleted` removes dictionary entries that point at an object a later revision freed, removes such elements from `Annots`, `Contents`, `Fields` and a field's `Kids`, and writes null for them in any other array. The `Kids` of the page tree are left alone: dropping a page would renumber the ones after it, so that document fails with "missing object". References to a superseded generation, or to a number the file never had, are left as they are and fail the same way when they are used.
+
+**Output.** Stage 3 returns an `XrefTable`: the merged `BTreeMap<ObjectRef, XrefEntry>` with at most one entry for an object number, the newest trailer dictionary (for an xref-stream section, simply the stream's own dictionary), the form of the newest section, the highest number any revision used, and the numbers that were deleted.
 
 ### Stage 4: Parse each uncompressed object
 
@@ -64,7 +70,7 @@ For each `XrefEntry::Compressed { stream_object_number, index }` entry, the pars
 
 For each requested index the parser slices to `First + relative_offset`, parses a single `PdfValue` with the same cursor used for direct parsing, and inserts the result as `PdfObject::Value`. Streams are not allowed inside an ObjStm (per ISO 32000-1 § 7.5.7); a compressed member whose parsed value is itself a `/Type /ObjStm` dictionary is rejected with `PdfError::Unsupported`.
 
-Compressed objects always have generation 0. The materialized object is keyed by the `ObjectRef` that the xref stream declared, and `max_object_number` is updated so that later allocations via `PdfFile::allocate_object_ref` do not collide.
+Compressed objects always have generation 0. The materialized object is keyed by the `ObjectRef` that the xref stream declared. Afterwards every `/Type /ObjStm` stream is dropped, including one whose members were all replaced or deleted by a later revision: it still holds their old content. `max_object_number` covers the numbers of deleted objects too, so `PdfFile::allocate_object_ref` never gives one of them to a new object.
 
 ### Stage 6: `build_document`
 

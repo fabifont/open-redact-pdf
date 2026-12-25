@@ -82,7 +82,7 @@ pub struct PdfFile {
 }
 ```
 
-The top-level document container. `objects` is the flat merged object table (all revisions collapsed). `trailer` is the newest trailer dictionary (note: `Prev` and `XRefStm` keys are retained in memory but stripped at serialization time by `serialize_pdf` — see `10-writer.md`). `max_object_number` tracks the highest object number allocated so far, used by `allocate_object_ref`.
+The top-level document container. `objects` is the flat merged object table (all revisions collapsed), with at most one generation of an object number. `trailer` is the newest trailer dictionary (note: `Prev` and `XRefStm` keys are retained in memory but stripped at serialization time by `serialize_pdf` — see `10-writer.md`). `max_object_number` tracks the highest object number allocated so far, used by `allocate_object_ref`.
 
 ---
 

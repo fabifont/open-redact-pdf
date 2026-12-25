@@ -13,7 +13,7 @@ The output pipeline is deliberately simple. `pdf_writer::save_document()` wraps 
 
 Both paths write the same `%PDF-<version>\n%\xFF\xFF\xFF\xFF\n` header and serialize indirect objects with the same `serialize_value` / `serialize_dictionary` helpers; they differ only in how the cross-reference and the eligible objects are packaged.
 
-Both write one object per object number, the one with the highest generation (`live_objects`). When a number was deleted and used again, the parser may hold the older object too, because an earlier revision still lists it; it is unreachable, and writing it would carry deleted content into the output.
+Both write every object of `file.objects`. The parser guarantees that the map holds one generation of a number, the one the newest revision names, and no deleted object (see `03-parsing-model.md`). The writer cannot decide this itself: a redaction replaces content objects, and a deleted object with the same number would then look like the live one.
 
 ## 3. Classic xref path (`serialize_classic`)
 

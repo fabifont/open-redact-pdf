@@ -75,10 +75,15 @@ pub fn parse_pdf_with_credential(
 ) -> PdfResult<crate::document::ParsedDocument> {
     let version = parse_header(bytes)?;
     let startxref = find_startxref(bytes)?;
-    let (xref, mut trailer, xref_form) = parse_xref_table(bytes, startxref)?;
+    let XrefTable {
+        entries: xref,
+        mut trailer,
+        form: xref_form,
+        max_object_number,
+        deleted,
+    } = parse_xref_table(bytes, startxref)?;
 
     let mut objects = BTreeMap::new();
-    let mut max_object_number = 0;
     let mut compressed: Vec<(ObjectRef, u32, u32)> = Vec::new();
 
     for (object_ref, entry) in &xref {
@@ -89,7 +94,6 @@ pub fn parse_pdf_with_credential(
                     continue;
                 }
                 let object = parse_indirect_object(bytes, *offset, Some(&xref))?;
-                max_object_number = max_object_number.max(object_ref.object_number);
                 objects.insert(*object_ref, object);
             }
             XrefEntry::Compressed {
@@ -108,7 +112,8 @@ pub fn parse_pdf_with_credential(
     // body would still be ciphertext and we'd parse garbage.
     decrypt_document_if_encrypted(&mut objects, &mut trailer, credential)?;
 
-    materialize_object_streams(&mut objects, &mut max_object_number, &compressed)?;
+    materialize_object_streams(&mut objects, &compressed)?;
+    drop_references_to_deleted(&mut objects, &mut trailer, &deleted);
 
     let file = PdfFile {
         version,
@@ -302,55 +307,186 @@ fn find_startxref(bytes: &[u8]) -> PdfResult<usize> {
     parser.parse_usize()
 }
 
-fn parse_xref_table(
-    bytes: &[u8],
-    start_offset: usize,
-) -> PdfResult<(BTreeMap<ObjectRef, XrefEntry>, PdfDictionary, XrefForm)> {
-    let mut merged_entries: BTreeMap<ObjectRef, XrefEntry> = BTreeMap::new();
-    let mut newest_trailer: Option<PdfDictionary> = None;
-    // The form of the very first section we visit (the one at startxref)
-    // determines the output shape. Older sections reached via /Prev or
-    // /XRefStm may use the opposite form, but the writer mirrors the
-    // newest section's shape only.
-    let mut top_form: Option<XrefForm> = None;
-    let mut visited = BTreeSet::new();
-    let mut pending: Vec<usize> = vec![start_offset];
+/// The cross-reference sections of all revisions, merged.
+struct XrefTable {
+    /// At most one entry for an object number.
+    entries: BTreeMap<ObjectRef, XrefEntry>,
+    trailer: PdfDictionary,
+    form: XrefForm,
+    /// The highest number any revision used, deleted objects included. A new
+    /// object must not take the number of a deleted one: a reference left
+    /// behind would then point at it.
+    max_object_number: u32,
+    /// The slots an earlier revision used and a later one freed.
+    deleted: BTreeSet<ObjectRef>,
+}
 
-    while let Some(offset) = pending.pop() {
+/// The key under which sections are merged: there is one entry for an object
+/// number. The generation is in the entry.
+const fn slot(object_number: u32) -> ObjectRef {
+    ObjectRef::new(object_number, 0)
+}
+
+/// Walks the chain from the newest section to the oldest. The first entry for
+/// an object *number* decides (ISO 32000-1 §7.5.4, §7.5.6): the generation is
+/// a property of the entry, not part of the key. A free entry decides too, so
+/// an object deleted by a later revision stays deleted, and so does the old
+/// object when its number is used again.
+fn parse_xref_table(bytes: &[u8], start_offset: usize) -> PdfResult<XrefTable> {
+    let mut merged: BTreeMap<ObjectRef, XrefEntry> = BTreeMap::new();
+    let mut deleted = BTreeSet::new();
+    let mut max_object_number = 0;
+    // The trailer and the form of the very first section we visit (the one
+    // at startxref). The form determines the output shape: older sections
+    // reached via /Prev or /XRefStm may use the opposite form, but the
+    // writer mirrors the newest section's shape only.
+    let mut newest: Option<(PdfDictionary, XrefForm)> = None;
+    // The slots freed by the last section that is not the /XRefStm of another.
+    let mut freed_by_table = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    // A stack of offsets, each with whether it was reached by /XRefStm.
+    let mut pending: Vec<(usize, bool)> = vec![(start_offset, false)];
+
+    while let Some((offset, is_hybrid_stream)) = pending.pop() {
         if !visited.insert(offset) {
             continue;
         }
         let section = parse_xref_section_at(bytes, offset)?;
 
-        // Newest-first: only insert entries not already present
-        for (object_ref, entry) in section.entries {
-            merged_entries.entry(object_ref).or_insert(entry);
+        if !is_hybrid_stream {
+            freed_by_table = BTreeSet::new();
+        }
+        for (slot, entry) in section.entries {
+            let is_free = entry == XrefEntry::Free;
+            if !is_free {
+                max_object_number = max_object_number.max(slot.object_number);
+            }
+            match merged.get(&slot) {
+                None => {
+                    if is_free && !is_hybrid_stream {
+                        freed_by_table.insert(slot);
+                    }
+                    merged.insert(slot, entry);
+                }
+                // The table of a hybrid-reference file hides the objects of
+                // its own /XRefStm from old readers by calling them free
+                // (§7.5.8.4). They are not deleted.
+                Some(XrefEntry::Free) if !is_free => {
+                    if is_hybrid_stream && freed_by_table.contains(&slot) {
+                        merged.insert(slot, entry);
+                    } else {
+                        deleted.insert(slot);
+                    }
+                }
+                Some(_) => {}
+            }
         }
 
-        if newest_trailer.is_none() {
-            newest_trailer = Some(section.trailer.clone());
-            top_form = Some(section.form);
+        let link = |key: &str| section.trailer.get(key).and_then(PdfValue::as_integer);
+        if let Some(previous) = link("Prev") {
+            if is_hybrid_stream {
+                // The table's own /Prev is the chain of revisions; whatever
+                // else the stream points at comes after it.
+                pending.insert(0, (previous as usize, false));
+            } else {
+                pending.push((previous as usize, false));
+            }
+        }
+        // Pushed last to be read next: §7.5.8.4 looks into the stream before
+        // the previous section.
+        if let Some(stream) = link("XRefStm") {
+            pending.push((stream as usize, true));
         }
 
-        if let Some(stm_offset) = section
-            .trailer
-            .get("XRefStm")
-            .and_then(PdfValue::as_integer)
-        {
-            pending.push(stm_offset as usize);
-        }
-        if let Some(prev_offset) = section.trailer.get("Prev").and_then(PdfValue::as_integer) {
-            pending.push(prev_offset as usize);
+        if newest.is_none() {
+            newest = Some((section.trailer, section.form));
         }
     }
 
-    let trailer = newest_trailer
-        .ok_or_else(|| PdfError::Parse("xref chain produced no trailer".to_string()))?;
-    let form = top_form.unwrap_or(XrefForm::Classic);
-    Ok((merged_entries, trailer, form))
+    let (trailer, form) =
+        newest.ok_or_else(|| PdfError::Parse("xref chain produced no trailer".to_string()))?;
+    let mut entries = BTreeMap::new();
+    for (slot, entry) in merged {
+        let generation = match entry {
+            XrefEntry::Uncompressed { generation, .. } => generation,
+            XrefEntry::Compressed { .. } | XrefEntry::Free => 0,
+        };
+        entries.insert(ObjectRef::new(slot.object_number, generation), entry);
+    }
+    Ok(XrefTable {
+        entries,
+        trailer,
+        form,
+        max_object_number,
+        deleted,
+    })
+}
+
+/// A reference to an object that is not there is the null object (ISO 32000-1
+/// §7.3.10), and a dictionary entry with that value is as good as absent
+/// (§7.3.7). Editors do delete a form field or a font and leave a reference
+/// to it behind; the rest of the engine takes a missing object for an error
+/// and would refuse the document, so the references go here.
+///
+/// Only references to objects that a later revision deleted are touched.
+fn drop_references_to_deleted(
+    objects: &mut BTreeMap<ObjectRef, PdfObject>,
+    trailer: &mut PdfDictionary,
+    deleted: &BTreeSet<ObjectRef>,
+) {
+    if deleted.is_empty() {
+        return;
+    }
+    drop_deleted_in_dictionary(trailer, deleted);
+    for object in objects.values_mut() {
+        match object {
+            PdfObject::Value(value) => drop_deleted_in_value(value, deleted),
+            PdfObject::Stream(stream) => drop_deleted_in_dictionary(&mut stream.dict, deleted),
+        }
+    }
+}
+
+fn is_deleted(value: &PdfValue, deleted: &BTreeSet<ObjectRef>) -> bool {
+    matches!(value, PdfValue::Reference(target) if deleted.contains(&slot(target.object_number)))
+}
+
+fn drop_deleted_in_dictionary(dictionary: &mut PdfDictionary, deleted: &BTreeSet<ObjectRef>) {
+    // A deleted page would renumber the pages after it, and the caller's
+    // targets name pages by number. That document stays an error.
+    let is_page_tree = dictionary.get("Type").and_then(PdfValue::as_name) == Some("Pages");
+    for (key, mut value) in std::mem::take(dictionary) {
+        if is_deleted(&value, deleted) {
+            continue;
+        }
+        match (key.as_str(), &mut value) {
+            ("Kids", _) if is_page_tree => {}
+            // Lists of objects, where a null element says nothing. In any
+            // other array the position of an element has a meaning.
+            ("Annots" | "Contents" | "Fields" | "Kids", PdfValue::Array(items)) => {
+                items.retain(|item| !is_deleted(item, deleted));
+            }
+            (_, value) => drop_deleted_in_value(value, deleted),
+        }
+        dictionary.insert(key, value);
+    }
+}
+
+fn drop_deleted_in_value(value: &mut PdfValue, deleted: &BTreeSet<ObjectRef>) {
+    match value {
+        PdfValue::Dictionary(dictionary) => drop_deleted_in_dictionary(dictionary, deleted),
+        PdfValue::Array(items) => {
+            for item in items {
+                drop_deleted_in_value(item, deleted);
+            }
+        }
+        _ if is_deleted(value, deleted) => *value = PdfValue::Null,
+        _ => {}
+    }
 }
 
 struct XrefSection {
+    /// By [`slot`]. When a section lists a number twice, the first entry
+    /// counts, as it does in poppler, Ghostscript and qpdf.
     entries: BTreeMap<ObjectRef, XrefEntry>,
     trailer: PdfDictionary,
     form: XrefForm,
@@ -410,7 +546,7 @@ fn parse_classic_xref_section(bytes: &[u8], offset: usize) -> PdfResult<XrefSect
             } else {
                 XrefEntry::Free
             };
-            entries.insert(ObjectRef::new(object_number, generation), entry);
+            entries.entry(slot(object_number)).or_insert(entry);
         }
     }
     cursor.expect_keyword("trailer")?;
@@ -515,7 +651,7 @@ fn parse_xref_stream_section(bytes: &[u8], offset: usize) -> PdfResult<XrefSecti
         ));
     }
 
-    let mut entries: BTreeMap<ObjectRef, XrefEntry> = BTreeMap::new();
+    let mut entries = BTreeMap::new();
     let mut cursor = 0usize;
     for (first, count) in index {
         for i in 0..count {
@@ -541,11 +677,7 @@ fn parse_xref_stream_section(bytes: &[u8], offset: usize) -> PdfResult<XrefSecti
                     )));
                 }
             };
-            let generation = match entry {
-                XrefEntry::Uncompressed { generation, .. } => generation,
-                _ => 0,
-            };
-            entries.insert(ObjectRef::new(object_number, generation), entry);
+            entries.entry(slot(object_number)).or_insert(entry);
         }
     }
 
@@ -571,13 +703,8 @@ fn read_be(bytes: &[u8]) -> PdfResult<u64> {
 
 fn materialize_object_streams(
     objects: &mut BTreeMap<ObjectRef, PdfObject>,
-    max_object_number: &mut u32,
     compressed: &[(ObjectRef, u32, u32)],
 ) -> PdfResult<()> {
-    if compressed.is_empty() {
-        return Ok(());
-    }
-
     let mut by_stream: BTreeMap<u32, Vec<(ObjectRef, u32)>> = BTreeMap::new();
     for (object_ref, stream_obj_num, index) in compressed {
         by_stream
@@ -670,15 +797,26 @@ fn materialize_object_streams(
                     ));
                 }
             }
-            *max_object_number = (*max_object_number).max(member_ref.object_number);
             objects.insert(member_ref, PdfObject::Value(value));
         }
-        // Drop the ObjStm container after its members are materialised.
-        // The container's compressed bytes mirror the pre-redaction state
-        // of every member dictionary that was packed into it; leaving it
-        // in `objects` would make the writer emit the original bytes
-        // even after the materialised members were modified by redaction.
-        objects.remove(&stream_ref);
+    }
+
+    // Drop every ObjStm container once the members are materialised. Its
+    // bytes mirror the pre-redaction state of every member dictionary that
+    // was packed into it; leaving it in `objects` would make the writer emit
+    // the original bytes even after the materialised members were modified by
+    // redaction. That includes a container no live entry points into: a later
+    // revision replaced or deleted all its members, and it holds the old ones.
+    let containers: Vec<ObjectRef> = objects
+        .iter()
+        .filter(|(_, object)| {
+            matches!(object, PdfObject::Stream(stream)
+                if stream.dict.get("Type").and_then(PdfValue::as_name) == Some("ObjStm"))
+        })
+        .map(|(object_ref, _)| *object_ref)
+        .collect();
+    for container in containers {
+        objects.remove(&container);
     }
 
     Ok(())

@@ -27,18 +27,24 @@ fn secret() -> RedactionPlan {
 /// A classic PDF from hand-written object bodies, generations included.
 fn assemble(objects: &[(u32, u16, String)]) -> Vec<u8> {
     let mut output = b"%PDF-1.4\n".to_vec();
-    append_revision(&mut output, objects, None);
+    append_revision(&mut output, objects, &[], "");
     output
 }
 
-/// Appends the objects, a cross-reference section for them and a trailer.
-/// Returns the section's offset, for the next revision's `/Prev`.
+/// Appends the objects, a cross-reference section for them and a trailer
+/// with the `links` (`/Prev`, `/XRefStm`) to other sections. `freed` lists
+/// the numbers the revision deletes, with the generation their next use
+/// would have. Returns the section's offset.
 fn append_revision(
     output: &mut Vec<u8>,
     objects: &[(u32, u16, String)],
-    prev: Option<usize>,
+    freed: &[(u32, u16)],
+    links: &str,
 ) -> usize {
     let mut rows = String::new();
+    for (number, generation) in freed {
+        rows.push_str(&format!("{number} 1\n0000000000 {generation:05} f \n"));
+    }
     for (number, generation, body) in objects {
         rows.push_str(&format!(
             "{number} 1\n{:010} {generation:05} n \n",
@@ -47,10 +53,9 @@ fn append_revision(
         output.extend_from_slice(format!("{number} {generation} obj\n{body}\nendobj\n").as_bytes());
     }
     let start = output.len();
-    let prev = prev.map_or(String::new(), |offset| format!(" /Prev {offset}"));
     output.extend_from_slice(
         format!(
-            "xref\n0 1\n0000000000 65535 f \n{rows}trailer\n<< /Size 20 /Root 1 0 R{prev} >>\nstartxref\n{start}\n%%EOF\n"
+            "xref\n0 1\n0000000000 65535 f \n{rows}trailer\n<< /Size 20 /Root 1 0 R {links} >>\nstartxref\n{start}\n%%EOF\n"
         )
         .as_bytes(),
     );
@@ -182,10 +187,53 @@ fn an_object_with_a_generation_is_found_again() {
     assert!(contains(&redacted.saved, b" 00002 n \n"));
 }
 
-/// Object 4 was deleted and its number used again. Only the newer object is
-/// in the document, so the older one must not travel along in the file.
+/// One line of 24 pt text with its origin at (72, 600).
+fn line(text: &str) -> String {
+    stream(&format!("BT /F1 24 Tf 72 600 Td ({text}) Tj ET"))
+}
+
+/// Object 4 was deleted and its number used again (7.5.4). The redaction
+/// replaces the newer object, and the deleted one, which holds the word too,
+/// must not take its place in the file.
 #[test]
-fn a_superseded_generation_is_not_written() {
+fn a_deleted_object_does_not_return_when_its_number_is_used_again() {
+    for freed_in_between in [false, true] {
+        let mut original = b"%PDF-1.4\n".to_vec();
+        let mut previous = append_revision(
+            &mut original,
+            &[
+                catalog(),
+                pages(),
+                (3, 0, page("4 0 R", "5 0 R")),
+                (4, 0, line("Secret Draft")),
+                (5, 0, font()),
+            ],
+            &[],
+            "",
+        );
+        if freed_in_between {
+            previous = append_revision(
+                &mut original,
+                &[(3, 0, page("[]", "5 0 R"))],
+                &[(4, 1)],
+                &format!("/Prev {previous}"),
+            );
+        }
+        append_revision(
+            &mut original,
+            &[(3, 0, page("4 1 R", "5 0 R")), (4, 1, line("Secret Alpha"))],
+            &[],
+            &format!("/Prev {previous}"),
+        );
+        let redacted = assert_redacted(&original, secret(), "Secret", &["Alpha"]);
+        assert!(!contains(&redacted.saved, b"Draft"));
+    }
+}
+
+/// The free entry of a deleted object has the generation of its next use, one
+/// higher than the object's own. It hides the object all the same (7.5.4).
+#[test]
+fn a_deleted_object_is_not_written() {
     let mut original = b"%PDF-1.4\n".to_vec();
     let first = append_revision(
         &mut original,
@@ -193,29 +241,232 @@ fn a_superseded_generation_is_not_written() {
             catalog(),
             pages(),
             (3, 0, page("4 0 R", "5 0 R")),
-            (4, 0, stream("BT /F1 24 Tf 72 600 Td (Older Draft) Tj ET")),
+            (4, 0, line("Secret Draft")),
             (5, 0, font()),
         ],
-        None,
+        &[],
+        "",
     );
     append_revision(
         &mut original,
+        &[(3, 0, page("6 0 R", "5 0 R")), (6, 0, line("Secret Alpha"))],
+        &[(4, 1)],
+        &format!("/Prev {first}"),
+    );
+    let redacted = assert_redacted(&original, secret(), "Secret", &["Alpha"]);
+    assert!(!contains(&redacted.saved, b"Draft"));
+}
+
+/// Object 7 was deleted, and references to it stayed behind. They are null
+/// (7.3.10): the document still opens and is still redacted.
+#[test]
+fn references_to_a_deleted_object_do_not_refuse_the_document() {
+    let page_with = |contents: &str, resources: &str, extra: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {contents} /Resources << /Font << /F1 5 0 R {resources} >> >> {extra} >>"
+        )
+    };
+    let form = "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R] >> >>";
+    let (_, _, plain) = catalog();
+    for (catalog, page) in [
+        (form, page("4 0 R", "5 0 R")),
+        (&plain, page("[7 0 R 4 0 R]", "5 0 R")),
+        (&plain, page_with("4 0 R", "/F2 7 0 R", "")),
+        (&plain, page_with("4 0 R", "", "/Annots [7 0 R]")),
+        (&plain, page_with("4 0 R", "", "/Annots 7 0 R")),
+    ] {
+        let mut original = b"%PDF-1.4\n".to_vec();
+        let first = append_revision(
+            &mut original,
+            &[
+                (1, 0, catalog.to_string()),
+                pages(),
+                (3, 0, page.clone()),
+                (4, 0, line("Secret Alpha")),
+                (5, 0, font()),
+                (7, 0, "<< /Contents (Secret Draft) >>".to_string()),
+            ],
+            &[],
+            "",
+        );
+        append_revision(&mut original, &[], &[(7, 1)], &format!("/Prev {first}"));
+        let redacted = assert_redacted(&original, secret(), "Secret", &["Alpha"]);
+        assert!(!contains(&redacted.saved, b"Draft"), "{page}");
+        assert!(!contains(&redacted.saved, b"7 0 R"), "{page}");
+    }
+}
+
+/// Dropping a deleted page from `/Kids` would renumber the pages after it.
+#[test]
+fn a_deleted_page_in_the_page_tree_is_an_error() {
+    let mut original = b"%PDF-1.4\n".to_vec();
+    let first = append_revision(
+        &mut original,
         &[
-            (3, 0, page("4 1 R", "5 0 R")),
-            (4, 1, stream("BT /F1 24 Tf 72 600 Td (Newer Text) Tj ET")),
+            catalog(),
+            (
+                2,
+                0,
+                "<< /Type /Pages /Count 2 /Kids [7 0 R 3 0 R] >>".to_string(),
+            ),
+            (3, 0, page("4 0 R", "5 0 R")),
+            (4, 0, line("Secret Alpha")),
+            (5, 0, font()),
+            (7, 0, page("4 0 R", "5 0 R")),
         ],
-        Some(first),
+        &[],
+        "",
     );
-    let saved = PdfDocument::open(&original)
-        .expect("opens")
-        .save()
-        .expect("saves");
-    let reopened = PdfDocument::open(&saved).expect("the saved file opens");
-    assert_eq!(
-        reopened.extract_text(0).expect("extracts").text.trim(),
-        "Newer Text"
+    append_revision(&mut original, &[], &[(7, 1)], &format!("/Prev {first}"));
+    let error = PdfDocument::open(&original)
+        .err()
+        .expect("page 7 0 is gone");
+    assert!(error.to_string().contains("missing object: 7 0"), "{error}");
+}
+
+/// The newest revision decides, not the highest generation.
+#[test]
+fn a_newer_object_with_a_lower_generation_is_the_live_one() {
+    let mut original = b"%PDF-1.4\n".to_vec();
+    let first = append_revision(
+        &mut original,
+        &[
+            catalog(),
+            pages(),
+            (3, 0, page("4 1 R", "5 0 R")),
+            (4, 1, line("Older Draft")),
+            (5, 0, font()),
+        ],
+        &[],
+        "",
     );
-    assert!(!contains(&saved, b"Older Draft"));
+    append_revision(
+        &mut original,
+        &[(3, 0, page("4 0 R", "5 0 R")), (4, 0, line("Secret Alpha"))],
+        &[],
+        &format!("/Prev {first}"),
+    );
+    let redacted = assert_redacted(&original, secret(), "Secret", &["Alpha"]);
+    assert!(!contains(&redacted.saved, b"Draft"));
+}
+
+/// The page asks for `4 0 R`, and the newest revision made that number
+/// `4 1`. The object is missing from the start, not only after a save.
+#[test]
+fn a_reference_to_a_superseded_generation_is_missing_before_a_save() {
+    let mut original = b"%PDF-1.4\n".to_vec();
+    let first = append_revision(
+        &mut original,
+        &[
+            catalog(),
+            pages(),
+            (3, 0, page("4 0 R", "5 0 R")),
+            (4, 0, line("Secret Draft")),
+            (5, 0, font()),
+        ],
+        &[],
+        "",
+    );
+    append_revision(
+        &mut original,
+        &[(4, 1, line("Newer Text"))],
+        &[],
+        &format!("/Prev {first}"),
+    );
+    let error = PdfDocument::open(&original)
+        .and_then(|document| document.extract_text(0))
+        .expect_err("object 4 0 is not in the document");
+    assert!(error.to_string().contains("missing object: 4 0"), "{error}");
+}
+
+/// Appends object 6, an object stream holding `member` as object 7, and
+/// object 8, a cross-reference stream that lists 6, 7 and itself. Returns the
+/// offset of the cross-reference stream.
+fn append_object_stream(output: &mut Vec<u8>, member: &str) -> usize {
+    let container = output.len() as u32;
+    output.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length {} >>\nstream\n7 0 {member}\nendstream\nendobj\n",
+            member.len() + 4
+        )
+        .as_bytes(),
+    );
+    let section = output.len();
+    output.extend_from_slice(
+        b"8 0 obj\n<< /Type /XRef /Size 20 /Index [6 3] /W [1 4 1] /Root 1 0 R /Length 18 >>\nstream\n",
+    );
+    for (kind, field) in [(1u8, container), (2, 6), (1, section as u32)] {
+        output.push(kind);
+        output.extend_from_slice(&field.to_be_bytes());
+        output.push(0);
+    }
+    output.extend_from_slice(b"\nendstream\nendobj\n");
+    section
+}
+
+/// A hybrid-reference file (7.5.8.4) hides the objects of its cross-reference
+/// stream from old readers with free entries, either in the previous section
+/// or in the section that names the stream. Neither deletes the object.
+#[test]
+fn the_free_entries_of_a_hybrid_file_do_not_delete_its_objects() {
+    let objects = [
+        catalog(),
+        pages(),
+        (3, 0, page("4 0 R", "7 0 R")),
+        (4, 0, line("Secret Alpha")),
+    ];
+    for generation in [0, 65535] {
+        let hidden = [(6, generation), (7, generation), (8, generation)];
+
+        let mut previous_section = b"%PDF-1.5\n".to_vec();
+        let first = append_revision(&mut previous_section, &objects, &hidden, "");
+        let section = append_object_stream(&mut previous_section, &font());
+        append_revision(
+            &mut previous_section,
+            &[],
+            &[],
+            &format!("/Prev {first} /XRefStm {section}"),
+        );
+        assert_redacted(&previous_section, secret(), "Secret", &["Alpha"]);
+
+        let mut same_section = b"%PDF-1.5\n".to_vec();
+        let section = append_object_stream(&mut same_section, &font());
+        append_revision(
+            &mut same_section,
+            &objects,
+            &hidden,
+            &format!("/XRefStm {section}"),
+        );
+        assert_redacted(&same_section, secret(), "Secret", &["Alpha"]);
+    }
+}
+
+/// Every object of the object stream has a newer version, so nothing in the
+/// document needs the stream, which still holds the old version.
+#[test]
+fn an_object_stream_of_superseded_objects_is_not_written() {
+    let mut original = b"%PDF-1.5\n".to_vec();
+    let section = append_object_stream(&mut original, "<< /Note (Secret Draft) >>");
+    let first = append_revision(
+        &mut original,
+        &[
+            catalog(),
+            pages(),
+            (3, 0, page("4 0 R", "5 0 R")),
+            (4, 0, line("Secret Alpha")),
+            (5, 0, font()),
+        ],
+        &[],
+        &format!("/XRefStm {section}"),
+    );
+    append_revision(
+        &mut original,
+        &[(7, 0, "<< /Note (Final) >>".to_string())],
+        &[],
+        &format!("/Prev {first}"),
+    );
+    let redacted = assert_redacted(&original, secret(), "Secret", &["Alpha"]);
+    assert!(!contains(&redacted.saved, b"Draft"));
 }
 
 /// Cross-reference stream columns have to hold the largest object number and

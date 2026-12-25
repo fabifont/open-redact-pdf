@@ -18,28 +18,6 @@ pub fn serialize_pdf(file: &PdfFile) -> Vec<u8> {
     }
 }
 
-/// The objects to write: one for each object number, the one with the highest
-/// generation. A number that was deleted and used again gets a higher
-/// generation (ISO 32000-1 §7.5.4), and the parser keeps both objects when an
-/// older revision still lists the first. The cross-reference has one entry for
-/// a number, so the superseded object is unreachable, and writing it would
-/// only carry deleted content along.
-fn live_objects(file: &PdfFile) -> impl Iterator<Item = (ObjectRef, &PdfObject)> {
-    let mut objects = file.objects.iter().peekable();
-    std::iter::from_fn(move || {
-        loop {
-            // The map is ordered by number, then generation.
-            let (object_ref, object) = objects.next()?;
-            let superseded = objects
-                .peek()
-                .is_some_and(|(next, _)| next.object_number == object_ref.object_number);
-            if !superseded {
-                return Some((*object_ref, object));
-            }
-        }
-    })
-}
-
 fn serialize_classic(file: &PdfFile) -> Vec<u8> {
     let mut output = Vec::new();
     output.extend_from_slice(
@@ -47,7 +25,7 @@ fn serialize_classic(file: &PdfFile) -> Vec<u8> {
     );
 
     let mut offsets = BTreeMap::new();
-    for (object_ref, object) in live_objects(file) {
+    for (object_ref, object) in &file.objects {
         let offset = output.len();
         offsets.insert(object_ref.object_number, (offset, object_ref.generation));
         output.extend_from_slice(
@@ -191,12 +169,12 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
     //    any signature-shaped value (see `must_stay_direct`).
     let mut direct: Vec<(ObjectRef, &PdfObject)> = Vec::new();
     let mut compressible: Vec<(ObjectRef, &PdfValue)> = Vec::new();
-    for (object_ref, object) in live_objects(file) {
+    for (object_ref, object) in &file.objects {
         match object {
             PdfObject::Value(value) if object_ref.generation == 0 && !must_stay_direct(value) => {
-                compressible.push((object_ref, value));
+                compressible.push((*object_ref, value));
             }
-            _ => direct.push((object_ref, object)),
+            _ => direct.push((*object_ref, object)),
         }
     }
 
@@ -1121,7 +1099,98 @@ mod tests {
         })
     }
 
+    /// What a later revision does to one object.
+    #[derive(Debug, Clone)]
+    enum Change {
+        Free,
+        /// With the generation it is written under: any, because files with a
+        /// lower one than before exist.
+        Replace(u16, PdfValue),
+    }
+
+    fn any_change() -> impl Strategy<Value = Change> {
+        prop_oneof![
+            Just(Change::Free),
+            (prop_oneof![Just(0u16), Just(1), any::<u16>()], any_value())
+                .prop_map(|(generation, value)| Change::Replace(generation, value)),
+        ]
+    }
+
+    /// Appends a revision with a classic section to a saved file.
+    fn append_changes(saved: &mut Vec<u8>, changes: &BTreeMap<u32, Change>) {
+        let text = String::from_utf8_lossy(saved);
+        let previous = text[text.rfind("startxref").unwrap() + 9..]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        let mut rows = String::new();
+        for (number, change) in changes {
+            match change {
+                Change::Free => write!(rows, "{number} 1\n0000000000 00001 f \n").unwrap(),
+                Change::Replace(generation, value) => {
+                    let offset = saved.len();
+                    write!(rows, "{number} 1\n{offset:010} {generation:05} n \n").unwrap();
+                    let body = serialize_value(value);
+                    saved.extend_from_slice(
+                        format!("{number} {generation} obj\n{body}\nendobj\n").as_bytes(),
+                    );
+                }
+            }
+        }
+        let start = saved.len();
+        saved.extend_from_slice(
+            format!(
+                "xref\n{rows}trailer\n<< /Size 1 /Root 1 0 R /Prev {previous} >>\nstartxref\n{start}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+    }
+
     proptest! {
+        #[test]
+        fn only_the_newest_revision_of_an_object_is_saved_again(
+            file in any_file(),
+            changes in proptest::collection::btree_map(3..40u32, any_change(), 1..12),
+        ) {
+            // Above the document's numbers are the writer's own object streams.
+            let limit = file.max_object_number;
+            let mut changes = changes;
+            changes.retain(|number, _| *number <= limit);
+            let mut original = serialize_pdf(&file);
+            append_changes(&mut original, &changes);
+
+            let mut expected = file.objects.clone();
+            expected.retain(|object_ref, _| !changes.contains_key(&object_ref.object_number));
+            for (number, change) in &changes {
+                if let Change::Replace(generation, value) = change {
+                    expected.insert(
+                        ObjectRef::new(*number, *generation),
+                        PdfObject::Value(value.clone()),
+                    );
+                }
+            }
+            // The random references may point at a freed number, which the
+            // parser turns into null; compare which objects there are, and
+            // the content where nothing was freed.
+            let read = crate::parser::parse_pdf(&original)
+                .map_err(|error| TestCaseError::fail(error.to_string()))?
+                .file;
+            let mut objects = read.objects.clone();
+            objects.retain(|object_ref, _| object_ref.object_number <= limit);
+            prop_assert!(objects.keys().eq(expected.keys()));
+            if !changes.values().any(|change| matches!(change, Change::Free)) {
+                prop_assert_eq!(&objects, &expected);
+            }
+
+            let mut again = crate::parser::parse_pdf(&serialize_pdf(&read))
+                .map_err(|error| TestCaseError::fail(error.to_string()))?
+                .file
+                .objects;
+            again.retain(|object_ref, _| object_ref.object_number <= read.max_object_number);
+            prop_assert_eq!(again, read.objects);
+        }
+
         #[test]
         fn a_saved_file_reads_back_as_the_same_objects(file in any_file()) {
             let saved = serialize_pdf(&file);
