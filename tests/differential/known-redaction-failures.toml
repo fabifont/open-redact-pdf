@@ -136,6 +136,13 @@ search = { ink_left = 1, ink_new = 4 }
 unread = { ink_left = 6 }
 every = { ink_left = 2, ink_new = 2 }
 
+["type0-indirect-widths.pdf"]
+cause = "oracle: Ghostscript reads the codes of the font that is not embedded byte by byte and sets the letters further apart, so ink of a neighbour lies in the box"
+tight = { ink_left = 1, ink_new = 1 }
+loose = { ink_left = 1, ink_new = 1 }
+search = { ink_new = 1 }
+unread = { ink_left = 5, ink_new = 1 }
+
 ["type0-utf16-h.pdf"]
 cause = "oracle: poppler drops one letter and Ghostscript places the font that is not embedded elsewhere"
 tight = { ink_left = 1 }

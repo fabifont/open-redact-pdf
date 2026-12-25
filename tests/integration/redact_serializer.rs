@@ -761,3 +761,73 @@ fn a_key_named_linearized_removes_no_other_object() {
     ]);
     assert_redacted(&typed, secret(), "Secret", &["Alpha"]);
 }
+
+/// Every element of `/W` is a reference (9.7.4.3, 7.3.10). "Secret" in the
+/// advances of Helvetica: 667 + 556 + 500 + 333 + 556 + 278 = 2890, 69.36 pt.
+/// "Alpha" begins after another 278, at 148.03, where poppler puts it; with
+/// the default width of 1000 the box would cover less than half of the word.
+#[test]
+fn indirect_elements_of_the_cid_widths_are_read() {
+    assert_redacted(
+        &fixture("type0-indirect-widths.pdf"),
+        RedactionPlan {
+            targets: vec![rect(0, 73.0, 601.0, 67.36, 12.0)],
+            mode: Some(RedactionMode::Erase),
+            ..Default::default()
+        },
+        "Secret",
+        &["Alpha"],
+    );
+}
+
+/// "AB" in a composite font with this `/W`.
+fn composite(widths: &str) -> Vec<u8> {
+    assemble(&[
+        catalog(),
+        pages(),
+        (3, 0, page("4 0 R", "5 0 R")),
+        (4, 0, stream("BT /F1 10 Tf 72 600 Td <00410042> Tj ET")),
+        (
+            5,
+            0,
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Demo /Encoding /Identity-H /DescendantFonts [6 0 R] >>"
+                .to_string(),
+        ),
+        (
+            6,
+            0,
+            format!("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Demo /W [{widths}] >>"),
+        ),
+    ])
+}
+
+/// CIDs were cut to 16 bits: 65601 set the width of 65, and -1 that of 65535.
+#[test]
+fn a_cid_out_of_range_sets_no_width() {
+    for (widths, advance) in [
+        ("65 [500]", 5.0),
+        ("65 [500] 65601 [900]", 5.0),
+        ("65 [500] 65601 65601 900", 5.0),
+        ("65 [500] 65535 [1 900 900]", 5.0),
+        ("65 [500] 9223372036854775807 [900 900]", 5.0),
+        ("-3 70 500", 5.0),
+        ("-9223372036854775808 9223372036854775807 500", 5.0),
+        ("70 60 500", 10.0),
+    ] {
+        let document = PdfDocument::open(&composite(widths)).expect("opens");
+        let glyphs = document.page_glyphs(0).expect(widths);
+        let left = |index: usize| {
+            glyphs[index]
+                .quad
+                .points
+                .iter()
+                .map(|point| point.x)
+                .fold(f64::INFINITY, f64::min)
+        };
+        assert!((left(1) - left(0) - advance).abs() < 1e-9, "{widths}");
+    }
+    for widths in ["65 [500 7 0 R]", "7 0 R [500]", "65 70 7 0 R", "65 [(x)]"] {
+        let document = PdfDocument::open(&composite(widths)).expect("opens");
+        assert!(document.page_glyphs(0).is_err(), "{widths}");
+    }
+}

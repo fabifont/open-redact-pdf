@@ -18,6 +18,10 @@
 //   dictionary and a hint stream (Annex F). /L is the length before an update
 //   that never happened to this file, so readers ignore the hints, which are
 //   placeholder text; /H is the true place of the stream.
+// - type0-indirect-widths.pdf: "Secret Alpha" at (72, 600) in a composite font
+//   with the advances of Helvetica. Every element of its /W is a reference:
+//   the CIDs, the inner array and what is in it, and all three numbers of a
+//   range. /DW is 1000, so a width that is missed moves "Alpha".
 import fs from "node:fs";
 import path from "node:path";
 
@@ -146,6 +150,68 @@ export default function ({ writeFixture, basePageObjects }) {
       page(4),
       { id: 4, stream: { dict: {}, data: text } },
       font(5, "/Helvetica"),
+    ],
+    trailer: { Root: { ref: [1, 0] } },
+  });
+
+  // Helvetica: S 667, a and e and p and h 556, c 500, r 333, t and space 278,
+  // A 667, l 222.
+  writeFixture("type0-indirect-widths.pdf", {
+    objects: [
+      catalog,
+      pages,
+      page(4),
+      {
+        id: 4,
+        stream: {
+          dict: {},
+          data: `BT\n/F1 24 Tf\n72 600 Td\n<${[..."Secret Alpha"]
+            .map((letter) => letter.charCodeAt(0).toString(16).padStart(4, "0"))
+            .join("")}> Tj\nET\n`,
+        },
+      },
+      {
+        id: 5,
+        value: {
+          Type: "/Font",
+          Subtype: "/Type0",
+          BaseFont: "/DemoCIDFont",
+          Encoding: "/Identity-H",
+          DescendantFonts: [{ ref: [6, 0] }],
+          ToUnicode: { ref: [7, 0] },
+        },
+      },
+      {
+        id: 6,
+        value: {
+          Type: "/Font",
+          Subtype: "/CIDFontType2",
+          BaseFont: "/DemoCIDFont",
+          CIDSystemInfo: { Registry: "Adobe", Ordering: "Identity", Supplement: 0 },
+          DW: 1000,
+          // 32 [278]  65 83 667  97 [556 556 500 556 556 278 556 556]
+          // 108 [222]  112 [556 556 333 500 278]
+          W: [10, 11, 12, 13, 14, 15, 16, 17, 18, 19].map((id) => ({ ref: [id, 0] })).concat([{ ref: [20, 0] }]),
+        },
+      },
+      {
+        id: 7,
+        stream: { dict: {}, data: "begincmap\n1 beginbfrange\n<0020> <007E> <0020>\nendbfrange\nendcmap\n" },
+      },
+      { id: 10, value: 32 },
+      { id: 11, value: [{ ref: [21, 0] }] },
+      { id: 12, value: 65 },
+      { id: 13, value: 83 },
+      { id: 14, value: 667 },
+      { id: 15, value: 97 },
+      { id: 16, value: [22, 22, 23, 22, 22, 21, 22, 22].map((id) => ({ ref: [id, 0] })) },
+      { id: 17, value: 108 },
+      { id: 18, value: [222] },
+      { id: 19, value: 112 },
+      { id: 20, value: [{ ref: [22, 0] }, 556, 333, { ref: [23, 0] }, { ref: [21, 0] }] },
+      { id: 21, value: 278 },
+      { id: 22, value: 556 },
+      { id: 23, value: 500 },
     ],
     trailer: { Root: { ref: [1, 0] } },
   });
