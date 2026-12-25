@@ -1083,25 +1083,17 @@ impl<'a> Cursor<'a> {
             if is_delimiter(byte) || is_whitespace(byte) {
                 break;
             }
-            if byte == b'#' {
-                let high =
-                    self.bytes.get(self.position + 1).copied().ok_or_else(|| {
-                        PdfError::Parse("truncated #XX escape in name".to_string())
-                    })?;
-                let low =
-                    self.bytes.get(self.position + 2).copied().ok_or_else(|| {
-                        PdfError::Parse("truncated #XX escape in name".to_string())
-                    })?;
-                let decoded = u8::from_str_radix(&format!("{}{}", high as char, low as char), 16)
-                    .map_err(|_| {
-                    PdfError::Parse("invalid #XX hex escape in name".to_string())
-                })?;
-                raw.push(decoded);
-                self.position += 3;
-            } else {
-                raw.push(byte);
-                self.position += 1;
-            }
+            // Renderers take a `#` without two hex digits as it stands, and
+            // the content-stream parser reads names the same way.
+            let digit = |offset: usize| {
+                let byte = *self.bytes.get(self.position + offset)?;
+                Some((byte as char).to_digit(16)? as u8)
+            };
+            let escaped = (byte == b'#')
+                .then(|| Some(16 * digit(1)? + digit(2)?))
+                .flatten();
+            raw.push(escaped.unwrap_or(byte));
+            self.position += if escaped.is_some() { 3 } else { 1 };
         }
         Ok(PdfValue::Name(decode_name(&raw)))
     }
@@ -2540,5 +2532,22 @@ mod tests {
             }
             other => panic!("expected Unsupported, got {other:?}"),
         }
+    }
+
+    /// The same names as in the content-stream parser's test, so a resource
+    /// and the operator that uses it can never read one name as two.
+    #[test]
+    fn a_hash_that_is_no_escape_stays_in_the_name() {
+        let name = |source: &str| {
+            let mut parser = super::Cursor::new(source.as_bytes(), 0);
+            let value = parser.parse_name().expect("should parse");
+            value.as_name().expect("a name").to_string()
+        };
+        assert_eq!(name("/A#42 "), "AB");
+        assert_eq!(name("/A#4a "), "AJ");
+        assert_eq!(name("/A#G1 "), "A#G1");
+        assert_eq!(name("/A#4 "), "A#4");
+        assert_eq!(name("/A#"), "A#");
+        assert_eq!(name("/A#+4 "), "A#+4");
     }
 }
