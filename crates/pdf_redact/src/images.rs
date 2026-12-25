@@ -9,7 +9,7 @@ use crate::image_mask::ImagePixelRect;
 use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, write_page_resources_inline};
 use crate::redact::ApplyReport;
 use pdf_content::{Operation, parse_page_contents};
-use pdf_graphics::{Color, Matrix, Rect, StateStack};
+use pdf_graphics::{Color, Matrix, Point, Rect, StateStack};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue,
@@ -634,7 +634,7 @@ pub(crate) fn preflight_image_support(
 #[derive(Debug)]
 enum ImageOverlap {
     Full,
-    /// The covered pixels.
+    /// The covered pixels, as rectangles that can overlap each other.
     Partial(Vec<ImagePixelRect>),
     /// Geometry can't be computed (degenerate CTM, unreadable dict).
     /// Caller falls back to whole-invocation neutralization. An overlap
@@ -671,13 +671,6 @@ fn compute_image_pixel_rect(
         return ImageOverlap::Unsupported;
     };
 
-    // Aggregate the union of all target hits in unit-square (u, v) space.
-    // Targets that don't overlap the image quad are skipped.
-    let mut u_min = f64::INFINITY;
-    let mut u_max = f64::NEG_INFINITY;
-    let mut v_min = f64::INFINITY;
-    let mut v_max = f64::NEG_INFINITY;
-
     let image_quad = Rect {
         x: 0.0,
         y: 0.0,
@@ -686,109 +679,162 @@ fn compute_image_pixel_rect(
     }
     .to_quad()
     .transform(total_transform);
-    let image_rect = image_quad.bounding_rect();
 
-    for target in targets {
-        if !target.intersects_quad(&image_quad) {
+    // Each quad covers pixels of its own: two boxes in opposite corners say
+    // nothing about what lies between them.
+    let mut rects = Vec::new();
+    let mut covers = Vec::new();
+    for quad in targets.iter().flat_map(|target| &target.quads) {
+        if !quad.intersects_quad(&image_quad) {
             continue;
         }
-        for quad in &target.quads {
-            // Clip target quad to the image bounding rect (page-space
-            // AABB), then map all four corners back to (u, v).
-            let target_rect = quad.bounding_rect();
-            let clipped = match clip_rect(image_rect, target_rect) {
-                Some(rect) => rect,
-                None => continue,
-            };
-            for corner in clipped.to_quad().points {
-                let p = inverse.transform_point(corner);
-                u_min = u_min.min(p.x);
-                u_max = u_max.max(p.x);
-                v_min = v_min.min(p.y);
-                v_max = v_max.max(p.y);
+        let corners = quad.points.map(|corner| inverse.transform_point(corner));
+        if !corners.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+            return ImageOverlap::Unsupported;
+        }
+        covers.extend(push_covered_pixels(&corners, width, height, &mut rects));
+    }
+    if rects.is_empty() {
+        return ImageOverlap::Unsupported;
+    }
+    if cover_unit_square(&covers) {
+        return ImageOverlap::Full;
+    }
+    ImageOverlap::Partial(rects)
+}
+
+/// Adds to `rects` the pixels of the part of the unit square inside
+/// `corners`, a quad in image space, rounded outward.
+///
+/// A part whose sides run along the pixel grid gives one rectangle and is
+/// returned as it was before rounding. Any other one gives a rectangle for
+/// each row of pixels it reaches.
+fn push_covered_pixels(
+    corners: &[Point],
+    width: u32,
+    height: u32,
+    rects: &mut Vec<ImagePixelRect>,
+) -> Option<Rect> {
+    let mut part = clip_to_band(corners, |p| p.x, 0.0, 1.0);
+    part = clip_to_band(&part, |p| p.y, 0.0, 1.0);
+    if part.is_empty() {
+        // The quads touch, but by less than the arithmetic can hold. The
+        // nearest pixels are masked: masking nothing would be a silent
+        // non-redaction.
+        part = corners
+            .iter()
+            .map(|p| Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0)))
+            .collect();
+    }
+    let (left, right) = extent(&part, |p| p.x);
+    let (bottom, top) = extent(&part, |p| p.y);
+    let on = |value: f64, a: f64, b: f64| (value - a).abs() < 1e-6 || (value - b).abs() < 1e-6;
+    let along_the_grid = part
+        .iter()
+        .all(|p| on(p.x, left, right) && on(p.y, bottom, top));
+
+    // PDF is Y-up and an image Y-down: row 0 is at y = 1.
+    let (first_row, rows) = pixel_span(1.0 - top, 1.0 - bottom, height);
+    if along_the_grid {
+        let (x, w) = pixel_span(left, right, width);
+        rects.push(ImagePixelRect {
+            x,
+            y: first_row,
+            w,
+            h: rows,
+        });
+        return Some(Rect {
+            x: left,
+            y: bottom,
+            width: right - left,
+            height: top - bottom,
+        });
+    }
+    for row in first_row..first_row + rows {
+        let edge = |row: u32| 1.0 - f64::from(row) / f64::from(height);
+        let slice = clip_to_band(&part, |p| p.y, edge(row + 1), edge(row));
+        if !slice.is_empty() {
+            let (left, right) = extent(&slice, |p| p.x);
+            let (x, w) = pixel_span(left, right, width);
+            rects.push(ImagePixelRect { x, y: row, w, h: 1 });
+        }
+    }
+    None
+}
+
+/// The pixels of a line of `count` that the part `from..to` of the unit
+/// interval reaches into, as start and length. At least one: a target that
+/// grazes an image still masks what it touched, and never the whole image.
+fn pixel_span(from: f64, to: f64, count: u32) -> (u32, u32) {
+    let first = ((from * f64::from(count)).floor().max(0.0) as u32).min(count - 1);
+    let end = ((to * f64::from(count)).ceil().max(0.0) as u32).clamp(first + 1, count);
+    (first, end - first)
+}
+
+fn extent(points: &[Point], axis: impl Fn(&Point) -> f64) -> (f64, f64) {
+    points
+        .iter()
+        .map(axis)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), value| {
+            (low.min(value), high.max(value))
+        })
+}
+
+/// The part of a polygon where `axis` lies between `low` and `high`
+/// (Sutherland and Hodgman).
+fn clip_to_band(
+    polygon: &[Point],
+    axis: impl Fn(&Point) -> f64,
+    low: f64,
+    high: f64,
+) -> Vec<Point> {
+    let mut output = polygon.to_vec();
+    for (bound, sign) in [(low, 1.0), (high, -1.0)] {
+        let input = std::mem::take(&mut output);
+        for (index, point) in input.iter().enumerate() {
+            let previous = &input[(index + input.len() - 1) % input.len()];
+            let (here, before) = (
+                sign * (axis(point) - bound),
+                sign * (axis(previous) - bound),
+            );
+            if (here < 0.0) != (before < 0.0) {
+                let t = before / (before - here);
+                output.push(Point::new(
+                    previous.x + t * (point.x - previous.x),
+                    previous.y + t * (point.y - previous.y),
+                ));
+            }
+            if here >= 0.0 {
+                output.push(*point);
             }
         }
     }
-
-    // Both axes are checked: a mapping that overflows one of them and
-    // not the other is still geometry nobody computed, and the widening
-    // below would otherwise turn an unset or NaN span into a mask.
-    if !u_min.is_finite() || !u_max.is_finite() || !v_min.is_finite() || !v_max.is_finite() {
-        return ImageOverlap::Unsupported;
-    }
-
-    let u_lo = u_min.clamp(0.0, 1.0);
-    let u_hi = u_max.clamp(0.0, 1.0);
-    let v_lo = v_min.clamp(0.0, 1.0);
-    let v_hi = v_max.clamp(0.0, 1.0);
-
-    // Full cover: target AABB contains the entire unit square. Asked
-    // before the span is widened below, so a cover is still recognised
-    // as one and reads no samples.
-    let full_cover = u_lo <= 1e-6 && u_hi >= 1.0 - 1e-6 && v_lo <= 1e-6 && v_hi >= 1.0 - 1e-6;
-    if full_cover {
-        return ImageOverlap::Full;
-    }
-
-    // A target that intersected the image quad but collapses to a
-    // zero-width or zero-height span in unit space still masks a minimal
-    // region rather than costing the image its samples. Over-redacting
-    // by under a pixel is safe; dropping a whole scan because a target
-    // grazed its edge is not, and masking nothing would be a silent
-    // non-redaction.
-    let u_hi = if u_hi <= u_lo + 1e-9 {
-        (u_lo + 1e-9).min(1.0)
-    } else {
-        u_hi
-    };
-    let v_hi = if v_hi <= v_lo + 1e-9 {
-        (v_lo + 1e-9).min(1.0)
-    } else {
-        v_hi
-    };
-
-    // PDF Y-up → image Y-down: top of image = v=1, bottom = v=0.
-    let x_min = (u_lo * width as f64).floor().clamp(0.0, width as f64) as u32;
-    let x_max = (u_hi * width as f64).ceil().clamp(0.0, width as f64) as u32;
-    let y_min = ((1.0 - v_hi) * height as f64)
-        .floor()
-        .clamp(0.0, height as f64) as u32;
-    let y_max = ((1.0 - v_lo) * height as f64)
-        .ceil()
-        .clamp(0.0, height as f64) as u32;
-
-    // The same floor is applied to the integer span: a rect that rounds
-    // to nothing, including one pinned against the far edge, still
-    // covers one pixel. The checked conversion above is what makes
-    // `width` and `height` at least 1 here, so the subtraction cannot
-    // underflow and every bound stays inside the sample buffer.
-    let x_min = x_min.min(width - 1);
-    let x_max = x_max.max(x_min + 1).min(width);
-    let y_min = y_min.min(height - 1);
-    let y_max = y_max.max(y_min + 1).min(height);
-
-    ImageOverlap::Partial(vec![ImagePixelRect {
-        x: x_min,
-        y: y_min,
-        w: x_max - x_min,
-        h: y_max - y_min,
-    }])
+    output
 }
 
-fn clip_rect(a: Rect, b: Rect) -> Option<Rect> {
-    let x = a.x.max(b.x);
-    let y = a.y.max(b.y);
-    let max_x = a.max_x().min(b.max_x());
-    let max_y = a.max_y().min(b.max_y());
-    if max_x <= x || max_y <= y {
-        return None;
-    }
-    Some(Rect {
-        x,
-        y,
-        width: max_x - x,
-        height: max_y - y,
-    })
+/// Whether the rectangles together leave nothing of the unit square out.
+///
+/// The lower left corner of a part left out lies at the left edge of the
+/// square or the right edge of a rectangle, and at the lower edge of the
+/// square or the upper edge of a rectangle. So it is enough to test the
+/// points next to those corners.
+fn cover_unit_square(rects: &[Rect]) -> bool {
+    const NUDGE: f64 = 1e-6;
+    let is_covered = |x: f64, y: f64| {
+        x >= 1.0
+            || y >= 1.0
+            || rects
+                .iter()
+                .any(|rect| rect.x <= x && x <= rect.max_x() && rect.y <= y && y <= rect.max_y())
+    };
+    let corner = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    };
+    let edges = || rects.iter().chain([&corner]);
+    edges().all(|right| edges().all(|top| is_covered(right.max_x() + NUDGE, top.max_y() + NUDGE)))
 }
 
 /// The image step of one page: drops the images a target covers and masks
@@ -942,7 +988,7 @@ mod tests {
     use super::{ImageOverlap, compute_image_pixel_rect, rescale_rect};
     use crate::image_mask::ImagePixelRect;
     use crate::test_targets::target;
-    use pdf_graphics::{Matrix, Rect};
+    use pdf_graphics::{Matrix, Point, Quad, Rect};
     use pdf_objects::{PdfDictionary, PdfValue};
 
     /// The placement of the shared partial-image fixture: a 32x32 image
@@ -1125,6 +1171,93 @@ mod tests {
             }
             other => panic!("a rotated corner overlap should mask, got {other:?}"),
         }
+    }
+
+    /// The pixels of a 32x32 image that `overlap` masks, row by row.
+    fn masked_pixels(overlap: ImageOverlap) -> Vec<(u32, u32)> {
+        let ImageOverlap::Partial(rects) = overlap else {
+            panic!("expected a partial overlap, got {overlap:?}");
+        };
+        (0..32)
+            .flat_map(|y| (0..32).map(move |x| (x, y)))
+            .filter(|(x, y)| {
+                rects.iter().any(|rect| {
+                    (rect.x..rect.x + rect.w).contains(x) && (rect.y..rect.y + rect.h).contains(y)
+                })
+            })
+            .collect()
+    }
+
+    fn page_rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn two_targets_do_not_mask_what_lies_between_them() {
+        // Just under two pixels square each, so that rounding cannot take a
+        // third: lower left and upper right corner.
+        let low = target(vec![page_rect(72.0, 600.0, 9.9, 9.9).to_quad()]);
+        let high = target(vec![page_rect(222.1, 750.1, 9.9, 9.9).to_quad()]);
+        let overlap =
+            compute_image_pixel_rect(&image_dimensions(32, 32), image_placement(), &[&low, &high]);
+        let expected = [
+            (30, 0),
+            (31, 0),
+            (30, 1),
+            (31, 1),
+            (0, 30),
+            (1, 30),
+            (0, 31),
+            (1, 31),
+        ];
+        assert_eq!(masked_pixels(overlap), expected);
+    }
+
+    #[test]
+    fn two_targets_that_cover_an_image_together_drop_it() {
+        // The lower one ends at row 12, the upper one starts there.
+        let low = target(vec![page_rect(70.0, 590.0, 170.0, 110.0).to_quad()]);
+        let high = target(vec![page_rect(70.0, 700.0, 170.0, 70.0).to_quad()]);
+        let dimensions = image_dimensions(32, 32);
+        let both = compute_image_pixel_rect(&dimensions, image_placement(), &[&low, &high]);
+        assert!(matches!(both, ImageOverlap::Full), "{both:?}");
+        let one = compute_image_pixel_rect(&dimensions, image_placement(), &[&low]);
+        assert_eq!(masked_pixels(one).len(), 32 * 20);
+        // One sample is masked, not dropped, when a part of it is covered.
+        let one = compute_image_pixel_rect(&image_dimensions(1, 1), image_placement(), &[&low]);
+        assert!(matches!(one, ImageOverlap::Partial(_)), "{one:?}");
+    }
+
+    #[test]
+    fn a_slanted_target_masks_the_pixels_under_it() {
+        // A square standing on its corner in the middle of the image, from
+        // pixel 8 to pixel 24 both ways. In the row k steps from its corner
+        // it is 2k + 2 pixels wide at the wider edge, less a hundredth of a
+        // point, so that rounding cannot take one more.
+        let (x, y, reach) = (152.0, 680.0, 39.99);
+        let diamond = Quad {
+            points: [
+                Point::new(x, y - reach),
+                Point::new(x + reach, y),
+                Point::new(x, y + reach),
+                Point::new(x - reach, y),
+            ],
+        };
+        let hit = target(vec![diamond]);
+        let overlap =
+            compute_image_pixel_rect(&image_dimensions(32, 32), image_placement(), &[&hit]);
+        let expected: Vec<(u32, u32)> = (8..24)
+            .flat_map(|row: u32| {
+                let half = if row < 16 { row - 7 } else { 24 - row };
+                (16 - half..16 + half).map(move |x| (x, row))
+            })
+            .collect();
+        assert_eq!(masked_pixels(overlap), expected);
     }
 
     #[test]
