@@ -184,7 +184,7 @@ fn build_visual_display(glyphs: &[Glyph]) -> VisualDisplay {
             display_chars.push('\n');
             display_to_glyph.push(None);
         }
-        // (end of the previous glyph along the baseline, its bbox height).
+        // (pen position after the previous glyph, its bbox height).
         let mut previous: Option<(f64, f64)> = None;
         for glyph_index in &line.indices {
             let glyph = &glyphs[*glyph_index];
@@ -201,7 +201,7 @@ fn build_visual_display(glyphs: &[Glyph]) -> VisualDisplay {
             display_chars.push(glyph.text);
             display_to_glyph.push(Some(*glyph_index));
             glyph_lines[*glyph_index] = Some(line_index as u32);
-            previous = Some((along_end, glyph.bbox.height));
+            previous = Some((along_end + glyph.trailing_gap, glyph.bbox.height));
         }
     }
     VisualDisplay {
@@ -229,7 +229,7 @@ struct LineCluster {
 
 fn build_visual_lines(glyphs: &[Glyph]) -> Vec<LineCluster> {
     let mut indices = (0..glyphs.len())
-        .filter(|i| glyphs[*i].visible)
+        .filter(|i| glyphs[*i].visible && glyphs[*i].has_text)
         .collect::<Vec<_>>();
     // Deterministic sort: primary perpendicular coordinate descending,
     // secondary along-baseline start ascending, with no threshold-based

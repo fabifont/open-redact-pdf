@@ -429,23 +429,29 @@ struct MatchRun {
     along_end: f64,
     perp_start: f64,
     perp_end: f64,
+    /// Furthest pen position the run reached: past `along_end` by the last
+    /// glyph's `trailing_gap`. Decides whether the next glyph continues the
+    /// run, and is not part of the quad.
+    pen_end: f64,
 }
 
 impl MatchRun {
-    fn new(along: (f64, f64), perp: (f64, f64)) -> Self {
+    fn new(along: (f64, f64), perp: (f64, f64), trailing_gap: f64) -> Self {
         Self {
             along_start: along.0,
             along_end: along.1,
             perp_start: perp.0,
             perp_end: perp.1,
+            pen_end: along.1 + trailing_gap,
         }
     }
 
-    fn extend(&mut self, along: (f64, f64), perp: (f64, f64)) {
+    fn extend(&mut self, along: (f64, f64), perp: (f64, f64), trailing_gap: f64) {
         self.along_start = self.along_start.min(along.0);
         self.along_end = self.along_end.max(along.1);
         self.perp_start = self.perp_start.min(perp.0);
         self.perp_end = self.perp_end.max(perp.1);
+        self.pen_end = self.pen_end.max(along.1 + trailing_gap);
     }
 
     /// Whether a glyph starting at `along.0` continues this run or begins
@@ -457,7 +463,7 @@ impl MatchRun {
         let height = (self.perp_end - self.perp_start)
             .min(perp.1 - perp.0)
             .max(1.0);
-        along.0 - self.along_end <= height * MATCH_GAP_HEIGHT_RATIO
+        along.0 - self.pen_end <= height * MATCH_GAP_HEIGHT_RATIO
     }
 
     /// The run's four corners, back in page space, walked so the first
@@ -545,12 +551,14 @@ fn coalesce_match_quads(page: &ExtractedPageText, glyph_indices: &[usize]) -> Ve
             let along = glyph_along_extent(glyph, dir);
             let perp = glyph_perp_extent(glyph, dir);
             match run.as_mut() {
-                Some(current) if current.continues(along, perp) => current.extend(along, perp),
+                Some(current) if current.continues(along, perp) => {
+                    current.extend(along, perp, glyph.trailing_gap)
+                }
                 Some(current) => {
                     quads.push(current.to_quad(dir));
-                    run = Some(MatchRun::new(along, perp));
+                    run = Some(MatchRun::new(along, perp, glyph.trailing_gap));
                 }
-                None => run = Some(MatchRun::new(along, perp)),
+                None => run = Some(MatchRun::new(along, perp, glyph.trailing_gap)),
             }
         }
         if let Some(current) = run {

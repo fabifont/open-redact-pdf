@@ -278,7 +278,11 @@ impl PdfDocument {
             .glyphs
             .iter()
             .map(|glyph| GlyphInfo {
-                text: glyph.text.to_string(),
+                text: if glyph.has_text {
+                    glyph.text.to_string()
+                } else {
+                    String::new()
+                },
                 bbox: glyph.bbox,
                 quad: glyph.quad,
                 visible: glyph.visible,

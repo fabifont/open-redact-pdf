@@ -1,6 +1,8 @@
 //! Types shared by the interpreter, the visual display and search, and by
 //! the crates that consume extraction.
 
+use std::sync::Arc;
+
 use pdf_graphics::{Quad, Rect};
 use pdf_objects::ObjectRef;
 use serde::{Deserialize, Serialize};
@@ -56,11 +58,24 @@ pub enum GlyphLocation {
     },
 }
 
+/// Where a glyph was drawn from: the operation index of each `Do` between
+/// the page's content stream and the stream the glyph's own
+/// `operation_index` counts in, outermost first. Empty for a glyph the
+/// page draws itself. It tells two placements of one Form apart, which
+/// `Glyph::source_form` cannot.
+pub type InvocationPath = Arc<[usize]>;
+
 #[derive(Debug, Clone)]
 pub struct Glyph {
     pub text: char,
     pub bbox: Rect,
+    /// The glyph's layout box, which is what callers see and what line
+    /// clustering and search measure.
     pub quad: Quad,
+    /// The region redaction tests against the targets. Equal to `quad` for
+    /// every glyph today; it is its own field so the removal test can cover
+    /// more than the layout box without moving a search highlight.
+    pub selection: Quad,
     pub operation_index: usize,
     pub location: GlyphLocation,
     /// False when the glyph was rendered with Tr=3 (invisible mode).
@@ -70,6 +85,20 @@ pub struct Glyph {
     /// Raw advance width in 1/1000 em font units. Used by kern-compensating
     /// redaction modes to preserve text positioning after byte removal.
     pub width_units: f64,
+    /// The pen movement this glyph is worth in a `TJ` array, in 1/1000 em:
+    /// the number a kern-compensating mode negates to hold the glyph's
+    /// place. Equal to `width_units` today, so character and word spacing
+    /// are not in it yet.
+    pub advance_units: f64,
+    /// Page-space distance along the advance direction from the end of
+    /// `quad` to the next pen position. Zero today, because `quad` still
+    /// spans the character and word spacing that follow the glyph.
+    pub trailing_gap: f64,
+    /// False when the code decodes to no character at all. Such a glyph
+    /// still draws and still has to be removable, but `text` is then
+    /// meaningless and display and search leave it out. Always true today:
+    /// the interpreter does not emit a glyph for such a code yet.
+    pub has_text: bool,
     /// When `Some`, the glyph originated inside a Form XObject invoked by
     /// `Do` on the page's content stream. `operation_index` and `location`
     /// then refer to positions inside that Form's content stream, not the
@@ -77,6 +106,9 @@ pub struct Glyph {
     /// corresponding Form object, decode its stream, and mutate the
     /// operations of the *Form*, not the page.
     pub source_form: Option<ObjectRef>,
+    /// Not recorded yet: empty for every glyph, including one drawn by a
+    /// Form, so nothing may read it before the interpreter fills it in.
+    pub invocation: InvocationPath,
 }
 
 /// Which of the two orders an extraction call reports.

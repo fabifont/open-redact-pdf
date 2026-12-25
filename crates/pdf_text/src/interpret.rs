@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::display::PendingTextItem;
 use crate::font::scope::{ExtGStateFontMap, load_fonts};
 use crate::font::{LoadedFont, decode_font_glyphs, resolved_entry};
-use crate::text::{ExtractedPageText, Glyph, GlyphLocation};
+use crate::text::{ExtractedPageText, Glyph, GlyphLocation, InvocationPath};
 use pdf_content::{Operation, ParsedPageContent, parse_content_stream, parse_page_contents};
 use pdf_graphics::{Matrix, Rect, StateStack};
 use pdf_objects::document::get_stream;
@@ -463,6 +463,9 @@ struct TextContext {
     /// their `source_form` field so downstream consumers (redact, in
     /// particular) can identify which stream holds the glyph's bytes.
     current_form: Option<ObjectRef>,
+    /// The `Do` path every glyph pushed now would carry. Never extended
+    /// yet, so it stays empty inside a Form too.
+    invocation: InvocationPath,
 }
 
 impl TextContext {
@@ -474,6 +477,7 @@ impl TextContext {
             glyphs: Vec::new(),
             pending_line_break: false,
             current_form: None,
+            invocation: InvocationPath::default(),
         }
     }
 }
@@ -540,6 +544,7 @@ fn show_text(
                 text: character,
                 bbox,
                 quad,
+                selection: quad,
                 operation_index,
                 source_form: context.current_form,
                 location: match show_operand {
@@ -560,6 +565,10 @@ fn show_text(
                 },
                 visible,
                 width_units: decoded.width_units,
+                advance_units: decoded.width_units,
+                trailing_gap: 0.0,
+                has_text: true,
+                invocation: context.invocation.clone(),
             });
             if visible {
                 context.text.push(character);

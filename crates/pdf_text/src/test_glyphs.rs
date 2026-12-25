@@ -1,6 +1,6 @@
 //! Hand-built glyphs and pages for the unit tests of this crate.
 
-use crate::text::{ExtractedPageText, Glyph, GlyphLocation};
+use crate::text::{ExtractedPageText, Glyph, GlyphLocation, InvocationPath};
 use pdf_graphics::{Matrix, Point, Quad, Rect};
 
 pub(crate) fn make_glyph(text: char, x: f64, y: f64) -> Glyph {
@@ -18,6 +18,7 @@ pub(crate) fn make_glyph_with_height(text: char, x: f64, y: f64, height: f64) ->
         text,
         bbox: rect,
         quad: rect.to_quad(),
+        selection: rect.to_quad(),
         operation_index: 0,
         location: GlyphLocation::Direct {
             operand_index: 0,
@@ -26,7 +27,11 @@ pub(crate) fn make_glyph_with_height(text: char, x: f64, y: f64, height: f64) ->
         },
         visible: true,
         width_units: 600.0,
+        advance_units: 600.0,
+        trailing_gap: 0.0,
+        has_text: true,
         source_form: None,
+        invocation: InvocationPath::default(),
     }
 }
 
@@ -58,6 +63,7 @@ pub(crate) fn make_rotated_glyph(text: char, column: f64, along: f64) -> Glyph {
     let mut glyph = make_glyph(text, 0.0, 0.0);
     glyph.bbox = quad.bounding_rect();
     glyph.quad = quad;
+    glyph.selection = quad;
     glyph
 }
 
@@ -79,6 +85,7 @@ pub(crate) fn make_transformed_glyph(text: char, along: f64, text_to_page: Matri
     let mut glyph = make_glyph(text, 0.0, 0.0);
     glyph.bbox = quad.bounding_rect();
     glyph.quad = quad;
+    glyph.selection = quad;
     glyph
 }
 

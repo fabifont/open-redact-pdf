@@ -16,7 +16,7 @@ pub(crate) struct GlyphByteRef {
     pub(crate) element_index: Option<usize>,
     pub(crate) byte_start: usize,
     pub(crate) byte_end: usize,
-    pub(crate) width_units: f64,
+    pub(crate) advance_units: f64,
 }
 
 pub(crate) fn collect_glyph_removals(
@@ -27,7 +27,7 @@ pub(crate) fn collect_glyph_removals(
     for glyph in glyphs {
         if targets
             .iter()
-            .any(|target| target.intersects_quad(&glyph.quad))
+            .any(|target| target.intersects_quad(&glyph.selection))
         {
             let entry = output.entry(glyph.operation_index).or_default();
             match glyph.location {
@@ -40,7 +40,7 @@ pub(crate) fn collect_glyph_removals(
                     element_index: None,
                     byte_start,
                     byte_end,
-                    width_units: glyph.width_units,
+                    advance_units: glyph.advance_units,
                 }),
                 GlyphLocation::Array {
                     operand_index,
@@ -52,7 +52,7 @@ pub(crate) fn collect_glyph_removals(
                     element_index: Some(element_index),
                     byte_start,
                     byte_end,
-                    width_units: glyph.width_units,
+                    advance_units: glyph.advance_units,
                 }),
             }
         }
@@ -102,7 +102,7 @@ pub(crate) fn rewrite_text_operations(
                     glyph_starts
                         .entry(entry.operand_index)
                         .or_default()
-                        .insert(entry.byte_start, entry.width_units);
+                        .insert(entry.byte_start, entry.advance_units);
                 }
             }
 
@@ -150,7 +150,7 @@ pub(crate) fn rewrite_text_operations(
                     element_glyph_starts
                         .entry((entry.operand_index, el))
                         .or_default()
-                        .insert(entry.byte_start, entry.width_units);
+                        .insert(entry.byte_start, entry.advance_units);
                 }
             }
 
@@ -223,7 +223,7 @@ fn remove_bytes_from_string(string: &mut PdfString, bytes: &BTreeSet<usize>) -> 
 
 /// Builds a TJ-style array from a string with some bytes removed and kern
 /// compensation inserted. `glyph_starts` maps each removed glyph's
-/// `byte_start` to its `width_units` (deduped so multi-char glyphs count once).
+/// `byte_start` to its `advance_units` (deduped so multi-char glyphs count once).
 fn build_compensated_array(
     string: &PdfString,
     removed_indices: &BTreeSet<usize>,
