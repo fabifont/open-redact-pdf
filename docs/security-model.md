@@ -22,7 +22,7 @@ Placeholder labels follow the same rule. In `redact` mode a label may be stamped
 
 ## Current guarantees
 
-- Text glyphs a target touches are removed from rewritten text-showing operators. "Touches" ignores the outer 5% of the advance at either end of a glyph, and the caller can ask for more overlap with `minGlyphOverlap`, which can leave a barely covered glyph in the file.
+- Text glyphs a target touches are removed from rewritten text-showing operators. "Touches" ignores the outer 5% of the advance at either end of a glyph, and with `minGlyphOverlap` above 0 a letter that targets enter only from the rows above or below, and cover less than that share of, stays in the file. A glyph whose ink is covered goes at every value; the one exception is a sign that the font's character map calls a letter.
 - Every code a page shows can be selected, also one with a negative or zero size, without an advance width, or without a Unicode value. Text whose font cannot be loaded is refused. Text that renderers draw in two places, after a `Q` inside a text object, is removed by a target on either.
 - Text outside the visible page area is not hidden from anyone who extracts it. It can be found by search and targeted like the rest, and an apply that touches the page warns when some of it stays.
 - Intersecting vector paint operations are neutralized.

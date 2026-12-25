@@ -76,13 +76,37 @@ A target covers what its quads overlap: not the upright box around a slanted qua
 
 A glyph is removed when a target touches it. Its box spans the advance, is as high as the ink of its character can be (a capital reaches 0.76 em above the baseline, the tail of a `g` 0.24 em below), and slants with the text. It can be higher than the box that search and `getPageGlyphs` return. Only the outer 5% of the advance at either end, and no more than 5% of the box's height, does not count, so the next letter survives a box that is a hair too wide.
 
-A box with a margin therefore also removes the letters it grazes in the lines above and below. To keep those, set the plan option `minGlyphOverlap` to the share of a glyph's box, 0 to 0.5, that the targets of the page must cover together:
+### Loose boxes on tight rows
+
+A box with a margin therefore also removes the letters it grazes in the lines above and below. The plan option `minGlyphOverlap`, 0 to 0.5, spares them:
 
 ```json
-{ "minGlyphOverlap": 0.25, "targets": [] }
+{ "minGlyphOverlap": 0.2, "targets": [] }
 ```
 
-The price: a glyph covered less than that stays in the file, even under a painted mark. That includes a comma, a full stop or a hyphen in a box drawn tightly around it alone. Leave the option out when targets come from search, whose quads need no margin.
+Above 0, contact is not enough for a **letter, digit or space** when every target that touches it **enters its box from above or below**, that is, reaches past the top or the bottom of the box. The targets of the page must then cover at least that share of the box's height between them. Everything else still goes with any contact:
+
+- what a target touches that ends inside the glyph's box at the top and at the bottom, such as a thin box or a strike-through drawn on the row itself
+- punctuation, accents and other signs, letters of scripts other than Latin, Greek and Cyrillic, and codes without a character: their ink can be a sliver at the edge of the box, so a target can hide all of it and hardly enter the box
+- glyphs a target touches from the side: how much of the width it covers makes no difference
+
+"Above" and "below" are meant across the glyph's own line, so turned and slanted text follows the same rule.
+
+**No covered glyph stays.** A target over all the ink of a letter covers more than half of its box, whichever way it enters. What can stay is a letter that is covered in part: with 0.2, a box from the next row may hide up to a fifth of the box's height, such as the tail of a `g`, and the letter stays in the file with the rest of it in plain view. With 0.5 that can be nearly half a letter. One case is outside this promise: a font whose character map calls a comma or a dash a letter. Drawn tightly, or with 0.2 and less, a box still removes nearly every such sign; the exceptions measured were grave accents under a box from above, and one sign of Symbol under a box from below.
+
+What it saves was measured on words of 52 test files from many generators (LaTeX, browsers, office programs and others), each boxed on its own. The numbers are words whose box also took other letters, and how many letters:
+
+| `minGlyphOverlap` | poppler's word box, 411 words | ink-high box, 411 | poppler's word box, 1,981 words | ink-high box, 1,981 |
+|---|---|---|---|---|
+| 0 (default) | 29, 76 | 6, 9 | 162, 433 | 20, 29 |
+| 0.05 | 17, 54 | 6, 7 | 88, 295 | 20, 22 |
+| 0.08 | 12, 25 | 6, 7 | 62, 125 | 20, 22 |
+| 0.12 | 11, 21 | 6, 7 | 56, 108 | 20, 22 |
+| **0.2** | **9, 14** | **6, 7** | **43, 72** | **20, 22** |
+
+poppler's box is about 1.1 em high, like the text highlight of a viewer. The ink-high box covers the middle half of it. Most of what is still lost at 0.2 are signs of formulas. No word kept a letter that the default removes. A box drawn tightly around the ink of each glyph of the twelve standard text fonts removed the glyph at every value up to 0.5, and so did a box that came from the row above or below and covered the ink.
+
+**Recommended:** 0.2 for boxes drawn by hand, snapped to pixels or taken from a viewer's highlight. Leave the option out when targets come from search, whose quads need no margin, and when nothing a box touches may stay.
 
 ## Why the model is geometry-first
 

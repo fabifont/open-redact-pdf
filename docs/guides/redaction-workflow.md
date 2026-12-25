@@ -59,7 +59,7 @@ The `mode` field on `RedactionPlan` controls the visual and structural output:
 
 ## Apply semantics
 
-- text glyphs a target touches are removed or replaced according to the selected mode; `minGlyphOverlap` can require more than a touch, see the [target model](../reference/target-model.md#what-a-target-covers)
+- text glyphs a target touches are removed or replaced according to the selected mode; `minGlyphOverlap` spares letters of the rows above and below that a loose box only grazes, see the [target model](../reference/target-model.md#what-a-target-covers)
 - a target outside the visible page area is applied and reported in `warnings`; text that stays there on a touched page is reported too
 - intersecting path paints are neutralized
 - image draws fully covered by targets are removed at invocation level; partial overlaps are masked pixel-wise inside a copy-on-write copy of the image stream, alpha channels included, and the pixel subset the masker covers is listed in the [supported subset](../reference/supported-subset.md)
