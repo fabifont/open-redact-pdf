@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use crate::objects::collect_reachable_refs;
+use crate::removed::{PageRemovals, RemovedContent};
 use crate::text_ops::GlyphRemovalMap;
 use pdf_content::Operation;
 use pdf_objects::{PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
@@ -110,13 +111,13 @@ pub(crate) fn clean_marked_content(
 /// Nothing is cleaned yet.
 ///
 /// Called at the end of each page. `original_operations` is the page's
-/// content as it was before any step rewrote it, which is what `removals`
-/// indexes; glyphs removed inside Forms are not in `removals`.
+/// content as it was before any step rewrote it, which is what the byte
+/// ranges in `removals.page` index; `removals.forms` has the Forms.
 pub(crate) fn clean_page(
     _file: &mut PdfFile,
     _page: &PageInfo,
     _original_operations: &[Operation],
-    _removals: &GlyphRemovalMap,
+    _removals: &PageRemovals,
     _warnings: &mut Vec<String>,
 ) -> PdfResult<()> {
     Ok(())
@@ -127,10 +128,11 @@ pub(crate) fn clean_page(
 /// yet, whatever `strip_navigation` says, and no warning is given.
 ///
 /// Called once, after the last page and before the displaced objects are
-/// swept.
+/// swept. `removed` is what a stronger warning can be decided from.
 pub(crate) fn clean_navigation(
     _file: &mut PdfFile,
     _strip_navigation: bool,
+    _removed: &RemovedContent,
     _warnings: &mut Vec<String>,
 ) -> PdfResult<()> {
     Ok(())

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::removed::StreamRemovals;
 use pdf_content::Operation;
 use pdf_objects::{PdfResult, PdfString, PdfValue};
 use pdf_targets::{NormalizedPageTarget, RedactionMode, targets_select_glyph};
@@ -20,14 +21,17 @@ pub(crate) struct GlyphByteRef {
     pub(crate) advance_units: f64,
 }
 
+/// Which of one content stream's glyphs the targets remove.
 pub(crate) fn collect_glyph_removals(
     glyphs: &[Glyph],
     targets: &[&NormalizedPageTarget],
     min_glyph_overlap: f64,
-) -> GlyphRemovalMap {
+) -> StreamRemovals {
+    let mut removed = Vec::new();
     let mut output: GlyphRemovalMap = BTreeMap::new();
     for glyph in glyphs {
         if targets_select_glyph(targets, &glyph.selection, min_glyph_overlap) {
+            removed.push(glyph.clone());
             let entry = output.entry(glyph.operation_index).or_default();
             match glyph.location {
                 GlyphLocation::Direct {
@@ -56,7 +60,10 @@ pub(crate) fn collect_glyph_removals(
             }
         }
     }
-    output
+    StreamRemovals {
+        glyphs: removed,
+        removals: output,
+    }
 }
 
 /// Removes the bytes `removals` names. The keys index `operations` as

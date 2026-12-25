@@ -11,6 +11,7 @@ use crate::images::neutralize_image_operations_with_ctm;
 use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, write_page_resources_inline};
 use crate::other_text::clean_marked_content;
 use crate::redact::ApplyReport;
+use crate::removed::FormRemovals;
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
 use crate::vector::neutralize_vector_operations_with_ctm;
 use pdf_content::Operation;
@@ -206,6 +207,7 @@ pub(crate) fn redact_intersecting_forms(
     min_glyph_overlap: f64,
     warnings: &mut Vec<String>,
     displaced: &mut BTreeSet<ObjectRef>,
+    removed_in_forms: &mut Vec<FormRemovals>,
 ) -> PdfResult<Vec<FormRedaction>> {
     // Walk the page content stream once to find each Do of a Form XObject
     // whose bounding quad in page space intersects a redaction target. We
@@ -288,6 +290,7 @@ pub(crate) fn redact_intersecting_forms(
             min_glyph_overlap,
             warnings,
             displaced,
+            removed_in_forms,
             &mut nested_originals,
             0,
         )?;
@@ -331,6 +334,7 @@ fn redact_form_xobject(
     min_glyph_overlap: f64,
     warnings: &mut Vec<String>,
     displaced: &mut BTreeSet<ObjectRef>,
+    removed_in_forms: &mut Vec<FormRemovals>,
     nested_originals: &mut Vec<ObjectRef>,
     depth: usize,
 ) -> PdfResult<(ObjectRef, usize)> {
@@ -419,6 +423,7 @@ fn redact_form_xobject(
             min_glyph_overlap,
             warnings,
             displaced,
+            removed_in_forms,
             nested_originals,
             depth + 1,
         )?;
@@ -428,11 +433,12 @@ fn redact_form_xobject(
 
     let empty = Vec::new();
     let own_glyphs = form_glyphs_by_ref.get(&form_ref).unwrap_or(&empty);
-    let removals = collect_glyph_removals(own_glyphs, targets, min_glyph_overlap);
-    glyphs_removed_total += count_removed_glyphs(&removals);
+    let own_removals = collect_glyph_removals(own_glyphs, targets, min_glyph_overlap);
+    let removals = &own_removals.removals;
+    glyphs_removed_total += count_removed_glyphs(removals);
     let mut new_ops = parsed.operations.clone();
-    clean_marked_content(file, &form_resources, &mut new_ops, &removals, warnings)?;
-    rewrite_text_operations(&mut new_ops, &removals, mode, warnings)?;
+    clean_marked_content(file, &form_resources, &mut new_ops, removals, warnings)?;
+    rewrite_text_operations(&mut new_ops, removals, mode, warnings)?;
 
     // Neutralize vector paint and Image XObject invocations inside the Form
     // the same way we do on the page, but starting the CTM at this Form's
@@ -520,6 +526,11 @@ fn redact_form_xobject(
             data,
         }),
     );
+    removed_in_forms.push(FormRemovals {
+        original_ref: form_ref,
+        copy_ref: new_ref,
+        stream: own_removals,
+    });
     // The Form this copy replaces still holds the unredacted operations,
     // and the writer emits every object whether or not anything reaches
     // it, so an original nothing points at any more ships the text the
@@ -627,6 +638,7 @@ pub(crate) fn redact_page_forms(
     plan: &NormalizedRedactionPlan,
     report: &mut ApplyReport,
     displaced: &mut Displaced,
+    removed_in_forms: &mut Vec<FormRemovals>,
 ) -> PdfResult<BTreeSet<String>> {
     // Identify Forms invoked on this page whose bounding quad overlaps a
     // target, and redact each of them by allocating a per-page copy and
@@ -643,6 +655,7 @@ pub(crate) fn redact_page_forms(
         plan.min_glyph_overlap,
         &mut report.warnings,
         &mut displaced.cowed_originals,
+        removed_in_forms,
     )?;
     let redacted_form_names: BTreeSet<String> =
         form_redactions.iter().map(|r| r.name.clone()).collect();
@@ -707,6 +720,7 @@ mod tests {
             0.0,
             &mut warnings,
             &mut displaced,
+            &mut Vec::new(),
             &mut nested,
             MAX_FORM_REDACTION_DEPTH,
         )

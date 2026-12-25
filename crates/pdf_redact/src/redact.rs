@@ -15,6 +15,7 @@ use crate::other_text::{
     clean_marked_content, clean_navigation, clean_page, strip_attachments, strip_metadata,
 };
 use crate::overlay::{compose_page_content, validate_overlay_labels};
+use crate::removed::{PageRemovals, RemovedContent};
 use crate::signatures::{reject_signed_document, reject_signed_xfa_document, strip_signatures};
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
 use crate::vector::neutralize_vector_operations;
@@ -185,6 +186,7 @@ pub fn apply_redactions(
     }
 
     let mut displaced = Displaced::default();
+    let mut removed = RemovedContent::new();
 
     // Allocated lazily on the first page that actually needs to stamp an
     // overlay label. Shared across pages so the saved PDF contains a single
@@ -205,6 +207,7 @@ pub fn apply_redactions(
         let (page_glyphs, form_glyph_groups) = partition_glyphs(extracted.glyphs);
 
         let mut operations = parsed.operations.clone();
+        let mut page_removals = PageRemovals::default();
         let redacted_form_names = redact_page_forms(
             file,
             pages,
@@ -218,20 +221,22 @@ pub fn apply_redactions(
             plan,
             &mut report,
             &mut displaced,
+            &mut page_removals.forms,
         )?;
 
-        let glyph_removals = collect_glyph_removals(&page_glyphs, &targets, plan.min_glyph_overlap);
-        let text_removed = count_removed_glyphs(&glyph_removals);
+        page_removals.page = collect_glyph_removals(&page_glyphs, &targets, plan.min_glyph_overlap);
+        let glyph_removals = &page_removals.page.removals;
+        let text_removed = count_removed_glyphs(glyph_removals);
         clean_marked_content(
             file,
             &page.resources,
             &mut operations,
-            &glyph_removals,
+            glyph_removals,
             &mut report.warnings,
         )?;
         rewrite_text_operations(
             &mut operations,
-            &glyph_removals,
+            glyph_removals,
             plan.mode,
             &mut report.warnings,
         )?;
@@ -293,13 +298,14 @@ pub fn apply_redactions(
             file,
             &pages[page_index],
             &parsed.operations,
-            &glyph_removals,
+            &page_removals,
             &mut report.warnings,
         )?;
+        removed.insert(page_index, page_removals);
         report.pages_touched += 1;
     }
 
-    clean_navigation(file, plan.strip_navigation, &mut report.warnings)?;
+    clean_navigation(file, plan.strip_navigation, &removed, &mut report.warnings)?;
     displaced.sweep(file, &mut report.warnings)?;
     verify_output(file, pages, plan)?;
 
