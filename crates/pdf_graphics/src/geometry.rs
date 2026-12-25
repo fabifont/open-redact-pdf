@@ -48,12 +48,14 @@ impl Rect {
         self.y + self.height
     }
 
+    /// Whether the two overlap. Sharing an edge is not enough, but a
+    /// rectangle without width or height counts when it lies inside the
+    /// other.
     pub fn intersects(self, other: &Rect) -> bool {
-        let left = self.x.max(other.x);
-        let right = self.max_x().min(other.max_x());
-        let bottom = self.y.max(other.y);
-        let top = self.max_y().min(other.max_y());
-        left < right && bottom < top
+        self.x < other.max_x()
+            && other.x < self.max_x()
+            && self.y < other.max_y()
+            && other.y < self.max_y()
     }
 
     pub fn contains(self, point: Point) -> bool {
@@ -112,11 +114,41 @@ impl Quad {
     }
 
     pub fn intersects_rect(self, rect: &Rect) -> bool {
-        self.bounding_rect().intersects(rect)
+        self.intersects_quad(&rect.to_quad())
     }
 
+    /// Whether the two overlap, by the separating axis theorem. Sharing an
+    /// edge is not enough. A quad that is not convex, or has no area, stands
+    /// for its bounding rectangle, so that nothing it encloses is missed.
     pub fn intersects_quad(self, other: &Quad) -> bool {
-        self.bounding_rect().intersects(&other.bounding_rect())
+        if !self.bounding_rect().intersects(&other.bounding_rect()) {
+            return false;
+        }
+        match (self.convex_outline(), other.convex_outline()) {
+            (Some(a), Some(b)) => !has_separating_edge(&a, &b) && !has_separating_edge(&b, &a),
+            _ => true,
+        }
+    }
+
+    /// The corners in counter-clockwise order, or `None` when they do not
+    /// outline a convex area in the order given.
+    fn convex_outline(self) -> Option<[Point; 4]> {
+        let mut points = self.points;
+        let area = polygon_area(&points);
+        if area < 0.0 {
+            points.reverse();
+        }
+        let area = area.abs();
+        let is_convex = area > 0.0
+            && (0..4).all(|index| {
+                let turn = cross(
+                    points[index],
+                    points[(index + 1) % 4],
+                    points[(index + 2) % 4],
+                );
+                turn >= -1e-9 * area
+            });
+        is_convex.then_some(points)
     }
 
     pub fn transform(self, matrix: Matrix) -> Self {
@@ -124,6 +156,31 @@ impl Quad {
             points: self.points.map(|point| matrix.transform_point(point)),
         }
     }
+}
+
+/// Twice the signed area of the triangle, positive when `point` lies to the
+/// left of the line from `from` to `to`.
+fn cross(from: Point, to: Point, point: Point) -> f64 {
+    (to.x - from.x) * (point.y - from.y) - (to.y - from.y) * (point.x - from.x)
+}
+
+/// Signed, positive for counter-clockwise corners.
+fn polygon_area(points: &[Point]) -> f64 {
+    let Some((first, rest)) = points.split_first() else {
+        return 0.0;
+    };
+    rest.windows(2)
+        .map(|pair| cross(*first, pair[0], pair[1]) / 2.0)
+        .sum()
+}
+
+/// Whether some edge of the counter-clockwise outline `a` has all of `b` on
+/// its outer side.
+fn has_separating_edge(a: &[Point; 4], b: &[Point; 4]) -> bool {
+    (0..4).any(|index| {
+        let (from, to) = (a[index], a[(index + 1) % 4]);
+        from != to && b.iter().all(|point| cross(from, to, *point) <= 0.0)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -322,7 +379,7 @@ impl Color {
 
 #[cfg(test)]
 mod tests {
-    use super::{Matrix, PageBox, Point, Rect};
+    use super::{Matrix, PageBox, Point, Quad, Rect};
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
         Rect {
@@ -330,6 +387,17 @@ mod tests {
             y,
             width,
             height,
+        }
+    }
+
+    fn diamond(x: f64, y: f64, radius: f64) -> Quad {
+        Quad {
+            points: [
+                Point::new(x, y - radius),
+                Point::new(x + radius, y),
+                Point::new(x, y + radius),
+                Point::new(x - radius, y),
+            ],
         }
     }
 
@@ -354,6 +422,54 @@ mod tests {
         assert_eq!(corner(-90), corner(270));
         assert_eq!(corner(450), corner(90));
         assert_eq!(corner(45), corner(0));
+    }
+
+    #[test]
+    fn quads_are_tested_by_their_shape() {
+        let quad = diamond(10.0, 10.0, 10.0);
+        // In the corner of the bounding box, clear of the slope x + y = 10.
+        assert!(!quad.intersects_rect(&rect(0.0, 0.0, 4.9, 4.9)));
+        assert!(quad.intersects_rect(&rect(0.0, 0.0, 5.1, 5.1)));
+        // One inside the other, either way round and in either direction.
+        let mut reversed = quad;
+        reversed.points.reverse();
+        assert!(quad.intersects_rect(&rect(9.0, 9.0, 2.0, 2.0)));
+        assert!(reversed.intersects_quad(&diamond(10.0, 10.0, 50.0)));
+        // A shared edge is not an overlap.
+        assert!(!rect(0.0, 0.0, 5.0, 5.0).intersects(&rect(5.0, 0.0, 5.0, 5.0)));
+    }
+
+    #[test]
+    fn a_quad_that_is_no_convex_shape_stands_for_its_bounding_box() {
+        let zigzag = Quad {
+            points: [
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(0.0, 10.0),
+                Point::new(10.0, 10.0),
+            ],
+        };
+        let line = Quad {
+            points: [Point::new(0.0, 0.0), Point::new(10.0, 10.0)]
+                .repeat(2)
+                .try_into()
+                .expect("four points"),
+        };
+        for quad in [zigzag, line] {
+            assert!(quad.intersects_rect(&rect(0.0, 4.0, 1.0, 2.0)));
+        }
+        // No width, but inside.
+        assert!(rect(5.0, 0.0, 0.0, 10.0).intersects(&rect(0.0, 0.0, 10.0, 10.0)));
+        let triangle = Quad {
+            points: [
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(0.0, 10.0),
+            ],
+        };
+        assert!(triangle.intersects_rect(&rect(1.0, 1.0, 1.0, 1.0)));
+        assert!(!triangle.intersects_rect(&rect(6.0, 6.0, 1.0, 1.0)));
     }
 
     #[test]

@@ -7,7 +7,7 @@ This document defines every term used across the internals documentation. Keep i
 ## PDF Specification Terms
 
 ### AABB (Axis-Aligned Bounding Box)
-A rectangle whose sides are parallel to the x and y axes, used to approximate the extent of an arbitrarily oriented shape. This engine uses AABB intersection for glyph-to-target overlap tests; rotated quads with narrow slivers can produce false negatives. See `12-security-model.md` for the known gap.
+A rectangle whose sides are parallel to the x and y axes, used to approximate the extent of an arbitrarily oriented shape. Target tests use it as a quick first check only; the answer comes from the quads (`08-redaction-targets.md §4`).
 
 ### BT / ET (Begin Text / End Text)
 Operator pair that brackets a text object in a **content stream**. `BT` resets the **text matrix** and **line matrix** to the identity matrix but does not reset font, size, or spacing parameters. `ET` is a no-op in this engine. See `06-text-system.md` for why `BT` must not reset the full text state.
@@ -388,7 +388,7 @@ The enum of all non-stream PDF value types: `Null`, `Bool`, `Integer`, `Number`,
 A 2D coordinate `(x: f64, y: f64)` in whatever space the context implies (user space, page space, etc.). Used as the element type of `Quad` and the argument type of `Matrix::transform_point`. Defined in `crates/pdf_graphics/src/geometry.rs`.
 
 ### `Quad`
-A four-point polygon `[Point; 4]` representing the parallelogram bounding box of a glyph or redaction target in normalized page space. Intersection tests use the AABB of the quad's four corners. Defined in `crates/pdf_graphics/src/geometry.rs`.
+A four-point polygon `[Point; 4]` representing the parallelogram bounding box of a glyph or redaction target in normalized page space. Intersection is tested on the quad itself, with the separating axis theorem. Defined in `crates/pdf_graphics/src/geometry.rs`.
 
 ### `Rect`
 An axis-aligned rectangle `(x: f64, y: f64, width: f64, height: f64)`. The `x`,`y` fields are the bottom-left corner in whatever coordinate space the context implies. Provides `normalize()` (flip negative dimensions), `intersects()`, `union()`, and `to_quad()`. Defined in `crates/pdf_graphics/src/geometry.rs`.

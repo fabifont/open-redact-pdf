@@ -97,7 +97,7 @@ Identifies all XObjects referenced by `Do` operators in the content stream and c
 
 ### Step 5: `collect_glyph_removals`
 
-Intersects each glyph's bounding quad against each target's bounding box. Glyphs that intersect are recorded for removal. The result is a set of glyph indices that should not appear in the output stream.
+Asks `targets_select_glyph` for each glyph's selection quad (see [Redaction Target Model](08-redaction-targets.md)). Selected glyphs are recorded for removal. The result is a set of glyph indices that should not appear in the output stream.
 
 ### Step 6: `rewrite_text_operations`
 
@@ -262,7 +262,7 @@ For each annotation on the page:
 
 1. Parse the annotation's `Rect` array (PDF rectangle in the page's user space).
 2. Transform the rectangle to normalized page space using the page transform.
-3. Test against all targets using AABB intersection.
+3. Test it against the quads of all targets. The union box of a quad group is not used.
 4. If any intersection: mark the annotation for removal from the page's `Annots` array.
 
 Additional rules applied regardless of intersection:

@@ -115,4 +115,18 @@ export default function ({ writeFixture }) {
     contents: PAGE_CONTENT.trimEnd().split("\n").map((line) => `${line}\n`),
     extra: [{ id: 9, value: [ref(20), ref(21), ref(22), ref(23)] }],
   });
+
+  // Three lines 18 pt apart on a baseline of 45 degrees through (150, 40).
+  // Upright boxes around their glyphs overlap; the glyphs do not.
+  page("slanted-lines.pdf", {
+    contents: [
+      [
+        "q 0.70710678 0.70710678 -0.70710678 0.70710678 150 40 cm",
+        "BT /F1 14 Tf (Pay Mario Rossi 4711 today) Tj",
+        "0 18 Td (UPPER LINE WITH TEXT) Tj",
+        "0 -36 Td (LOWER LINE WITH TEXT) Tj ET Q",
+        "",
+      ].join("\n"),
+    ],
+  });
 }

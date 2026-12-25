@@ -20,7 +20,9 @@
 mod common;
 
 use common::{assert_redacted, fixture, rect};
-use open_redact_pdf::{ApplyReport, PdfDocument, RedactionMode, RedactionPlan, RedactionTarget};
+use open_redact_pdf::{
+    ApplyReport, PdfDocument, Point, RedactionMode, RedactionPlan, RedactionTarget,
+};
 use pdf_objects::{ObjectRef, PdfObject, PdfValue, decode_stream, parse_pdf};
 
 fn erase(targets: Vec<RedactionTarget>) -> RedactionPlan {
@@ -35,6 +37,11 @@ fn apply(name: &str, plan: RedactionPlan) -> (ApplyReport, Vec<u8>) {
     let mut document = PdfDocument::open(&fixture(name)).expect("the fixture opens");
     let report = document.apply_redactions(plan).expect("the plan applies");
     (report, document.save().expect("the document saves"))
+}
+
+fn count(saved: &[u8], text: &str) -> usize {
+    let document = PdfDocument::open(saved).expect("the saved file opens");
+    document.search_text(0, text).expect("searches").len()
 }
 
 /// `(fixture, page width, page height, the box over "Rossi")`.
@@ -307,4 +314,55 @@ fn page_contents_may_be_a_reference_to_an_array() {
         &["Pay Mario", "4711 today", "Other line stays here"],
     );
     assert_eq!(redacted.report.text_glyphs_removed, 5);
+}
+
+/// A box on the 45 degree line of `slanted-lines.pdf`: `along` and `across`
+/// are measured from the start of the middle line's baseline.
+fn slanted(along: [f64; 2], across: [f64; 2]) -> RedactionTarget {
+    let turn = std::f64::consts::FRAC_1_SQRT_2;
+    let place = |a: f64, b: f64| Point::new(150.0 + (a - b) * turn, 40.0 + (a + b) * turn);
+    RedactionTarget::Quad {
+        page_index: 0,
+        points: [
+            place(along[0], across[0]),
+            place(along[1], across[0]),
+            place(along[1], across[1]),
+            place(along[0], across[1]),
+        ],
+        label: None,
+    }
+}
+
+#[test]
+fn a_box_along_slanted_text_leaves_the_neighbours_alone() {
+    // "Rossi" advances from 66.906 to 101.906 along its line.
+    let redacted = assert_redacted(
+        &fixture("slanted-lines.pdf"),
+        erase(vec![slanted([67.9, 100.9], [0.0, 9.0])]),
+        "Rossi",
+        &[
+            "Pay Mario",
+            "4711 today",
+            "UPPER LINE WITH TEXT",
+            "LOWER LINE WITH TEXT",
+        ],
+    );
+    assert_eq!(redacted.report.text_glyphs_removed, 5);
+}
+
+#[test]
+fn an_upright_box_takes_only_the_slanted_glyphs_it_covers() {
+    // A 6 pt square in the middle of the middle line's "R", whose centre is
+    // 66.906 + 5.054 along and 5 across: (198.35 - 1, 94.42).
+    let centre = (
+        150.0 + (71.96 - 5.0) * std::f64::consts::FRAC_1_SQRT_2,
+        40.0 + (71.96 + 5.0) * std::f64::consts::FRAC_1_SQRT_2,
+    );
+    let (report, saved) = apply(
+        "slanted-lines.pdf",
+        erase(vec![rect(0, centre.0 - 3.0, centre.1 - 3.0, 6.0, 6.0)]),
+    );
+    assert_eq!(report.text_glyphs_removed, 1);
+    assert_eq!(count(&saved, "ossi"), 1);
+    assert_eq!(count(&saved, "Mario"), 1);
 }

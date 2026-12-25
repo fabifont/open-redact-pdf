@@ -63,7 +63,14 @@ The normalization layer:
 - rejects empty or non-intersecting targets
 - converts rectangles to canonical quads
 - preserves quad groups as independent geometry regions
-- computes merged bounds for efficient intersection checks
+
+## What a target covers
+
+A target covers what its quads overlap: not the upright box around a slanted quad, and not the gaps of a group. Corners have to go around the quad in order; other orders are read as the bounding box.
+
+A glyph is removed when a target touches it. Its box spans the advance and the height of a letter, from 0.12 em below the baseline to 0.68 em above, and slants with the text. Only the outer 5% of the advance at either end does not count, so the next letter survives a box that is a hair too wide.
+
+A box with a margin therefore also removes the letters it grazes in the lines above and below.
 
 ## Why the model is geometry-first
 

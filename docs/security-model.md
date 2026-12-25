@@ -22,7 +22,7 @@ Placeholder labels follow the same rule. In `redact` mode a label may be stamped
 
 ## Current guarantees
 
-- Intersecting text glyphs are removed from rewritten text-showing operators.
+- Text glyphs a target touches are removed from rewritten text-showing operators. "Touches" ignores the outer 5% of the advance at either end of a glyph.
 - Intersecting vector paint operations are neutralized.
 - Image draws fully covered by targets are removed at the image invocation level. Partial overlaps are masked pixel-wise inside a copy-on-write copy of the image stream, so the untargeted part of the image survives while the targeted pixels are overwritten with the plan's fill color. An image's `/SMask` alpha and its stencil `/Mask` are copy-on-written and rewritten over the same region, so an image whose information lives in its alpha, a signature composited as a flat colour plus a shape-carrying `/SMask`, is redacted rather than left legible. A colour-key `/Mask` array is dropped from the masked copy, because a range covering the fill would turn the painted block itself invisible.
 - Originals displaced by a copy-on-write rewrite, images, alpha streams, Forms, and the resource dictionaries a rewrite cloned past, are swept out of the saved file once nothing live reaches them, so an unmasked original cannot ship alongside its masked copy. An original still reachable through resources shared with or inherited from an ancestor `/Pages` node is kept and reported as a warning: dropping it would break a page that was never redacted, and a caller who is not told cannot decide what to do about it.
