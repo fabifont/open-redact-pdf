@@ -18,7 +18,7 @@ def normalize(text):
 def fold_query(text):
     """Fold text the way the engine's search index folds it.
 
-    Mirrors `normalize_search_text` in `crates/pdf_text/src/text.rs`: runs of
+    Mirrors `normalize_search_text` in `crates/pdf_text/src/search.rs`: runs of
     whitespace collapse to a single U+0020, every other character goes
     through per-character lowercasing, and the result is stripped.
 

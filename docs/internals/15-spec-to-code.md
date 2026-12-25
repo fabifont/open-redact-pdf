@@ -22,28 +22,28 @@ Spec references use ISO 32000-1:2008 section numbers.
 | Page objects | ISO 32000 7.7.3.3 | `crates/pdf_objects/src/document.rs` | `PageInfo { page_ref, resources, page_box, content_refs }` |
 | MediaBox / CropBox | ISO 32000 7.7.3.3 | `crates/pdf_graphics/src/geometry.rs` | `PageBox { media_box, crop_box, rotate }` |
 | Coordinate systems | ISO 32000 8.3 | `crates/pdf_graphics/src/geometry.rs` | `Matrix`, `transform_point`, `PageBox::normalized_transform` |
-| CTM | ISO 32000 8.3.4 | `crates/pdf_text/src/text.rs`, `crates/pdf_redact/src/redact.rs` | `ctm` variable, `cm` operator handler |
-| cm operator | ISO 32000 8.4.4 | `crates/pdf_text/src/text.rs` | `cm` handler: `ctm = matrix.multiply(ctm)` |
-| Graphics state stack | ISO 32000 8.4.2 | `crates/pdf_text/src/text.rs` | `q`/`Q` handlers, `ctm_stack` |
+| CTM | ISO 32000 8.3.4 | `crates/pdf_text/src/interpret.rs`, `crates/pdf_redact/src/vector.rs`, `images.rs`, `forms.rs` | `ctm` variable, `cm` operator handler |
+| cm operator | ISO 32000 8.4.4 | `crates/pdf_text/src/interpret.rs` | `cm` handler: `ctm = matrix.multiply(ctm)` |
+| Graphics state stack | ISO 32000 8.4.2 | `crates/pdf_graphics/src/state_stack.rs`, `crates/pdf_text/src/interpret.rs` | `StateStack`, `q`/`Q` handlers, `ctm_stack` |
 | Content streams | ISO 32000 7.8.2 | `crates/pdf_content/src/content.rs` | `parse_content_stream`, `Operation` |
-| Text state | ISO 32000 9.3 | `crates/pdf_text/src/text.rs` | `RuntimeTextState` |
-| Text-showing operators | ISO 32000 9.4.3 | `crates/pdf_text/src/text.rs` | `show_text` function |
-| BT/ET | ISO 32000 9.4.1 | `crates/pdf_text/src/text.rs` | `BT` handler (resets matrices only) |
-| Text matrix (Tm) | ISO 32000 9.4.2 | `crates/pdf_text/src/text.rs` | `text_state.text_matrix` |
-| Text rendering mode | ISO 32000 9.3.6 | `crates/pdf_text/src/text.rs` | `text_state.text_render_mode`, `visible` flag |
-| Glyph positioning | ISO 32000 9.4.4 | `crates/pdf_text/src/text.rs` | `show_text` advance computation |
-| TJ operator | ISO 32000 9.4.3 | `crates/pdf_text/src/text.rs`, `crates/pdf_redact/src/redact.rs` | `TJ` handler, `build_compensated_array` |
-| Simple fonts | ISO 32000 9.6 | `crates/pdf_text/src/text.rs` | `SimpleFont`, `load_single_font` |
-| Type0 fonts | ISO 32000 9.7 | `crates/pdf_text/src/text.rs` | `CompositeFont`, `load_composite_font` |
+| Text state | ISO 32000 9.3 | `crates/pdf_text/src/interpret.rs` | `RuntimeTextState` |
+| Text-showing operators | ISO 32000 9.4.3 | `crates/pdf_text/src/interpret.rs` | `show_text` function |
+| BT/ET | ISO 32000 9.4.1 | `crates/pdf_text/src/interpret.rs` | `BT` handler (resets matrices only) |
+| Text matrix (Tm) | ISO 32000 9.4.2 | `crates/pdf_text/src/interpret.rs` | `text_state.text_matrix` |
+| Text rendering mode | ISO 32000 9.3.6 | `crates/pdf_text/src/interpret.rs` | `text_state.text_render_mode`, `visible` flag |
+| Glyph positioning | ISO 32000 9.4.4 | `crates/pdf_text/src/interpret.rs` | `show_text` advance computation |
+| TJ operator | ISO 32000 9.4.3 | `crates/pdf_text/src/interpret.rs`, `crates/pdf_redact/src/text_ops.rs` | `TJ` handler, `build_compensated_array` |
+| Simple fonts | ISO 32000 9.6 | `crates/pdf_text/src/font/mod.rs` | `SimpleFont`, `load_single_font` |
+| Type0 fonts | ISO 32000 9.7 | `crates/pdf_text/src/font/mod.rs` | `CompositeFont`, `load_composite_font` |
 | Built-in font encoding | ISO 32000 9.6.6.2 | `crates/pdf_text/src/cff_encoding.rs` | `parse_builtin_encoding`, `apply_builtin_encoding` |
-| ToUnicode | ISO 32000 9.10.3 | `crates/pdf_text/src/text.rs` | `parse_to_unicode_cmap` |
-| CID widths | ISO 32000 9.7.4.3 | `crates/pdf_text/src/text.rs` | `parse_cid_widths` |
-| ExtGState | ISO 32000 8.4.5 | `crates/pdf_text/src/text.rs` | `ExtGStateFontMap`, `gs` operator handler |
+| ToUnicode | ISO 32000 9.10.3 | `crates/pdf_text/src/font/cmap.rs` | `parse_to_unicode_cmap` |
+| CID widths | ISO 32000 9.7.4.3 | `crates/pdf_text/src/font/mod.rs` | `parse_cid_widths` |
+| ExtGState | ISO 32000 8.4.5 | `crates/pdf_text/src/font/scope.rs`, `interpret.rs` | `ExtGStateFontMap`, `gs` operator handler |
 | Inline images | ISO 32000 8.9.7 | `crates/pdf_content/src/content.rs` | `capture_inline_image` |
-| XObjects | ISO 32000 8.8 | `crates/pdf_redact/src/redact.rs` | `load_xobjects`, `XObjectKind` |
-| Annotations | ISO 32000 12.5 | `crates/pdf_redact/src/redact.rs` | `remove_annotations` |
+| XObjects | ISO 32000 8.8 | `crates/pdf_redact/src/forms.rs` | `load_xobjects`, `XObjectKind` |
+| Annotations | ISO 32000 12.5 | `crates/pdf_redact/src/annotations.rs` | `remove_annotations` |
 | Interactive form field tree | ISO 32000 12.7.3 | `crates/pdf_objects/src/signatures.rs` | `scan_signatures` (`/Kids` walk, `/FT` inherited through `/Parent`) |
-| Digital signatures | ISO 32000 12.8 | `crates/pdf_objects/src/signatures.rs`, `crates/pdf_redact/src/redact.rs` | `SignatureScan`, `SignatureEntry`, `reject_signed_document`, `strip_signatures` |
+| Digital signatures | ISO 32000 12.8 | `crates/pdf_objects/src/signatures.rs`, `crates/pdf_redact/src/signatures.rs` | `SignatureScan`, `SignatureEntry`, `reject_signed_document`, `strip_signatures` |
 | Path construction | ISO 32000 8.5.2 | `crates/pdf_content/src/content.rs` | `PathSegment` enum |
 | Path painting | ISO 32000 8.5.3 | `crates/pdf_content/src/content.rs` | `PaintOperator` enum |
 | Marked content | ISO 32000 14.6 | `crates/pdf_content/src/content.rs` | `BMC`/`BDC`/`EMC` passthrough |

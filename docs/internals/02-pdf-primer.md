@@ -375,7 +375,7 @@ CTM' = M_new * CTM_old
 
 This is **pre-multiplication**: the new matrix is applied first, then the old CTM. This matches the mathematical convention where later transforms appear to the left.
 
-In the engine source (`crates/pdf_text/src/text.rs`):
+In the engine source (`crates/pdf_text/src/interpret.rs`):
 
 ```rust
 "cm" => {
