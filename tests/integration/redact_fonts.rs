@@ -250,11 +250,26 @@ fn a_code_without_a_glyph_does_not_refuse_the_page() {
             &win("ZapfDingbats"),
         ],
     );
-    // The tab is 0 wide in pdf.js and poppler.
-    Line::new(0, "Nora", &[722.0, 556.0, 833.0, 556.0, 0.0], NORA)
-        .check(&original, &["Name", "Verdi", "Ivan"]);
-    Line::new(1, "Ivan", &[556.0, 222.0, 556.0, 556.0, 0.0], IVAN)
-        .check(&original, &["Line", "Bruni", "Nora"]);
+    // The tab is 0 wide in pdf.js and poppler. The box is on the word after
+    // next: one beside the tab may take that invisible glyph along.
+    Line::new(
+        0,
+        "Verdi",
+        &[
+            722.0, 556.0, 833.0, 556.0, 0.0, 722.0, 556.0, 333.0, 556.0, 278.0,
+        ],
+        &[667.0, 556.0, 333.0, 556.0, 222.0],
+    )
+    .check(&original, &["Name", "Nora", "Ivan"]);
+    Line::new(
+        1,
+        "Bruni",
+        &[
+            556.0, 222.0, 556.0, 556.0, 0.0, 278.0, 500.0, 556.0, 556.0, 278.0,
+        ],
+        &[667.0, 333.0, 556.0, 556.0, 222.0],
+    )
+    .check(&original, &["Line", "Ivan", "Nora"]);
     // In Courier it is 600 in pdf.js and Ghostscript.
     Line::new(2, "Otto", &[600.0; 5], &[600.0; 4]).check(&original, &["Name", "Neri", "Nora"]);
     // alpha beta chi bullet space, xi psi zeta.
