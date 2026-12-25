@@ -32,7 +32,7 @@ Three independent mechanisms each destroy a signature on their own, so closing a
 
 - **Offsets move.** A `/ByteRange` names absolute file offsets. The writer re-emits every object in `BTreeMap` order with fresh offsets, so the spans stop describing the file they live in.
 - **The gap width changes.** `PdfString` (`types.rs`) carries no hex flag and `serialize_string` always emits `(...)` with octal escapes, so a hex `/Contents` token is re-emitted as a literal string of a different length. The gap the `/ByteRange` brackets is therefore wrong independently of the offsets. See `13-limitations.md`.
-- **Revisions are flattened.** `/Prev` and `/XRefStm` are always stripped, which is a security requirement in its own right (§9). The signed byte image of an incrementally-signed document ceases to exist as a consequence.
+- **Revisions are flattened.** `/Prev` and `/XRefStm` are always stripped, which is a security requirement in its own right (§9). Objects that a later revision deleted or replaced are not loaded, so they are not in the output either. The signed byte image of an incrementally-signed document ceases to exist as a consequence.
 
 Preserving a signature would need an incremental-update writer that appends a revision and touches nothing before it, which is the opposite of the leak-prevention property this writer exists to provide. There is no reconciliation, only a choice, and the engine makes the caller make it: refuse by default, or remove under `allow_invalidating_signatures`.
 

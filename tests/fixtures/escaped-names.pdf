@@ -1,0 +1,77 @@
+%PDF-1.4
+%ÿÿÿÿ
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 10 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F#201 7 0 R >> /XObject << /X#2F#231 9 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /T#E8 7 0 R /T#E9 8 0 R >> >> /Contents 6 0 R >>
+endobj
+5 0 obj
+<< /Length 64 >>
+stream
+BT
+/F#201 24 Tf
+72 600 Td
+(Secret Alpha) Tj
+ET
+q
+/X#2F#231 Do
+Q
+endstream
+endobj
+6 0 obj
+<< /Length 81 >>
+stream
+BT
+/T#E8 24 Tf
+72 600 Td
+(Quiet Beta) Tj
+/T#E9 24 Tf
+0 -40 Td
+(Loud Gamma) Tj
+ET
+endstream
+endobj
+7 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600] >>
+endobj
+8 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600] >>
+endobj
+9 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F#28x#29 7 0 R >> >> /Length 48 >>
+stream
+BT
+/F#28x#29 24 Tf
+72 500 Td
+(Form Delta) Tj
+ET
+endstream
+endobj
+10 0 obj
+<< /Type /StructTreeRoot /RoleMap << /Text#20body /P /Heading#231 /H1 /a#2Fb /Span /tab#09 /Span /100#25 /Span /caf#C3#A9 /Span /caf#E9 /Span /caf#E8 /Text#20body >> >>
+endobj
+xref
+0 11
+0000000000 65535 f 
+0000000015 00000 n 
+0000000087 00000 n 
+0000000150 00000 n 
+0000000310 00000 n 
+0000000450 00000 n 
+0000000563 00000 n 
+0000000693 00000 n 
+0000001208 00000 n 
+0000001721 00000 n 
+0000001913 00000 n 
+trailer
+<< /Size 11 /Root 1 0 R >>
+startxref
+2098
+%%EOF

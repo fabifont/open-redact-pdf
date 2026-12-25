@@ -50,7 +50,7 @@ ctm = matrix.multiply(ctm)
 
 ## 5. Newest Xref Entry Wins (`or_insert`, Not `insert`)
 
-**What:** When building the xref map from an incremental-update chain (following `Prev` pointers from newest to oldest revision), object entries are added to the map using `or_insert` semantics: an entry is only inserted if no entry for that object number already exists.
+**What:** When building the xref map from an incremental-update chain (following `Prev` pointers from newest to oldest revision), object entries are added to the map using `or_insert` semantics: an entry is only inserted if no entry for that object number already exists, whatever its generation. A free entry counts, so an object deleted by a newer revision stays deleted.
 
 **Why:** Incremental updates are traversed newest-first (the most recent xref table is processed first). `or_insert` means the first entry encountered — the newest — wins. If `insert` were used (unconditionally overwriting), each revision would overwrite the previous, and the oldest revision's entries would ultimately win. This is exactly backwards: the oldest revision holds the pre-redaction or pre-edit state of objects, while the newest revision holds the current state.
 

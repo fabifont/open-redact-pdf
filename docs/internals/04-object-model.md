@@ -82,7 +82,7 @@ pub struct PdfFile {
 }
 ```
 
-The top-level document container. `objects` is the flat merged object table (all revisions collapsed). `trailer` is the newest trailer dictionary (note: `Prev` and `XRefStm` keys are retained in memory but stripped at serialization time by `serialize_pdf` — see `10-writer.md`). `max_object_number` tracks the highest object number allocated so far, used by `allocate_object_ref`.
+The top-level document container. `objects` is the flat merged object table (all revisions collapsed), with at most one generation of an object number. `trailer` is the newest trailer dictionary (note: `Prev` and `XRefStm` keys are retained in memory but stripped at serialization time by `serialize_pdf` — see `10-writer.md`). `max_object_number` tracks the highest object number allocated so far, used by `allocate_object_ref`.
 
 ---
 
@@ -198,7 +198,8 @@ Before writing each stream object, the `Length` entry in the stream dictionary i
 if value.fract() == 0.0:
     write as integer (no decimal point)
 else:
-    write with up to 6 decimal places, trailing zeros removed
+    write with up to 6 decimal places, plus one for each zero that
+    follows the point (at most 15 in all), trailing zeros removed
 ```
 
 Examples:
@@ -206,6 +207,7 @@ Examples:
 - `72.5` → `72.5`
 - `0.333333...` → `0.333333`
 - `612.000000` → `612`
+- `0.00048828125` → `0.000488281`
 
 This matches the convention used by most PDF producers and keeps output compact.
 

@@ -127,6 +127,9 @@ pub enum XrefForm {
 #[derive(Debug, Clone)]
 pub struct PdfFile {
     pub version: String,
+    /// At most one generation of an object number: a file has one
+    /// cross-reference entry for a number, and the parser keeps the object
+    /// the newest revision names.
     pub objects: BTreeMap<ObjectRef, PdfObject>,
     pub trailer: PdfDictionary,
     pub max_object_number: u32,

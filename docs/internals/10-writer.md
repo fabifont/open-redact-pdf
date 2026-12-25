@@ -13,11 +13,13 @@ The output pipeline is deliberately simple. `pdf_writer::save_document()` wraps 
 
 Both paths write the same `%PDF-<version>\n%\xFF\xFF\xFF\xFF\n` header and serialize indirect objects with the same `serialize_value` / `serialize_dictionary` helpers; they differ only in how the cross-reference and the eligible objects are packaged.
 
+Both write every object of `file.objects`. The parser guarantees that the map holds one generation of a number, the one the newest revision names, and no deleted object (see `03-parsing-model.md`). The writer cannot decide this itself: a redaction replaces content objects, and a deleted object with the same number would then look like the live one.
+
 ## 3. Classic xref path (`serialize_classic`)
 
 1. Write header.
 2. Walk `file.objects` in `BTreeMap` order (deterministic by object number) and emit each indirect object. For streams: update `/Length` to `data.len()`, ensure a newline before `endstream`.
-3. Build a classic xref table with one row per object number from 0 to `max_object_number`. Missing slots emit a free entry (`0000000000 65535 f \n`).
+3. Build a classic xref table with one row per object number from 0 to `max_object_number`, with the generation the object is written under. Missing slots emit a free entry (`0000000000 65535 f \n`).
 4. Write trailer dictionary; **always strip `/Prev` and `/XRefStm`** so readers cannot follow the chain to pre-redaction revisions.
 5. Write `startxref <offset>\n%%EOF\n`.
 
@@ -31,8 +33,8 @@ Both paths write the same `%PDF-<version>\n%\xFF\xFF\xFF\xFF\n` header and seria
    - Each direct object: type 1 (offset, generation).
    - Each compressed member: type 2 (objstm_container_objnum, member_index).
    - Each new ObjStm container: type 1 (offset, 0).
-   - The xref-stream object itself: type 1 (its own offset, 0) — captured after the entry table is built.
-5. **Pick W array.** Field 1 is always 1 byte (type fits 0..=2). Field 2 is `bytes_to_fit(max_offset)` (typically 3 for small files, 4 for >16 MB, 5 for >4 GB). Field 3 is `bytes_to_fit(max(member_index, max_object_number))`.
+   - The xref-stream object itself: left type 0. Its offset is not known when the table is built, and readers find it through `startxref`.
+5. **Pick W array.** Field 1 is always 1 byte (type fits 0..=2). Field 2 is `bytes_to_fit(max(max_offset, highest ObjStm container number))`: a short file with high object numbers needs more bytes for the number than for the offset (typically 3 for small files, 4 for >16 MB, 5 for >4 GB). Field 3 is `bytes_to_fit(max(member_index, max_object_number, highest generation))`.
 6. **Build the xref-stream dict.** Carry forward all trailer keys MINUS `/Prev`, `/XRefStm`, `/Encrypt`, `/Length`, `/Filter`, `/DecodeParms`, `/W`, `/Index`, `/Type`. Insert `/Type /XRef`, `/Size`, `/W`, `/Filter /FlateDecode`, and `/Length` (after Flate-compressing the entry body).
 7. **Emit the xref-stream object** as the last indirect object; capture its offset as `startxref`.
 8. Write `startxref <offset>\n%%EOF\n` (no separate trailer keyword in the stream form).
@@ -56,8 +58,8 @@ The guard is unconditional and independent of redaction policy: it does not make
 
 ## 6. Value serialization (shared)
 
-- **Numbers**: zero fractional part → no decimal point; otherwise 6 decimal places with trailing zeros trimmed.
-- **Names**: `#XX` hex escapes for non-printable bytes, delimiter characters, and `#` itself.
+- **Numbers**: zero fractional part → no decimal point; otherwise 6 decimal places, plus one for each zero that follows the point (at most 15 in all), with trailing zeros trimmed. A small scale such as 1/2048 therefore keeps six significant digits; cut to `0.000488` it would move untouched text.
+- **Names**: `#XX` hex escapes for every byte outside `!`..`~`, for delimiter characters, and for `#` itself (ISO 32000-1 §7.3.5). One function, `serialize_name`, writes names used as values and as dictionary keys. Bytes that are not UTF-8 come back as they were read (see `decode_name` in `03-parsing-model.md`), so a resource key still matches a content stream that the engine did not rewrite.
 - **Strings**: escape `(`, `)`, `\`; named escapes for control characters; octal for non-printable bytes.
 - **Dictionaries**: keys written in BTree order (alphabetical).
 
@@ -107,6 +109,7 @@ Still a one-function passthrough (`save_document` → `serialize_pdf`). It exist
 | Omission | Consequence |
 |---|---|
 | Not removing `/Prev` | Old unredacted content accessible via Prev chain — security violation |
+| Writing a dictionary key without escapes | A key with a space or a delimiter ends early: the resource is lost, or the file no longer parses |
 | Not updating `/Length` | Readers cannot find `endstream`; file corrupted |
 | `HashMap` instead of `BTreeMap` | Non-deterministic output order; tests become flaky |
 | Not flattening to single revision | Pre-redaction content survives in the file |

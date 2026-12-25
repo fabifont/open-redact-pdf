@@ -364,7 +364,7 @@ An enum of path-painting operators: `Stroke`, `Fill`, `FillEvenOdd`, `StrokeFill
 An enum of path construction commands: `MoveTo`, `LineTo`, `CurveTo`, `Rect`, `ClosePath`. Accumulated during vector neutralization to compute a path's bounding box. Defined in `crates/pdf_content/src/content.rs`.
 
 ### `PdfDictionary`
-A type alias for `BTreeMap<String, PdfValue>`. Keys are PDF names without the leading `/`. Deterministic key ordering (from `BTreeMap`) is important for reproducible serialization. Defined in `crates/pdf_objects/src/types.rs`.
+A type alias for `BTreeMap<String, PdfValue>`. Keys are PDF names without the leading `/`, as `decode_name` returns them. Deterministic key ordering (from `BTreeMap`) is important for reproducible serialization. Defined in `crates/pdf_objects/src/types.rs`.
 
 ### `PdfError`
 The engine's unified error enum. Variants: `Parse` (malformed input), `Corrupt` (structurally invalid PDF), `Unsupported` (valid PDF but out of scope), `UnsupportedOption` (unsupported plan option), `InvalidPageIndex`, `MissingObject`. Defined in `crates/pdf_objects/src/error.rs`.

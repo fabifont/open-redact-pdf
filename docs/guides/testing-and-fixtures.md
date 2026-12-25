@@ -30,6 +30,7 @@ Used for:
 
 The corpus under `tests/fixtures/` exercises every supported path of the engine. Current fixtures:
 
+- **escaped-names.pdf**: resource names, structure-tree keys and name values that need a `#xx` escape, among them two font names that differ only in a byte that is not UTF-8
 - **simple-text.pdf** — baseline Type1 Helvetica with `WinAnsiEncoding`
 - **multi-page.pdf** — multi-page traversal
 - **rotated-text.pdf** — page rotation + rotated CTMs

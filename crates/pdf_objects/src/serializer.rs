@@ -27,7 +27,7 @@ fn serialize_classic(file: &PdfFile) -> Vec<u8> {
     let mut offsets = BTreeMap::new();
     for (object_ref, object) in &file.objects {
         let offset = output.len();
-        offsets.insert(object_ref.object_number, offset);
+        offsets.insert(object_ref.object_number, (offset, object_ref.generation));
         output.extend_from_slice(
             format!(
                 "{} {} obj\n",
@@ -62,8 +62,8 @@ fn serialize_classic(file: &PdfFile) -> Vec<u8> {
     output.extend_from_slice(format!("xref\n0 {}\n", size).as_bytes());
     output.extend_from_slice(b"0000000000 65535 f \n");
     for object_number in 1..=file.max_object_number {
-        if let Some(offset) = offsets.get(&object_number).copied() {
-            output.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        if let Some((offset, generation)) = offsets.get(&object_number).copied() {
+            output.extend_from_slice(format!("{offset:010} {generation:05} n \n").as_bytes());
         } else {
             output.extend_from_slice(b"0000000000 65535 f \n");
         }
@@ -251,7 +251,14 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
         .max()
         .unwrap_or(0)
         .max(file.max_object_number);
-    let widths = xref_entry_widths(max_offset, max_member_index);
+    // Field 2 also holds the container number of a packed object, and field 3
+    // the generation of a direct one.
+    let max_container = packed_streams.last().map_or(0, |p| p.container_objnum);
+    let max_generation = direct.iter().map(|(r, _)| r.generation).max().unwrap_or(0);
+    let widths = xref_entry_widths(
+        max_offset.max(max_container as usize),
+        max_member_index.max(u32::from(max_generation)),
+    );
     let xref_data = build_xref_stream_data(&rows, widths);
 
     // 7. Build the xref-stream dict (carry trailer keys minus ones we
@@ -452,38 +459,8 @@ pub fn serialize_value(value: &PdfValue) -> String {
         PdfValue::Null => "null".to_string(),
         PdfValue::Bool(value) => value.to_string(),
         PdfValue::Integer(value) => value.to_string(),
-        PdfValue::Number(value) => {
-            if value.fract() == 0.0 {
-                format!("{:.0}", value)
-            } else {
-                let mut number = format!("{value:.6}");
-                while number.contains('.') && number.ends_with('0') {
-                    number.pop();
-                }
-                if number.ends_with('.') {
-                    number.pop();
-                }
-                number
-            }
-        }
-        PdfValue::Name(name) => {
-            let mut encoded = String::from("/");
-            for byte in name.bytes() {
-                if byte == b'#'
-                    || byte <= b' '
-                    || byte >= 0x7F
-                    || matches!(
-                        byte,
-                        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-                    )
-                {
-                    encoded.push_str(&format!("#{:02X}", byte));
-                } else {
-                    encoded.push(byte as char);
-                }
-            }
-            encoded
-        }
+        PdfValue::Number(value) => serialize_number(*value),
+        PdfValue::Name(name) => serialize_name(name),
         PdfValue::String(string) => serialize_string(string),
         PdfValue::Array(values) => format!(
             "[{}]",
@@ -500,10 +477,111 @@ pub fn serialize_value(value: &PdfValue) -> String {
     }
 }
 
+/// Six decimals, and below 0.1 one more for each zero after the point, so
+/// that a small number keeps six significant digits too. A scale of 1/2048
+/// cut to 0.000488 moves the far side of a page by a third of a point.
+/// Nothing on a page is as small as 1e-15, so the digits end there; PDF has
+/// no exponent notation (ISO 32000-1 §7.3.3).
+fn serialize_number(value: f64) -> String {
+    if value.fract() == 0.0 {
+        return format!("{value:.0}");
+    }
+    let zeros = (-value.abs().log10()).ceil() - 1.0;
+    let decimals = 6 + zeros.clamp(0.0, 9.0) as usize;
+    let mut number = format!("{value:.decimals$}");
+    while number.contains('.') && number.ends_with('0') {
+        number.pop();
+    }
+    if number.ends_with('.') {
+        number.pop();
+    }
+    number
+}
+
+/// First code point of the block (in Supplementary Private Use Area B) that
+/// stands for name bytes which are not valid UTF-8: byte `b` is held as
+/// `RAW_NAME_BYTE + b`.
+const RAW_NAME_BYTE: u32 = 0x10_FE00;
+
+/// The text of a name, given its bytes with every `#xx` already resolved.
+///
+/// A name is a sequence of bytes (ISO 32000-1 §7.3.5), UTF-8 only by
+/// convention: font names in a legacy CJK or Latin-1 encoding are common.
+/// Bytes that are not UTF-8 are held as private code points, so two names
+/// that differ stay different and [`serialize_value`] writes back the bytes
+/// that were read. Every parser that builds a [`PdfValue::Name`] or a
+/// dictionary key has to use this function: a resource is found by comparing
+/// the name in a content stream with the key in a dictionary.
+pub fn decode_name(raw: &[u8]) -> String {
+    let mut name = String::with_capacity(raw.len());
+    for chunk in raw.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            if raw_name_byte(character).is_some() {
+                // The file really holds a code point of the block. Taken byte
+                // by byte it cannot be mistaken for a stand-in.
+                let mut buffer = [0; 4];
+                push_raw_name_bytes(&mut name, character.encode_utf8(&mut buffer).as_bytes());
+            } else {
+                name.push(character);
+            }
+        }
+        push_raw_name_bytes(&mut name, chunk.invalid());
+    }
+    name
+}
+
+fn push_raw_name_bytes(name: &mut String, bytes: &[u8]) {
+    name.extend(
+        bytes
+            .iter()
+            .filter_map(|byte| char::from_u32(RAW_NAME_BYTE + u32::from(*byte))),
+    );
+}
+
+/// The byte a code point of the [`RAW_NAME_BYTE`] block stands for.
+fn raw_name_byte(character: char) -> Option<u8> {
+    u32::from(character)
+        .checked_sub(RAW_NAME_BYTE)
+        .and_then(|byte| u8::try_from(byte).ok())
+}
+
+fn serialize_name(name: &str) -> String {
+    let mut encoded = String::from("/");
+    for character in name.chars() {
+        let mut buffer = [0; 4];
+        match raw_name_byte(character) {
+            Some(byte) => push_name_byte(&mut encoded, byte),
+            None => {
+                for byte in character.encode_utf8(&mut buffer).bytes() {
+                    push_name_byte(&mut encoded, byte);
+                }
+            }
+        }
+    }
+    encoded
+}
+
+/// Writes one byte of a name: itself when it is a regular character in
+/// `!`..`~` other than `#`, and `#xx` otherwise (ISO 32000-1 §7.3.5).
+fn push_name_byte(encoded: &mut String, byte: u8) {
+    if byte == b'#'
+        || byte <= b' '
+        || byte >= 0x7F
+        || matches!(
+            byte,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
+    {
+        write!(encoded, "#{byte:02X}").expect("string writes should succeed");
+    } else {
+        encoded.push(byte as char);
+    }
+}
+
 pub fn serialize_dictionary(dictionary: &PdfDictionary) -> String {
     let mut output = String::from("<<");
     for (key, value) in dictionary {
-        write!(output, "/{} {}", key, serialize_value(value))
+        write!(output, "{} {}", serialize_name(key), serialize_value(value))
             .expect("string writes should succeed");
         output.push(' ');
     }
@@ -535,6 +613,8 @@ pub fn serialize_string(string: &PdfString) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::PdfStream;
+    use proptest::prelude::*;
 
     #[test]
     fn xref_entry_widths_picks_minimal_field_widths() {
@@ -869,5 +949,258 @@ mod tests {
         assert_eq!(&data[4..8], &[1, 0x12, 0x34, 0]);
         // InObjStm row: type=2, stream_objnum=5, index=3.
         assert_eq!(&data[8..12], &[2, 0, 5, 3]);
+    }
+
+    #[test]
+    fn small_numbers_keep_six_significant_digits() {
+        for (value, text) in [
+            (0.00048828125, "0.000488281"),
+            (-0.0000123, "-0.0000123"),
+            (0.012345678, "0.0123457"),
+            // From 0.1 on, six decimals as before.
+            (0.123456789, "0.123457"),
+            (0.1, "0.1"),
+            (0.05, "0.05"),
+            (12.3000000001, "12.3"),
+            (-3.5, "-3.5"),
+            (600.0, "600"),
+            (1e-20, "0"),
+        ] {
+            assert_eq!(serialize_number(value), text);
+        }
+    }
+
+    #[test]
+    fn name_bytes_that_are_not_utf8_keep_their_value() {
+        // Latin-1 "caf\xe9" and "caf\xe8" used to become one name.
+        assert_ne!(decode_name(b"caf\xe9"), decode_name(b"caf\xe8"));
+        assert_eq!(serialize_name(&decode_name(b"caf\xe9")), "/caf#E9");
+        // UTF-8 stays readable in memory.
+        assert_eq!(decode_name(b"caf\xc3\xa9"), "caf\u{e9}");
+        assert_eq!(serialize_name("caf\u{e9}"), "/caf#C3#A9");
+        // A code point of the stand-in block that the file itself holds.
+        let own = "\u{10FEE9}";
+        assert_ne!(decode_name(own.as_bytes()), decode_name(b"\xe9"));
+        assert_eq!(
+            serialize_name(&decode_name(own.as_bytes())),
+            "/#F4#8F#BB#A9"
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn a_number_reads_back_almost_unchanged(
+            digits in -999_999_999i64..999_999_999,
+            exponent in 0..15i32,
+        ) {
+            let value = digits as f64 / 10f64.powi(exponent);
+            prop_assume!(value.abs() > 1e-9);
+            let text = serialize_number(value);
+            prop_assert!(!text.contains(['e', 'E']));
+            let read: f64 = text.parse().unwrap();
+            prop_assert!((read - value).abs() <= value.abs() * 5.1e-6, "{} as {}", value, text);
+        }
+
+        #[test]
+        fn any_name_is_written_with_the_bytes_it_was_read_from(
+            raw in proptest::collection::vec(any::<u8>(), 0..24)
+        ) {
+            let expected: String = raw.iter().fold(String::from("/"), |mut text, byte| {
+                push_name_byte(&mut text, *byte);
+                text
+            });
+            prop_assert_eq!(serialize_name(&decode_name(&raw)), expected);
+        }
+    }
+
+    /// One document over the shapes the writer treats differently: object
+    /// numbers with gaps, generations, streams, both cross-reference forms.
+    fn any_file() -> impl Strategy<Value = PdfFile> {
+        let object_number = prop_oneof![30 => 3..40u32, 1 => 60_000..70_000u32];
+        let generation = prop_oneof![4 => Just(0u16), 1 => any::<u16>()];
+        let stream = (
+            proptest::collection::vec(any::<u8>(), 0..200),
+            // Data that looks like the end of its own stream.
+            proptest::sample::select(vec!["", "\nendstream\nendobj\n", "\r"]),
+        )
+            .prop_map(|(mut data, tail)| {
+                data.extend_from_slice(tail.as_bytes());
+                PdfObject::Stream(PdfStream {
+                    dict: BTreeMap::from([(
+                        "Length".to_string(),
+                        PdfValue::Integer(data.len() as i64),
+                    )]),
+                    data,
+                })
+            });
+        let object = prop_oneof![3 => any_value().prop_map(PdfObject::Value), 1 => stream];
+        (
+            proptest::collection::btree_map(object_number, (generation, object), 0..12),
+            any::<bool>(),
+        )
+            .prop_map(|(objects, classic)| {
+                let mut file = xref_stream_file(BTreeMap::new());
+                if classic {
+                    file.xref_form = XrefForm::Classic;
+                }
+                let name = |name: &str| PdfValue::Name(name.to_string());
+                file.trailer.insert(
+                    "Root".to_string(),
+                    PdfValue::Reference(ObjectRef::new(1, 0)),
+                );
+                let catalog = BTreeMap::from([
+                    ("Type".to_string(), name("Catalog")),
+                    (
+                        "Pages".to_string(),
+                        PdfValue::Reference(ObjectRef::new(2, 0)),
+                    ),
+                ]);
+                let pages = BTreeMap::from([
+                    ("Type".to_string(), name("Pages")),
+                    ("Count".to_string(), PdfValue::Integer(0)),
+                    ("Kids".to_string(), PdfValue::Array(Vec::new())),
+                ]);
+                for (number, dictionary) in [(1, catalog), (2, pages)] {
+                    file.insert_object(
+                        ObjectRef::new(number, 0),
+                        PdfObject::Value(PdfValue::Dictionary(dictionary)),
+                    );
+                }
+                for (number, (generation, object)) in objects {
+                    file.insert_object(ObjectRef::new(number, generation), object);
+                }
+                file
+            })
+    }
+
+    fn any_value() -> impl Strategy<Value = PdfValue> {
+        let bytes = || proptest::collection::vec(any::<u8>(), 0..12);
+        let leaf = prop_oneof![
+            Just(PdfValue::Null),
+            any::<bool>().prop_map(PdfValue::Bool),
+            any::<i64>().prop_map(PdfValue::Integer),
+            // Halves are exact in decimal; whole numbers read back as integers.
+            any::<i32>().prop_map(|n| PdfValue::Number(f64::from(n) + 0.5)),
+            bytes().prop_map(|raw| PdfValue::Name(decode_name(&raw))),
+            bytes().prop_map(|raw| PdfValue::String(PdfString(raw))),
+            (any::<u32>(), any::<u16>())
+                .prop_map(|(n, g)| PdfValue::Reference(ObjectRef::new(n, g))),
+        ];
+        leaf.prop_recursive(3, 24, 6, move |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..6).prop_map(PdfValue::Array),
+                proptest::collection::btree_map(
+                    bytes().prop_map(|raw| decode_name(&raw)),
+                    inner,
+                    0..6
+                )
+                .prop_map(PdfValue::Dictionary),
+            ]
+        })
+    }
+
+    /// What a later revision does to one object.
+    #[derive(Debug, Clone)]
+    enum Change {
+        Free,
+        /// With the generation it is written under: any, because files with a
+        /// lower one than before exist.
+        Replace(u16, PdfValue),
+    }
+
+    fn any_change() -> impl Strategy<Value = Change> {
+        prop_oneof![
+            Just(Change::Free),
+            (prop_oneof![Just(0u16), Just(1), any::<u16>()], any_value())
+                .prop_map(|(generation, value)| Change::Replace(generation, value)),
+        ]
+    }
+
+    /// Appends a revision with a classic section to a saved file.
+    fn append_changes(saved: &mut Vec<u8>, changes: &BTreeMap<u32, Change>) {
+        let text = String::from_utf8_lossy(saved);
+        let previous = text[text.rfind("startxref").unwrap() + 9..]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        let mut rows = String::new();
+        for (number, change) in changes {
+            match change {
+                Change::Free => write!(rows, "{number} 1\n0000000000 00001 f \n").unwrap(),
+                Change::Replace(generation, value) => {
+                    let offset = saved.len();
+                    write!(rows, "{number} 1\n{offset:010} {generation:05} n \n").unwrap();
+                    let body = serialize_value(value);
+                    saved.extend_from_slice(
+                        format!("{number} {generation} obj\n{body}\nendobj\n").as_bytes(),
+                    );
+                }
+            }
+        }
+        let start = saved.len();
+        saved.extend_from_slice(
+            format!(
+                "xref\n{rows}trailer\n<< /Size 1 /Root 1 0 R /Prev {previous} >>\nstartxref\n{start}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn only_the_newest_revision_of_an_object_is_saved_again(
+            file in any_file(),
+            changes in proptest::collection::btree_map(3..40u32, any_change(), 1..12),
+        ) {
+            // Above the document's numbers are the writer's own object streams.
+            let limit = file.max_object_number;
+            let mut changes = changes;
+            changes.retain(|number, _| *number <= limit);
+            let mut original = serialize_pdf(&file);
+            append_changes(&mut original, &changes);
+
+            let mut expected = file.objects.clone();
+            expected.retain(|object_ref, _| !changes.contains_key(&object_ref.object_number));
+            for (number, change) in &changes {
+                if let Change::Replace(generation, value) = change {
+                    expected.insert(
+                        ObjectRef::new(*number, *generation),
+                        PdfObject::Value(value.clone()),
+                    );
+                }
+            }
+            // The random references may point at a freed number, which the
+            // parser turns into null; compare which objects there are, and
+            // the content where nothing was freed.
+            let read = crate::parser::parse_pdf(&original)
+                .map_err(|error| TestCaseError::fail(error.to_string()))?
+                .file;
+            let mut objects = read.objects.clone();
+            objects.retain(|object_ref, _| object_ref.object_number <= limit);
+            prop_assert!(objects.keys().eq(expected.keys()));
+            if !changes.values().any(|change| matches!(change, Change::Free)) {
+                prop_assert_eq!(&objects, &expected);
+            }
+
+            let mut again = crate::parser::parse_pdf(&serialize_pdf(&read))
+                .map_err(|error| TestCaseError::fail(error.to_string()))?
+                .file
+                .objects;
+            again.retain(|object_ref, _| object_ref.object_number <= read.max_object_number);
+            prop_assert_eq!(again, read.objects);
+        }
+
+        #[test]
+        fn a_saved_file_reads_back_as_the_same_objects(file in any_file()) {
+            let saved = serialize_pdf(&file);
+            let read = crate::parser::parse_pdf(&saved)
+                .map_err(|error| TestCaseError::fail(error.to_string()))?
+                .file;
+            let mut objects = read.objects;
+            // The cross-reference stream is an object of its own.
+            objects.retain(|object_ref, _| object_ref.object_number <= file.max_object_number);
+            prop_assert_eq!(&objects, &file.objects);
+        }
     }
 }
