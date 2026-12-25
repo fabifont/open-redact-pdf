@@ -217,6 +217,8 @@ No page step deletes an object. PDF objects are shared by reference: a logo on e
 3. If no page draws the object, `unlink_objects` removes every reference to it, and the first step runs again. Two references are special. A structure element that names a Form as the stream of its content (`/Stm`) is pointed at the redacted copy, and one that stands for a removed object (`/OBJR`) goes itself.
 4. If a page does draw it, it stays, and the report has a warning, worded by kind: an image discloses unmasked pixels, a Form unredacted operations, and a nested Form is named by object number because it answers to no page resource name of its own.
 
+A redacted copy of an image or a Form also leaves out the entries of the original that can show it once more (`drop_retellings`): `/Alternates`, `/Ref`, `/OPI`, `/Metadata` and `/PieceInfo`. They would lead from the copy to unmasked pixels or to the removed text.
+
 ## 8. Overlay generation
 
 `overlay_stream_bytes(targets, color, page_transform, final_ctm, overlay)` produces the bytes for the Redact-mode colored rectangle overlay and its labels.

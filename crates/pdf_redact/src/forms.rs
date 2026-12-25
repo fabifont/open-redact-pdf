@@ -10,7 +10,8 @@ use crate::content::{
 };
 use crate::images::neutralize_image_operations;
 use crate::objects::{
-    Displaced, DisplacedKind, DisplacedOriginal, draws, write_page_resources_inline,
+    Displaced, DisplacedKind, DisplacedOriginal, draws, drop_retellings,
+    write_page_resources_inline,
 };
 use crate::other_text::clean_marked_content;
 use crate::redact::ApplyReport;
@@ -383,6 +384,7 @@ impl FormPass<'_> {
         for key in ["Length", "Filter", "DecodeParms"] {
             dict.remove(key);
         }
+        drop_retellings(&mut dict);
         if let Some(resources) = new_resources {
             dict.insert("Resources".to_string(), PdfValue::Dictionary(resources));
         }

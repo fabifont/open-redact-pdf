@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::content::{matrix_from_operands, operand_name};
 use crate::forms::{XObjectKind, load_xobjects, unused_name, with_xobjects};
 use crate::image_mask::ImagePixelRect;
-use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, write_page_resources_inline};
+use crate::objects::{
+    Displaced, DisplacedKind, DisplacedOriginal, drop_retellings, write_page_resources_inline,
+};
 use crate::redact::ApplyReport;
 use pdf_content::{Operation, parse_page_contents};
 use pdf_graphics::{Color, Matrix, Point, Rect, StateStack};
@@ -325,9 +327,10 @@ fn mask_image(
         ));
     }
     for (key, cow) in [("SMask", smask_cow), ("Mask", stencil_cow)] {
-        let Some(alpha_stream) = cow else {
+        let Some(mut alpha_stream) = cow else {
             continue;
         };
+        drop_retellings(&mut alpha_stream.dict);
         let alpha_ref = file.allocate_object_ref();
         file.objects
             .insert(alpha_ref, PdfObject::Stream(alpha_stream));
@@ -335,6 +338,7 @@ fn mask_image(
             .new_dict
             .insert(key.to_string(), PdfValue::Reference(alpha_ref));
     }
+    drop_retellings(&mut masked.new_dict);
     let new_stream = PdfStream {
         dict: masked.new_dict,
         data: masked.new_data,

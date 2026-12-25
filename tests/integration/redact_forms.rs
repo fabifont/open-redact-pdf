@@ -423,6 +423,60 @@ fn a_removed_image_takes_its_soft_mask_along() {
 }
 
 #[test]
+fn a_redacted_copy_leaves_out_what_repeats_the_original() {
+    // One page with an image that has an alternate (12), and a Form that has
+    // private data of the application that wrote it (13).
+    let stream = |id: u32, dict: &str, data: &str| {
+        let length = data.len();
+        let body = format!("<< {dict} /Length {length} >>\nstream\n{data}\nendstream");
+        (id, body)
+    };
+    let image = "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray \
+                 /BitsPerComponent 8";
+    let plain = |id: u32, body: &str| (id, body.to_string());
+    let original = numbered_pdf(&[
+        plain(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        plain(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        plain(
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+             /Resources << /XObject << /Im1 10 0 R /Fm1 11 0 R >> >> >>",
+        ),
+        stream(4, "", "q 80 0 0 80 40 40 cm /Im1 Do Q /Fm1 Do"),
+        plain(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        stream(
+            10,
+            &format!("{image} /Alternates [<< /Image 12 0 R /DefaultForPrinting true >>]"),
+            &"@".repeat(64),
+        ),
+        stream(
+            11,
+            "/Type /XObject /Subtype /Form /BBox [0 0 400 300] \
+             /Resources << /Font << /F1 5 0 R >> >> \
+             /PieceInfo << /Editor << /Private 13 0 R >> >>",
+            "BT /F1 20 Tf 40 240 Td (Dock Harbor Nine) Tj ET",
+        ),
+        stream(12, image, &"A".repeat(64)),
+        plain(13, "<< /Text (Harbor) >>"),
+    ]);
+
+    let half = rect(0, 30.0, 30.0, 100.0, 49.9);
+    let (report, saved) = assert_only_lost(&original, plan(vec![half]), &[]);
+    assert_eq!(report.image_draws_masked, 1);
+    assert!(
+        !has_object(&saved, 12),
+        "the alternate shows what was masked"
+    );
+
+    assert_redacted(
+        &original,
+        plan(vec![harbor(0, 240.0)]),
+        "Harbor",
+        &["Dock", "Nine"],
+    );
+}
+
+#[test]
 fn a_content_stream_two_pages_share_stays_for_the_other_page() {
     let original = fixture("shared-contents.pdf");
     let target = plan(vec![harbor(0, 240.0)]);

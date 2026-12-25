@@ -652,6 +652,18 @@ fn push_direct_refs(value: &PdfValue, queue: &mut Vec<ObjectRef>) {
     }
 }
 
+/// Removes from the dictionary of a redacted copy the entries that can show
+/// or describe the original once more: other versions of an image
+/// (`/Alternates`, ISO 32000-1 8.9.5.4), the file or picture a stream stands
+/// for (`/Ref`, 8.10.4, and `/OPI`, 14.11.7), its metadata (14.3.2) and the
+/// private data of the application that wrote it (`/PieceInfo`, 14.5).
+/// Without them a viewer draws the stream itself.
+pub(crate) fn drop_retellings(dict: &mut PdfDictionary) {
+    for key in ["Alternates", "Ref", "OPI", "Metadata", "PieceInfo"] {
+        dict.remove(key);
+    }
+}
+
 pub(crate) fn catalog_ref(file: &PdfFile) -> PdfResult<ObjectRef> {
     match file.trailer.get("Root") {
         Some(PdfValue::Reference(object_ref)) => Ok(*object_ref),
