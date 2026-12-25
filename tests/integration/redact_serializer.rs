@@ -831,3 +831,249 @@ fn a_cid_out_of_range_sets_no_width() {
         assert!(document.page_glyphs(0).is_err(), "{widths}");
     }
 }
+
+/// Each of these made the parser do far more than the file is worth: it
+/// panicked, asked for exabytes, overflowed the stack, or read one part of
+/// the file for each entry of a table.
+#[test]
+fn hostile_sizes_are_refused_in_bounded_memory() {
+    let document = |extra: &[(u32, u16, String)]| {
+        let mut objects = vec![
+            catalog(),
+            pages(),
+            (3, 0, page("4 0 R", "5 0 R")),
+            (4, 0, line("Secret Alpha")),
+            (5, 0, font()),
+        ];
+        objects.extend_from_slice(extra);
+        assemble(&objects)
+    };
+    let with_stream = |contents: String| {
+        assemble(&[
+            catalog(),
+            pages(),
+            (3, 0, page("4 0 R", "5 0 R")),
+            (4, 0, contents),
+            (5, 0, font()),
+        ])
+    };
+    let with_content = |entries: &str, data: &str| {
+        with_stream(format!(
+            "<< /Length {} {entries} >>\nstream\n{data}\nendstream",
+            data.len()
+        ))
+    };
+
+    // One object for 20,000 numbers, 100,000 bytes long.
+    let mut one_offset = b"%PDF-1.4\n".to_vec();
+    append_revision(
+        &mut one_offset,
+        &[catalog(), pages(), (3, 0, "null".to_string())],
+        &[],
+        "",
+    );
+    let offset = one_offset.len();
+    one_offset
+        .extend_from_slice(format!("4 0 obj\n({})\nendobj\n", "x".repeat(100_000)).as_bytes());
+    let rows = format!("{offset:010} 00000 n \n").repeat(20_000);
+    let start = one_offset.len();
+    one_offset.extend_from_slice(
+        format!("xref\n4 20000\n{rows}trailer\n<< /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n")
+            .as_bytes(),
+    );
+
+    // 5,000 streams that begin inside each other and share one end.
+    let mut inside = b"%PDF-1.4\n".to_vec();
+    let mut rows = String::new();
+    for number in 10..5_010 {
+        rows.push_str(&format!("{:010} 00000 n \n", inside.len()));
+        inside.extend_from_slice(format!("{number} 0 obj <<>> stream\n").as_bytes());
+    }
+    inside.extend_from_slice(b"\nendstream endobj\n");
+    let start = inside.len();
+    inside.extend_from_slice(
+        format!("xref\n10 5000\n{rows}trailer\n<< /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n")
+            .as_bytes(),
+    );
+
+    let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let object_stream = |entries: &str, data: &str| {
+        let mut output = b"%PDF-1.5\n".to_vec();
+        let container = output.len() as u32;
+        output.extend_from_slice(
+            format!(
+                "6 0 obj\n<< /Type /ObjStm {entries} /Length {} >>\nstream\n{data}\nendstream\nendobj\n",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        let start = output.len();
+        output.extend_from_slice(
+            b"8 0 obj\n<< /Type /XRef /Size 9 /Index [6 2] /W [1 4 1] /Root 1 0 R /Length 12 >>\nstream\n",
+        );
+        for (kind, field) in [(1u8, container), (2, 6)] {
+            output.push(kind);
+            output.extend_from_slice(&field.to_be_bytes());
+            output.push(0);
+        }
+        output.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{start}\n%%EOF\n").as_bytes(),
+        );
+        output
+    };
+    let xref_stream = |entries: &str| {
+        format!(
+            "%PDF-1.5\n8 0 obj\n<< /Type /XRef /Root 1 0 R /Length 6 {entries} >>\nstream\nabcdef\nendstream\nendobj\nstartxref\n9\n%%EOF\n"
+        )
+        .into_bytes()
+    };
+
+    for (name, original, message) in [
+        ("one offset", one_offset, "overlap"),
+        ("streams in streams", inside, "overlap"),
+        (
+            "nested object",
+            document(&[(7, 0, nested(100_000))]),
+            "nested more than 256 deep",
+        ),
+        (
+            "nested dictionaries",
+            document(&[(7, 0, "<</A".repeat(100_000))]),
+            "nested more than 256 deep",
+        ),
+        (
+            "nested operand",
+            with_content("", &nested(100_000)),
+            "nested more than 256 deep",
+        ),
+        (
+            "nested member",
+            object_stream("/N 1 /First 4", &format!("7 0 {}", nested(100_000))),
+            "nested more than 256 deep",
+        ),
+        (
+            "/N",
+            object_stream("/N 4611686018427387904 /First 4", "7 0 null"),
+            "expected token",
+        ),
+        (
+            "/N",
+            object_stream("/N -1 /First 4", "7 0 null"),
+            "ObjStm N -1",
+        ),
+        (
+            "/First",
+            object_stream("/N 1 /First -4", "7 0 null"),
+            "ObjStm First -4",
+        ),
+        ("/W", xref_stream("/Size 2 /W [-1 1 1]"), "0 to 8 bytes"),
+        (
+            "/W",
+            xref_stream("/Size 2 /W [1 9223372036854775807 9223372036854775807]"),
+            "0 to 8 bytes",
+        ),
+        ("/Size", xref_stream("/Size -1 /W [1 1 1]"), "Size -1"),
+        (
+            "/Size",
+            xref_stream("/Size 4294967295 /W [1 1 1]"),
+            "shorter than declared",
+        ),
+        (
+            "/Index",
+            xref_stream("/Size 9 /W [1 1 1] /Index [0 2 5 4294967295]"),
+            "shorter than declared",
+        ),
+        (
+            "/Index",
+            xref_stream("/Size 9 /W [1 1 1] /Index [4294967295 2]"),
+            "",
+        ),
+        (
+            "/Columns",
+            with_content(
+                "/DecodeParms << /Predictor 2 /Columns 4294967296 /Colors 4294967296 >>",
+                "abcd",
+            ),
+            "row length mismatch",
+        ),
+        (
+            "/Columns",
+            with_content(
+                "/DecodeParms << /Predictor 2 /Columns -1 /Colors -4 >>",
+                "abcd",
+            ),
+            "must be positive",
+        ),
+        (
+            "/Columns",
+            with_content(
+                "/DecodeParms << /Predictor 12 /Columns 9223372036854775807 /Colors 9223372036854775807 >>",
+                "abcd",
+            ),
+            "row length mismatch",
+        ),
+        (
+            "/Filter",
+            with_content(&format!("/Filter [{}]", "/AHx ".repeat(17)), "41>"),
+            "more than 16 filters",
+        ),
+        (
+            "CID ranges",
+            composite(&"0 65535 500 ".repeat(1_000)),
+            "more than 1048576 widths",
+        ),
+    ] {
+        let limit = 8_000_000 + 40 * original.len();
+        let error = open_and_save(&original, limit)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: accepted"));
+        assert!(error.contains(message), "{name}: {error}");
+    }
+
+    // What says how long the data is, is not what reserves the memory.
+    let too_long = with_stream(
+        "<< /Length 9223372036854775807 >>\nstream\nBT /F1 24 Tf 72 600 Td (Secret Alpha) Tj ET\nendstream"
+            .to_string(),
+    );
+    assert_redacted(&too_long, secret(), "Secret", &["Alpha"]);
+    // The deepest nesting that is read is also written.
+    let deepest = document(&[(7, 0, nested(256))]);
+    let saved = open_and_save(&deepest, 8_000_000).expect("256 levels are read");
+    assert!(contains(&saved, nested(256).as_bytes()));
+}
+
+/// Parse, write, parse: the objects of every committed fixture, and of the
+/// file written from them, are the same.
+#[test]
+fn every_fixture_reads_back_as_the_same_objects() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut read = 0;
+    for entry in std::fs::read_dir(folder).expect("the fixtures") {
+        let path = entry.expect("an entry").path();
+        if path.extension().is_none_or(|extension| extension != "pdf") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let before = parse_pdf(&std::fs::read(&path).unwrap())
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .file;
+        let once = parse_pdf(&serialize_pdf(&before))
+            .unwrap_or_else(|error| panic!("{name}, saved: {error}"))
+            .file;
+        assert_eq!(before.objects, once.objects, "{name}");
+        assert_eq!(
+            before.trailer.get("Root"),
+            once.trailer.get("Root"),
+            "{name}"
+        );
+        assert_eq!(
+            before.trailer.get("Info"),
+            once.trailer.get("Info"),
+            "{name}"
+        );
+        let twice = parse_pdf(&serialize_pdf(&once)).expect("saves again").file;
+        assert_eq!(before.objects, twice.objects, "{name}");
+        read += 1;
+    }
+    assert!(read > 80, "only {read} fixtures were found");
+}
