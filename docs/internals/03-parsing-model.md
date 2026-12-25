@@ -314,5 +314,6 @@ The engine runs in a browser tab on files from anyone, and a panic or a failed a
 | Nesting of arrays and dictionaries | `MAX_NESTING_DEPTH`, 256; decryption, serialization and `Drop` recurse as deep |
 | `/Columns`, `/Colors` of a predictor | the product saturates, and the data must be whole rows |
 | Filters of one stream | 16 |
+| Operands and operators of a page | `MAX_VALUES`, and 256 MiB of decoded content, also where `/Contents` names one stream many times |
 
 An ordinary document stays far below all of these: its objects do not overlap, so it is read about once.

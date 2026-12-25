@@ -642,6 +642,24 @@ fn a_number_pdf_does_not_have_is_refused() {
     }
 }
 
+#[test]
+fn a_content_number_too_long_to_hold_is_refused() {
+    let nines = "9".repeat(400);
+    let original = assemble(&[
+        catalog(),
+        pages(),
+        (3, 0, page("4 0 R", "5 0 R")),
+        (4, 0, stream(&format!("{nines}.0 0 0 1 0 0 cm"))),
+        (5, 0, font()),
+    ]);
+    let error = PdfDocument::open(&original)
+        .expect("opens")
+        .extract_text(0)
+        .expect_err("the number is infinite")
+        .to_string();
+    assert!(error.contains("invalid content number"), "{error}");
+}
+
 /// Annex C, Table C.1. Poppler reads up to twice the number, Ghostscript less
 /// than half of it.
 #[test]

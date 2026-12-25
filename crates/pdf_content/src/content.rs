@@ -2,6 +2,8 @@ use pdf_graphics::{Matrix, Point, Rect};
 use pdf_objects::{
     PageInfo, PdfError, PdfFile, PdfResult, PdfString, PdfValue, decode_name, decode_stream,
     document::get_stream,
+    parser::{MAX_NESTING_DEPTH, MAX_VALUES},
+    stream::MAX_DECOMPRESSED_SIZE,
 };
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +122,12 @@ pub fn parse_page_contents(file: &PdfFile, page: &PageInfo) -> PdfResult<ParsedP
         if !decoded.ends_with(b"\n") {
             bytes.push(b'\n');
         }
+        // `/Contents` may name one stream as often as it likes.
+        if bytes.len() as u64 > MAX_DECOMPRESSED_SIZE {
+            return Err(PdfError::Unsupported(
+                "page content decodes to more than 256 MiB".to_string(),
+            ));
+        }
     }
     let stream = parse_content_stream(&bytes)?;
     Ok(ParsedPageContent {
@@ -182,11 +190,20 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
 struct ContentParser<'a> {
     bytes: &'a [u8],
     position: usize,
+    /// How many arrays and dictionaries are open.
+    depth: usize,
+    /// How many operands and operators may still come.
+    tokens_left: usize,
 }
 
 impl<'a> ContentParser<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
+        Self {
+            bytes,
+            position: 0,
+            depth: 0,
+            tokens_left: MAX_VALUES,
+        }
     }
 
     fn eof(&self) -> bool {
@@ -214,14 +231,33 @@ impl<'a> ContentParser<'a> {
         }
     }
 
+    /// Parses an array or a dictionary. Everything that walks a value
+    /// recurses, so the depth is limited as it is in the object parser.
+    fn nested(&mut self, parse: fn(&mut Self) -> PdfResult<PdfValue>) -> PdfResult<PdfValue> {
+        if self.depth == MAX_NESTING_DEPTH {
+            return Err(PdfError::Unsupported(format!(
+                "content operands are nested more than {MAX_NESTING_DEPTH} deep"
+            )));
+        }
+        self.depth += 1;
+        let value = parse(self);
+        self.depth -= 1;
+        value
+    }
+
     fn try_parse_operand(&mut self) -> PdfResult<Option<PdfValue>> {
+        self.tokens_left = self.tokens_left.checked_sub(1).ok_or_else(|| {
+            PdfError::Unsupported(format!(
+                "page content holds more than {MAX_VALUES} operands and operators"
+            ))
+        })?;
         self.skip_ws_and_comments();
         match self.current() {
             Some(b'/') => self.parse_name().map(Some),
             Some(b'(') => self.parse_literal_string().map(Some),
-            Some(b'[') => self.parse_array().map(Some),
+            Some(b'[') => self.nested(Self::parse_array).map(Some),
             Some(b'<') if self.bytes.get(self.position + 1) == Some(&b'<') => {
-                self.parse_dictionary().map(Some)
+                self.nested(Self::parse_dictionary).map(Some)
             }
             Some(b'<') => self.parse_hex_string().map(Some),
             Some(b't') if self.peek_keyword("true") => {
@@ -409,8 +445,14 @@ impl<'a> ContentParser<'a> {
         if token.contains('.') {
             token
                 .parse::<f64>()
+                .ok()
+                // Digits enough to overflow would be written as `inf`.
+                .filter(|number| number.is_finite())
                 .map(PdfValue::Number)
-                .map_err(|_| PdfError::Parse(format!("invalid content number: {token}")))
+                .ok_or_else(|| {
+                    let shown: String = token.chars().take(40).collect();
+                    PdfError::Parse(format!("invalid content number: {shown}"))
+                })
         } else {
             token
                 .parse::<i64>()
