@@ -1,0 +1,319 @@
+# Failures of gate R that are known, with their cause and measured counts.
+# README.md explains the counts and the rules for editing this file.
+#
+# RCn is a root cause in the engine:
+#   RC1   a missing advance width is taken to be 600
+#   RC2   character maps are read with shortcuts
+#   RC3   one box is pen advance, layout box and removal test at once
+#   RC4   graphics state is not scoped as renderers scope it
+#   RC5   page space is not the displayed page
+#   RC6   the gap left by removed glyphs leaves out Tc and Tw
+#   RC7   a Form is redacted once, not at each place it is drawn
+#   RC8   a path is dropped whole when its bounding box touches a target
+#   RC9   objects are deleted or kept without asking who uses them
+#   RC10  text outside the glyphs is not looked at
+#   RC11  a font nobody uses can refuse the page
+#   RC12  search does not find what a reader sees
+#   RC13  any contact with a glyph's box removes the glyph
+#   RC14  dictionary keys are written without escaping
+# "oracle:" and "design:" entries are meant to stay.
+#
+# Measured with poppler 26.12, Ghostscript 10.08 and qpdf on version 0.11.0.
+
+["angled-text.pdf"]
+cause = "RC1"
+tight = { ink_new = 2, lost = 1, moved = 1, text = 1, text_gs = 1 }
+loose = { ink_new = 2, moved = 1, text = 1, text_gs = 1 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 2 }
+
+["annotations.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
+loose = { ink_new = 2, moved = 1, text = 2, text_gs = 2 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 2 }
+
+["bx-ex-compat.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 5, lost = 2, moved = 4, text = 2, text_gs = 2 }
+loose = { ink_left = 1, ink_new = 5, moved = 4, text = 2, text_gs = 2 }
+pair = { ink_new = 3, lost = 1, moved = 1, text = 3, text_gs = 3 }
+search = { moved = 2, search_off = 5 }
+
+["cff-truncated-program.pdf"]
+cause = "oracle: the font program is cut short on purpose and poppler reads other letters"
+search = { search_none = 1 }
+
+["dense-layout.pdf"]
+cause = "RC1, RC13"
+tight = { ink_new = 12, lost = 16, moved = 24, text = 12, text_gs = 12 }
+loose = { ink_new = 12, moved = 16, text = 4, text_gs = 4 }
+pair = { ink_new = 3, lost = 6, moved = 3, text = 3, text_gs = 3 }
+search = { lost = 15, moved = 19, search_off = 9 }
+
+["diagonal-text.pdf"]
+cause = "RC1, RC13, oracle: poppler cuts 45-degree text into pieces whose boxes overlap"
+tight = { ink_left = 2, ink_new = 9, lost = 22, moved = 26, text = 5, text_gs = 5 }
+loose = { ink_left = 2, ink_new = 9, lost = 25, moved = 21, text = 4, text_gs = 4 }
+pair = { ink_new = 1, lost = 4, text = 1, text_gs = 1 }
+search = { lost = 9, moved = 23, search_off = 9, text = 1 }
+
+["encoding-differences.pdf"]
+cause = "RC1, RC12"
+tight = { ink_new = 3, moved = 3, text = 1, text_gs = 1 }
+loose = { ink_new = 3, moved = 3, text = 1, text_gs = 1 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { moved = 2, search_none = 1, search_off = 2 }
+
+["extgstate-font.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 4, lost = 2, moved = 2, text = 3, text_gs = 3 }
+loose = { ink_new = 4, moved = 2, text = 2, text_gs = 2 }
+pair = { ink_new = 2, text = 2, text_gs = 2 }
+search = { search_off = 4 }
+
+["form-xobject-nested.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 6, lost = 2, moved = 3, text = 4, text_gs = 4 }
+loose = { ink_left = 1, ink_new = 6, moved = 3, text = 3, text_gs = 3 }
+pair = { ink_new = 3, text = 3, text_gs = 3 }
+search = { moved = 1, search_off = 6 }
+
+["form-xobject-text.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 5, lost = 1, moved = 4, text = 3, text_gs = 3 }
+loose = { ink_left = 1, ink_new = 5, moved = 4, text = 3, text_gs = 3 }
+pair = { ink_new = 3, moved = 1, text = 3, text_gs = 3 }
+search = { moved = 3, search_off = 4 }
+
+["hyphen-join.pdf"]
+cause = "design: search joins a word across a soft hyphen that poppler prints"
+search = { search_none = 1 }
+
+["image-xobject.pdf"]
+cause = "RC1, design: a masked image loses whole pixels, and these are larger than the box"
+tight = { graphics = 2, ink_left = 1, ink_new = 2, moved = 1, text = 1, text_gs = 1 }
+loose = { graphics = 2, ink_new = 2, moved = 1, text = 1, text_gs = 1 }
+pair = { graphics = 1, ink_new = 1, text = 1, text_gs = 1 }
+search = { moved = 1, search_off = 2 }
+
+["incremental-update.pdf"]
+cause = "RC1"
+tight = { ink_new = 2, lost = 1, moved = 1, text = 1, text_gs = 1 }
+loose = { ink_new = 2, moved = 1, text = 1, text_gs = 1 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 2 }
+
+["inline-image.pdf"]
+cause = "RC1"
+tight = { ink_left = 3, ink_new = 5, lost = 3, moved = 4, text = 5, text_gs = 5 }
+loose = { ink_left = 3, ink_new = 5, moved = 4, text = 5, text_gs = 5 }
+pair = { ink_left = 1, ink_new = 3, lost = 1, moved = 1, text = 3, text_gs = 3 }
+search = { moved = 1, search_off = 5 }
+
+["lzw-content.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 5, lost = 2, moved = 4, text = 2, text_gs = 2 }
+loose = { ink_left = 1, ink_new = 5, moved = 4, text = 2, text_gs = 2 }
+pair = { ink_new = 3, lost = 1, moved = 1, text = 2, text_gs = 2 }
+search = { moved = 2, search_off = 5 }
+
+["mac-roman-encoding.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
+loose = { ink_left = 1, ink_new = 2, moved = 1, text = 2, text_gs = 2 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 2 }
+
+["metadata-attachments.pdf"]
+cause = "RC1"
+tight = { ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
+loose = { ink_new = 2, moved = 1, text = 1, text_gs = 1 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 2 }
+
+["multi-page.pdf"]
+cause = "RC1"
+tight = { ink_new = 6, lost = 2, moved = 6, text = 2, text_gs = 2 }
+loose = { ink_new = 6, moved = 6, text = 2, text_gs = 2 }
+pair = { ink_new = 4, moved = 2, text = 2, text_gs = 2 }
+search = { moved = 4, search_off = 6 }
+
+["nested-cm.pdf"]
+cause = "RC1"
+tight = { ink_left = 2, ink_new = 4, lost = 3, moved = 3, text = 2, text_gs = 2 }
+loose = { ink_left = 1, ink_new = 4, moved = 3, text = 2, text_gs = 2 }
+pair = { ink_left = 1, ink_new = 3, lost = 1, moved = 1, text = 2, text_gs = 2 }
+search = { moved = 1, search_off = 5 }
+
+["ocg-base-state-off.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
+loose = { ink_left = 1, ink_new = 2, moved = 1, text = 2, text_gs = 2 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 2 }
+
+["ocg-hidden-content.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
+loose = { ink_left = 1, ink_new = 2, moved = 1, text = 2, text_gs = 2 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 2 }
+
+["ocg-hidden-layer.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
+loose = { ink_left = 1, ink_new = 2, moved = 1, text = 2, text_gs = 2 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 2 }
+
+["positional-word-gaps.pdf"]
+cause = "RC1"
+search = { search_off = 3 }
+
+["rotated-text.pdf"]
+cause = "RC1"
+tight = { ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
+loose = { ink_new = 2, moved = 1, text = 1, text_gs = 1 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 2 }
+
+["run-length-content.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 5, lost = 2, moved = 4, text = 3, text_gs = 3 }
+loose = { ink_left = 1, ink_new = 5, moved = 4, text = 2, text_gs = 2 }
+pair = { ink_new = 3, lost = 1, moved = 1, text = 3, text_gs = 3 }
+search = { moved = 2, search_off = 5 }
+
+["signed-approval.pdf"]
+cause = "RC1, design: the signature the plan consents to lose has a visible frame"
+tight = { graphics = 4, ink_new = 3, lost = 2, moved = 2, text = 1, text_gs = 1 }
+loose = { graphics = 4, ink_new = 3, moved = 2, text = 1, text_gs = 1 }
+pair = { graphics = 2, ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 4 }
+
+["simple-text.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 3, lost = 2, moved = 2, text = 2, text_gs = 2 }
+loose = { ink_left = 1, ink_new = 3, moved = 2, text = 2, text_gs = 2 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 4 }
+
+["standard-encoding.pdf"]
+cause = "RC1"
+tight = { ink_new = 1, text = 1, text_gs = 1 }
+loose = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 1 }
+
+["sub-pt-dense-layout.pdf"]
+cause = "RC1"
+tight = { ink_new = 3, moved = 13 }
+loose = { ink_new = 4, moved = 3 }
+search = { moved = 15 }
+
+["tc-spread-items.pdf"]
+cause = "RC3, RC6"
+tight = { ink_left = 1, ink_new = 3, lost = 3, moved = 3 }
+loose = { ink_left = 1, ink_new = 2, moved = 3 }
+pair = { ink_left = 1, ink_new = 1, lost = 1, moved = 2 }
+search = { lost = 3, moved = 3, search_off = 6 }
+
+["tj-kerned-words.pdf"]
+cause = "RC1"
+tight = { ink_new = 1, moved = 1, text = 1, text_gs = 1 }
+loose = { ink_new = 1, moved = 1, text = 1, text_gs = 1 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { moved = 1, search_off = 3 }
+
+["type0-utf16-h.pdf"]
+cause = "oracle: poppler drops one letter and Ghostscript places the font that is not embedded elsewhere"
+tight = { ink_left = 1 }
+unread = { ink_left = 1 }
+
+["ultra-dense-layout.pdf"]
+cause = "RC1, RC13"
+tight = { ink_new = 7, lost = 4, moved = 12 }
+loose = { ink_new = 7, moved = 17, text = 2 }
+pair = { ink_new = 1, moved = 3 }
+search = { lost = 1, moved = 16, text = 1 }
+
+["unsigned-sig-field.pdf"]
+cause = "RC1"
+tight = { ink_new = 3, lost = 2, moved = 2, text = 1, text_gs = 1 }
+loose = { ink_new = 3, moved = 2, text = 1, text_gs = 1 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 4 }
+
+["usage-rights-ur3.pdf"]
+cause = "RC1"
+tight = { ink_left = 1, ink_new = 4, lost = 2, moved = 4, text = 2, text_gs = 2 }
+loose = { ink_left = 1, ink_new = 4, moved = 4, text = 2, text_gs = 2 }
+pair = { ink_new = 2, moved = 1, text = 2, text_gs = 2 }
+search = { moved = 2, search_off = 5 }
+
+["vector-heavy.pdf"]
+cause = "RC1"
+tight = { ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
+loose = { ink_new = 2, moved = 1, text = 2, text_gs = 2 }
+pair = { ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 2 }
+
+["vector-vy-curves.pdf"]
+cause = "RC1, RC8"
+tight = { graphics = 2, ink_new = 2, lost = 1, moved = 1, text = 1, text_gs = 1 }
+loose = { graphics = 2, ink_new = 2, moved = 1, text = 1, text_gs = 1 }
+pair = { graphics = 1, ink_new = 1, text = 1, text_gs = 1 }
+search = { search_off = 2 }
+
+["winansi-font.pdf"]
+cause = "RC1"
+tight = { ink_left = 2, ink_new = 4, lost = 3, moved = 6, text = 3, text_gs = 3 }
+loose = { ink_left = 2, ink_new = 4, moved = 6, text = 3, text_gs = 3 }
+pair = { ink_left = 1, ink_new = 3, lost = 2, moved = 3, text = 3, text_gs = 3 }
+search = { moved = 3, search_off = 3, text = 1 }
+
+["word-spacing-tw.pdf"]
+cause = "RC1, RC6, oracle: Ghostscript places the font that is not embedded elsewhere"
+tight = { ink_new = 2, moved = 1 }
+loose = { ink_new = 2, moved = 1 }
+search = { moved = 1, search_off = 1 }
+unread = { ink_left = 1 }
+
+["xref-object-stream.pdf"]
+cause = "RC1"
+tight = { ink_new = 2, lost = 1, moved = 2 }
+loose = { ink_new = 2, moved = 2 }
+search = { moved = 1, search_off = 4 }
+
+["xref-stream-no-objstm.pdf"]
+cause = "RC1"
+tight = { ink_left = 2, ink_new = 3, lost = 2, moved = 3, text = 3, text_gs = 3 }
+loose = { ink_left = 2, ink_new = 3, moved = 3, text = 3, text_gs = 3 }
+pair = { ink_left = 1, ink_new = 2, lost = 1, moved = 1, text = 2, text_gs = 2 }
+search = { moved = 1, search_off = 3 }
+
+# The local corpus: 40 words of each document.
+
+["Buddy.pdf"]
+cause = "RC6, RC8, RC10"
+tight = { graphics = 6 }
+loose = { graphics = 15, ink_new = 1, moved = 15 }
+pair = { graphics = 4, ink_new = 1, moved = 14 }
+search = { navigation = 5 }
+
+["ING.pdf"]
+cause = "RC8"
+tight = { graphics = 16 }
+loose = { graphics = 18 }
+pair = { graphics = 8 }
+
+["marzo.pdf"]
+cause = "RC8"
+tight = { graphics = 9 }
+loose = { graphics = 27 }
+pair = { graphics = 7 }
+
+["sanitized-4.pdf"]
+cause = "RC8"
+loose = { graphics = 5 }

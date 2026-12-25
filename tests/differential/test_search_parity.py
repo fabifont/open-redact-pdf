@@ -54,8 +54,6 @@ from oracles import poppler
 THRESHOLDS = tomllib.loads((Path(__file__).parent / "thresholds.toml").read_text())
 GATE_F = THRESHOLDS["gate_f"]
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-
 GATE_F_SINGLE, GATE_F_MULTI = "F-single", "F-multi"
 
 # Unicode-aware "all letters": no digits, no underscore, no punctuation.
@@ -423,13 +421,6 @@ def _local_pins(section):
     return [pytest.param("", 0, "", marks=pytest.mark.skip(reason=reason))]
 
 
-def _local_pdf(name):
-    path = REPO_ROOT / name
-    if not path.exists():
-        pytest.skip(f"{name} absent from the repository root")
-    return path
-
-
 @pytest.mark.local_corpus
 @pytest.mark.parametrize(
     ("name", "page", "query", "expected"),
@@ -443,29 +434,29 @@ def _local_pdf(name):
         ("Buddy.pdf", 0, "FabioFontana", 0),
     ],
 )
-def test_pin_exact_match_count(devtool_bin, name, page, query, expected):
-    pdf = _local_pdf(name)
+def test_pin_exact_match_count(devtool_bin, pytestconfig, name, page, query, expected):
+    pdf = conftest.local_pdf(pytestconfig, name)
     matches = devtool.search(devtool_bin, pdf, page, query)
     assert len(matches) == expected
 
 
 @pytest.mark.local_corpus
 @pytest.mark.parametrize(("name", "page", "query"), _local_pins("findable"))
-def test_pin_phrase_is_findable(devtool_bin, name, page, query):
+def test_pin_phrase_is_findable(devtool_bin, pytestconfig, name, page, query):
     """Phrases that must stay findable, loaded from the local pins file.
 
     The local file documents per entry why it is pinned (a table cell, a
     mixed-font phrase, a line-end dash elision); the committed suite only
     asserts that every entry finds at least one match.
     """
-    pdf = _local_pdf(name)
+    pdf = conftest.local_pdf(pytestconfig, name)
     matches = devtool.search(devtool_bin, pdf, page, query)
     assert len(matches) >= 1
 
 
 @pytest.mark.local_corpus
 @pytest.mark.parametrize(("name", "page", "query"), _local_pins("cluster_split"))
-def test_pin_phrase_split_by_table_row_clustering(devtool_bin, name, page, query):
+def test_pin_phrase_split_by_table_row_clustering(devtool_bin, pytestconfig, name, page, query):
     """A phrase the engine cannot find because two table rows merge.
 
     Poppler reads the two words adjacent; the engine's normalized text puts
@@ -476,7 +467,7 @@ def test_pin_phrase_split_by_table_row_clustering(devtool_bin, name, page, query
     definition of done, and conditional so that fixing table-row clustering
     turns it into a real pass instead of an XPASS.
     """
-    pdf = _local_pdf(name)
+    pdf = conftest.local_pdf(pytestconfig, name)
     matches = devtool.search(devtool_bin, pdf, page, query)
     if not matches and pdf.name in KNOWN_LINE_CLUSTER_GAP:
         pytest.xfail("two table rows merge into one visual line, tracked as a separate follow-up")

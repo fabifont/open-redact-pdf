@@ -47,7 +47,7 @@ test-rust:
 test-js:
     pnpm -r test
 
-# ── Differential harness (dev only, needs python3 and poppler-utils) ──────────
+# ── Differential harness (dev only: python3, poppler-utils, ghostscript, qpdf) 
 
 # Run the differential oracle harness against the committed fixture corpus
 test-diff *ARGS:
@@ -55,9 +55,17 @@ test-diff *ARGS:
     python3 -m pytest tests/differential --strict-oracles {{ARGS}}
 
 # Full local run including the gitignored real corpus
-test-diff-local:
+test-diff-local *ARGS:
     cargo build --release -p orp-devtool
-    python3 -m pytest tests/differential --corpus all --strict-oracles
+    python3 -m pytest tests/differential --corpus all --strict-oracles {{ARGS}}
+
+# Redaction correctness alone; add `--devtool PATH` to grade another build
+test-diff-redaction *ARGS:
+    python3 -m pytest tests/differential/test_redaction.py --strict-oracles {{ARGS}}
+
+# Print what an orp-devtool binary does to every word of any PDFs, as counts
+grade-redaction DEVTOOL *PATHS:
+    python3 tests/differential/redaction.py --devtool {{DEVTOOL}} {{PATHS}}
 
 # ── Lint ──────────────────────────────────────────────────────────────────────
 

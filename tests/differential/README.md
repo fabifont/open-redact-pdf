@@ -1,7 +1,8 @@
 # Differential extraction harness
 
-A developer-only pytest suite that grades `open-redact-pdf` text extraction
-against independent PDF text extractors. It is not part of the shipped
+A developer-only pytest suite that grades `open-redact-pdf` against
+independent PDF programs: its text extraction, its search, and whether a
+redacted word is really gone. It is not part of the shipped
 engine, it is not run by `just test`, and it is not needed to build or use
 the library.
 
@@ -12,6 +13,10 @@ per parameter, and compares the extracted text against an oracle with
 order-insensitive metrics. The gates and their measured thresholds live in
 `thresholds.toml`; `docs/guides/testing-and-fixtures.md` explains what each
 one protects against.
+
+`test_redaction.py` is the gate for redaction itself (gate R). It redacts
+every word of the corpus one at a time and has poppler, Ghostscript and qpdf
+read the saved file. See "Redaction correctness" below.
 
 Gates that fail today on known-bad inputs call `pytest.xfail` only when the
 metric is actually out of bounds, so a later fix flips them to real passes
@@ -52,22 +57,89 @@ Useful options:
   Defaults to `fixtures`.
 - `--strict-oracles`: fail instead of skip when an oracle is missing. Use
   it when you need to know the run actually graded something.
-- `ORP_DEVTOOL=/path/to/orp-devtool`: use an existing binary instead of
-  building one.
+- `--devtool PATH`: grade this binary instead of building one, for example
+  the build of another branch. `ORP_DEVTOOL=PATH` does the same; the option
+  wins.
+- `--local-corpus DIR`: where the gitignored PDFs are, when it is not the
+  repository root, as in a second worktree. They are only read.
+
+## Redaction correctness
+
+```bash
+just test-diff-redaction                          # build this checkout and grade it
+just test-diff-redaction --devtool PATH           # grade another build
+just test-diff-redaction --devtool PATH -k simple-text
+just grade-redaction PATH some.pdf some-directory # any PDFs, no verdict, just counts
+```
+
+The second and third form use the fixtures of *this* checkout. To grade a
+branch on its own fixtures, give `grade-redaction` that directory.
+
+For each word that poppler reads, one plan with one target is applied, and
+these are counted. All but `lost`, `moved` and `frame` count targets.
+
+| question | count | meaning |
+|---|---|---|
+| is the word gone? | `text`, `text_gs` | poppler or Ghostscript still reads a letter of it |
+| | `bytes` | it is still spelled in a content stream or a string of the file |
+| | `navigation` | it is still in an outline, destination name, page label or `/Info`, with `stripNavigation` and `stripMetadata` on |
+| | `refused` | apply returned an error or crashed |
+| is the picture clean? | `ink_left` | text ink is left where the word was |
+| | `ink_new` | text ink appeared where there was none |
+| | `edge` | a line or edge that is not text is still under the target |
+| | `graphics` | something that is not text changed outside the target |
+| | `mark` | redact mode did not paint its box on the target |
+| is the rest kept? | `lost`, `moved` | other words, on any page, that are gone or incomplete, or somewhere else |
+| | `unreadable` | the engine or an oracle cannot read the saved file |
+| did search agree? | `search_none`, `search_off` | search does not find the word, or not where it is shown |
+| | `frame` | pages whose size the engine and the renderer disagree about |
+
+The targets are `tight` (the word from end to end, as high as its ink),
+`loose` (the oracle's box plus 2 pt), `pair` (two adjacent words), `search`
+(the engine's own quads for the word, in redact mode; the others use erase)
+and `unread` (a sign drawn as text that poppler reads no word for).
+
+Known failures are listed in `known-redaction-failures.toml` with a cause
+and their measured counts. A listed test xfails while it is out of bounds
+and passes once it is not. A count above the listed one fails, and so does
+any failure that is not listed.
+
+- Causes `RC1` to `RC14` are engine defects. A fix is done when their
+  entries are gone, not when the suite is green.
+- Causes that start with `oracle:` or `design:` are meant to stay.
+- `redaction.py --toml` prints the entries for a build. Use it to lower
+  counts and drop entries. A count that rises is a finding: explain it, do
+  not copy it in.
+
+What it does not see: anything that is not under or beside a word, such as
+an image or a drawing alone on a page; words drawn as outlines; pictures of
+a page stored elsewhere, such as `/Thumb`. A word in a two-byte or
+re-encoded font is not spelled in the bytes, so there `bytes` says nothing.
+Around text set at an angle the oracle's boxes overlap, so `lost` is not
+reliable there.
+
+`ORP_DIFF_JOBS` sets how many targets run at once. It defaults to the
+number of processors, at most 8.
 
 ## Oracles
 
 - **poppler** (`pdftotext`) is the primary oracle. Install `poppler-utils`.
   Tests marked `poppler` skip when the binary is absent.
+- **Ghostscript** (`gs`) and **qpdf** are needed by gate R only. Ghostscript
+  is the second text extractor and the renderer: a render without its text
+  operators (`-dFILTERTEXT`) shows which ink is text. qpdf lists the decoded
+  streams and strings. Tests marked `ghostscript` and `qpdf` skip without
+  them.
 - **PyMuPDF** is optional and secondary. Tests marked `pymupdf` skip when
   the module is absent.
 
 ## Licensing
 
-Both oracles are copyleft and neither is shipped:
+Most of the oracles are copyleft and none is shipped:
 
-- `pdftotext` (GPL) is invoked as a subprocess. There is no linking, no
-  bundling, and no derived work; the harness only reads its stdout.
+- `pdftotext` (GPL), `gs` (AGPL) and `qpdf` (Apache-2.0) are invoked as
+  subprocesses. There is no linking, no
+  bundling, and no derived work; the harness only reads their output.
 - PyMuPDF (AGPL) is imported only inside the `oracles` package, guarded by
   a `try`/`except ImportError`, and only ever installed into a developer's
   test-only virtualenv via the `oracles` extra in `pyproject.toml`.
@@ -96,6 +168,13 @@ counts, ratios, and length histograms, never a query. Do not add a
 not widen a failure message to quote the query that missed; the reason the
 gate is allowed to grade those four documents at all is that nothing it
 derives from them survives the process.
+
+Gate R follows the same rule and also writes files: each redacted copy goes
+to the temporary directory, is deleted as soon as it has been read, and is
+deleted too when a check raises or the run is interrupted. Only a killed
+process (`kill -9`, or `kill` on pytest) can leave `orp-redaction-*.pdf`
+files behind; delete them. The word boxes in a plan are deleted with
+it. Set `TMPDIR` to a private directory if the default one is shared.
 
 The one committed exception is the repository owner's own name, pinned at
 the bottom of `test_search_parity.py` as the blessed literal. Every other

@@ -1,8 +1,13 @@
 """pdftotext oracle. Invoked as a subprocess, never linked."""
 
 import functools
+import re
 import subprocess
 import xml.etree.ElementTree as ElementTree
+
+from . import OracleError
+
+_NOT_XML = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 def page_text(pdf_path, page_index):
@@ -79,6 +84,43 @@ def page_words(pdf_path, page_index):
     over the same page, and would otherwise spawn poppler twice per page.
     """
     return _page_words_cached(str(pdf_path), page_index)
+
+
+def _box(element, name):
+    return float(element.get(name))
+
+
+def displayed_words(pdf_path):
+    """The words of every page, in the coordinates of the displayed page.
+
+    Returns one (width, height, words) per page: points from the top left of
+    the crop box, after /Rotate. The two sizes are the crop box *before*
+    /Rotate, which is what poppler prints, and ignore /UserUnit, as poppler
+    does; the caller corrects both against the rendered page.
+
+    Not cached: the redaction harness calls it on files it deletes.
+    """
+    result = subprocess.run(
+        ["pdftotext", "-bbox-layout", "-cropbox", str(pdf_path), "-"],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        raise OracleError(f"pdftotext exited {result.returncode}")
+    pages = []
+    # Poppler copies control characters from a broken encoding into its XML.
+    for element in ElementTree.fromstring(_NOT_XML.sub(b"?", result.stdout)).iter():
+        name = _local_name(element)
+        if name == "page":
+            words = []
+            pages.append((_box(element, "width"), _box(element, "height"), words))
+        elif name == "line":
+            line = [
+                Word(child.text or "", *(_box(child, k) for k in ("xMin", "yMin", "xMax", "yMax")))
+                for child in element
+                if _local_name(child) == "word"
+            ]
+            words.append(line)
+    return pages
 
 
 @functools.lru_cache(maxsize=1)

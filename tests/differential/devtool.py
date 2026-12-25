@@ -13,6 +13,7 @@ error body.
 
 import json
 import subprocess
+import tempfile
 
 # The bounded set of kinds the tool assigns at the error site.
 ERROR_KINDS = frozenset({"usage", "io", "plan_json", "engine"})
@@ -121,3 +122,21 @@ def extract(binary, pdf_path, page_index):
 def search(binary, pdf_path, page_index, query):
     """Matches for one query on one page, as a list."""
     return _run(binary, ["search", "--page", str(page_index), "--query", query, str(pdf_path)])
+
+
+def apply(binary, pdf_path, plan, out_path):
+    """Apply a plan given as a dict and write the result to out_path.
+
+    Returns the engine's report. The plan goes through a file that is
+    deleted before this returns: its coordinates say where the words of a
+    confidential page are.
+    """
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as handle:
+        json.dump(plan, handle)
+        handle.flush()
+        return _run(binary, ["apply", "--plan", handle.name, "--out", str(out_path), str(pdf_path)])
+
+
+def extract_all(binary, pdf_path):
+    """Every page of extracted text, as a list."""
+    return _run(binary, ["extract", "--page", "all", str(pdf_path)])

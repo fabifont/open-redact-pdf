@@ -50,3 +50,39 @@ max_queries_per_page = 60
 [gate_g]
 token_count_ratio_min = 0.90
 token_count_ratio_max = 1.10
+
+[redaction]
+# Redaction correctness, gate R. See redaction.py.
+#
+# How the pictures and boxes are compared. The renders are 144 dpi, two
+# pixels a point.
+#
+# Grey levels two pixels must differ by to count as different.
+grey_difference = 24
+# Pixels that may differ before a picture counts as changed: the edge of a
+# curve moves by a pixel or two when a neighbouring object goes.
+ink_pixels = 4
+# Points around a target that are left out of "outside the target".
+ink_margin = 1.0
+# Points a tight target stays inside the oracle's box, so that it does not
+# touch the glyph that starts exactly where the word ends.
+tight_inset = 0.2
+# Points added on every side of the oracle's box for a loose target.
+loose_margin = 2.0
+# Points an edge of another word may be off before the word has moved.
+moved_tolerance = 0.3
+# Points by which the edges of a search match may differ from the oracle's.
+search_tolerance = 1.0
+# Share of a target the black box has to cover.
+mark_share_min = 0.98
+# Words shorter than this are not looked for in the bytes: they are part of
+# too many other strings.
+min_spelled_length = 3
+# Other words lost to a loose target, per target. Measured on version 0.11.0:
+# marzo.pdf 41/40, Buddy.pdf 19/40, ING.pdf 5/40, sanitized-4.pdf 1/40, and
+# none on the committed fixtures once their fonts have correct widths. For
+# every other kind of target, and for every other failure, the bound is zero.
+loose_lost_per_target_max = 1.1
+# Words drawn from each document of the local corpus, always the same ones.
+# Every word of a committed fixture is a target.
+words_per_local_document = 40
