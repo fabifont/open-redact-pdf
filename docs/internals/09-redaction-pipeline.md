@@ -166,15 +166,15 @@ The new content bytes replace the page's content stream. Old content stream obje
 
 When a glyph is removed in Redact or Erase mode, the surrounding text must not shift. PDF text positioning depends on each glyph's advance width; removing a glyph shortens the line.
 
-`build_compensated_array(string, removed_indices, glyph_starts)` converts a `Tj` string into a `TJ` array:
+`rewrite_text_operations` puts a `TJ` array in the place of the operand:
 
-1. Iterates through each character in the string.
-2. If the character is in the removal set, accumulates its `Glyph::advance_units` in `kern_accum`: the advance width plus `1000 × (Tc + Tw) / Tfs`, in 1/1000 em, with `Tw` only where it applies (ISO 32000-1 §9.4.4). Horizontal scaling cancels out, because it scales the `TJ` number too. At font size 0 with spacing no number can hold the place, and the apply is refused.
-3. If the character is not removed, and `kern_accum > 0`, emits a negative kern entry `PdfValue::Number(-kern_accum)` before emitting the character's byte. In the TJ operator, a negative number moves the text position to the right by that many thousandths of a text-space unit, compensating for the missing glyph width.
-4. Emits the kept character's byte as a string fragment.
-5. Changes the operator from `Tj` to `TJ`.
+1. Kept bytes stay strings. Each removed code becomes the number `-Glyph::advance_units`: the advance width plus `1000 × (Tc + Tw) / Tfs`, in 1/1000 em, with `Tw` only where it applies (ISO 32000-1 §9.4.4). Horizontal scaling cancels out, because it scales the `TJ` number too. At font size 0 with spacing no number can hold the place, and the apply is refused.
+2. Numbers that meet are added up, those the array already had included. A gap is one number, and the widths of the single letters that went cannot be read from it.
+3. `Tj` becomes `TJ`. The other two are written out as the operators they stand for (§9.4.3): `'` as `T*` `TJ`, and `"` as `Tw` `Tc` `T*` `TJ`. So the line starts where it did, the spacing `"` sets stays set, and the gap is held as for `Tj`.
 
-The `'` and `"` operators (move-to-next-line variants of `Tj`) produce side effects on the text position that are not safely reproducible through kern compensation alone. These fall back to Strip mode with a warning logged.
+An operator can become several, and the removals are keyed by operation index, so the function works from the last operation to the first. It is the first step that may change how many operations there are.
+
+Strip mode takes the bytes out, keeps the operator, and lets the rest of the line close up.
 
 ## 5. Vector neutralization
 

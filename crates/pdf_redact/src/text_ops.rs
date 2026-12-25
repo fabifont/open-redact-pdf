@@ -66,151 +66,174 @@ pub(crate) fn collect_glyph_removals(
     }
 }
 
-/// Removes the bytes `removals` names. The keys index `operations` as
-/// extraction walked them, so this has to be the first step that may
-/// change how many operations there are.
-#[allow(clippy::ptr_arg)] // A step may replace one operation by several.
+/// One removed code: where its bytes end and how far it moved the pen.
+#[derive(Debug, Clone, Copy)]
+struct RemovedCode {
+    byte_end: usize,
+    advance_units: f64,
+}
+
+/// The removed codes of one string, by the index of their first byte. A
+/// code that shows several characters, or is drawn in two places, is here
+/// once.
+type RemovedCodes = BTreeMap<usize, RemovedCode>;
+
+/// Removes the bytes `removals` names and returns how many went. The keys
+/// index `operations` as extraction walked them, so this has to be the
+/// first step that may change how many operations there are.
+///
+/// Outside strip mode a number in a `TJ` array takes the place of what went,
+/// so all other text stays where it was.
 pub(crate) fn rewrite_text_operations(
     operations: &mut Vec<Operation>,
     removals: &GlyphRemovalMap,
     mode: RedactionMode,
-    warnings: &mut Vec<String>,
+    _warnings: &mut Vec<String>,
 ) -> PdfResult<usize> {
-    let compensate = matches!(mode, RedactionMode::Redact | RedactionMode::Erase);
     let mut removed = 0usize;
-
-    for (operation_index, refs) in removals {
-        let Some(operation) = operations.get_mut(*operation_index) else {
+    // From the end, because an operation can become several.
+    for (&operation_index, refs) in removals.iter().rev() {
+        let Some(operation) = operations.get(operation_index) else {
             continue;
         };
-
-        // For ' and " operators, kern compensation is not possible (they carry
-        // implicit newline / spacing side effects). Fall back to strip.
-        let use_compensation = compensate && matches!(operation.operator.as_str(), "Tj" | "TJ");
-        if compensate && !use_compensation {
-            warnings.push(format!(
-                "operator '{}' fell back to strip mode (kern compensation not supported)",
-                operation.operator
-            ));
+        let Some(first) = refs.first() else {
+            continue;
+        };
+        let mut codes = BTreeMap::<Option<usize>, RemovedCodes>::new();
+        for entry in refs {
+            codes.entry(entry.element_index).or_default().insert(
+                entry.byte_start,
+                RemovedCode {
+                    byte_end: entry.byte_end,
+                    advance_units: entry.advance_units,
+                },
+            );
         }
-        if use_compensation && refs.iter().any(|entry| !entry.advance_units.is_finite()) {
+        removed += codes
+            .values()
+            .flatten()
+            .map(|(start, code)| code.byte_end - start)
+            .sum::<usize>();
+
+        if mode == RedactionMode::Strip {
+            strip_codes(
+                &mut operations[operation_index],
+                first.operand_index,
+                &codes,
+            );
+            continue;
+        }
+        if refs.iter().any(|entry| !entry.advance_units.is_finite()) {
             return Err(PdfError::Unsupported(
                 "removing text of font size 0 that has character or word spacing: \
                  no TJ adjustment can hold its place"
                     .to_string(),
             ));
         }
+        let shown = operation.operands.get(first.operand_index);
+        let replacement = replacement_operations(operation, shown, &codes);
+        operations.splice(operation_index..=operation_index, replacement);
+    }
+    Ok(removed)
+}
 
-        // --- Direct string operators (Tj, ', ") ---
-        let direct_refs: Vec<&GlyphByteRef> =
-            refs.iter().filter(|e| e.element_index.is_none()).collect();
+/// `operation` without `codes`, as operators that leave the text state and
+/// the pen as it did. `'` is `T*` and `Tj`, and `"` sets both spacings
+/// before that (ISO 32000-1 9.4.3).
+fn replacement_operations(
+    operation: &Operation,
+    shown: Option<&PdfValue>,
+    codes: &BTreeMap<Option<usize>, RemovedCodes>,
+) -> Vec<Operation> {
+    let make = |operator: &str, operands: Vec<PdfValue>| Operation {
+        operator: operator.to_string(),
+        operands,
+    };
+    let mut output = Vec::new();
+    if let ("\"", [word_spacing, character_spacing, ..]) =
+        (operation.operator.as_str(), &operation.operands[..])
+    {
+        output.push(make("Tw", vec![word_spacing.clone()]));
+        output.push(make("Tc", vec![character_spacing.clone()]));
+    }
+    if matches!(operation.operator.as_str(), "'" | "\"") {
+        output.push(make("T*", Vec::new()));
+    }
 
-        if !direct_refs.is_empty() {
-            // Group byte indices by operand
-            let mut byte_sets = BTreeMap::<usize, BTreeSet<usize>>::new();
-            let mut glyph_starts = BTreeMap::<usize, BTreeMap<usize, f64>>::new();
-            let mut seen_ranges = BTreeSet::<(usize, usize)>::new();
-            for entry in &direct_refs {
-                let bytes = byte_sets.entry(entry.operand_index).or_default();
-                for i in entry.byte_start..entry.byte_end {
-                    bytes.insert(i);
-                }
-                if use_compensation && seen_ranges.insert((entry.byte_start, entry.byte_end)) {
-                    glyph_starts
-                        .entry(entry.operand_index)
-                        .or_default()
-                        .insert(entry.byte_start, entry.advance_units);
-                }
-            }
-
-            for (operand_index, bytes) in &byte_sets {
-                if use_compensation {
-                    // Build TJ array with kern compensation, convert Tj → TJ
-                    if let Some(PdfValue::String(string)) = operation.operands.get(*operand_index) {
-                        let starts = glyph_starts.get(operand_index).cloned().unwrap_or_default();
-                        let array = build_compensated_array(string, bytes, &starts);
-                        removed += bytes.len();
-                        operation.operands[*operand_index] = PdfValue::Array(array);
-                        operation.operator = "TJ".to_string();
+    let mut array = Vec::new();
+    let none = RemovedCodes::new();
+    match shown {
+        Some(PdfValue::String(string)) => {
+            push_compensated(&mut array, string, codes.get(&None).unwrap_or(&none));
+        }
+        Some(PdfValue::Array(items)) => {
+            for (index, item) in items.iter().enumerate() {
+                match (item, codes.get(&Some(index))) {
+                    (PdfValue::String(string), Some(codes)) => {
+                        push_compensated(&mut array, string, codes);
                     }
-                } else if let Some(PdfValue::String(string)) =
-                    operation.operands.get_mut(*operand_index)
-                {
-                    removed += remove_bytes_from_string(string, bytes);
+                    _ => push_item(&mut array, item.clone()),
                 }
             }
         }
+        _ => {}
+    }
+    output.push(make("TJ", vec![PdfValue::Array(array)]));
+    output
+}
 
-        // --- TJ array operators ---
-        let array_refs: Vec<&GlyphByteRef> =
-            refs.iter().filter(|e| e.element_index.is_some()).collect();
+/// Appends `string` without `codes`, and a number for each gap.
+fn push_compensated(array: &mut Vec<PdfValue>, string: &PdfString, codes: &RemovedCodes) {
+    let mut position = 0;
+    for (&start, code) in codes {
+        push_kept(array, &string.0[position..start]);
+        push_item(array, PdfValue::Number(-code.advance_units));
+        position = code.byte_end;
+    }
+    push_kept(array, &string.0[position..]);
+}
 
-        if !array_refs.is_empty() {
-            // Group by (operand_index, element_index)
-            let mut element_bytes = BTreeMap::<(usize, usize), BTreeSet<usize>>::new();
-            let mut element_glyph_starts = BTreeMap::<(usize, usize), BTreeMap<usize, f64>>::new();
-            let mut seen_ranges = BTreeSet::<(usize, usize, usize, usize)>::new();
-            for entry in &array_refs {
-                let el = entry.element_index.unwrap();
-                let bytes = element_bytes.entry((entry.operand_index, el)).or_default();
-                for i in entry.byte_start..entry.byte_end {
-                    bytes.insert(i);
-                }
-                if use_compensation
-                    && seen_ranges.insert((
-                        entry.operand_index,
-                        el,
-                        entry.byte_start,
-                        entry.byte_end,
-                    ))
-                {
-                    element_glyph_starts
-                        .entry((entry.operand_index, el))
-                        .or_default()
-                        .insert(entry.byte_start, entry.advance_units);
-                }
-            }
+fn push_kept(array: &mut Vec<PdfValue>, bytes: &[u8]) {
+    if !bytes.is_empty() {
+        array.push(PdfValue::String(PdfString(bytes.to_vec())));
+    }
+}
 
-            if use_compensation {
-                // Rebuild the entire TJ array, expanding modified string elements
-                // into sub-arrays with kern compensation.
-                let affected_operands: BTreeSet<usize> =
-                    element_bytes.keys().map(|(op, _)| *op).collect();
-                for operand_index in affected_operands {
-                    if let Some(PdfValue::Array(items)) =
-                        operation.operands.get(operand_index).cloned()
-                    {
-                        let mut new_array = Vec::new();
-                        for (el_index, item) in items.iter().enumerate() {
-                            let key = (operand_index, el_index);
-                            if let (Some(bytes), PdfValue::String(string)) =
-                                (element_bytes.get(&key), item)
-                            {
-                                let starts =
-                                    element_glyph_starts.get(&key).cloned().unwrap_or_default();
-                                let sub = build_compensated_array(string, bytes, &starts);
-                                removed += bytes.len();
-                                new_array.extend(sub);
-                            } else {
-                                new_array.push(item.clone());
-                            }
-                        }
-                        operation.operands[operand_index] = PdfValue::Array(new_array);
-                    }
-                }
-            } else {
-                for ((operand_index, element_index), bytes) in &element_bytes {
-                    if let Some(PdfValue::Array(items)) = operation.operands.get_mut(*operand_index)
-                    {
-                        if let Some(PdfValue::String(string)) = items.get_mut(*element_index) {
-                            removed += remove_bytes_from_string(string, bytes);
-                        }
-                    }
-                }
+/// Appends `item`, and adds it to the last one when both are numbers. One
+/// number per gap: a number for each removed glyph would tell its width,
+/// and with it what the letter was.
+fn push_item(array: &mut Vec<PdfValue>, item: PdfValue) {
+    if let (Some(last), Some(number)) = (array.last_mut(), item.as_number()) {
+        if let Some(before) = last.as_number() {
+            *last = PdfValue::Number(before + number);
+            return;
+        }
+    }
+    array.push(item);
+}
+
+/// Takes the bytes of `codes` out of the string or array at `operand_index`
+/// and lets the rest close up.
+fn strip_codes(
+    operation: &mut Operation,
+    operand_index: usize,
+    codes: &BTreeMap<Option<usize>, RemovedCodes>,
+) {
+    let Some(shown) = operation.operands.get_mut(operand_index) else {
+        return;
+    };
+    for (element_index, codes) in codes {
+        let value = match (&mut *shown, element_index) {
+            (PdfValue::Array(items), Some(index)) => items.get_mut(*index),
+            (value, None) => Some(value),
+            _ => None,
+        };
+        if let Some(PdfValue::String(string)) = value {
+            for (&start, code) in codes.iter().rev() {
+                string.0.drain(start..code.byte_end);
             }
         }
     }
-    Ok(removed)
 }
 
 pub(crate) fn count_removed_glyphs(removals: &GlyphRemovalMap) -> usize {
@@ -224,67 +247,4 @@ pub(crate) fn count_removed_glyphs(removals: &GlyphRemovalMap) -> usize {
                 .len()
         })
         .sum()
-}
-
-fn remove_bytes_from_string(string: &mut PdfString, bytes: &BTreeSet<usize>) -> usize {
-    let original = string.0.len();
-    string.0 = string
-        .0
-        .iter()
-        .copied()
-        .enumerate()
-        .filter_map(|(index, byte)| (!bytes.contains(&index)).then_some(byte))
-        .collect();
-    original.saturating_sub(string.0.len())
-}
-
-/// Builds a TJ-style array from a string with some bytes removed and kern
-/// compensation inserted. `glyph_starts` maps each removed glyph's
-/// `byte_start` to its `advance_units` (deduped so multi-char glyphs count once).
-fn build_compensated_array(
-    string: &PdfString,
-    removed_indices: &BTreeSet<usize>,
-    glyph_starts: &BTreeMap<usize, f64>,
-) -> Vec<PdfValue> {
-    let mut result: Vec<PdfValue> = Vec::new();
-    let mut kept_buf: Vec<u8> = Vec::new();
-    let mut kern_accum: f64 = 0.0;
-    let mut in_removed = false;
-
-    for (i, &byte) in string.0.iter().enumerate() {
-        let is_removed = removed_indices.contains(&i);
-        if is_removed {
-            if let Some(&width) = glyph_starts.get(&i) {
-                kern_accum += width;
-            }
-        }
-        match (in_removed, is_removed) {
-            (false, false) => kept_buf.push(byte),
-            (false, true) => {
-                if !kept_buf.is_empty() {
-                    result.push(PdfValue::String(PdfString(std::mem::take(&mut kept_buf))));
-                }
-                in_removed = true;
-            }
-            (true, false) => {
-                if kern_accum.abs() > 0.01 {
-                    result.push(PdfValue::Number(-kern_accum));
-                    kern_accum = 0.0;
-                }
-                in_removed = false;
-                kept_buf.push(byte);
-            }
-            (true, true) => {}
-        }
-    }
-
-    // Flush trailing state
-    if kern_accum.abs() > 0.01 {
-        result.push(PdfValue::Number(-kern_accum));
-    }
-    if !kept_buf.is_empty() {
-        result.push(PdfValue::String(PdfString(kept_buf)));
-    }
-
-    result
 }

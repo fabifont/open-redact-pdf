@@ -32,7 +32,7 @@ Spec references use ISO 32000-1:2008 section numbers.
 | Text matrix (Tm) | ISO 32000 9.4.2 | `crates/pdf_text/src/interpret.rs` | `text_state.text_matrix` |
 | Text rendering mode | ISO 32000 9.3.6 | `crates/pdf_text/src/interpret.rs` | `text_state.text_render_mode`, `visible` flag |
 | Glyph positioning | ISO 32000 9.4.4 | `crates/pdf_text/src/interpret.rs` | `show_text` advance computation |
-| TJ operator | ISO 32000 9.4.3 | `crates/pdf_text/src/interpret.rs`, `crates/pdf_redact/src/text_ops.rs` | `TJ` handler, `build_compensated_array` |
+| TJ operator | ISO 32000 9.4.3 | `crates/pdf_text/src/interpret.rs`, `crates/pdf_redact/src/text_ops.rs` | `TJ` handler, `rewrite_text_operations` |
 | Simple fonts | ISO 32000 9.6 | `crates/pdf_text/src/font/mod.rs` | `SimpleFont`, `load_single_font` |
 | Standard 14 font widths | ISO 32000 9.6.2.2 | `crates/pdf_text/src/font/std14.rs` | `StandardFont` |
 | Glyph widths, `/MissingWidth` | ISO 32000 9.2.4, 9.8.1 | `crates/pdf_text/src/font/mod.rs` | `simple_widths` |
