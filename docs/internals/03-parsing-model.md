@@ -76,7 +76,7 @@ Compressed objects always have generation 0. The materialized object is keyed by
 
 ### Stage 6: `build_document`
 
-Validates the object table and page tree structure, then builds the final `ParsedDocument`. Details in section 5 below.
+Validates the object table and page tree structure, then builds the final `ParsedDocument`. Every page gets its own copy of its resources and its lists of contents and annotations; together they may hold `MAX_VALUES` values, so ten thousand pages that share one huge dictionary are refused rather than copied. Details in section 5 below.
 
 ---
 

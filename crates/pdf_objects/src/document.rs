@@ -1,6 +1,7 @@
 use pdf_graphics::{PageBox, Rect};
 
 use crate::error::{PdfError, PdfResult};
+use crate::parser::MAX_VALUES;
 use crate::types::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfValue};
 
 #[derive(Debug, Clone)]
@@ -61,6 +62,7 @@ pub fn build_document(mut file: PdfFile) -> PdfResult<ParsedDocument> {
 
     let mut pages = Vec::new();
     let mut visited = std::collections::BTreeSet::new();
+    let mut copies = Copies { left: MAX_VALUES };
     collect_pages(
         &file,
         pages_ref,
@@ -68,10 +70,11 @@ pub fn build_document(mut file: PdfFile) -> PdfResult<ParsedDocument> {
         InheritedAttributes::default(),
         0,
         &mut visited,
+        &mut copies,
     )?;
 
     for page in &mut pages {
-        page.annotation_refs = annotation_refs(&mut file, page.page_ref)?;
+        page.annotation_refs = annotation_refs(&mut file, page.page_ref, &mut copies)?;
     }
 
     Ok(ParsedDocument {
@@ -82,6 +85,36 @@ pub fn build_document(mut file: PdfFile) -> PdfResult<ParsedDocument> {
 }
 
 const MAX_PAGE_TREE_DEPTH: usize = 64;
+
+/// What the pages may copy out of the file. Each page gets resources of its
+/// own and lists of its own, also where thousands of pages share one object,
+/// so the size of the copies is that object's times the number of pages.
+struct Copies {
+    left: usize,
+}
+
+impl Copies {
+    fn take(&mut self, values: usize) -> PdfResult<()> {
+        self.left = self.left.checked_sub(values).ok_or_else(|| {
+            PdfError::Unsupported(
+                "the pages share resources too large to give each page a copy".to_string(),
+            )
+        })?;
+        Ok(())
+    }
+}
+
+/// Keys and values, as the parser counts them.
+fn count_values(dictionary: &PdfDictionary) -> usize {
+    fn count(value: &PdfValue) -> usize {
+        1 + match value {
+            PdfValue::Dictionary(dictionary) => count_values(dictionary),
+            PdfValue::Array(items) => items.iter().map(count).sum(),
+            _ => 0,
+        }
+    }
+    dictionary.values().map(|value| 1 + count(value)).sum()
+}
 
 /// The page attributes a `/Pages` node hands down (ISO 32000-1 7.7.3.4),
 /// each from the nearest ancestor that has it.
@@ -135,6 +168,7 @@ fn collect_pages(
     inherited: InheritedAttributes<'_>,
     depth: usize,
     visited: &mut std::collections::BTreeSet<ObjectRef>,
+    copies: &mut Copies,
 ) -> PdfResult<()> {
     if depth > MAX_PAGE_TREE_DEPTH {
         return Err(PdfError::Corrupt(
@@ -161,15 +195,15 @@ fn collect_pages(
                         ));
                     }
                 };
-                collect_pages(file, kid_ref, output, inherited, depth + 1, visited)?;
+                collect_pages(file, kid_ref, output, inherited, depth + 1, visited, copies)?;
             }
         }
         Some("Page") => {
             let attributes = inherited.overridden_by(file, dictionary)?;
             let resources = attributes
                 .resources
-                .cloned()
                 .ok_or_else(|| PdfError::Corrupt("page is missing Resources".to_string()))?;
+            copies.take(count_values(resources))?;
             let media_box = attributes
                 .media_box
                 .ok_or_else(|| PdfError::Corrupt("page is missing MediaBox".to_string()))?;
@@ -182,10 +216,10 @@ fn collect_pages(
                 .and_then(PdfValue::as_number)
                 .filter(|unit| unit.is_finite() && *unit > 0.0)
                 .unwrap_or(1.0);
-            let content_refs = parse_contents_refs(file, dictionary)?;
+            let content_refs = parse_contents_refs(file, dictionary, copies)?;
             output.push(PageInfo {
                 page_ref: node_ref,
-                resources,
+                resources: resources.clone(),
                 page_box: PageBox {
                     media_box,
                     crop_box: PageBox::visible_area(media_box, crop_box),
@@ -245,15 +279,21 @@ fn parse_rect(file: &PdfFile, value: &PdfValue) -> PdfResult<Rect> {
 ///
 /// Null entries, references to null or to nothing (7.3.10), and plain values
 /// of another type are passed over: no viewer shows an annotation for them.
-fn annotation_refs(file: &mut PdfFile, page_ref: ObjectRef) -> PdfResult<Vec<ObjectRef>> {
-    let (array_ref, mut entries) = match file.get_dictionary(page_ref)?.get("Annots") {
-        Some(PdfValue::Array(entries)) => (None, entries.clone()),
+fn annotation_refs(
+    file: &mut PdfFile,
+    page_ref: ObjectRef,
+    copies: &mut Copies,
+) -> PdfResult<Vec<ObjectRef>> {
+    let (array_ref, entries) = match file.get_dictionary(page_ref)?.get("Annots") {
+        Some(PdfValue::Array(entries)) => (None, entries),
         Some(PdfValue::Reference(array_ref)) => match file.get_value(*array_ref) {
-            Ok(PdfValue::Array(entries)) => (Some(*array_ref), entries.clone()),
+            Ok(PdfValue::Array(entries)) => (Some(*array_ref), entries),
             _ => return Ok(Vec::new()),
         },
         _ => return Ok(Vec::new()),
     };
+    copies.take(entries.len())?;
+    let mut entries = entries.clone();
 
     let mut refs = Vec::with_capacity(entries.len());
     let mut moved = false;
@@ -294,7 +334,11 @@ fn annotation_refs(file: &mut PdfFile, page_ref: ObjectRef) -> PdfResult<Vec<Obj
 
 /// The content streams of a page, whose `/Contents` may also be a reference
 /// to an array of them.
-fn parse_contents_refs(file: &PdfFile, page: &PdfDictionary) -> PdfResult<Vec<ObjectRef>> {
+fn parse_contents_refs(
+    file: &PdfFile,
+    page: &PdfDictionary,
+    copies: &mut Copies,
+) -> PdfResult<Vec<ObjectRef>> {
     let contents = match page.get("Contents") {
         Some(PdfValue::Reference(array_ref)) => match file.objects.get(array_ref) {
             Some(PdfObject::Value(array @ PdfValue::Array(_))) => Some(array),
@@ -304,15 +348,18 @@ fn parse_contents_refs(file: &PdfFile, page: &PdfDictionary) -> PdfResult<Vec<Ob
     };
     match contents {
         Some(PdfValue::Reference(object_ref)) => Ok(vec![*object_ref]),
-        Some(PdfValue::Array(entries)) => entries
-            .iter()
-            .map(|entry| match entry {
-                PdfValue::Reference(object_ref) => Ok(*object_ref),
-                _ => Err(PdfError::Unsupported(
-                    "direct content streams are not supported".to_string(),
-                )),
-            })
-            .collect(),
+        Some(PdfValue::Array(entries)) => {
+            copies.take(entries.len())?;
+            entries
+                .iter()
+                .map(|entry| match entry {
+                    PdfValue::Reference(object_ref) => Ok(*object_ref),
+                    _ => Err(PdfError::Unsupported(
+                        "direct content streams are not supported".to_string(),
+                    )),
+                })
+                .collect()
+        }
         Some(PdfValue::Dictionary(_)) => Err(PdfError::Unsupported(
             "direct content streams are not supported".to_string(),
         )),
@@ -330,5 +377,53 @@ pub fn get_stream(file: &PdfFile, object_ref: ObjectRef) -> PdfResult<&crate::ty
             "expected stream object at {} {}",
             object_ref.object_number, object_ref.generation
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Copies, InheritedAttributes, collect_pages};
+    use crate::parser::parse_pdf;
+
+    /// Two pages that share one `/Resources` get a copy each.
+    #[test]
+    fn what_pages_copy_is_paid_for() {
+        let mut bytes = b"%PDF-1.4\n".to_vec();
+        let mut rows = String::from("0 1\n0000000000 65535 f \n");
+        for (number, body) in [
+            (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (
+                2,
+                "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 9 9] /Resources << /A 1 /B [2 3] >> >>",
+            ),
+            (3, "<< /Type /Page /Parent 2 0 R >>"),
+            (
+                4,
+                "<< /Type /Page /Parent 2 0 R /Contents [1 0 R 1 0 R 1 0 R] >>",
+            ),
+        ] {
+            rows.push_str(&format!("{number} 1\n{:010} 00000 n \n", bytes.len()));
+            bytes.extend_from_slice(format!("{number} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let start = bytes.len();
+        bytes.extend_from_slice(
+            format!("xref\n{rows}trailer\n<< /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n")
+                .as_bytes(),
+        );
+        let document = parse_pdf(&bytes).expect("parses");
+        // Two keys, two values and two elements for each page, and the three
+        // streams of the second.
+        for (left, accepted) in [(15, true), (14, false)] {
+            let result = collect_pages(
+                &document.file,
+                document.catalog.pages_ref,
+                &mut Vec::new(),
+                InheritedAttributes::default(),
+                0,
+                &mut Default::default(),
+                &mut Copies { left },
+            );
+            assert_eq!(result.is_ok(), accepted, "{left}");
+        }
     }
 }
