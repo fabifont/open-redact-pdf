@@ -1,5 +1,6 @@
 mod cff_encoding;
 mod font;
+mod search;
 #[cfg(test)]
 mod test_glyphs;
 pub mod text;
