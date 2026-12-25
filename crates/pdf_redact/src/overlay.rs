@@ -165,8 +165,8 @@ pub(crate) fn overlay_stream_bytes(
         format_coefficient(overlay_transform.b),
         format_coefficient(overlay_transform.c),
         format_coefficient(overlay_transform.d),
-        format_number(overlay_transform.e),
-        format_number(overlay_transform.f)
+        format_coefficient(overlay_transform.e),
+        format_coefficient(overlay_transform.f)
     ));
     output.push_str(&format!("{red:.3} {green:.3} {blue:.3} rg\n"));
     for target in targets {
@@ -221,10 +221,10 @@ pub(crate) fn overlay_stream_bytes(
             ));
             output.push_str(&format!(
                 "{} {} {} {} {} {} Tm\n",
-                format_number(frame.x_axis.x),
-                format_number(frame.x_axis.y),
-                format_number(frame.y_axis.x),
-                format_number(frame.y_axis.y),
+                format_coefficient(frame.x_axis.x),
+                format_coefficient(frame.x_axis.y),
+                format_coefficient(frame.y_axis.x),
+                format_coefficient(frame.y_axis.y),
                 format_number(baseline.x),
                 format_number(baseline.y)
             ));
@@ -243,9 +243,9 @@ pub(crate) fn overlay_stream_bytes(
     })
 }
 
-/// A matrix coefficient, which coordinates are multiplied by: the four
-/// decimals that do for a position would move the mark on a page whose
-/// `/UserUnit` has no short inverse.
+/// A number of a matrix. The four decimals that do for a position in page
+/// space are too few here: coordinates are multiplied by the coefficients,
+/// and the translation to user space by `/UserUnit`.
 fn format_coefficient(value: f64) -> String {
     format!("{value:.12}")
         .trim_end_matches('0')
@@ -447,7 +447,7 @@ mod tests {
             "the label clip must be the concrete rotated quad: {text}"
         );
         assert!(
-            text.contains("0.8944 0.4472 -0.4472 0.8944 "),
+            text.contains("0.894427191 0.4472135955 -0.4472135955 0.894427191 "),
             "the text matrix must follow the quad axes: {text}"
         );
     }
