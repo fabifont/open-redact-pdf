@@ -204,12 +204,13 @@ pub fn apply_redactions(
 
         let (page_glyphs, form_glyph_groups) = partition_glyphs(extracted.glyphs);
 
+        let mut operations = parsed.operations.clone();
         let redacted_form_names = redact_page_forms(
             file,
             pages,
             page_index,
             &page,
-            &parsed.operations,
+            &mut operations,
             &targets,
             page_transform,
             &xobjects,
@@ -220,7 +221,6 @@ pub fn apply_redactions(
         )?;
 
         let glyph_removals = collect_glyph_removals(&page_glyphs, &targets, plan.min_glyph_overlap);
-        let mut operations = parsed.operations.clone();
         let text_removed = count_removed_glyphs(&glyph_removals);
         clean_marked_content(
             file,
@@ -268,7 +268,7 @@ pub fn apply_redactions(
         page = pages[page_index].clone();
 
         let annotation_removed = if plan.remove_intersecting_annotations {
-            remove_annotations(file, &page, &targets, page_transform)?
+            remove_annotations(file, &page, &targets, page_transform, &mut displaced)?
         } else {
             0
         };

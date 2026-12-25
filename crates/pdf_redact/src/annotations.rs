@@ -1,14 +1,19 @@
 //! Annotations that meet a redaction target.
 
+use crate::objects::Displaced;
 use pdf_graphics::{Matrix, Rect};
 use pdf_objects::{PageInfo, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
 use pdf_targets::NormalizedPageTarget;
 
+/// Unlinks from the page the annotations that meet a target, and every file
+/// attachment. The unlinked objects stay in the file: they are not proposed
+/// to the sweep in `displaced` yet.
 pub(crate) fn remove_annotations(
     file: &mut PdfFile,
     page: &PageInfo,
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
+    _displaced: &mut Displaced,
 ) -> PdfResult<usize> {
     let mut removed = 0usize;
     let mut retained = Vec::new();

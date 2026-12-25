@@ -609,13 +609,17 @@ pub(crate) fn partition_glyphs(
 
 /// The Form step of one page: rewrites the Forms that meet a target,
 /// repoints the page at the copies, and returns the names it repointed.
+///
+/// `operations` is the page's working copy, so a `Do` can be given another
+/// name here. It is a slice because the glyph removals still index it:
+/// operations can be edited, not added, dropped or reordered.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn redact_page_forms(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
     page_index: usize,
     page: &PageInfo,
-    operations: &[Operation],
+    operations: &mut [Operation],
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
     xobjects: &BTreeMap<String, XObjectKind>,
