@@ -3,6 +3,7 @@
 
 mod marks;
 mod navigation;
+mod paint_source;
 mod removed_text;
 mod structure;
 
@@ -19,11 +20,14 @@ use marks::{ChangedStream, clean_stream, is_same_draw};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::Rect;
 use pdf_objects::{
-    ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
-    PdfValue, decode_stream, document::get_stream, flate_encode,
+    ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfStream, PdfValue,
+    decode_stream, document::get_stream, flate_encode,
 };
 use removed_text::RemovedText;
 use structure::{ChangedForm, PageChanges, clean_structure};
+
+#[allow(unused_imports)] // For the vector step.
+pub(crate) use paint_source::{PaintSource, paint_source_contains_text, refuse_text_behind_paint};
 
 /// The entries of a property list or a structure element that stand for its
 /// content: what to read out or copy instead (ISO 32000-1 14.9.3 to 14.9.5),
@@ -476,37 +480,6 @@ fn drop_detached(file: &mut PdfFile, detached: &[PdfValue]) {
         }
     }
     prune_unreachable_objects(file, &candidates);
-}
-
-/// A paint whose appearance comes from a content stream of its own.
-#[derive(Debug, Clone, Copy)]
-#[allow(dead_code)] // The vector step does not ask yet.
-pub(crate) enum PaintSource<'a> {
-    /// A tiling pattern, by its name in `/Resources /Pattern`.
-    TilingPattern(&'a str),
-    /// The soft mask of a graphics state, by its name in
-    /// `/Resources /ExtGState`.
-    SoftMask(&'a str),
-}
-
-/// Whether the content stream behind `source` shows text, following nested
-/// Forms. `Ok(true)` and any error both mean the caller must refuse;
-/// only `Ok(false)` allows it to cut or drop the paint.
-///
-/// This stub cannot look, so it refuses every question.
-#[allow(dead_code)] // The vector step does not ask yet.
-pub(crate) fn paint_source_contains_text(
-    _file: &PdfFile,
-    _resources: &PdfDictionary,
-    source: PaintSource<'_>,
-) -> PdfResult<bool> {
-    let what = match source {
-        PaintSource::TilingPattern(name) => format!("tiling pattern /{name}"),
-        PaintSource::SoftMask(name) => format!("soft mask of graphics state /{name}"),
-    };
-    Err(PdfError::Unsupported(format!(
-        "{what} intersects a redaction target and cannot be checked for text"
-    )))
 }
 
 #[cfg(test)]
