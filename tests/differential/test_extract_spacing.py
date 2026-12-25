@@ -73,7 +73,8 @@ _TRUNCATED = (
 # hiding a real defect is gate D, which is in band at exactly 1.0000 and
 # stays graded: every non-space character poppler sees, ORP sees, so
 # nothing is lost or invented. Only the gates that compare token *shape*
-# are silenced.
+# are silenced. slanted-lines, three lines at the same angle, is the same
+# case; tests/integration/redact_page_space.rs pins its lines.
 #
 # cff-truncated-program is the only fixture here that is deliberately
 # malformed, and it diverges in both directions at once: poppler substitutes
@@ -84,7 +85,7 @@ _TRUNCATED = (
 # DELIBERATELY_UNDECODABLE in test_encoding.py, so nothing about this page
 # goes unchecked.
 #
-# All seven carry Rust integration coverage too: type0-utf16-h is pinned by
+# All eight carry Rust integration coverage too: type0-utf16-h is pinned by
 # an assert_eq! on the whole extracted string, diagonal-text by an
 # assert_eq! on the search match text, cff-truncated-program by an
 # assert_eq! on the whole extracted string, the other four by contains
@@ -97,6 +98,7 @@ ORACLE_DIVERGENT = {
         GATE_G: _TRUNCATED,
     },
     "diagonal-text.pdf": {GATE_A: _DIAGONAL, GATE_C: _DIAGONAL, GATE_G: _DIAGONAL},
+    "slanted-lines.pdf": {GATE_A: _DIAGONAL, GATE_C: _DIAGONAL, GATE_G: _DIAGONAL},
     "ocg-base-state-off.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "ocg-hidden-content.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "sub-pt-dense-layout.pdf": {GATE_D: _DENSE, GATE_G: _DENSE},
