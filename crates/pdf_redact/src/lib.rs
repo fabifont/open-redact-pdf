@@ -1,3 +1,4 @@
+mod annotations;
 mod content;
 mod image_mask;
 mod image_spec;
