@@ -12,6 +12,7 @@ pub mod redact;
 mod signatures;
 #[cfg(test)]
 mod test_targets;
+mod text_ops;
 mod vector;
 
 pub use redact::{
