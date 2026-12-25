@@ -101,6 +101,10 @@ The targets are `tight` (the word from end to end, as high as its ink),
 (the engine's own quads for the word, in redact mode; the others use erase),
 `unread` (a sign drawn as text that poppler reads no word for) and `every`
 (all occurrences of a word that is shown more than once, in one plan).
+`tight_sparing` and `loose_sparing` are the first two again with
+`minGlyphOverlap` at the value the documentation recommends
+(`recommended_overlap` in `thresholds.toml`): the word still has to go, and
+fewer neighbours may.
 
 `every` exists because a name is usually repeated. An `/ActualText` that
 still spells it after one occurrence was redacted may belong to the other
@@ -108,9 +112,10 @@ one, so that target is `unsure`. After all of them were redacted nothing may
 be left. If no occurrence's redaction removes the string, `tight` and `loose`
 count it as `bytes` as well.
 
-The limit is zero for every failure. The one exception is `lost` for `loose`
-targets on the four local documents: `loose_lost_max` in `thresholds.toml`
-holds the measured number for each.
+The limit is zero for every failure except `lost`. The engine removes every
+glyph a target touches, so a box on tight rows costs letters of the rows
+beside it. `lost_max` in `thresholds.toml` holds the measured number for each
+kind of target and document; a document that is not listed may lose none.
 
 Another page is rendered only when its content, resources or annotations
 differ from the original's, and once for each such difference.
@@ -120,6 +125,8 @@ and their measured counts. A listed test xfails while it is out of bounds
 and passes once it is not. A count above the listed one fails, and so does
 any failure that is not listed.
 
+- `tight_sparing` and `loose_sparing` go by the entry of `tight` and `loose`
+  unless they have their own.
 - Causes `RC1` to `RC14` are engine defects. A fix is done when their
   entries are gone, not when the suite is green.
 - Causes that start with `oracle:` or `design:` are meant to stay.

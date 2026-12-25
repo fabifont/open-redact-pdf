@@ -14,7 +14,8 @@
 #   RC10  text outside the glyphs is not looked at
 #   RC11  a font nobody uses can refuse the page
 #   RC12  search does not find what a reader sees
-#   RC13  any contact with a glyph's box removes the glyph
+#   RC13  any contact with a glyph's box removes the glyph. Closed: that is
+#         the default rule, and `lost_max` in thresholds.toml holds its cost
 #   RC14  dictionary keys are written without escaping
 # "oracle:" and "design:" entries are meant to stay.
 #
@@ -29,12 +30,6 @@ search = { search_none = 1 }
 ["deep-font.pdf"]
 cause = "oracle: poppler takes the height of the word from the descriptor, search reports a fixed band"
 search = { search_off = 1 }
-
-["dense-layout.pdf"]
-cause = "RC13"
-tight = { lost = 6 }
-pair = { lost = 2 }
-search = { lost = 6 }
 
 ["diagonal-text.pdf"]
 cause = "oracle: poppler cuts 45-degree text into upright boxes that overlap their neighbours"
@@ -71,14 +66,6 @@ loose = { graphics = 2 }
 pair = { graphics = 1 }
 search = { graphics = 2 }
 
-["ink-outside-the-band.pdf"]
-cause = "RC13"
-tight = { lost = 1 }
-loose = { lost = 10 }
-pair = { lost = 2 }
-search = { lost = 2 }
-every = { lost = 1 }
-
 ["signed-approval.pdf"]
 cause = "design: the signature the plan consents to lose has a visible frame"
 tight = { graphics = 4 }
@@ -92,18 +79,6 @@ tight = { lost = 55 }
 loose = { lost = 59, moved = 1 }
 pair = { lost = 40 }
 search = { ink_left = 24, lost = 18, search_off = 32, text = 11 }
-
-["sub-pt-dense-layout.pdf"]
-cause = "RC13"
-tight = { lost = 2 }
-
-["text-font-large-bbox.pdf"]
-cause = "RC13"
-loose = { lost = 1 }
-
-["tight-leading.pdf"]
-cause = "RC13"
-loose = { lost = 12 }
 
 ["tounicode-empty-entry.pdf"]
 cause = "oracle: Ghostscript replaces the font that is not embedded by one with other glyphs or widths, so ink of a neighbour lies in the box"
@@ -135,8 +110,8 @@ tight = { ink_left = 1 }
 unread = { ink_left = 1 }
 
 ["ultra-dense-layout.pdf"]
-cause = "RC13"
-tight = { lost = 7 }
+cause = "design: rows 1 pt apart print over each other, and the box is only the strip of the top row that no other row covers"
+tight_sparing = { ink_left = 1, moved = 1, text = 1, text_gs = 1 }
 
 ["unmatched-q.pdf"]
 cause = "RC4: in redact mode the q ... Q around the page content does not balance it"

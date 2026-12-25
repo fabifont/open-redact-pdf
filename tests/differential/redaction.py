@@ -48,7 +48,11 @@ UNREAD = "unread"
 # plan. Nothing of it may be left then, so no other occurrence can excuse a
 # string that still spells it.
 EVERY = "every"
-VARIANTS = (TIGHT, LOOSE, PAIR, SEARCH, UNREAD, EVERY)
+# The first two again, with the `minGlyphOverlap` the documentation recommends:
+# the word still has to go, and fewer of its neighbours may.
+TIGHT_SPARING, LOOSE_SPARING = "tight_sparing", "loose_sparing"
+SPARING = {TIGHT_SPARING: TIGHT, LOOSE_SPARING: LOOSE}
+VARIANTS = (TIGHT, LOOSE, PAIR, SEARCH, UNREAD, EVERY, TIGHT_SPARING, LOOSE_SPARING)
 
 # What can go wrong. Every value counts targets, except LOST and MOVED, which
 # count words, and the picture of other pages, which counts pages.
@@ -812,6 +816,10 @@ class Aim:
 def _aim(document, variant, target):
     """(Aim or None, failures of search). There is no Aim if there is
     nothing to draw or search found nothing."""
+    if variant in SPARING:
+        aim, result = _aim(document, SPARING[variant], target)
+        aim.plan["minGlyphOverlap"] = LIMITS["recommended_overlap"]
+        return aim, result
     result = Counter()
     if variant == EVERY:
         covered = {}
@@ -1005,7 +1013,7 @@ def grade(document, variant):
 
 
 def _grade(document, variant):
-    may_lose = LIMITS["loose_lost_max"].get(document.pdf.name, 0) if variant == LOOSE else 0
+    may_lose = LIMITS["lost_max"].get(variant, {}).get(document.pdf.name, 0)
     result = Grade(document.strings is not None, may_lose)
     targets = {UNREAD: "unread", EVERY: "repeated"}.get(variant, "words")
     targets = getattr(document, targets)

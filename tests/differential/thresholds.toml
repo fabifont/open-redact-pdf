@@ -82,10 +82,55 @@ min_spelled_length = 3
 # Every word of a committed fixture is a target.
 words_per_local_document = 40
 
-# Other words that all loose targets of one document together may cost it.
-# Measured on version 0.11.0 on the 40 words above. Everywhere else, for every
-# other kind of target and every other failure, the bound is zero.
-[redaction.loose_lost_max]
+# The `minGlyphOverlap` of the *_sparing targets: the value that
+# docs/reference/target-model.md recommends to callers with loose boxes.
+recommended_overlap = 0.2
+
+# Other words that all targets of one kind together may cost a document. By
+# default the engine removes every glyph a target touches, so on rows this
+# tight a box takes letters of the rows beside it. That is the rule and not a
+# defect, and these are its measured costs. A count above its bound fails.
+# Everywhere else, and for every other failure, the bound is zero.
+#
+# Measured on the fixtures, every word a target. The *_sparing tables say what
+# is left of the cost with the recommended overlap.
+[redaction.lost_max.loose]
+"ink-outside-the-band.pdf" = 10
+"small-signs.pdf" = 14
+"text-font-large-bbox.pdf" = 1
+"tight-leading.pdf" = 12
+# The local documents, on 40 words each and still on version 0.11.0.
+"marzo.pdf" = 41
+"Buddy.pdf" = 19
+"ING.pdf" = 5
+"sanitized-4.pdf" = 1
+
+[redaction.lost_max.tight]
+"dense-layout.pdf" = 6
+"ink-outside-the-band.pdf" = 1
+"sub-pt-dense-layout.pdf" = 2
+"ultra-dense-layout.pdf" = 7
+
+[redaction.lost_max.pair]
+"dense-layout.pdf" = 2
+"ink-outside-the-band.pdf" = 2
+
+[redaction.lost_max.search]
+"dense-layout.pdf" = 6
+"ink-outside-the-band.pdf" = 2
+
+[redaction.lost_max.every]
+"ink-outside-the-band.pdf" = 1
+
+# What stays is mostly signs: an underscore goes with any contact.
+[redaction.lost_max.tight_sparing]
+"ink-outside-the-band.pdf" = 1
+
+[redaction.lost_max.loose_sparing]
+"ink-outside-the-band.pdf" = 2
+"small-signs.pdf" = 1
+# Not measured yet. The option only ever spares glyphs, so the bounds of
+# `loose` hold.
 "marzo.pdf" = 41
 "Buddy.pdf" = 19
 "ING.pdf" = 5
