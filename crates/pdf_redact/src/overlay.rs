@@ -159,10 +159,10 @@ pub(crate) fn overlay_stream_bytes(
     output.push_str("q\n");
     output.push_str(&format!(
         "{} {} {} {} {} {} cm\n",
-        format_number(overlay_transform.a),
-        format_number(overlay_transform.b),
-        format_number(overlay_transform.c),
-        format_number(overlay_transform.d),
+        format_coefficient(overlay_transform.a),
+        format_coefficient(overlay_transform.b),
+        format_coefficient(overlay_transform.c),
+        format_coefficient(overlay_transform.d),
         format_number(overlay_transform.e),
         format_number(overlay_transform.f)
     ));
@@ -239,6 +239,16 @@ pub(crate) fn overlay_stream_bytes(
         labels_applied,
         clipped_plan_indices,
     })
+}
+
+/// A matrix coefficient, which coordinates are multiplied by: the four
+/// decimals that do for a position would move the mark on a page whose
+/// `/UserUnit` has no short inverse.
+fn format_coefficient(value: f64) -> String {
+    format!("{value:.12}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
 }
 
 /// Synthetic resource name used for the shared Helvetica font that stamps
