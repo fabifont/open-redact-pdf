@@ -2,6 +2,7 @@ mod annotations;
 mod content;
 mod image_mask;
 mod image_spec;
+mod images;
 mod objects;
 mod ocg;
 mod other_text;
