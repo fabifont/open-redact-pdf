@@ -24,8 +24,11 @@
 //   name it covers, its pop-up and a reply.
 // - pattern-text.pdf: a rectangle painted with a pattern whose cell shows a
 //   name, one painted with a pattern that shows none, and a line of text.
-// - smask-text.pdf: a rectangle painted through a soft mask that shows a
-//   line of text at y = 200, and a line of ordinary text at y = 100.
+// - smask-text.pdf: a rectangle, a line of ordinary text at y = 100, and in
+//   /G0 a soft mask that shows a line of text at y = 200. The page selects
+//   /G1; the test changes that to /G0. Poppler reads the text of a mask as
+//   text of the page, so with /G0 the extraction gates would compare the
+//   engine with words that are not painted.
 
 // Helvetica AFM advances of codes 32 to 126.
 const HELVETICA = [
@@ -182,10 +185,10 @@ export default function ({ writeFixture }) {
             },
           },
         },
-        element(21, 20, [ref(24)], { S: "/Sect", Alt: "A payment", T: "To Nora" }),
-        element(22, 20, [ref(25)], { S: "/Sect", Alt: "Another payment", T: "To Otto" }),
+        element(21, 20, [ref(24)], { S: "/Sect", Alt: "First part", T: "To Nora" }),
+        element(22, 20, [ref(25)], { S: "/Sect", Alt: "Second part", T: "To Otto" }),
         element(23, 20, [ref(26)], { S: "/Sect" }),
-        element(24, 21, 0, { ...inPage, ActualText: "Nora", E: "Nora", T: "Payee" }),
+        element(24, 21, 0, { ...inPage, ActualText: "Nora", E: "Nora", T: "Recipient" }),
         element(25, 22, [{ Type: "/MCR", Pg: ref(3), MCID: 1 }], { ActualText: "Otto" }),
         element(26, 23, { Type: "/MCR", Pg: ref(3), Stm: ref(12), MCID: 0 }, { Alt: "Ivan" }),
         element(27, 23, 2, { ...inPage, Alt: "Vera" }),
@@ -355,9 +358,12 @@ export default function ({ writeFixture }) {
     "smask-text.pdf",
     [
       {
-        content: `${pay(100)}${name(100, "Otto")}q /G0 gs 0 g 0 150 400 100 re f Q\n`,
+        content: `${pay(100)}${name(100, "Otto")}q /G1 gs 0 g 0 150 400 100 re f Q\n`,
         resources: {
-          ExtGState: { G0: { Type: "/ExtGState", SMask: { Type: "/Mask", S: "/Luminosity", G: ref(10) } } },
+          ExtGState: {
+            G0: { Type: "/ExtGState", SMask: { Type: "/Mask", S: "/Luminosity", G: ref(10) } },
+            G1: { Type: "/ExtGState", CA: 1 },
+          },
         },
       },
     ],

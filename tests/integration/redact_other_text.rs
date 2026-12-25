@@ -169,7 +169,7 @@ fn the_element_of_a_removed_name_and_its_ancestors_lose_their_text() {
     let (section, span) = (dictionary(&parsed, 21), dictionary(&parsed, 24));
     assert!(!section.contains_key("Alt"), "it stood for the name too");
     assert!(!section.contains_key("T"), "a title that quotes the name");
-    assert_eq!(text(span.get("T")).as_deref(), Some("Payee"));
+    assert_eq!(text(span.get("T")).as_deref(), Some("Recipient"));
     assert_eq!(span["K"], PdfValue::Integer(0), "the element still exists");
     // The section beside it is as it was.
     assert_same_elements(&original, &redacted.saved, &[22, 23, 25, 26, 27]);
@@ -437,8 +437,14 @@ fn text_in_a_pattern_under_a_target_is_refused_by_name() {
 
 #[test]
 fn text_in_a_soft_mask_under_a_target_is_refused_by_name() {
-    let original = fixture("smask-text.pdf");
-    let error = refusal(&original, plan(vec![over_name(0, 200.0)]));
+    let mut original = fixture("smask-text.pdf");
+    let over_mask = || plan(vec![over_name(0, 200.0)]);
+    // As committed the page selects /G1 and the mask in /G0 masks nothing.
+    apply(&original, over_mask());
+    let used = original.windows(6).position(|bytes| bytes == b"/G1 gs");
+    original[used.expect("the page sets /G1") + 2] = b'0';
+
+    let error = refusal(&original, over_mask());
     assert!(error.contains("soft mask of graphics state /G0"), "{error}");
     assert!(!error.contains("Nora"));
 

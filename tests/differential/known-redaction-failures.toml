@@ -79,6 +79,19 @@ pair = { lost = 2 }
 search = { lost = 2 }
 every = { lost = 1 }
 
+["navigation-text.pdf"]
+cause = "design: without stripNavigation links keep the name of their destination, and the apply warns; search asks for it"
+tight = { bytes = 1 }
+loose = { bytes = 1 }
+pair = { bytes = 1 }
+
+["page-extras.pdf"]
+cause = "RC9: the object of a removed annotation stays in the file"
+tight = { bytes = 1 }
+loose = { bytes = 1 }
+pair = { bytes = 1 }
+search = { bytes = 1 }
+
 ["signed-approval.pdf"]
 cause = "design: the signature the plan consents to lose has a visible frame"
 tight = { graphics = 4 }
@@ -155,14 +168,6 @@ tight = { ink_new = 1 }
 loose = { ink_new = 1 }
 search = { ink_new = 1 }
 unread = { ink_left = 1 }
-
-["smask-text.pdf"]
-cause = "design: text in a soft mask under a target is refused; search does not look into masks"
-tight = { refused = 2 }
-loose = { refused = 2 }
-pair = { refused = 1 }
-search = { ink_left = 1, search_none = 1, search_off = 1 }
-every = { refused = 1 }
 
 ["zero-advance.pdf"]
 cause = "oracle: poppler gives these letters boxes without a width, which are no target; design: a glyph without a width is selected half an em to each side"
