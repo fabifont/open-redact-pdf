@@ -425,15 +425,8 @@ fn diagonal_match_quads_follow_the_line_instead_of_its_diagonal() {
         "tight diagonal quad should cover ~933.13 pt^2, not the 3136.35 pt^2 of its own bounding box; got {area}"
     );
 
-    // The quad is tighter; the *removal* it drives is not, and this test
-    // says so deliberately. `Quad::intersects_quad` compares bounding
-    // rects only, and the tight quad's bounding rect is exactly the
-    // 56.0 x 56.0 box the old coalescer produced, so strip mode still
-    // takes the two glyphs ("l" and the space) that sit inside the
-    // diagonal's bounding box without being part of the match. Narrowing
-    // that needs a separating-axis test in pdf_graphics, which is
-    // separate work; this assertion exists so the number cannot drift
-    // unnoticed in either direction.
+    // The removal follows the quad and not its 56.0 x 56.0 bounding box,
+    // which also holds the "l" and the space before the match.
     let bounds = quad.bounding_rect();
     assert!(
         (bounds.width - 56.0031).abs() < 0.01 && (bounds.height - 56.0031).abs() < 0.01,
@@ -448,8 +441,8 @@ fn diagonal_match_quads_follow_the_line_instead_of_its_diagonal() {
         }]))
         .expect("strip redaction should succeed");
     assert_eq!(
-        report.text_glyphs_removed, 8,
-        "AABB intersection still selects the six matched glyphs plus the two under the bounding box"
+        report.text_glyphs_removed, 6,
+        "the six matched glyphs and nothing beside them"
     );
     let saved = document.save().expect("save should succeed");
     let reopened = PdfDocument::open(&saved).expect("saved pdf should reopen");
@@ -458,7 +451,7 @@ fn diagonal_match_quads_follow_the_line_instead_of_its_diagonal() {
             .extract_text(0)
             .expect("extraction should succeed")
             .text,
-        "Diagona"
+        "Diagonal "
     );
 }
 

@@ -1271,13 +1271,14 @@ mod tests {
     }
 
     #[test]
-    fn an_overlap_off_the_edge_of_a_rotated_quad_masks_the_nearest_line() {
+    fn an_overlap_at_the_edge_of_a_rotated_quad_masks_the_nearest_line() {
         // The image is placed at 45 degrees, so its page-space bounding
-        // box is much larger than the quad it bounds. A target in the
-        // corner of that box sits outside the quad itself: every corner
-        // maps below v = 0, and clamping collapses the span to exactly
-        // zero rather than merely a sliver. The nearest image content is
-        // the v = 0 edge, which is the bottom row of the samples.
+        // box is much larger than the quad it bounds. The target sits in
+        // the corner of that box and reaches into the quad with its upper
+        // left corner alone, 1 pt above the v = 0 edge (the line
+        // y = x + 300): v = 1 / 226.3, a seventh of a sample. The other
+        // corners map below v = 0 and are clamped. That edge is the bottom
+        // row of the samples.
         let scale = 160.0 / std::f64::consts::SQRT_2;
         let rotated = Matrix {
             a: scale,
@@ -1292,14 +1293,14 @@ mod tests {
                 x: 200.0,
                 y: 400.0,
                 width: 13.0,
-                height: 10.0,
+                height: 101.0,
             }
             .to_quad(),
         ]);
 
         match compute_image_pixel_rect(&image_dimensions(32, 32), rotated, &[&hit]) {
             ImageOverlap::Partial(rect) => {
-                assert_eq!(rect.h, 1, "a collapsed span masks one pixel line");
+                assert_eq!(rect.h, 1, "a sliver of a span masks one pixel line");
                 assert_eq!(rect.y, 31, "v = 0 is the bottom row of the image");
                 assert!(
                     rect.w >= 1 && rect.x + rect.w <= 32,

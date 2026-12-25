@@ -97,7 +97,7 @@ Identifies all XObjects referenced by `Do` operators in the content stream and c
 
 ### Step 5: `collect_glyph_removals`
 
-Intersects each glyph's bounding quad against each target's bounding box. Glyphs that intersect are recorded for removal. The result is a set of glyph indices that should not appear in the output stream.
+Asks `targets_select_glyph` for each glyph's selection quad (see [Redaction Target Model](08-redaction-targets.md)). Selected glyphs are recorded for removal. The result is a set of glyph indices that should not appear in the output stream.
 
 ### Step 6: `rewrite_text_operations`
 
@@ -186,7 +186,7 @@ The engine simulates the current transformation matrix (CTM) through the content
 
 Path construction operators (`m`, `l`, `c`, `v`, `y`, `h`, `re`) accumulate path segments into a working path bounding box. The `v` and `y` bezier shorthands are expanded into full three-point `CurveTo` segments by inferring the control point the operator omits: `v` reuses the current path point as its first control point, and `y` reuses the endpoint as its second. Both therefore contribute to the bounding box exactly as a spelled-out `c` would.
 
-On any paint operator (`S`, `s`, `f`, `F`, `f*`, `B`, `B*`, `b`, `b*`), the engine inflates the path bounding box by the current stroke width and tests it against all targets. If any target intersects, the paint operator is replaced with `n`. The path is discarded; the surrounding non-intersecting paths are unaffected.
+On any paint operator (`S`, `s`, `f`, `F`, `f*`, `B`, `B*`, `b`, `b*`), the engine inflates the path bounding box by the current stroke width, scaled to page space by `/UserUnit` but not yet by the CTM, and tests it against all targets. If any target intersects, the paint operator is replaced with `n`. The path is discarded; the surrounding non-intersecting paths are unaffected.
 
 ## 6. Image neutralization
 
@@ -262,7 +262,7 @@ For each annotation on the page:
 
 1. Parse the annotation's `Rect` array (PDF rectangle in the page's user space).
 2. Transform the rectangle to normalized page space using the page transform.
-3. Test against all targets using AABB intersection.
+3. Test it against the quads of all targets. The union box of a quad group is not used.
 4. If any intersection: mark the annotation for removal from the page's `Annots` array.
 
 Additional rules applied regardless of intersection:

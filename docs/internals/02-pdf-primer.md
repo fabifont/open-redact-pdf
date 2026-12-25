@@ -195,7 +195,7 @@ In this engine, `PageInfo` (defined in `crates/pdf_objects/src/document.rs`) is 
 
 `/MediaBox` is a required rectangle `[x_min y_min x_max y_max]` that defines the physical page boundary in **user space units** (points, where 1 point = 1/72 inch).
 
-`/CropBox` (optional) is the visible area shown to users. It defaults to `MediaBox`. This engine uses `CropBox` as the visible page boundary.
+`/CropBox` (optional, inheritable) is the visible area shown to users. It defaults to `MediaBox` and is clipped to it (ISO 32000-1 § 14.11.2.1). A crop box that cannot be read, is empty, or lies wholly outside the media box counts as none, as in pdf.js. The result is the visible page boundary, `PageBox::crop_box`.
 
 Standard US Letter: `[0 0 612 792]` (8.5 × 11 inches).
 Standard A4: `[0 0 595.28 841.89]`.
@@ -206,9 +206,15 @@ PDF uses a **lower-left origin**: x increases to the right, y increases upward. 
 
 ### Rotate
 
-`/Rotate` is an integer (0, 90, 180, or 270) giving the clockwise rotation to apply when rendering the page. A rotation of 90 degrees means the long edge of the MediaBox is displayed as the page width.
+`/Rotate` is a multiple of 90 giving the **clockwise** rotation to apply when displaying the page. After 90 degrees the left edge of the MediaBox is the top edge of the displayed page. Any other value is displayed as 0.
 
-The engine's `PageBox::normalized_transform()` produces a matrix that handles both the crop-box offset and the rotation, producing a **normalized page space** where `(0, 0)` is the bottom-left of the visible area and all coordinates are non-negative.
+### UserUnit
+
+`/UserUnit` (PDF 1.6, not inheritable) is the size of a user-space unit in points, 1 by default. The displayed page is that many times larger. pdf.js and Ghostscript honour it, poppler does not. A value that is not a positive number counts as 1.
+
+### Normalized page space
+
+`PageBox::normalized_transform()` handles the crop offset, the rotation and the user unit. It produces **normalized page space**: the page as it is displayed, in points, with `(0, 0)` at the bottom-left of the visible area.
 
 ---
 
@@ -360,9 +366,9 @@ User space
     |  CTM
     v
 (intermediate)
-    |  page_transform (crop + rotate normalization)
+    |  page_transform (crop + rotate + user unit)
     v
-Normalized page space   (origin at bottom-left of CropBox, non-negative coords)
+Normalized page space   (the displayed page in points, origin at its bottom-left)
 ```
 
 ### The cm operator

@@ -159,12 +159,12 @@ Each run's extents are collected in the line's frame (`along = x·dx + y·dy`, `
 
 ### What this changes about removal
 
-`Quad::intersects_quad` compares bounding rects (`08-redaction-targets.md §4`), so what a redaction driven from these quads removes turns on how many quads the match came back as:
+`Quad::intersects_quad` tests the shapes themselves (`08-redaction-targets.md §4`), so a match quad selects the glyphs it was built from and nothing beside them:
 
-- **A match on one line is unchanged.** Its single tight quad has the same bounding rect the axis-aligned coalescer produced, so the same glyphs intersect it. The tight diagonal quad's bounding rect *is* the old 56.0 × 56.0 box, and strip mode still takes the same eight glyphs on `diagonal-text.pdf`: the six matched, plus the `l` and the space that fall inside the diagonal's bounding box.
-- **A match spanning rows removes strictly less.** One quad per row means smaller bounding rects than one box over every row. Feeding all 309 corpus matches back as strip-mode `quadGroup` plans, 14 change their glyph-removal count and every one goes **down**: `dense-layout.pdf` `"3333 Account"` 56 → 37, `sub-pt-dense-layout.pdf` `"111 Row B"` 27 → 24, `ultra-dense-layout.pdf` `"Alpha 1000 Row"` 41 → 38. Coverage was checked on every plan in the sweep: no matched text survives in any output. (21 of the 309 are the OCG fixtures, which reject a plan without `sanitizeHiddenOcgs` identically on both sides and are excluded from the comparison.)
+- **A slanted match on one line** selects its own glyphs. Redacting `"Secret"` on `diagonal-text.pdf` removes six, where the upright box around the diagonal used to take the `l` and the space next to it too.
+- **A match spanning rows** arrives as one quad per row, and unmatched text between or beside the rows is not under any of them.
 
-Narrowing the single-line rotated case needs a separating-axis test, which is separate work. The rest of the win is presentational: the painted fill follows the line, and a labelled rotated match now gets the line's own 64.8 × 14.4 frame instead of a 14.4 × 10.8 per-glyph box, so it is no longer reported clipped.
+The rest of the win is presentational: the painted fill follows the line, and a labelled rotated match gets the line's own 64.8 × 14.4 frame instead of a 14.4 × 10.8 per-glyph box, so it is not reported clipped.
 
 ### No padding
 

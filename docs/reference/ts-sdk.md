@@ -32,7 +32,7 @@ Returns the page count for the parsed PDF.
 
 ### `getPageSize(handle: PdfHandle, pageIndex: number): PageSize`
 
-Returns the normalized page-space size.
+Returns the size of the page as it is displayed, in points: after crop box, rotation and `/UserUnit`. It equals the size of a PDF.js viewport at `scale: 1`. See the [target model](target-model.md#coordinate-system).
 
 ### `getSignatures(handle: PdfHandle): DocumentSignatures`
 

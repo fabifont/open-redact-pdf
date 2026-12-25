@@ -172,12 +172,15 @@ pub struct RedactionPlan {
     /// removing. Defaults to refusing (`None` / `Some(false)`).
     #[serde(rename = "allowInvalidatingSignatures")]
     pub allow_invalidating_signatures: Option<bool>,
-    /// Share of a glyph the targets of its page must cover together before
-    /// it is removed, from 0 (any contact, the default) to 0.5. Raising it
-    /// spares the neighbouring rows a loosely drawn box grazes.
+    /// Share of a glyph's selection box the targets of its page must cover
+    /// together before it is removed, from 0 (any contact, the default) to
+    /// 0.5. Raising it spares the neighbouring rows a loosely drawn box
+    /// grazes. The box spans the glyph's advance and the height of a
+    /// letter, so a target drawn tightly around a full stop or a hyphen
+    /// covers little of it: with a value above 0 such a glyph can stay.
     ///
-    /// Accepted and carried to [`targets_select_glyph`], which does not
-    /// honour it yet: every value behaves as 0, and none is rejected.
+    /// Anything outside the range is refused with `UnsupportedOption`. See
+    /// [`targets_select_glyph`] for the exact rule.
     #[serde(rename = "minGlyphOverlap")]
     pub min_glyph_overlap: Option<f64>,
     /// When `Some(true)`, remove the document-level text that can repeat
@@ -202,7 +205,7 @@ pub struct NormalizedPageTarget {
 
 impl NormalizedPageTarget {
     pub fn intersects_rect(&self, rect: &Rect) -> bool {
-        self.quads.iter().any(|quad| quad.intersects_rect(rect)) || self.bounds.intersects(rect)
+        self.quads.iter().any(|quad| quad.intersects_rect(rect))
     }
 
     pub fn intersects_quad(&self, quad: &Quad) -> bool {
@@ -212,21 +215,70 @@ impl NormalizedPageTarget {
     }
 }
 
-/// Whether the targets of one page select a glyph for removal, given the
-/// glyph's selection quad. The one rule for that question, on the page
-/// and inside Forms alike.
+/// How far into a glyph's selection quad a target may reach without
+/// touching it, as a share of the quad's advance and of its height.
 ///
-/// `min_glyph_overlap` is the plan option of that name, measured on the
-/// union of `targets`, which is why the question is asked of all of them
-/// at once. It is not honoured yet: any contact with any target selects.
+/// Along the advance this is the white space a letter keeps beside its
+/// strokes: a box around one word reaches it in the next letter without
+/// covering any ink. Across the advance there is no such room: an underscore
+/// or a macron is a few hundredths of an em of ink at the very edge of the
+/// quad, so there the share only absorbs rounding.
+const SIDE_BEARING: (f64, f64) = (0.05, 0.001);
+
+/// The most the allowance along the advance may be, as a share of the quad's
+/// height. The quad can be wider than the letter, by the character spacing
+/// for one, and a share of that space could be more than the whole letter.
+const MAX_SIDE_BEARING: f64 = 0.05;
+
+/// Whether the targets of one page select a glyph for removal, given the
+/// glyph's selection quad, whose first edge is the advance. The one rule for
+/// that question, on the page and inside Forms alike.
+///
+/// A target selects the glyph it touches: one that meets the quad further in
+/// than [`SIDE_BEARING`]. It is the quad itself that is met, not the upright
+/// box around it, which for slanted text also holds pieces of other glyphs.
+///
+/// With `min_glyph_overlap`, the plan option of that name, above 0, the
+/// targets must also cover that share of the quad's area between them, which
+/// is why the question is asked of all of them at once. Raising the option
+/// can only take glyphs out of the selection.
 pub fn targets_select_glyph(
     targets: &[&NormalizedPageTarget],
     selection: &Quad,
-    _min_glyph_overlap: f64,
+    min_glyph_overlap: f64,
 ) -> bool {
-    targets
-        .iter()
-        .any(|target| target.intersects_quad(selection))
+    let core = inset(selection, SIDE_BEARING);
+    targets.iter().any(|target| target.intersects_quad(&core))
+        && (min_glyph_overlap <= 0.0
+            || selection.covered_fraction(targets.iter().flat_map(|target| &target.quads))
+                // Half a glyph is half a glyph, whatever the rounding.
+                >= min_glyph_overlap - 1e-9)
+}
+
+/// `quad` without the outer share of its first edge at both ends, up to
+/// [`MAX_SIDE_BEARING`], and of the edge across it.
+fn inset(quad: &Quad, (along, across): (f64, f64)) -> Quad {
+    let toward = |from: Point, to: Point, share: f64| {
+        Point::new(
+            from.x + (to.x - from.x) * share,
+            from.y + (to.y - from.y) * share,
+        )
+    };
+    let [a, b, c, d] = quad.points;
+    let length = |from: Point, to: Point| (to.x - from.x).hypot(to.y - from.y);
+    let (advance, height) = (length(a, b), length(a, d));
+    // A quad without an advance divides by zero, and `min` keeps the share.
+    let along = along.min(MAX_SIDE_BEARING * height / advance);
+    let (a, b) = (toward(a, b, along), toward(b, a, along));
+    let (d, c) = (toward(d, c, along), toward(c, d, along));
+    Quad {
+        points: [
+            toward(a, d, across),
+            toward(b, c, across),
+            toward(c, b, across),
+            toward(d, a, across),
+        ],
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +315,13 @@ pub fn normalize_plan(
         }
     }
 
+    let min_glyph_overlap = plan.min_glyph_overlap.unwrap_or(0.0);
+    if !(0.0..=0.5).contains(&min_glyph_overlap) {
+        return Err(PdfError::UnsupportedOption(
+            "minGlyphOverlap must be between 0 and 0.5".to_string(),
+        ));
+    }
+
     let plan_mode = plan.mode;
     let mut targets = Vec::new();
     for (plan_index, target) in plan.targets.into_iter().enumerate() {
@@ -284,7 +343,7 @@ pub fn normalize_plan(
                     height,
                 }
                 .normalize();
-                validate_rect(page_index, rect, page_sizes)?;
+                validate_extent(rect)?;
                 NormalizedPageTarget {
                     page_index,
                     quads: vec![rect.to_quad()],
@@ -301,7 +360,7 @@ pub fn normalize_plan(
                 validate_page(page_index, page_sizes)?;
                 validate_label(label.as_deref(), plan_mode)?;
                 let quad = Quad { points };
-                validate_rect(page_index, quad.bounding_rect(), page_sizes)?;
+                validate_extent(quad.bounding_rect())?;
                 NormalizedPageTarget {
                     page_index,
                     quads: vec![quad],
@@ -330,7 +389,7 @@ pub fn normalize_plan(
                 for quad in &quads[1..] {
                     bounds = bounds.union(&quad.bounding_rect());
                 }
-                validate_rect(page_index, bounds, page_sizes)?;
+                validate_extent(bounds)?;
                 NormalizedPageTarget {
                     page_index,
                     quads,
@@ -354,7 +413,7 @@ pub fn normalize_plan(
         sanitize_hidden_ocgs: plan.sanitize_hidden_ocgs.unwrap_or(false),
         unsupported_image_fallback: plan.unsupported_image_fallback.unwrap_or_default(),
         allow_invalidating_signatures: plan.allow_invalidating_signatures.unwrap_or(false),
-        min_glyph_overlap: plan.min_glyph_overlap.unwrap_or(0.0),
+        min_glyph_overlap,
         strip_navigation: plan.strip_navigation.unwrap_or(false),
     })
 }
@@ -393,26 +452,20 @@ fn validate_label(label: Option<&str>, plan_mode: Option<RedactionMode>) -> PdfR
     Ok(())
 }
 
-fn validate_rect(
-    page_index: usize,
-    rect: Rect,
-    page_sizes: &[pdf_graphics::Size],
-) -> PdfResult<()> {
-    let size = page_sizes[page_index];
-    let page_rect = Rect {
-        x: 0.0,
-        y: 0.0,
-        width: size.width,
-        height: size.height,
-    };
+/// A target may lie outside the page: what it covers there is removed too,
+/// and the apply says so in a warning.
+fn validate_extent(rect: Rect) -> PdfResult<()> {
+    if ![rect.x, rect.y, rect.max_x(), rect.max_y()]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return Err(PdfError::Parse(
+            "redaction target coordinates must be finite".to_string(),
+        ));
+    }
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return Err(PdfError::Parse(
             "redaction target dimensions must be positive".to_string(),
-        ));
-    }
-    if !page_rect.intersects(&rect) {
-        return Err(PdfError::Parse(
-            "redaction target does not intersect the page bounds".to_string(),
         ));
     }
     Ok(())
@@ -420,9 +473,127 @@ fn validate_rect(
 
 #[cfg(test)]
 mod tests {
-    use pdf_graphics::{Point, Size};
+    use pdf_graphics::{Point, Quad, Rect, Size};
 
-    use super::{RedactionPlan, RedactionTarget, normalize_plan};
+    use super::{
+        NormalizedPageTarget, RedactionPlan, RedactionTarget, normalize_plan, targets_select_glyph,
+    };
+
+    fn target(rects: &[[f64; 4]]) -> NormalizedPageTarget {
+        let quads: Vec<Quad> = rects.iter().map(|rect| quad(*rect)).collect();
+        let bounds = quads
+            .iter()
+            .map(|quad| quad.bounding_rect())
+            .reduce(|union, rect| union.union(&rect))
+            .expect("a quad");
+        NormalizedPageTarget {
+            page_index: 0,
+            quads,
+            bounds,
+            label: None,
+            plan_index: 0,
+        }
+    }
+
+    fn quad([x, y, width, height]: [f64; 4]) -> Quad {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+        .to_quad()
+    }
+
+    /// Whether boxes select a glyph of 10 pt type that advances 6 pt from
+    /// the origin, on a selection quad from -1.2 to 6.8.
+    fn selects(boxes: &[[f64; 4]], min_glyph_overlap: f64) -> bool {
+        let targets: Vec<_> = boxes.iter().map(|rect| target(&[*rect])).collect();
+        targets_select_glyph(
+            &targets.iter().collect::<Vec<_>>(),
+            &quad([0.0, -1.2, 6.0, 8.0]),
+            min_glyph_overlap,
+        )
+    }
+
+    #[test]
+    fn a_glyph_is_selected_when_its_ink_is_covered() {
+        // The ink of a hyphen, a full stop, an underscore and a macron in
+        // Helvetica, boxed to the hundredth of an em.
+        for ink in [
+            [0.44, 2.32, 2.42, 0.9],
+            [0.87, 0.0, 1.04, 1.06],
+            [0.0, -1.25, 5.56, 0.5],
+            [0.1, 6.27, 3.13, 0.57],
+        ] {
+            assert!(selects(&[ink], 0.0), "{ink:?}");
+        }
+        // A strip across the letter, however thin.
+        assert!(selects(&[[-5.0, 3.0, 20.0, 0.01]], 0.0));
+    }
+
+    #[test]
+    fn a_neighbour_is_not_selected_through_its_side_bearing() {
+        // 0.29 pt of the 6 pt advance from either side, then 0.31 pt.
+        assert!(!selects(&[[-9.0, -2.0, 9.29, 10.0]], 0.0));
+        assert!(!selects(&[[5.71, -2.0, 9.0, 10.0]], 0.0));
+        assert!(selects(&[[-9.0, -2.0, 9.31, 10.0]], 0.0));
+        assert!(selects(&[[5.69, -2.0, 9.0, 10.0]], 0.0));
+    }
+
+    #[test]
+    fn character_spacing_does_not_widen_the_side_bearing() {
+        // A 10 pt Helvetica "i" (222 wide, ink from 67 to 155) whose box
+        // also holds the character spacing after it.
+        let ink = target(&[[0.67, 0.0, 0.88, 7.2]]);
+        for spacing in [0.0, 10.0, 30.0, 300.0] {
+            let selection = quad([0.0, -1.2, 2.22 + spacing, 8.0]);
+            assert!(targets_select_glyph(&[&ink], &selection, 0.0), "{spacing}");
+        }
+    }
+
+    #[test]
+    fn min_glyph_overlap_is_the_share_of_the_glyph_all_targets_cover() {
+        // 2 of the 8 pt of height.
+        let quarter = [-5.0, -3.2, 20.0, 4.0];
+        assert!(selects(&[quarter], 0.25));
+        assert!(!selects(&[quarter], 0.26));
+        // A second box over the same part adds nothing, one over another
+        // part does.
+        assert!(!selects(&[quarter, quarter], 0.26));
+        assert!(selects(&[quarter, [-5.0, 4.8, 20.0, 9.0]], 0.5));
+    }
+
+    #[test]
+    fn a_group_does_not_reach_into_its_gaps() {
+        let group = target(&[[0.0, 0.0, 10.0, 10.0], [0.0, 30.0, 10.0, 10.0]]);
+        let between = quad([2.0, 15.0, 5.0, 5.0]);
+        assert!(!group.intersects_quad(&between));
+        assert!(!group.intersects_rect(&between.bounding_rect()));
+    }
+
+    #[test]
+    fn targets_outside_the_page_normalize_and_broken_ones_do_not() {
+        let plan = |x: f64, width: f64| RedactionPlan {
+            targets: vec![RedactionTarget::Rect {
+                page_index: 0,
+                x,
+                y: 0.0,
+                width,
+                height: 10.0,
+                label: None,
+            }],
+            ..Default::default()
+        };
+        let sizes = [Size {
+            width: 100.0,
+            height: 100.0,
+        }];
+        assert!(normalize_plan(plan(-50.0, 10.0), &sizes).is_ok());
+        assert!(normalize_plan(plan(0.0, 0.0), &sizes).is_err());
+        assert!(normalize_plan(plan(f64::NAN, 10.0), &sizes).is_err());
+        assert!(normalize_plan(plan(0.0, f64::INFINITY), &sizes).is_err());
+    }
 
     #[test]
     fn normalizes_rect_targets() {

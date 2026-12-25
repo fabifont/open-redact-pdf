@@ -54,6 +54,16 @@ export function PageView({
     async function renderPage() {
       const page = await pdfDocument.getPage(pageIndex + 1);
       const baseViewport = page.getViewport({ scale: 1 });
+      // A target is drawn on what PDF.js shows and read by the engine, so
+      // both have to mean the same page.
+      if (
+        Math.abs(baseViewport.width - size.width) > 0.5 ||
+        Math.abs(baseViewport.height - size.height) > 0.5
+      ) {
+        throw new Error(
+          `PDF.js shows this page as ${Math.round(baseViewport.width)} x ${Math.round(baseViewport.height)} pt, the engine reads it as ${Math.round(size.width)} x ${Math.round(size.height)} pt. Targets drawn here would miss.`
+        );
+      }
       const baseScale = Math.min(720 / baseViewport.width, 1.4);
       const renderScale = baseScale * zoom;
       const pageViewport = page.getViewport({ scale: renderScale });
@@ -81,13 +91,14 @@ export function PageView({
     renderPage().catch((caught) => {
       if (!cancelled) {
         const message = caught instanceof Error ? caught.message : String(caught);
+        setViewport(null);
         onRenderError(pageIndex, message);
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [document, onRenderError, pageIndex, size.width, zoom, collapsed]);
+  }, [document, onRenderError, pageIndex, size.width, size.height, zoom, collapsed]);
 
   const draftRect = useMemo(() => {
     if (!drag || !viewport) return null;
@@ -103,7 +114,7 @@ export function PageView({
 
   function beginDrag(event: PointerEvent<SVGSVGElement>) {
     if (!viewport || !overlayRef.current) return;
-    const point = clientToOverlay(event, overlayRef.current);
+    const point = clientToOverlay(event, overlayRef.current, viewport);
     setDrag({
       startX: point.x,
       startY: point.y,
@@ -113,8 +124,8 @@ export function PageView({
   }
 
   function updateDrag(event: PointerEvent<SVGSVGElement>) {
-    if (!drag || !overlayRef.current) return;
-    const point = clientToOverlay(event, overlayRef.current);
+    if (!drag || !viewport || !overlayRef.current) return;
+    const point = clientToOverlay(event, overlayRef.current, viewport);
     setDrag({ ...drag, currentX: point.x, currentY: point.y });
   }
 
@@ -172,6 +183,7 @@ export function PageView({
               ref={overlayRef}
               className="page-overlay"
               viewBox={`0 0 ${viewport.width} ${viewport.height}`}
+              preserveAspectRatio="none"
               onPointerDown={beginDrag}
               onPointerMove={updateDrag}
               onPointerUp={finishDrag}
@@ -215,11 +227,17 @@ export function PageView({
   );
 }
 
-function clientToOverlay(event: PointerEvent<SVGSVGElement>, element: SVGSVGElement) {
+// The stylesheet may show the canvas narrower than it was rendered, so a
+// screen pixel is not always one unit of the overlay.
+function clientToOverlay(
+  event: PointerEvent<SVGSVGElement>,
+  element: SVGSVGElement,
+  viewport: Viewport
+) {
   const bounds = element.getBoundingClientRect();
   return {
-    x: event.clientX - bounds.left,
-    y: event.clientY - bounds.top,
+    x: ((event.clientX - bounds.left) / bounds.width) * viewport.width,
+    y: ((event.clientY - bounds.top) / bounds.height) * viewport.height,
   };
 }
 

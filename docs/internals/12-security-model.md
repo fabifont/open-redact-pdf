@@ -123,7 +123,7 @@ Writing encrypted PDFs is out of scope: the save path always emits a plaintext, 
 
 - **Image redaction inside Form XObjects is unsupported**: nested Form resources do not yet have the copy-on-write path needed to mask pixels or remove the referenced image stream. Any intersecting inner Image `Do` therefore returns `PdfError::Unsupported`; the engine does not return a visually redacted file with recoverable original raster bytes
 - **Image counters are page-level**: `image_draws_removed`, `image_draws_masked`, and `image_draws_removed_unsupported` describe successful page-level work. Form-contained image intersections return an error, so no successful report silently omits that work
-- **Quad intersection uses AABB approximation**: for rotated quads, narrow slivers may be missed
+- **Glyph selection depends on the selection quad**: a target over nothing but the outer twentieth of a glyph's advance, or over the tips that stick out of the quad, does not remove it. With `minGlyphOverlap` above 0 a glyph covered less than that stays, a tightly boxed comma included
 - **Glyph names outside the Adobe Glyph List subset**: a `/Differences` entry naming a glyph the in-tree AGL subset does not carry decodes to `U+FFFD`, so that character cannot be found by text search. Geometry-based targeting still covers it
 - **Text in invisible mode (`Tr=3`)**: included in glyphs for redaction but excluded from search results — this is correct behavior, since you must be able to redact what you cannot see
 - **`save()` invalidates signatures silently**: it is permitted on a signed document, carries no report, and emits a file whose `/ByteRange` spans no longer describe it. Call `signatures()` first; see §3

@@ -971,6 +971,7 @@ mod tests {
                 media_box,
                 crop_box: media_box,
                 rotate: 0,
+                user_unit: 1.0,
             },
             content_refs: Vec::new(),
             annotation_refs: annotations

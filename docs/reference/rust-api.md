@@ -22,7 +22,7 @@ Methods:
 - `PdfDocument::open_with_password(bytes: &[u8], password: &[u8]) -> PdfResult<PdfDocument>` — opens an encrypted PDF using the supplied password. The password is tried first as the user password, then as the owner password. Returns `PdfError::InvalidPassword` if neither authenticates.
 - `PdfDocument::open_with_certificate(bytes: &[u8], cert_der: &[u8], private_key_der: &[u8]) -> PdfResult<PdfDocument>`: opens an Adobe.PubSec-encrypted PDF with the recipient's DER-encoded X.509 certificate and PKCS#8 RSA private key. Returns `PdfError::InvalidPassword` when no recipient blob unwraps with the key, and `PdfError::Unsupported` for password-encrypted or unencrypted documents.
 - `PdfDocument::page_count(&self) -> usize`
-- `PdfDocument::page_size(&self, page_index: usize) -> PdfResult<PageSize>`
+- `PdfDocument::page_size(&self, page_index: usize) -> PdfResult<PageSize>`: the size of the page as it is displayed, in points, after crop box, rotation and `/UserUnit` (see the [target model](target-model.md#coordinate-system))
 - `PdfDocument::extract_text(&self, page_index: usize) -> PdfResult<PageText>`: returns the page text in visual reading order. Results are cached per-page; repeated calls on the same page skip the content-stream walk
 - `PdfDocument::extract_text_with_options(&self, page_index: usize, options: &ExtractOptions) -> PdfResult<PageText>`: the same extraction, with the assembly order chosen by the caller (see `ExtractOptions`)
 - `PdfDocument::page_glyphs(&self, page_index: usize) -> PdfResult<Vec<GlyphInfo>>`: per-glyph geometry for a page, in content-stream draw order. Derived from the same cached extraction, so calling it alongside `extract_text` costs one page walk
@@ -289,6 +289,7 @@ Important fields:
 - `fill_color`
 - `overlay_text`: label stamped on every target that carries no `label` of its own
 - `remove_intersecting_annotations`
+- `min_glyph_overlap`: the share of a glyph's box, 0 to 0.5, that the targets of its page must cover together before it is removed. Defaults to 0, any contact. Outside that range the plan is refused with `UnsupportedOption`. See [what a target covers](target-model.md#what-a-target-covers)
 - `strip_metadata`
 - `strip_attachments`
 - `sanitize_hidden_ocgs` — opt in to stripping content gated by hidden Optional Content Groups; defaults to refusing such documents

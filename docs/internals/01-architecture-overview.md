@@ -186,7 +186,7 @@ Small, correct support is better than broad, fragile support. Every supported fe
 
 ### Page-space geometry as the canonical model
 
-All redaction targets are expressed in page space (the coordinate system defined by the page's MediaBox, with the origin at the bottom-left corner and units in points). UI tools, search results, and caller-supplied rects are all adapters that must translate into page space. The engine does not accept screen pixels or percentages.
+All redaction targets are expressed in page space (the page as it is displayed, after crop box, rotation and user unit, with the origin at the bottom-left corner and units in points). UI tools, search results, and caller-supplied rects are all adapters that must translate into page space. The engine does not accept screen pixels or percentages.
 
 ---
 

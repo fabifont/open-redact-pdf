@@ -47,7 +47,8 @@ Anonymising several distinct values in one pass is the reason the field is per t
 User-facing `RedactionPlan` values are converted to `NormalizedRedactionPlan` before any engine work begins. Normalization:
 
 - Validates page indices against the document page count.
-- Validates that `Rect` dimensions are positive and finite.
+- Validates that every target is finite and has a positive extent. It need not lie on the page.
+- Validates that `min_glyph_overlap` is between 0 and 0.5.
 - Validates that `QuadGroup` lists are non-empty.
 - Converts each `Rect` to a single-quad `NormalizedPageTarget` (four corners derived from x, y, width, height).
 - Converts each `QuadGroup` to a single `NormalizedPageTarget` carrying the full quad list and a pre-computed axis-aligned union bounding box.
@@ -68,19 +69,26 @@ Normalization is the only place where input validation occurs. All downstream pi
 
 `NormalizedPageTarget` exposes two intersection methods used by the pipeline to decide which content overlaps a target:
 
-- `intersects_rect(rect)` — compares the axis-aligned bounding box of the target's quads against the provided rect. O(1).
-- `intersects_quad(quad)` — compares the bounding box of the target's quads against the bounding box of the provided quad. O(1).
+- `intersects_rect(rect)` — whether any of the target's quads overlaps an upright rectangle, used for paths and annotations.
+- `intersects_quad(quad)` — whether any of them overlaps a quad, used for images and Forms.
 
-Both are AABB approximations. For axis-aligned text (the overwhelmingly common case), the approximation is exact. For rotated text, the bounding box is a conservative over-approximation: it may flag content as intersecting when the actual quads do not overlap. The consequence is a false-positive redaction, which is the safe direction for a security tool, but it is no longer a rare case by construction.
+Both ask `Quad::intersects_quad`: first the bounding boxes, which settles most pairs, then a separating-axis test over the edges of both shapes. A shared edge is not an overlap. A quad whose corners are not in the order of a convex outline, or that has no area, stands for its bounding box, so a caller who sends the corners in another order selects more, never less. Two corners may also nearly coincide, as in a triangle sent as a quad after some arithmetic. The edge between them points wherever rounding left it, so an edge separates or cuts only when the quad's own corners all lie on its inner side (`supporting_edges`). A rectangle without width or height, a hairline or an empty `/Rect`, counts when it lies inside the target.
 
-**Rotated targets are now routine.** Match coalescing measures each run in its own line's frame (`07-search-geometry.md §6`), so `search_text` hands back genuinely rotated quads whenever the matched line is rotated, and a caller wiring search straight into a plan feeds them to these two methods. For a match on one line the quad got tighter and the intersection did not: `Quad::intersects_quad` compares bounding rects, and a tight 45-degree quad has the same bounding rect as the axis-aligned box it replaced, so redacting the `"Secret"` match on `diagonal-text.pdf` in strip mode removes the same eight glyphs it always did, the six matched plus the `l` and the space that fall inside the diagonal's bounding box.
+The group's union box plays no part. A path or an annotation in the gap between two quads of a group is not under the target.
 
-Where the change *does* reach removal is a match that spans rows. It now arrives as one quad per row instead of one box over all of them, so several smaller bounding rects replace one large one and less unmatched text falls under them: 14 of the 309 corpus matches remove fewer glyphs when fed back as strip-mode plans, every one downward, with no matched text left behind.
+Image masking still clips each target quad to its bounding box before mapping it into image space, so a slanted target over an image masks the upright box around it.
 
-Precise polygon intersection (a separating-axis test) is therefore future work rather than a rejected idea. It would cut that removal to the six matched glyphs, and it reduces to AABB overlap for axis-aligned inputs, so upright documents would be unaffected. Two things have to be decided with it, not after it:
+### Which glyphs a target selects
 
-- `intersects_rect` also ORs in `self.bounds`, the union bounding box of the whole quad group. That term drives vector-path and annotation removal, so a diagonal or multi-row group still removes every path and annotation under its union box no matter how tight the individual quads are. Dropping it is a separable behaviour change with its own blast radius.
-- Image masking clips each target quad to its bounding rect before inverse-mapping into image space, so a rotated match over an image masks the bounding box either way.
+`targets_select_glyph(targets, selection, min_glyph_overlap)` is the one rule, for the page and for Forms. It tests the glyph's selection quad, not the upright box around it, so a box on one slanted line leaves the lines beside it alone.
+
+By default any contact selects, with one exception: the outer twentieth of the advance at either end does not count. It is never more than a twentieth of the quad's height (0.04 to 0.05 em on the usual quad), because the quad can be much wider than the letter when it holds character spacing. That is the white space a letter keeps beside its strokes, and without the exception a box around one word would take the first letter of the next as soon as it was a hair too wide. There is no such allowance above and below, since an underscore or a macron is a sliver of ink at the very edge of the quad. Checked against 4,051 glyphs of 16 AFM files: a box drawn tightly around the ink still selects all but one of the glyphs it selected before, a tie accent whose ink lies almost entirely outside its own advance.
+
+The plan option `minGlyphOverlap` asks for more: the targets of the page must together cover that share of the quad's area, from 0 to 0.5. `Quad::covered_fraction` measures it exactly, by cutting every target out of the quad and adding up what is left, so overlapping targets do not count twice. It exists for hand-drawn boxes: with 10 pt type on 11 pt leading, a box 2 pt too tall on each side grazes the rows above and below. The default does not spare them, because the engine cannot tell a graze from a deliberate box around a comma, and removing too much is the mistake that does not leak.
+
+### Targets outside the page
+
+A target may lie outside the visible area. Search finds text there, since it is in the file and any extractor prints it, and one such match must not stop the rest of the plan. The target is applied like any other and the report carries a warning. Another warning counts the characters that stay outside the visible area of a touched page.
 
 ## 5. The three redaction modes
 
@@ -99,4 +107,4 @@ Precise polygon intersection (a separating-axis test) is therefore future work r
 | `#[serde(tag = "kind")]` on target variants | Produces JSON like `{ "kind": "rect", ... }` that is unambiguous and human-readable. Tag-based discrimination avoids wrapper objects and keeps the TypeScript SDK bindings clean. |
 | Three distinct types instead of a generic polygon | `Rect` covers the dominant case with minimal input from callers. `Quad` and `QuadGroup` are progressively more expressive. Keeping `Rect` as a named type prevents callers from needing to compute quad corners for the common case. |
 | `QuadGroup` for multi-glyph matches | A text search match spans many glyphs. Returning one target per glyph would produce hundreds of independent targets and complicate overlay generation. Grouping at the target level lets the overlay stage draw one visual region per match. |
-| Pre-computed union bounding box in `NormalizedPageTarget` | Intersection tests are called once per glyph per target per page. Storing the bounding box avoids recomputing it on every call. |
+| Pre-computed union bounding box in `NormalizedPageTarget` | The extent of a whole group, for code that needs one rectangle. It must not be used to ask what the target covers. |
