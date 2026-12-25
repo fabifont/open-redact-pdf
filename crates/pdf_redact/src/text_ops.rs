@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::removed::StreamRemovals;
 use pdf_content::Operation;
-use pdf_objects::{PdfResult, PdfString, PdfValue};
+use pdf_objects::{PdfError, PdfResult, PdfString, PdfValue};
 use pdf_targets::{NormalizedPageTarget, RedactionMode, targets_select_glyph};
 use pdf_text::{Glyph, GlyphLocation};
 
@@ -91,6 +91,13 @@ pub(crate) fn rewrite_text_operations(
             warnings.push(format!(
                 "operator '{}' fell back to strip mode (kern compensation not supported)",
                 operation.operator
+            ));
+        }
+        if use_compensation && refs.iter().any(|entry| !entry.advance_units.is_finite()) {
+            return Err(PdfError::Unsupported(
+                "removing text of font size 0 that has character or word spacing: \
+                 no TJ adjustment can hold its place"
+                    .to_string(),
             ));
         }
 
