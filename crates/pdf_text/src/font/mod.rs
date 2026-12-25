@@ -33,6 +33,12 @@ pub(crate) struct SimpleFont {
     pub(crate) first_char: u16,
     pub(crate) unicode_map: BTreeMap<u16, String>,
     pub(crate) encoding: SimpleEncoding,
+    /// `/Ascent` and `/Descent` of the font descriptor, in
+    /// 1/1000 em. Not read yet: always `None`.
+    #[allow(dead_code)] // The interpreter does not ask yet.
+    pub(crate) ascent: Option<f64>,
+    #[allow(dead_code)]
+    pub(crate) descent: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +47,12 @@ pub(crate) struct CompositeFont {
     pub(crate) default_width: f64,
     pub(crate) widths: BTreeMap<u16, f64>,
     pub(crate) unicode_map: BTreeMap<u16, String>,
+    /// `/Ascent` and `/Descent` of the descendant font descriptor, in
+    /// 1/1000 em. Not read yet: always `None`.
+    #[allow(dead_code)] // The interpreter does not ask yet.
+    pub(crate) ascent: Option<f64>,
+    #[allow(dead_code)]
+    pub(crate) descent: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +111,8 @@ pub(crate) fn load_single_font(
                 first_char,
                 unicode_map,
                 encoding,
+                ascent: None,
+                descent: None,
             }))
         }
         "Type0" => Ok(LoadedFont::Composite(load_composite_font(file, font_dict)?)),
@@ -210,6 +224,8 @@ fn load_composite_font(
         default_width,
         widths,
         unicode_map,
+        ascent: None,
+        descent: None,
     })
 }
 
@@ -397,6 +413,8 @@ mod tests {
             default_width: 1000.0,
             widths: BTreeMap::new(),
             unicode_map: BTreeMap::new(),
+            ascent: None,
+            descent: None,
         }
     }
 
@@ -410,6 +428,8 @@ mod tests {
                 differences,
                 builtin: BTreeMap::new(),
             },
+            ascent: None,
+            descent: None,
         }
     }
 
