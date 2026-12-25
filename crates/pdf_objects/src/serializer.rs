@@ -18,6 +18,28 @@ pub fn serialize_pdf(file: &PdfFile) -> Vec<u8> {
     }
 }
 
+/// The objects to write: one for each object number, the one with the highest
+/// generation. A number that was deleted and used again gets a higher
+/// generation (ISO 32000-1 §7.5.4), and the parser keeps both objects when an
+/// older revision still lists the first. The cross-reference has one entry for
+/// a number, so the superseded object is unreachable, and writing it would
+/// only carry deleted content along.
+fn live_objects(file: &PdfFile) -> impl Iterator<Item = (ObjectRef, &PdfObject)> {
+    let mut objects = file.objects.iter().peekable();
+    std::iter::from_fn(move || {
+        loop {
+            // The map is ordered by number, then generation.
+            let (object_ref, object) = objects.next()?;
+            let superseded = objects
+                .peek()
+                .is_some_and(|(next, _)| next.object_number == object_ref.object_number);
+            if !superseded {
+                return Some((*object_ref, object));
+            }
+        }
+    })
+}
+
 fn serialize_classic(file: &PdfFile) -> Vec<u8> {
     let mut output = Vec::new();
     output.extend_from_slice(
@@ -25,9 +47,9 @@ fn serialize_classic(file: &PdfFile) -> Vec<u8> {
     );
 
     let mut offsets = BTreeMap::new();
-    for (object_ref, object) in &file.objects {
+    for (object_ref, object) in live_objects(file) {
         let offset = output.len();
-        offsets.insert(object_ref.object_number, offset);
+        offsets.insert(object_ref.object_number, (offset, object_ref.generation));
         output.extend_from_slice(
             format!(
                 "{} {} obj\n",
@@ -62,8 +84,8 @@ fn serialize_classic(file: &PdfFile) -> Vec<u8> {
     output.extend_from_slice(format!("xref\n0 {}\n", size).as_bytes());
     output.extend_from_slice(b"0000000000 65535 f \n");
     for object_number in 1..=file.max_object_number {
-        if let Some(offset) = offsets.get(&object_number).copied() {
-            output.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        if let Some((offset, generation)) = offsets.get(&object_number).copied() {
+            output.extend_from_slice(format!("{offset:010} {generation:05} n \n").as_bytes());
         } else {
             output.extend_from_slice(b"0000000000 65535 f \n");
         }
@@ -169,12 +191,12 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
     //    any signature-shaped value (see `must_stay_direct`).
     let mut direct: Vec<(ObjectRef, &PdfObject)> = Vec::new();
     let mut compressible: Vec<(ObjectRef, &PdfValue)> = Vec::new();
-    for (object_ref, object) in &file.objects {
+    for (object_ref, object) in live_objects(file) {
         match object {
             PdfObject::Value(value) if object_ref.generation == 0 && !must_stay_direct(value) => {
-                compressible.push((*object_ref, value));
+                compressible.push((object_ref, value));
             }
-            _ => direct.push((*object_ref, object)),
+            _ => direct.push((object_ref, object)),
         }
     }
 
@@ -251,7 +273,14 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
         .max()
         .unwrap_or(0)
         .max(file.max_object_number);
-    let widths = xref_entry_widths(max_offset, max_member_index);
+    // Field 2 also holds the container number of a packed object, and field 3
+    // the generation of a direct one.
+    let max_container = packed_streams.last().map_or(0, |p| p.container_objnum);
+    let max_generation = direct.iter().map(|(r, _)| r.generation).max().unwrap_or(0);
+    let widths = xref_entry_widths(
+        max_offset.max(max_container as usize),
+        max_member_index.max(u32::from(max_generation)),
+    );
     let xref_data = build_xref_stream_data(&rows, widths);
 
     // 7. Build the xref-stream dict (carry trailer keys minus ones we
@@ -598,6 +627,7 @@ pub fn serialize_string(string: &PdfString) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::PdfStream;
     use proptest::prelude::*;
 
     #[test]
@@ -962,6 +992,106 @@ mod tests {
                 text
             });
             prop_assert_eq!(serialize_name(&decode_name(&raw)), expected);
+        }
+    }
+
+    /// One document over the shapes the writer treats differently: object
+    /// numbers with gaps, generations, streams, both cross-reference forms.
+    fn any_file() -> impl Strategy<Value = PdfFile> {
+        let object_number = prop_oneof![30 => 3..40u32, 1 => 60_000..70_000u32];
+        let generation = prop_oneof![4 => Just(0u16), 1 => any::<u16>()];
+        let stream = (
+            proptest::collection::vec(any::<u8>(), 0..200),
+            // Data that looks like the end of its own stream.
+            proptest::sample::select(vec!["", "\nendstream\nendobj\n", "\r"]),
+        )
+            .prop_map(|(mut data, tail)| {
+                data.extend_from_slice(tail.as_bytes());
+                PdfObject::Stream(PdfStream {
+                    dict: BTreeMap::from([(
+                        "Length".to_string(),
+                        PdfValue::Integer(data.len() as i64),
+                    )]),
+                    data,
+                })
+            });
+        let object = prop_oneof![3 => any_value().prop_map(PdfObject::Value), 1 => stream];
+        (
+            proptest::collection::btree_map(object_number, (generation, object), 0..12),
+            any::<bool>(),
+        )
+            .prop_map(|(objects, classic)| {
+                let mut file = xref_stream_file(BTreeMap::new());
+                if classic {
+                    file.xref_form = XrefForm::Classic;
+                }
+                let name = |name: &str| PdfValue::Name(name.to_string());
+                file.trailer.insert(
+                    "Root".to_string(),
+                    PdfValue::Reference(ObjectRef::new(1, 0)),
+                );
+                let catalog = BTreeMap::from([
+                    ("Type".to_string(), name("Catalog")),
+                    (
+                        "Pages".to_string(),
+                        PdfValue::Reference(ObjectRef::new(2, 0)),
+                    ),
+                ]);
+                let pages = BTreeMap::from([
+                    ("Type".to_string(), name("Pages")),
+                    ("Count".to_string(), PdfValue::Integer(0)),
+                    ("Kids".to_string(), PdfValue::Array(Vec::new())),
+                ]);
+                for (number, dictionary) in [(1, catalog), (2, pages)] {
+                    file.insert_object(
+                        ObjectRef::new(number, 0),
+                        PdfObject::Value(PdfValue::Dictionary(dictionary)),
+                    );
+                }
+                for (number, (generation, object)) in objects {
+                    file.insert_object(ObjectRef::new(number, generation), object);
+                }
+                file
+            })
+    }
+
+    fn any_value() -> impl Strategy<Value = PdfValue> {
+        let bytes = || proptest::collection::vec(any::<u8>(), 0..12);
+        let leaf = prop_oneof![
+            Just(PdfValue::Null),
+            any::<bool>().prop_map(PdfValue::Bool),
+            any::<i64>().prop_map(PdfValue::Integer),
+            // Halves are exact in decimal; whole numbers read back as integers.
+            any::<i32>().prop_map(|n| PdfValue::Number(f64::from(n) + 0.5)),
+            bytes().prop_map(|raw| PdfValue::Name(decode_name(&raw))),
+            bytes().prop_map(|raw| PdfValue::String(PdfString(raw))),
+            (any::<u32>(), any::<u16>())
+                .prop_map(|(n, g)| PdfValue::Reference(ObjectRef::new(n, g))),
+        ];
+        leaf.prop_recursive(3, 24, 6, move |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..6).prop_map(PdfValue::Array),
+                proptest::collection::btree_map(
+                    bytes().prop_map(|raw| decode_name(&raw)),
+                    inner,
+                    0..6
+                )
+                .prop_map(PdfValue::Dictionary),
+            ]
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn a_saved_file_reads_back_as_the_same_objects(file in any_file()) {
+            let saved = serialize_pdf(&file);
+            let read = crate::parser::parse_pdf(&saved)
+                .map_err(|error| TestCaseError::fail(error.to_string()))?
+                .file;
+            let mut objects = read.objects;
+            // The cross-reference stream is an object of its own.
+            objects.retain(|object_ref, _| object_ref.object_number <= file.max_object_number);
+            prop_assert_eq!(&objects, &file.objects);
         }
     }
 }

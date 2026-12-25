@@ -13,11 +13,13 @@ The output pipeline is deliberately simple. `pdf_writer::save_document()` wraps 
 
 Both paths write the same `%PDF-<version>\n%\xFF\xFF\xFF\xFF\n` header and serialize indirect objects with the same `serialize_value` / `serialize_dictionary` helpers; they differ only in how the cross-reference and the eligible objects are packaged.
 
+Both write one object per object number, the one with the highest generation (`live_objects`). When a number was deleted and used again, the parser may hold the older object too, because an earlier revision still lists it; it is unreachable, and writing it would carry deleted content into the output.
+
 ## 3. Classic xref path (`serialize_classic`)
 
 1. Write header.
 2. Walk `file.objects` in `BTreeMap` order (deterministic by object number) and emit each indirect object. For streams: update `/Length` to `data.len()`, ensure a newline before `endstream`.
-3. Build a classic xref table with one row per object number from 0 to `max_object_number`. Missing slots emit a free entry (`0000000000 65535 f \n`).
+3. Build a classic xref table with one row per object number from 0 to `max_object_number`, with the generation the object is written under. Missing slots emit a free entry (`0000000000 65535 f \n`).
 4. Write trailer dictionary; **always strip `/Prev` and `/XRefStm`** so readers cannot follow the chain to pre-redaction revisions.
 5. Write `startxref <offset>\n%%EOF\n`.
 
@@ -31,8 +33,8 @@ Both paths write the same `%PDF-<version>\n%\xFF\xFF\xFF\xFF\n` header and seria
    - Each direct object: type 1 (offset, generation).
    - Each compressed member: type 2 (objstm_container_objnum, member_index).
    - Each new ObjStm container: type 1 (offset, 0).
-   - The xref-stream object itself: type 1 (its own offset, 0) — captured after the entry table is built.
-5. **Pick W array.** Field 1 is always 1 byte (type fits 0..=2). Field 2 is `bytes_to_fit(max_offset)` (typically 3 for small files, 4 for >16 MB, 5 for >4 GB). Field 3 is `bytes_to_fit(max(member_index, max_object_number))`.
+   - The xref-stream object itself: left type 0. Its offset is not known when the table is built, and readers find it through `startxref`.
+5. **Pick W array.** Field 1 is always 1 byte (type fits 0..=2). Field 2 is `bytes_to_fit(max(max_offset, highest ObjStm container number))`: a short file with high object numbers needs more bytes for the number than for the offset (typically 3 for small files, 4 for >16 MB, 5 for >4 GB). Field 3 is `bytes_to_fit(max(member_index, max_object_number, highest generation))`.
 6. **Build the xref-stream dict.** Carry forward all trailer keys MINUS `/Prev`, `/XRefStm`, `/Encrypt`, `/Length`, `/Filter`, `/DecodeParms`, `/W`, `/Index`, `/Type`. Insert `/Type /XRef`, `/Size`, `/W`, `/Filter /FlateDecode`, and `/Length` (after Flate-compressing the entry body).
 7. **Emit the xref-stream object** as the last indirect object; capture its offset as `startxref`.
 8. Write `startxref <offset>\n%%EOF\n` (no separate trailer keyword in the stream form).
