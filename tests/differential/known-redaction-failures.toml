@@ -156,6 +156,14 @@ loose = { ink_new = 1 }
 search = { ink_new = 1 }
 unread = { ink_left = 1 }
 
+["smask-text.pdf"]
+cause = "design: text in a soft mask under a target is refused; search does not look into masks"
+tight = { refused = 2 }
+loose = { refused = 2 }
+pair = { refused = 1 }
+search = { ink_left = 1, search_none = 1, search_off = 1 }
+every = { refused = 1 }
+
 ["zero-advance.pdf"]
 cause = "oracle: poppler gives these letters boxes without a width, which are no target; design: a glyph without a width is selected half an em to each side"
 tight = { refused = 14 }

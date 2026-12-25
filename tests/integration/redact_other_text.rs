@@ -419,3 +419,31 @@ fn an_annotation_that_is_kept_loses_its_copy_of_the_removed_name() {
     let other = dictionary(&parsed, 33);
     assert_eq!(text(other.get("Contents")).as_deref(), Some("Otto"));
 }
+
+// --- patterns and soft masks --------------------------------------------
+
+#[test]
+fn text_in_a_pattern_under_a_target_is_refused_by_name() {
+    let original = fixture("pattern-text.pdf");
+    let error = refusal(&original, plan(vec![rect(0, 60.0, 150.0, 20.0, 10.0)]));
+    assert!(error.contains("tiling pattern /P1"), "{error}");
+    assert!(!error.contains("Ivan"));
+
+    // The pattern beside it shows no text, and the line is beside both.
+    apply(&original, plan(vec![rect(0, 220.0, 150.0, 20.0, 10.0)]));
+    let on_the_line = plan(vec![over_name(0, 240.0)]);
+    assert_redacted(&original, on_the_line, "Nora", &["Pay"]);
+}
+
+#[test]
+fn text_in_a_soft_mask_under_a_target_is_refused_by_name() {
+    let original = fixture("smask-text.pdf");
+    let error = refusal(&original, plan(vec![over_name(0, 200.0)]));
+    assert!(error.contains("soft mask of graphics state /G0"), "{error}");
+    assert!(!error.contains("Nora"));
+
+    // Painted through the mask, but where the mask has no text.
+    apply(&original, plan(vec![rect(0, 300.0, 160.0, 20.0, 10.0)]));
+    let on_the_line = plan(vec![over_name(0, 100.0)]);
+    assert_redacted(&original, on_the_line, "Otto", &["Pay"]);
+}
