@@ -206,7 +206,10 @@ fn font_extent(file: &PdfFile, dict: &PdfDictionary) -> Option<FontExtent> {
 
 #[cfg(test)]
 mod tests {
-    use super::FontExtent;
+    use std::collections::BTreeMap;
+
+    use super::{FontExtent, font_extent};
+    use pdf_objects::{PdfDictionary, PdfFile, PdfValue, XrefForm};
 
     fn tall_ink(bbox: Option<(f64, f64)>, metrics: Option<(f64, f64)>) -> Option<(f64, f64)> {
         FontExtent { bbox, metrics }.tall_ink()
@@ -236,5 +239,29 @@ mod tests {
         assert_eq!(tall_ink(sum, sum), sum);
         let radical = Some((-0.96, 0.716));
         assert_eq!(tall_ink(radical, radical), radical);
+    }
+
+    #[test]
+    fn the_extent_comes_from_the_descriptor() {
+        let file = PdfFile {
+            version: "1.7".to_string(),
+            objects: BTreeMap::new(),
+            trailer: BTreeMap::new(),
+            max_object_number: 0,
+            xref_form: XrefForm::Classic,
+        };
+        let dictionary = |key: &str, value| PdfDictionary::from([(key.to_string(), value)]);
+        let descriptor = dictionary("Descent", PdfValue::Integer(-2959));
+        let font = dictionary("FontDescriptor", PdfValue::Dictionary(descriptor));
+        let extent = Some(FontExtent {
+            bbox: None,
+            metrics: Some((-2.959, 0.0)),
+        });
+        assert_eq!(font_extent(&file, &font), extent);
+        // A composite font has it on the descendant.
+        let descendants = PdfValue::Array(vec![PdfValue::Dictionary(font)]);
+        let composite = dictionary("DescendantFonts", descendants);
+        assert_eq!(font_extent(&file, &composite), extent);
+        assert_eq!(font_extent(&file, &PdfDictionary::new()), None);
     }
 }

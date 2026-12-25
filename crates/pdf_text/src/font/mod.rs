@@ -40,12 +40,6 @@ pub(crate) struct SimpleFont {
     pub(crate) unknown_width: &'static str,
     pub(crate) unicode_map: BTreeMap<u16, String>,
     pub(crate) encoding: SimpleEncoding,
-    /// `/Ascent` and `/Descent` of the font descriptor as written, in
-    /// 1/1000 em. `None` when the font has no descriptor or it does not say.
-    #[allow(dead_code)] // The interpreter does not ask yet.
-    pub(crate) ascent: Option<f64>,
-    #[allow(dead_code)]
-    pub(crate) descent: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,12 +50,6 @@ pub(crate) struct CompositeFont {
     pub(crate) default_width: f64,
     pub(crate) widths: BTreeMap<u16, f64>,
     pub(crate) unicode_map: BTreeMap<u16, String>,
-    /// `/Ascent` and `/Descent` of the descendant font descriptor as
-    /// written, in 1/1000 em. `None` when it does not say.
-    #[allow(dead_code)] // The interpreter does not ask yet.
-    pub(crate) ascent: Option<f64>,
-    #[allow(dead_code)]
-    pub(crate) descent: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,15 +104,12 @@ fn read_font(file: &PdfFile, font_dict: &PdfDictionary, name: &str) -> PdfResult
             let descriptor = font_descriptor(file, font_dict);
             let (widths, unknown_width) =
                 simple_widths(file, font_dict, descriptor, name, &encoding);
-            let (ascent, descent) = vertical_extent(file, descriptor);
             Ok(LoadedFont::Simple(SimpleFont {
                 name: name.to_string(),
                 widths,
                 unknown_width,
                 unicode_map: load_to_unicode_map(file, font_dict)?,
                 encoding,
-                ascent,
-                descent,
             }))
         }
         "Type0" => Ok(LoadedFont::Composite(load_composite_font(
@@ -141,15 +126,6 @@ fn font_descriptor<'a>(
     font_dict: &'a PdfDictionary,
 ) -> Option<&'a PdfDictionary> {
     resolved_entry(file, font_dict, "FontDescriptor").and_then(PdfValue::as_dictionary)
-}
-
-/// `/Ascent` and `/Descent` of a font descriptor.
-fn vertical_extent(
-    file: &PdfFile,
-    descriptor: Option<&PdfDictionary>,
-) -> (Option<f64>, Option<f64>) {
-    let entry = |key| resolved_entry(file, descriptor?, key).and_then(PdfValue::as_number);
-    (entry("Ascent"), entry("Descent"))
 }
 
 /// The advance of each code of a simple font, and the reason to give when a
@@ -336,7 +312,6 @@ fn load_composite_font(
         .unwrap_or_default();
     reject_unsupported_widths(&encoding, &widths)?;
     let unicode_map = load_to_unicode_map(file, font_dict)?;
-    let (ascent, descent) = vertical_extent(file, font_descriptor(file, descendant_dict));
 
     Ok(CompositeFont {
         name: name.to_string(),
@@ -344,8 +319,6 @@ fn load_composite_font(
         default_width,
         widths,
         unicode_map,
-        ascent,
-        descent,
     })
 }
 
@@ -576,8 +549,6 @@ mod tests {
             default_width: 1000.0,
             widths: BTreeMap::new(),
             unicode_map: BTreeMap::new(),
-            ascent: None,
-            descent: None,
         }
     }
 
@@ -592,8 +563,6 @@ mod tests {
                 differences,
                 ..SimpleEncoding::default()
             },
-            ascent: None,
-            descent: None,
         }
     }
 
@@ -852,23 +821,5 @@ mod tests {
         assert_eq!(widths_of(&[("Widths", Array(vec![]))], &[])[65], None);
         assert_eq!(widths_of(&[("Widths", name())], &[])[65], Some(667.0));
         assert_eq!(widths_of(&[], &[("FontFile3", name())])[65], None);
-    }
-
-    #[test]
-    fn the_vertical_extent_comes_from_the_descriptor() {
-        let entry = |value| PdfValue::Dictionary(BTreeMap::from([("Descent".to_string(), value)]));
-        let file = PdfFile {
-            version: "1.7".to_string(),
-            objects: BTreeMap::new(),
-            trailer: BTreeMap::new(),
-            max_object_number: 0,
-            xref_form: XrefForm::Classic,
-        };
-        let descriptor = entry(PdfValue::Integer(-2959));
-        assert_eq!(
-            super::vertical_extent(&file, descriptor.as_dictionary()),
-            (None, Some(-2959.0))
-        );
-        assert_eq!(super::vertical_extent(&file, None), (None, None));
     }
 }
