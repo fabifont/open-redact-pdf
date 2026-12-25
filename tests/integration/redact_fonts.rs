@@ -189,19 +189,19 @@ fn symbolic_standard_fonts_have_their_own_widths() {
     // Symbol: alpha beta gamma delta space, lambda mu nu omicron pi.
     Line::new(
         0,
-        "lmnop",
+        "λμνοπ",
         &[631.0, 549.0, 411.0, 494.0, 250.0],
         &[549.0, 576.0, 521.0, 549.0, 549.0],
     )
-    .check(&original, &["abgd", "xyz", "1234 5678 ABC"]);
+    .check(&original, &["αβγδ", "ξψζ", "✑✒✓✔ ✕✖✗✘ ✡✢✣"]);
     // ZapfDingbats: a17 a18 a19 a20 space, a21 a22 a23 a24.
     Line::new(
         1,
-        "5678",
+        "✕✖✗✘",
         &[945.0, 974.0, 755.0, 846.0, 278.0],
         &[762.0, 761.0, 571.0, 677.0],
     )
-    .check(&original, &["1234", "ABC", "abgd lmnop xyz"]);
+    .check(&original, &["✑✒✓✔", "✡✢✣", "αβγδ λμνοπ ξψζ"]);
 }
 
 #[test]
@@ -275,18 +275,18 @@ fn a_code_without_a_glyph_does_not_refuse_the_page() {
     // alpha beta chi bullet space, xi psi zeta.
     Line::new(
         3,
-        "xyz",
+        "ξψζ",
         &[631.0, 549.0, 549.0, 460.0, 250.0],
         &[493.0, 686.0, 494.0],
     )
-    .check(&original, &["abc", "1234", "Nora"]);
+    .check(&original, &["αβχ", "✑✒✓✔", "Nora"]);
     Line::new(
         4,
-        "5678",
+        "✕✖✗✘",
         &[945.0, 974.0, 755.0, 846.0, 278.0],
         &[762.0, 761.0, 571.0, 677.0],
     )
-    .check(&original, &["1234", "abc", "Nora"]);
+    .check(&original, &["✑✒✓✔", "αβχ", "Nora"]);
 
     // Without /Encoding: StandardEncoding has an em dash at 0xD0 and nothing
     // at 0xFC, which a simple writer means as u with dieresis.
