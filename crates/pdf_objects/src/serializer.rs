@@ -566,7 +566,7 @@ fn push_name_byte(encoded: &mut String, byte: u8) {
 pub fn serialize_dictionary(dictionary: &PdfDictionary) -> String {
     let mut output = String::from("<<");
     for (key, value) in dictionary {
-        write!(output, "/{} {}", key, serialize_value(value))
+        write!(output, "{} {}", serialize_name(key), serialize_value(value))
             .expect("string writes should succeed");
         output.push(' ');
     }

@@ -57,7 +57,7 @@ The guard is unconditional and independent of redaction policy: it does not make
 ## 6. Value serialization (shared)
 
 - **Numbers**: zero fractional part → no decimal point; otherwise 6 decimal places with trailing zeros trimmed.
-- **Names**: `#XX` hex escapes for non-printable bytes, delimiter characters, and `#` itself.
+- **Names**: `#XX` hex escapes for every byte outside `!`..`~`, for delimiter characters, and for `#` itself (ISO 32000-1 §7.3.5). One function, `serialize_name`, writes names used as values and as dictionary keys. Bytes that are not UTF-8 come back as they were read (see `decode_name` in `03-parsing-model.md`), so a resource key still matches a content stream that the engine did not rewrite.
 - **Strings**: escape `(`, `)`, `\`; named escapes for control characters; octal for non-printable bytes.
 - **Dictionaries**: keys written in BTree order (alphabetical).
 
@@ -107,6 +107,7 @@ Still a one-function passthrough (`save_document` → `serialize_pdf`). It exist
 | Omission | Consequence |
 |---|---|
 | Not removing `/Prev` | Old unredacted content accessible via Prev chain — security violation |
+| Writing a dictionary key without escapes | A key with a space or a delimiter ends early: the resource is lost, or the file no longer parses |
 | Not updating `/Length` | Readers cannot find `endstream`; file corrupted |
 | `HashMap` instead of `BTreeMap` | Non-deterministic output order; tests become flaky |
 | Not flattening to single revision | Pre-redaction content survives in the file |
