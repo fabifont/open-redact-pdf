@@ -153,18 +153,18 @@ The other gates compare what the engine *reads*. Gate R compares what it *did*. 
 
 Four questions are asked per document and kind of target:
 
-1. The word is gone: no letter of it is left for poppler or Ghostscript, and it is not spelled in the decoded streams and strings.
-2. The picture is clean: in erase mode no ink of the word is left, none appeared elsewhere, no line is left under the target, and nothing but text changed outside it. In redact mode the box is painted on the target.
+1. The word is gone: no letter of it is left for poppler or Ghostscript, and it is not spelled in the decoded streams and strings. A string outside the text, such as an `/ActualText`, is not excused because the page shows the same word elsewhere.
+2. The picture is clean: in erase mode no ink of the word is left, none appeared elsewhere, no line is left under the target, and nothing but text changed outside it. In redact mode the box is painted on the target and nowhere else. Every other page looks as before.
 3. The rest is kept: every other word of the document has its text and its place (0.3 pt), and the file can be read again.
 4. Search agreed beforehand: the engine's box for the word matches poppler's within 1 pt along the line.
 
-The kinds of target are the word itself, the word plus 2 pt, two adjacent words, the engine's own search quads, and any sign that is drawn as text but that poppler reads no word for. Every word of a fixture is a target. From a local document a fixed set of 40 is drawn.
+The kinds of target are the word itself, the word plus 2 pt, two adjacent words, the engine's own search quads, any sign that is drawn as text but that poppler reads no word for, and all occurrences of a repeated word in one plan. Every word of a fixture is a target. From a local document a fixed set of 40 is drawn.
 
-All limits are zero except one. A box drawn 2 pt too large may touch the lines above and below, and the engine then removes what it touches. How many words may be lost to that is `loose_lost_per_target_max` in `thresholds.toml`, set above the worst value measured on the local corpus.
+All limits are zero except one. A box drawn 2 pt too large may touch the lines above and below, and the engine then removes what it touches. How many words that may cost is measured for each local document and listed as `loose_lost_max` in `thresholds.toml`. On the fixtures it is zero, and a fixture that loses one has an entry in the registry.
 
 `known-redaction-failures.toml` lists the failures that are known, each with its cause and measured counts, and follows the convention above: a listed test xfails only while it is out of bounds. A higher count than the listed one fails. After a fix, print the new entries with `redaction.py --toml` and remove what is gone.
 
-The harness is tested too. Two engines that are broken on purpose, one that removes nothing and one that removes the whole page, have to fail on a fixture the real engine handles correctly.
+The harness is tested too. Engines that are broken on purpose have to fail on files the real engine handles correctly: one that removes nothing, one that removes the whole page, one that leaves a repeated name in `/ActualText`, one whose black box is too large, one that loses a logo on another page, one that shifts a word by half a point, and one that takes a neighbour with every loose box.
 
 `tests/differential/README.md` explains each count and what the gate cannot see.
 
@@ -177,7 +177,7 @@ The committed corpus used to be unable to detect the word-break defect at all: e
 
 ### Gate status
 
-Gate R has its own status, because its xfails are engine defects that are being fixed. On version 0.11.0 and the committed fixtures it reports **237 passed, 144 skipped, 354 xfailed**, its self-tests included. 38 of the 45 fixtures have an entry in the registry that names a root cause in the engine, nearly all because their fonts have no `/Widths`. A skip is a document without a target of that kind, mostly `unread`. These numbers go down as entries leave the registry, so read them from a run rather than from here.
+Gate R has its own status, because its xfails are engine defects that are being fixed. On version 0.11.0 and the committed fixtures it reports **227 passed, 261 skipped, 403 xfailed**, its self-tests included. 38 of the 45 fixtures have an entry in the registry that names a root cause in the engine, nearly all because their fonts have no `/Widths`. A skip is a document without a target of that kind, mostly `unread` and `every`. These numbers go down as entries leave the registry, so read them from a run rather than from here.
 
 Without gate R (`--deselect tests/differential/test_redaction.py`), `python3 -m pytest tests/differential --corpus all` reports **479 passed, 38 skipped, 2 xfailed**. Every gate in `test_extract_spacing.py` and `test_encoding.py` is a plain assertion, so a regression there fails rather than quietly returning to xfail. Gate E's last holdout was the encoding hole in `sanitized-4.pdf`, closed by reading the built-in encoding of embedded Type1C font programs; `KNOWN_ENCODING_HOLE` is now an empty registry kept for the next one. Gate E also carries a second, inverted registry: `DELIBERATELY_UNDECODABLE` names fixtures whose bytes have no decodable source by construction, where the gate asserts that the replacement characters are *present* so the fixture cannot silently stop reproducing what it was built for.
 

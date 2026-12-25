@@ -90,8 +90,17 @@ class DevtoolCrash(RuntimeError):
         self.stderr = stderr
 
 
+class DevtoolNotStarted(RuntimeError):
+    """The tool was never run, which says nothing about the engine."""
+
+
 def _run(binary, args):
-    completed = subprocess.run([str(binary), *args], capture_output=True)
+    try:
+        completed = subprocess.run([str(binary), *args], capture_output=True)
+    except OSError as error:
+        # Without `from None` a traceback would lead to the frames that hold
+        # the query.
+        raise DevtoolNotStarted(f"orp-devtool: {type(error).__name__}") from None
     stdout = completed.stdout.decode("utf-8", errors="replace")
     stderr = completed.stderr.decode("utf-8", errors="replace")
     try:

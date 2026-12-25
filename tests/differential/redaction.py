@@ -44,10 +44,14 @@ TIGHT, LOOSE, PAIR, SEARCH = "tight", "loose", "pair", "search"
 # A sign that is drawn as text and that poppler does not read, so there is no
 # word for it: an empty ToUnicode entry, a maths sign below its line.
 UNREAD = "unread"
-VARIANTS = (TIGHT, LOOSE, PAIR, SEARCH, UNREAD)
+# Every occurrence of a word that the document shows more than once, in one
+# plan. Nothing of it may be left then, so no other occurrence can excuse a
+# string that still spells it.
+EVERY = "every"
+VARIANTS = (TIGHT, LOOSE, PAIR, SEARCH, UNREAD, EVERY)
 
-# What can go wrong. Every value counts targets, except the two that count
-# words, which is what "lost" and "moved" are about.
+# What can go wrong. Every value counts targets, except LOST and MOVED, which
+# count words, and the picture of other pages, which counts pages.
 TEXT = "text"  # poppler still reads a letter of the word
 TEXT_GS = "text_gs"  # Ghostscript still reads a letter of the word
 BYTES = "bytes"  # the word is still spelled in a content stream or string
@@ -64,6 +68,9 @@ REFUSED = "refused"  # apply returned an error or crashed
 SEARCH_NONE = "search_none"  # search does not find the word
 SEARCH_OFF = "search_off"  # search finds it, but not where it is shown
 FRAME = "frame"  # the engine's page size is not the displayed one (pages)
+# Not a failure: a string outside the text still spells the word, and it may
+# belong to another occurrence of it. EVERY settles whose it is.
+UNSURE = "unsure"
 
 GONE = (TEXT, TEXT_GS, BYTES, NAVIGATION, REFUSED)
 CLEAN = (INK_LEFT, INK_NEW, EDGE, MARK, GRAPHICS)
@@ -75,6 +82,33 @@ FOUND = (SEARCH_NONE, SEARCH_OFF, FRAME)
 ENGINE_FAILED = (devtool.DevtoolError, devtool.DevtoolCrash)
 
 PIXELS = ghostscript.PIXELS_PER_POINT
+
+
+class GradingError(RuntimeError):
+    """The harness failed, not the engine. Names a type and a place in this
+    code, never a value."""
+
+    def __init__(self, where, error):
+        frame = error.__traceback__
+        while frame.tb_next is not None:
+            frame = frame.tb_next
+        place = f"{Path(frame.tb_frame.f_code.co_filename).name}:{frame.tb_lineno}"
+        super().__init__(f"{where}: {type(error).__name__} at {place}")
+
+
+@contextlib.contextmanager
+def _wordless(where):
+    """Turn any exception into a GradingError. The message of a KeyError, or
+    the arguments in a traceback, could be a word."""
+    try:
+        yield
+    except GradingError:
+        raise
+    except Exception as error:  # noqa: BLE001 - whatever it is, it may quote a word
+        failure = GradingError(where, error)
+    else:
+        return
+    raise failure from None
 
 
 def _overlap(a0, a1, b0, b1):
@@ -186,13 +220,81 @@ def _letters_of(words):
     return total
 
 
-def _placed(lines, scale):
+def _core(text):
+    """The word without the punctuation around it, as a dictionary value
+    would spell it."""
+    start, end = 0, len(text)
+    while start < end and not text[start].isalnum():
+        start += 1
+    while end > start and not text[end - 1].isalnum():
+        end -= 1
+    return text[start:end]
+
+
+class Frame:
+    """From poppler's coordinates to points of the displayed page."""
+
+    __slots__ = ("scale", "dx", "dy")
+
+    def __init__(self, scale=1.0, dx=0.0, dy=0.0):
+        self.scale, self.dx, self.dy = scale, dx, dy
+
+    def box(self, word):
+        return Box(
+            (word.x_min - self.dx) * self.scale,
+            (word.y_min - self.dy) * self.scale,
+            (word.x_max - self.dx) * self.scale,
+            (word.y_max - self.dy) * self.scale,
+        )
+
+
+def _same_size(left, right, tolerance=1.0):
+    return max(abs(a - b) for a, b in zip(left, right)) <= tolerance
+
+
+def frame_of(poppler_size, shown_size, boxes):
+    """How poppler's word boxes lie on the page that is displayed.
+
+    Poppler prints the size before /Rotate and ignores /UserUnit. It also
+    ignores a crop box that is not inside the media box, and then places the
+    words on the whole media box, while a viewer shows the part both share.
+    `boxes` is what the file says (qpdf.File.page_boxes), or None if qpdf
+    cannot read it.
+    """
+    if boxes is None:
+        for w, h in (poppler_size, poppler_size[::-1]):
+            unit = shown_size[0] / max(w, 1e-9)
+            if _same_size((w * unit, h * unit), shown_size):
+                return Frame(unit if abs(unit - 1) > 0.01 else 1.0)
+        raise OracleError("poppler and Ghostscript disagree about the page's size")
+    media, crop, rotation, unit = boxes
+    shown = (
+        max(media[0], crop[0]),
+        max(media[1], crop[1]),
+        min(media[2], crop[2]),
+        min(media[3], crop[3]),
+    )
+    if shown[0] >= shown[2] or shown[1] >= shown[3]:
+        shown = media
+    size = shown[2] - shown[0], shown[3] - shown[1]
+    turned = size[::-1] if rotation in (90, 270) else size
+    if not _same_size((turned[0] * unit, turned[1] * unit), shown_size):
+        raise OracleError("Ghostscript shows another part of the page than the file says")
+    if _same_size(poppler_size, size):
+        return Frame(unit)
+    if not _same_size(poppler_size, (media[2] - media[0], media[3] - media[1])):
+        raise OracleError("poppler shows another part of the page than the file says")
+    left, bottom = shown[0] - media[0], shown[1] - media[1]
+    right, top = media[2] - shown[2], media[3] - shown[3]
+    dx, dy = {0: (left, top), 90: (bottom, left), 180: (right, bottom), 270: (top, right)}[rotation]
+    return Frame(unit, dx, dy)
+
+
+def _placed(lines, frame):
     """Poppler's lines as PlacedWord, in points of the displayed page."""
     placed = []
     for line in lines:
-        boxes = [
-            Box(w.x_min * scale, w.y_min * scale, w.x_max * scale, w.y_max * scale) for w in line
-        ]
+        boxes = [frame.box(word) for word in line]
         # A short word can be taller than wide, so it follows its line.
         whole = functools.reduce(Box.union, boxes)
         flat = whole.width >= whole.height or sum(len(w.text) for w in line) < 3
@@ -208,18 +310,18 @@ def _placed(lines, scale):
 class Page:
     """One page of the original, as the oracles see it."""
 
-    def __init__(self, pdf, index, displayed):
+    def __init__(self, pdf, index, displayed, boxes):
         width, height, lines = displayed
         self.pdf = pdf
         self.index = index
         self.image = ghostscript.render(pdf, index)
         self.width = self.image.width / PIXELS
         self.height = self.image.height / PIXELS
-        # Poppler ignores /UserUnit and prints the size before /Rotate.
-        # The rendered area over poppler's gives the unit for both.
-        area = (self.width * self.height) / max(width * height, 1e-9)
-        self.scale = area**0.5 if abs(area - 1) > 0.02 else 1.0
-        self.lines = _placed(lines, self.scale)
+        # Without a word there is nothing to place, and no reason to insist
+        # that the programs agree about an odd crop box.
+        shown = self.width, self.height
+        self.frame = frame_of((width, height), shown, boxes) if lines else Frame()
+        self.lines = _placed(lines, self.frame)
         self.words = [word for line in self.lines for word in line]
         self.letters = _letters_of(self.words)
 
@@ -231,6 +333,12 @@ class Page:
     def ink(self):
         """Pixels the text changes."""
         return raster.differing(self.image, self.textless, LIMITS["grey_difference"])
+
+    @functools.cached_property
+    def ink_and_edges(self):
+        """The same and one pixel around it: the edge of a letter grows when
+        what is behind it changes."""
+        return raster.dilated(self.ink)
 
     @functools.cached_property
     def gs_letters(self):
@@ -260,14 +368,22 @@ class Page:
         x, y = (word.box.x0 + word.box.x1) / 2, (word.box.y0 + word.box.y1) / 2
         return 0 <= x <= self.width and 0 <= y <= self.height
 
-    def own_ink(self, word):
-        """The ink in the word's box that no other word's box also holds."""
+    def own_ink(self, word, gap=0):
+        """The ink in the word's box that no other word's box also holds,
+        nor the `gap` pixels around that box.
+
+        Boxes that only touch still share a row of pixels, and the ink in it
+        can be the other word's.
+        """
         if isinstance(word, UnreadSign):
             return word.ink
-        points = raster.inside(self.ink, word.box.pixels())
+        x0, y0, x1, y1 = word.box.pixels()
+        points = raster.inside(self.ink, (x0, y0, x1, y1))
         for other in self.words:
-            if other is not word and points and other.box.shared(word.box) > 0:
-                points -= raster.inside(points, other.box.pixels())
+            a0, b0, a1, b1 = other.box.pixels()
+            a0, b0, a1, b1 = a0 - gap, b0 - gap, a1 + gap, b1 + gap
+            if other is not word and a0 < x1 and x0 < a1 and b0 < y1 and y0 < b1:
+                points -= raster.inside(points, (a0, b0, a1, b1))
         return points
 
     def tight_box(self, word):
@@ -335,7 +451,12 @@ def compare_words(before, after, tolerance):
             (part for part in parts if part.box.shared(within) > 0.99),
             key=lambda part: (part.box.x0, part.box.y0),
         )
-        return inner if inner and "".join(p.text for p in inner) == whole.text else None
+        if not inner or "".join(part.text for part in inner) != whole.text:
+            return None
+        # Together they have to end where the word ends, or a wide word could
+        # move by a hundredth of its width.
+        ends = functools.reduce(Box.union, (part.box for part in inner))
+        return inner if ends.distance(whole.box) <= tolerance else None
 
     def unused():
         return [word for words in free.values() for word in words]
@@ -370,17 +491,23 @@ class Document:
     def __init__(self, binary, pdf, sample=None):
         self.binary = binary
         self.pdf = Path(pdf)
-        self.pages = [
-            Page(self.pdf, index, displayed)
-            for index, displayed in enumerate(poppler.displayed_words(self.pdf))
-        ]
         # qpdf repairs less than the renderers do. Where it cannot read the
         # original there is nothing to compare the bytes with, so BYTES is
         # not graded and `strings` says so.
         try:
-            self.strings = qpdf.strings(self.pdf)
+            file = qpdf.File(self.pdf)
         except OracleError:
-            self.strings = None
+            file = None
+        self.strings = file and file.strings
+        self.pages = [
+            Page(self.pdf, index, displayed, file and file.page_boxes(index))
+            for index, displayed in enumerate(poppler.displayed_words(self.pdf))
+        ]
+        # What is known about the picture of a page, by its content.
+        self._pictures = {}
+        if file:
+            for page in self.pages:
+                self._pictures[page.index, file.page_digest(page.index)] = None
         self.sample = sample
         self.words = self._sampled(
             (page, line, position)
@@ -405,6 +532,36 @@ class Document:
     @functools.cached_property
     def unread(self):
         return self._sampled((page, [sign], 0) for page in self.pages for sign in page.unread)
+
+    def holders(self, core):
+        """Every shown word that contains `core`, as (page, word)."""
+        return [
+            (page, word)
+            for page in self.pages
+            for word in page.words
+            if core in word.text and page.shows(word)
+        ]
+
+    @functools.cached_property
+    def repeated(self):
+        """What to look for of each word that is shown more than once."""
+        cores = dict.fromkeys(_core(line[position].text) for _, line, position in self.words)
+        return [
+            core
+            for core in cores
+            if len(core) >= LIMITS["min_spelled_length"] and len(self.holders(core)) > 1
+        ]
+
+    def picture_of_another_page(self, page, saved, digest):
+        """The failure that shows on a page without a target, or None.
+
+        Such a page has to look as before. It is only rendered when what it
+        is made of has changed, and once for each such change.
+        """
+        key = page.index, digest
+        if digest is None or key not in self._pictures:
+            self._pictures[key] = _change_of(page, saved)
+        return self._pictures[key]
 
     @functools.cached_property
     def sizes(self):
@@ -473,59 +630,116 @@ def _still_read(word, before, after):
     return bool((_letters(word) & before) - (before - after))
 
 
-def _spelled(document, words, after):
-    """(in a stream or string, in the navigation) after the redaction.
+def _spelled(document, targeted, after):
+    """How the saved file still spells the words of `targeted`: a set of
+    BYTES, NAVIGATION and UNSURE.
 
-    The word may legally occur elsewhere, and poppler's reading of the
-    original says how often. It has survived if no occurrence went away and
-    more are left than can be explained like that.
+    A word may legally occur elsewhere. What the text operators show has
+    survived if no occurrence went away and more are left than poppler reads
+    elsewhere. A string outside the text belongs to one occurrence, and
+    nothing here says to which, so where another word could own it the
+    answer is UNSURE.
     """
-    left = navigation = False
-    for word in words:
-        if len(word) < LIMITS["min_spelled_length"]:
+    found = set()
+    for word in targeted:
+        core = _core(word.text)
+        if len(core) < LIMITS["min_spelled_length"]:
             continue
-        others = sum(other.text.count(word) for page in document.pages for other in page.words) - 1
-        now = qpdf.occurrences(after, word)
-        navigation |= now[qpdf.NAVIGATION] > 0
+        now = qpdf.occurrences(after, core)
+        if now[qpdf.NAVIGATION]:
+            found.add(NAVIGATION)
         if document.strings is None:
             continue
-        was = qpdf.occurrences(document.strings, word)
-        for channel in (qpdf.SHOWN, qpdf.PROPERTY):
-            left |= now[channel] >= was[channel] > 0 and now[channel] > others
-    return left, navigation
+        others = sum(
+            other.text.count(core)
+            for page in document.pages
+            for other in page.words
+            if all(other is not mine for mine in targeted)
+        )
+        was = qpdf.occurrences(document.strings, core)
+        if now[qpdf.SHOWN] >= was[qpdf.SHOWN] > 0 and now[qpdf.SHOWN] > others:
+            found.add(BYTES)
+        if now[qpdf.PROPERTY] >= was[qpdf.PROPERTY] > 0:
+            found.add(BYTES if now[qpdf.PROPERTY] > others else UNSURE)
+    return found
 
 
-def _ink(page, box, words, saved):
-    """The failures that show in the picture, for erase mode."""
+def _spelled_anywhere(document, core, targeted, after):
+    """The same after every occurrence was a target: nothing excuses what
+    is left, except text that poppler does not show."""
+    found = set()
+    now = qpdf.occurrences(after, core)
+    if now[qpdf.NAVIGATION]:
+        found.add(NAVIGATION)
+    if document.strings is None:
+        return found
+    was = qpdf.occurrences(document.strings, core)
+    hidden = was[qpdf.SHOWN] - sum(word.text.count(core) for word in targeted)
+    if now[qpdf.SHOWN] > max(hidden, 0) or 0 < was[qpdf.PROPERTY] and now[qpdf.PROPERTY]:
+        found.add(BYTES)
+    return found
+
+
+def _change_of(page, saved):
+    """GRAPHICS, INK_NEW or None: how a page without a target changed."""
+    threshold = LIMITS["grey_difference"]
+    image = ghostscript.render(saved, page.index)
+    if image.size != page.image.size:
+        return GRAPHICS
+    if len(raster.differing(image, page.image, threshold)) <= LIMITS["ink_pixels"]:
+        return None
+    textless = ghostscript.render(saved, page.index, text=False)
+    if len(raster.differing(textless, page.textless, threshold)) > LIMITS["ink_pixels"]:
+        return GRAPHICS
+    return INK_NEW
+
+
+def _outside(points, boxes):
+    for box in boxes:
+        points = points - raster.inside(points, box)
+    return points
+
+
+def _ink(page, boxes, words, saved, painted):
+    """The failures that show in the picture of a page with a target.
+
+    In redact mode (`painted`) the box itself hides what is under it, so
+    only what lies outside is looked at.
+    """
     threshold = LIMITS["grey_difference"]
     image = ghostscript.render(saved, page.index)
     if image.size != page.image.size:
         return {GRAPHICS}
-    margin = box.grown(LIMITS["ink_margin"]).pixels()
-    word_ink = set().union(*(page.own_ink(word) for word in words))
+    margins = [box.grown(LIMITS["ink_margin"]).pixels() for box in boxes]
+    # A renderer fills every pixel a letter touches, so the next line's
+    # letters can reach one pixel out of their box and into this one.
+    word_ink = set().union(*(page.own_ink(word, gap=1) for word in words))
+    if painted:
+        word_ink = _outside(word_ink, margins)
     changed = raster.differing(image, page.image, threshold)
-    outside = changed - raster.inside(changed, margin)
-    x0, y0, x1, y1 = box.pixels()
-    inner = (x0 + 1, y0 + 1, x1 - 1, y1 - 1)
-    had_edge = raster.spread(page.textless, inner) > threshold
+    edges = []
+    if not painted:
+        for x0, y0, x1, y1 in (box.pixels() for box in boxes):
+            inner = (x0 + 1, y0 + 1, x1 - 1, y1 - 1)
+            if raster.spread(page.textless, inner) > threshold:
+                edges.append(inner)
     # The picture wanted is the original with the word's own ink gone, and
     # nearly every redaction gives exactly that. Only the others need the
     # second render that tells text from graphics.
-    if not outside and not had_edge and word_ink <= changed:
+    if not _outside(changed, margins) and not edges and word_ink <= changed:
         return set()
     textless = ghostscript.render(saved, page.index, text=False)
     ink = raster.differing(image, textless, threshold)
-    # The edge of a letter grows by a pixel when what is behind it changes.
-    fresh = ink - raster.dilated(page.ink)
+    fresh = ink - page.ink_and_edges
     found = set()
     if len(ink & word_ink) > LIMITS["ink_pixels"]:
         found.add(INK_LEFT)
-    if len(fresh - raster.inside(fresh, margin)) > LIMITS["ink_pixels"]:
+    if len(_outside(fresh, margins)) > LIMITS["ink_pixels"]:
         found.add(INK_NEW)
-    if had_edge and raster.spread(textless, inner) > threshold:
+    if any(raster.spread(textless, inner) > threshold for inner in edges):
         found.add(EDGE)
     graphics = raster.differing(textless, page.textless, threshold)
-    if len(graphics - raster.inside(graphics, margin)) > LIMITS["ink_pixels"]:
+    if len(_outside(graphics, margins)) > LIMITS["ink_pixels"]:
         found.add(GRAPHICS)
     return found
 
@@ -562,142 +776,203 @@ def _is_searchable(word, ends_line):
     return not (ends_line and text.endswith(("-", "\u2010", "\u00ad")))
 
 
-def grade_target(document, variant, target):
-    """Apply one target. Returns a Counter of failures, or None if there is
-    nothing to draw."""
+class Aim:
+    """One plan and what it is meant to remove."""
+
+    __slots__ = ("plan", "covered", "quads", "core")
+
+    def __init__(self, targets, covered, quads=None, core=None):
+        # Consent to what these files would otherwise be refused for, so
+        # that the redaction itself gets graded.
+        self.plan = {
+            "mode": "erase",
+            "allowInvalidatingSignatures": True,
+            "sanitizeHiddenOcgs": True,
+            "targets": targets,
+        }
+        # By page index: (words, boxes).
+        self.covered = covered
+        self.quads = quads
+        self.core = core
+        if quads is not None:
+            # The one variant that also asks for the document-level text to
+            # go and for the black box, so both are measured without more
+            # runs.
+            self.plan |= {"mode": "redact", "stripMetadata": True, "stripNavigation": True}
+
+
+def _aim(document, variant, target):
+    """(Aim or None, failures of search). There is no Aim if there is
+    nothing to draw or search found nothing."""
+    result = Counter()
+    if variant == EVERY:
+        covered = {}
+        for page, word in document.holders(target):
+            words, boxes = covered.setdefault(page.index, ([], []))
+            words.append(word)
+            boxes.append(page.tight_box(word))
+        rects = [
+            document.pages[index].rect(box)
+            for index, (_, boxes) in covered.items()
+            for box in boxes
+        ]
+        return Aim(rects, covered, core=target), result
     page, line, position = target
     words = [line[position]]
-    result = Counter()
-    # Consent to what these files would otherwise be refused for, so that
-    # the redaction itself gets graded.
-    consent = {"allowInvalidatingSignatures": True, "sanitizeHiddenOcgs": True}
-    plan = {"mode": "erase", **consent}
-    quads = None
     if variant in (TIGHT, UNREAD):
         box = page.tight_box(words[0])
-        plan["targets"] = [page.rect(box)]
     elif variant == LOOSE:
         box = words[0].box.grown(LIMITS["loose_margin"])
         box = Box(max(box.x0, 0), max(box.y0, 0), min(box.x1, page.width), min(box.y1, page.height))
-        plan["targets"] = [page.rect(box)]
     elif variant == PAIR:
         if position + 1 >= len(line) or not page.shows(line[position + 1]):
-            return None
+            return None, result
         words.append(line[position + 1])
         box = page.tight_box(words[0]).union(page.tight_box(words[1]))
-        plan["targets"] = [page.rect(box)]
     else:
         if not _is_searchable(words[0], position + 1 == len(line)):
-            return None
+            return None, result
         match, agrees = document.search_quads(page, words[0])
         if match is None:
-            return Counter({SEARCH_NONE: 1})
+            result[SEARCH_NONE, page.index] = 1
+            return None, result
         if not agrees:
-            result[SEARCH_OFF] = 1
-        quads, box = match
-        # The one variant that also asks for the document-level text to go
-        # and for the black box, so both are measured without more runs.
-        plan = {
-            "mode": "redact",
-            **consent,
-            "stripMetadata": True,
-            "stripNavigation": True,
-            "targets": [{"kind": "quadGroup", "pageIndex": page.index, "quads": quads}],
-        }
+            result[SEARCH_OFF, page.index] = 1
+        quads = match[0]
+        boxes = [page.quad_box(points) for points in quads]
+        targets = [{"kind": "quadGroup", "pageIndex": page.index, "quads": quads}]
+        return Aim(targets, {page.index: (words, boxes)}, quads), result
+    return Aim([page.rect(box)], {page.index: (words, [box])}), result
 
+
+def grade_target(document, variant, target):
+    """Apply one target. Returns a Counter of failures by (name, page), or
+    None if there is nothing to draw."""
+    aim, result = _aim(document, variant, target)
+    if aim is None:
+        return result or None
+    first = min(aim.covered)
     handle, name = tempfile.mkstemp(suffix=".pdf", prefix="orp-redaction-")
     os.close(handle)
     saved = Path(name)
     try:
         try:
-            devtool.apply(document.binary, document.pdf, plan, saved)
+            devtool.apply(document.binary, document.pdf, aim.plan, saved)
         except ENGINE_FAILED:
-            result[REFUSED] = 1
+            result[REFUSED, first] = 1
             return result
         try:
-            result.update(_grade_saved(document, page, words, box, quads, saved))
+            result.update(_grade_saved(document, aim, first, saved))
         except OracleError:
-            result[UNREADABLE] = 1
+            result[UNREADABLE, first] = 1
     finally:
         saved.unlink(missing_ok=True)
     return result
 
 
-def _grade_saved(document, page, words, box, quads, saved):
+def _grade_saved(document, aim, first, saved):
     result = Counter()
+    file = qpdf.File(saved)
     after = [
-        [word for line in _placed(lines, before.scale) for word in line]
+        [word for line in _placed(lines, before.frame) for word in line]
         for before, (_, _, lines) in zip(document.pages, poppler.displayed_words(saved))
     ]
-    text = "".join(word.text for word in words)
-    for before, now in zip(document.pages, after):
-        others = before.words
-        if before is page:
-            # A word that is itself under the target is not a neighbour:
-            # a second copy for a bold effect, a layer below, a line printed
-            # over this one.
-            others = [
-                word for word in before.words if word not in words and word.core.shared(box) == 0
-            ]
+    if len(after) != len(document.pages):
+        result[UNREADABLE, first] = 1
+    for page, now in zip(document.pages, after):
+        words, boxes = aim.covered.get(page.index, ((), ()))
+        # A word that is itself under the target is not a neighbour: a
+        # second copy for a bold effect, a layer below, a line printed over
+        # this one.
+        others = [
+            word
+            for word in page.words
+            if all(word is not mine for mine in words)
+            and all(word.core.shared(box) == 0 for box in boxes)
+        ]
         lost, moved, rest = compare_words(others, now, LIMITS["moved_tolerance"])
-        result[LOST] += len(lost)
-        result[MOVED] += moved
-        if before is not page:
+        result[LOST, page.index] += len(lost)
+        result[MOVED, page.index] += moved
+        if not words:
+            change = document.picture_of_another_page(page, saved, file.page_digest(page.index))
+            if change:
+                result[change, page.index] = 1
             continue
         # What is left of a half-removed neighbour is that neighbour's.
         survivor = any(
-            word.box.shared(box) > 0.5
+            any(word.box.shared(box) > 0.5 for box in boxes)
             and not any(word.box.shared(other.box) > 0.5 for other in lost)
             for word in rest
         )
+        text = "".join(word.text for word in words)
         if survivor or _still_read(text, page.letters, _letters_of(now)):
-            result[TEXT] = 1
-    if len(after) != len(document.pages):
-        result[UNREADABLE] = 1
+            result[TEXT, page.index] = 1
+        if _still_read(text, page.gs_letters, _letters(ghostscript.page_text(saved, page.index))):
+            result[TEXT_GS, page.index] = 1
+        for name in _ink(page, boxes, words, saved, aim.quads is not None):
+            result[name, page.index] = 1
+        if aim.quads is not None and not _marked(page, aim.quads, saved):
+            result[MARK, page.index] = 1
 
-    if _still_read(text, page.gs_letters, _letters(ghostscript.page_text(saved, page.index))):
-        result[TEXT_GS] = 1
-    left, navigation = _spelled(document, [word.text for word in words], qpdf.strings(saved))
-    result[BYTES] = int(left)
-    if quads is None:
-        result.update(_ink(page, box, words, saved))
+    targeted = [word for words, _ in aim.covered.values() for word in words]
+    if aim.core is None:
+        spelled = _spelled(document, targeted, file.strings)
     else:
-        result[NAVIGATION] = int(navigation)
-        result[MARK] = int(not _marked(page, quads, saved))
+        spelled = _spelled_anywhere(document, aim.core, targeted, file.strings)
+    if aim.quads is None:
+        spelled.discard(NAVIGATION)
+    if file.has_unlisted_objects:
+        spelled.add(BYTES)
+    for name in spelled:
+        result[name, first] = 1
     if document.readable:
         try:
             devtool.extract_all(document.binary, saved)
         except ENGINE_FAILED:
-            result[UNREADABLE] = 1
+            result[UNREADABLE, first] = 1
     return result
+
+
+def _settle(targets, found):
+    """Turn UNSURE into BYTES where no occurrence of the word was better.
+
+    A string that spells the word belongs to one of them. If it is still
+    there whichever of them is redacted, it outlived its own.
+    """
+    alike = {}
+    for (page, line, position), counts in zip(targets, found):
+        alike.setdefault(_core(line[position].text), []).append((page.index, counts))
+    for group in alike.values():
+        if all(counts is not None and counts[UNSURE, index] for index, counts in group):
+            for index, counts in group:
+                del counts[UNSURE, index]
+                counts[BYTES, index] = 1
 
 
 class Grade:
     """Counts of one variant over one document. Holds no text."""
 
-    def __init__(self, bytes_graded=True):
+    def __init__(self, bytes_graded=True, may_lose=0):
         self.targets = 0
+        self.may_lose = may_lose
         self.bytes_graded = bytes_graded
         self.counts = Counter()
         self.pages = {}
 
-    def add(self, page_index, found):
+    def add(self, found):
         self.targets += 1
-        for name, count in found.items():
+        for (name, page_index), count in found.items():
             if count:
                 self.counts[name] += count
                 self.pages.setdefault(name, Counter())[page_index] += count
 
-    def beyond_limits(self, variant):
+    def beyond_limits(self):
         """The counts that are out of bounds, by name."""
-        out = {}
-        for name, count in sorted(self.counts.items()):
-            allowed = 0
-            if variant == LOOSE and name == LOST:
-                allowed = LIMITS["loose_lost_per_target_max"] * self.targets
-            if count > allowed:
-                out[name] = count
-        return out
+        return {
+            name: count
+            for name, count in sorted(self.counts.items())
+            if name != UNSURE and count > (self.may_lose if name == LOST else 0)
+        }
 
     def describe(self, names):
         shown = [name for name in names if self.counts[name]]
@@ -711,15 +986,32 @@ def jobs():
     return int(os.environ.get("ORP_DIFF_JOBS", 0)) or max(2, min(8, os.cpu_count() or 2))
 
 
+def open_document(binary, pdf, sample=None):
+    with _wordless(Path(pdf).name):
+        return Document(binary, pdf, sample)
+
+
 def grade(document, variant):
-    result = Grade(bytes_graded=document.strings is not None)
-    targets = document.unread if variant == UNREAD else document.words
+    with _wordless(f"{document.pdf.name} {variant}"):
+        return _grade(document, variant)
+
+
+def _grade(document, variant):
+    may_lose = LIMITS["loose_lost_max"].get(document.pdf.name, 0) if variant == LOOSE else 0
+    result = Grade(document.strings is not None, may_lose)
+    targets = {UNREAD: "unread", EVERY: "repeated"}.get(variant, "words")
+    targets = getattr(document, targets)
     # Threads, because all the time goes into child processes.
     with ThreadPoolExecutor(jobs()) as pool:
-        found = pool.map(lambda target: grade_target(document, variant, target), targets)
-        for (page, _, _), counts in zip(targets, found):
-            if counts is not None:
-                result.add(page.index, counts)
+        found = list(pool.map(lambda target: grade_target(document, variant, target), targets))
+    # Only here every occurrence is known to have had its turn.
+    if variant in (TIGHT, LOOSE) and len(targets) == sum(
+        page.shows(word) for page in document.pages for word in page.words
+    ):
+        _settle(targets, found)
+    for counts in found:
+        if counts is not None:
+            result.add(counts)
     if variant == SEARCH:
         for index, count in document.wrong_frames().items():
             result.counts[FRAME] += count
@@ -755,17 +1047,22 @@ def main():
     failed = False
     for pdf in _files(options.paths):
         try:
-            document = Document(binary, pdf, options.sample)
-        except Exception as error:  # noqa: BLE001 - one bad file must not end the run
-            print(f"{pdf.name}: not graded, {type(error).__name__}")
+            document = open_document(binary, pdf, options.sample)
+        except GradingError as error:
+            print(f"not graded: {error}")
             failed = True
             continue
         if document.strings is None:
             print(f"# {pdf.name}: qpdf cannot read it, so its bytes are not graded")
         entry = []
         for variant in options.variant or VARIANTS:
-            result = grade(document, variant)
-            beyond = result.beyond_limits(variant)
+            try:
+                result = grade(document, variant)
+            except GradingError as error:
+                print(f"not graded: {error}")
+                failed = True
+                continue
+            beyond = result.beyond_limits()
             failed |= bool(beyond)
             if options.toml:
                 if beyond:

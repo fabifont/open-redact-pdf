@@ -52,6 +52,18 @@ def pytest_addoption(parser):
     )
 
 
+def pytest_configure(config):
+    """Tracebacks without the arguments and variables of the frames.
+
+    Those hold words of the documents, which must never be printed. This
+    overrides --tb, --showlocals and --full-trace on purpose.
+    """
+    if config.option.tbstyle in ("auto", "long"):
+        config.option.tbstyle = "short"
+    config.option.showlocals = False
+    config.option.fulltrace = False
+
+
 def local_pdf(config, name):
     """One PDF of the local corpus, or a skip."""
     path = config.getoption("--local-corpus").resolve() / name
