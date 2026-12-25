@@ -481,20 +481,7 @@ pub fn serialize_value(value: &PdfValue) -> String {
         PdfValue::Null => "null".to_string(),
         PdfValue::Bool(value) => value.to_string(),
         PdfValue::Integer(value) => value.to_string(),
-        PdfValue::Number(value) => {
-            if value.fract() == 0.0 {
-                format!("{:.0}", value)
-            } else {
-                let mut number = format!("{value:.6}");
-                while number.contains('.') && number.ends_with('0') {
-                    number.pop();
-                }
-                if number.ends_with('.') {
-                    number.pop();
-                }
-                number
-            }
-        }
+        PdfValue::Number(value) => serialize_number(*value),
         PdfValue::Name(name) => serialize_name(name),
         PdfValue::String(string) => serialize_string(string),
         PdfValue::Array(values) => format!(
@@ -510,6 +497,27 @@ pub fn serialize_value(value: &PdfValue) -> String {
             format!("{} {} R", object_ref.object_number, object_ref.generation)
         }
     }
+}
+
+/// Six decimals, and below 0.1 one more for each zero after the point, so
+/// that a small number keeps six significant digits too. A scale of 1/2048
+/// cut to 0.000488 moves the far side of a page by a third of a point.
+/// Nothing on a page is as small as 1e-15, so the digits end there; PDF has
+/// no exponent notation (ISO 32000-1 §7.3.3).
+fn serialize_number(value: f64) -> String {
+    if value.fract() == 0.0 {
+        return format!("{value:.0}");
+    }
+    let zeros = (-value.abs().log10()).ceil() - 1.0;
+    let decimals = 6 + zeros.clamp(0.0, 9.0) as usize;
+    let mut number = format!("{value:.decimals$}");
+    while number.contains('.') && number.ends_with('0') {
+        number.pop();
+    }
+    if number.ends_with('.') {
+        number.pop();
+    }
+    number
 }
 
 /// First code point of the block (in Supplementary Private Use Area B) that
@@ -966,6 +974,25 @@ mod tests {
     }
 
     #[test]
+    fn small_numbers_keep_six_significant_digits() {
+        for (value, text) in [
+            (0.00048828125, "0.000488281"),
+            (-0.0000123, "-0.0000123"),
+            (0.012345678, "0.0123457"),
+            // From 0.1 on, six decimals as before.
+            (0.123456789, "0.123457"),
+            (0.1, "0.1"),
+            (0.05, "0.05"),
+            (12.3000000001, "12.3"),
+            (-3.5, "-3.5"),
+            (600.0, "600"),
+            (1e-20, "0"),
+        ] {
+            assert_eq!(serialize_number(value), text);
+        }
+    }
+
+    #[test]
     fn name_bytes_that_are_not_utf8_keep_their_value() {
         // Latin-1 "caf\xe9" and "caf\xe8" used to become one name.
         assert_ne!(decode_name(b"caf\xe9"), decode_name(b"caf\xe8"));
@@ -983,6 +1010,19 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_number_reads_back_almost_unchanged(
+            digits in -999_999_999i64..999_999_999,
+            exponent in 0..15i32,
+        ) {
+            let value = digits as f64 / 10f64.powi(exponent);
+            prop_assume!(value.abs() > 1e-9);
+            let text = serialize_number(value);
+            prop_assert!(!text.contains(['e', 'E']));
+            let read: f64 = text.parse().unwrap();
+            prop_assert!((read - value).abs() <= value.abs() * 5.1e-6, "{} as {}", value, text);
+        }
+
         #[test]
         fn any_name_is_written_with_the_bytes_it_was_read_from(
             raw in proptest::collection::vec(any::<u8>(), 0..24)

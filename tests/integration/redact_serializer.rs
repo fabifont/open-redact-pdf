@@ -242,3 +242,24 @@ fn an_xref_stream_holds_high_object_numbers_and_generations() {
         assert_eq!(after.objects.get(&added), file.objects.get(&added));
     }
 }
+
+/// 1/2048 is the scale of a font or drawing in 2048 units per em. Cut to six
+/// decimals it is 0.000488, which moves everything by 0.06 %.
+#[test]
+fn a_small_scale_keeps_its_value() {
+    let original = assemble(&[
+        catalog(),
+        pages(),
+        (3, 0, page("4 0 R", "5 0 R")),
+        (
+            4,
+            0,
+            // 72 * 2048, 600 * 2048 and 24 * 2048.
+            stream(
+                "q 0.00048828125 0 0 0.00048828125 0 0 cm BT /F1 49152 Tf 147456 1228800 Td (Secret Alpha) Tj ET Q",
+            ),
+        ),
+        (5, 0, font()),
+    ]);
+    assert_redacted(&original, secret(), "Secret", &["Alpha"]);
+}

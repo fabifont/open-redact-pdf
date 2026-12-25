@@ -198,7 +198,8 @@ Before writing each stream object, the `Length` entry in the stream dictionary i
 if value.fract() == 0.0:
     write as integer (no decimal point)
 else:
-    write with up to 6 decimal places, trailing zeros removed
+    write with up to 6 decimal places, plus one for each zero that
+    follows the point (at most 15 in all), trailing zeros removed
 ```
 
 Examples:
@@ -206,6 +207,7 @@ Examples:
 - `72.5` → `72.5`
 - `0.333333...` → `0.333333`
 - `612.000000` → `612`
+- `0.00048828125` → `0.000488281`
 
 This matches the convention used by most PDF producers and keeps output compact.
 

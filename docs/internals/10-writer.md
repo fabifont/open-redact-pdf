@@ -58,7 +58,7 @@ The guard is unconditional and independent of redaction policy: it does not make
 
 ## 6. Value serialization (shared)
 
-- **Numbers**: zero fractional part → no decimal point; otherwise 6 decimal places with trailing zeros trimmed.
+- **Numbers**: zero fractional part → no decimal point; otherwise 6 decimal places, plus one for each zero that follows the point (at most 15 in all), with trailing zeros trimmed. A small scale such as 1/2048 therefore keeps six significant digits; cut to `0.000488` it would move untouched text.
 - **Names**: `#XX` hex escapes for every byte outside `!`..`~`, for delimiter characters, and for `#` itself (ISO 32000-1 §7.3.5). One function, `serialize_name`, writes names used as values and as dictionary keys. Bytes that are not UTF-8 come back as they were read (see `decode_name` in `03-parsing-model.md`), so a resource key still matches a content stream that the engine did not rewrite.
 - **Strings**: escape `(`, `)`, `\`; named escapes for control characters; octal for non-printable bytes.
 - **Dictionaries**: keys written in BTree order (alphabetical).
