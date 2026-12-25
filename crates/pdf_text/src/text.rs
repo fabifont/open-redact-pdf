@@ -109,8 +109,9 @@ pub struct Glyph {
     /// corresponding Form object, decode its stream, and mutate the
     /// operations of the *Form*, not the page.
     pub source_form: Option<ObjectRef>,
-    /// Not recorded yet: empty for every glyph, including one drawn by a
-    /// Form, so nothing may read it before the interpreter fills it in.
+    /// Which placement of `source_form` drew the glyph. Glyphs of two
+    /// placements share `source_form`, `operation_index` and `location`,
+    /// and differ here.
     pub invocation: InvocationPath,
 }
 

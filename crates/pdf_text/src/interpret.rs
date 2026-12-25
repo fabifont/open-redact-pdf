@@ -243,6 +243,7 @@ fn run_operations(
                 enter_form_xobject(
                     file,
                     name,
+                    operation_index,
                     fonts,
                     extgstate_fonts,
                     resources,
@@ -265,6 +266,7 @@ fn run_operations(
 fn enter_form_xobject(
     file: &PdfFile,
     name: &str,
+    operation_index: usize,
     outer_fonts: &BTreeMap<String, LoadedFont>,
     outer_extgstate: &ExtGStateFontMap,
     outer_resources: &PdfDictionary,
@@ -335,6 +337,13 @@ fn enter_form_xobject(
         let saved_ctm = *ctm;
         let saved_text_state = text_state.clone();
         let saved_form = context.current_form;
+        let form_invocation: InvocationPath = context
+            .invocation
+            .iter()
+            .copied()
+            .chain([operation_index])
+            .collect();
+        let saved_invocation = std::mem::replace(&mut context.invocation, form_invocation);
         *ctm = form_matrix.multiply(saved_ctm);
         context.current_form = Some(xobject_ref);
 
@@ -356,6 +365,7 @@ fn enter_form_xobject(
         *ctm = saved_ctm;
         *text_state = saved_text_state;
         context.current_form = saved_form;
+        context.invocation = saved_invocation;
         Ok(())
     })();
 
@@ -463,8 +473,7 @@ struct TextContext {
     /// their `source_form` field so downstream consumers (redact, in
     /// particular) can identify which stream holds the glyph's bytes.
     current_form: Option<ObjectRef>,
-    /// The `Do` path every glyph pushed now would carry. Never extended
-    /// yet, so it stays empty inside a Form too.
+    /// The `Do` path every glyph pushed now carries.
     invocation: InvocationPath,
 }
 

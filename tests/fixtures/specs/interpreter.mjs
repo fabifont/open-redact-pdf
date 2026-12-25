@@ -75,4 +75,21 @@ export default function ({ writeFixture }) {
     "text-spacing.pdf",
     "BT\n/F1 20 Tf\n2 Tc 10 Tw\n40 200 Td\n(Dock Harbor Nine) Tj\n( Lane) Tj\nET\n",
   );
+
+  // A Form placed twice, 100 pt apart, with another Form nested in it.
+  page(
+    "form-invocations.pdf",
+    "/Outer Do\nq\n1 0 0 1 0 -100 cm\n/Outer Do\nQ\nBT\n/F1 20 Tf\n40 40 Td\n(Nine) Tj\nET\n",
+    {
+      resources: { XObject: { Outer: ref(10) } },
+      objects: [
+        form(10, "BT\n/F1 20 Tf\n40 240 Td\n(Dock) Tj\nET\nq\n/Inner Do\nQ\n", {
+          Resources: { Font: { F1: ref(5) }, XObject: { Inner: ref(11) } },
+        }),
+        form(11, "BT\n/F1 20 Tf\n91.12 240 Td\n(Harbor) Tj\nET\n", {
+          Resources: { Font: { F1: ref(5) } },
+        }),
+      ],
+    },
+  );
 }
