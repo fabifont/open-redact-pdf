@@ -156,7 +156,7 @@ Converts the modified operator list back to content-stream bytes.
 
 ### Step 11: Overlay stream (Redact mode only)
 
-If the mode is `Redact`, the rewritten operations are wrapped in a `q` / `Q` pair and `overlay_stream_bytes` produces the bytes that paint filled colored quads, plus any labels, over each target. Both halves are concatenated into the single new content stream written in Step 12; the overlay is not a separate stream object.
+If the mode is `Redact`, the rewritten operations are balanced and wrapped in a `q` / `Q` pair (§8) and `overlay_stream_bytes` produces the bytes that paint filled colored quads, plus any labels, over each target. Both halves are concatenated into the single new content stream written in Step 12; the overlay is not a separate stream object.
 
 ### Step 12: Write new content stream
 
@@ -227,6 +227,14 @@ What the sweep deliberately does not do is rewrite or drop resources it cannot p
 `overlay_stream_bytes(targets, color, page_transform, final_ctm, overlay)` produces the bytes for the Redact-mode colored rectangle overlay and its labels.
 
 The overlay bytes are concatenated after the rewritten page operations, and those operations are wrapped in `q` / `Q` first. The wrap is what makes the overlay safe: whatever CTM, clipping path, or color the page content left active is discarded by the `Q`, so the overlay starts from the page's initial graphics state. The engine therefore passes `Matrix::identity()` as `final_ctm` and does not simulate the page's trailing CTM at all.
+
+The wrap only holds if the content cannot reach it, so `wrapped_page_content` balances the content first:
+
+- A `Q` without a `q` is left out. Renderers ignore it (it is not legal, §8.4.2), but inside the wrap it would restore the state the page began with, and the text after it would lose its font and matrix.
+- At the end of the content it closes what is still open: a path without a paint operator (`n`), a text object (`ET`), marked content (`EMC`, because its layer could hide the mark) and each saved state (`Q`).
+- `balance_drawn_forms` takes the stray `Q`s out of the Forms the page draws, in place and also where no target touches them. Extraction, poppler and Ghostscript give a Form its own save stack, so nothing changes there. pdf.js lets such a `Q` restore what the *page* saved, which would undo the wrap. The saved page then looks in pdf.js as it does in the others, which can differ from how pdf.js drew the original.
+
+In `Erase` and `Strip` mode nothing is painted after the content. It is neither wrapped nor balanced, and Forms stay as they are.
 
 Steps:
 

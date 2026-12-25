@@ -1,4 +1,5 @@
-// Fixtures: what replaces a removed glyph in the content stream.
+// Fixtures: what replaces a removed glyph in the content stream, and the
+// mark painted after content that does not balance what it opens.
 //
 // Pages are 400 x 300 and the font is Helvetica with its own /Widths. The
 // words are, in 1/1000 em:
@@ -79,6 +80,41 @@ export default function ({ writeFixture }) {
       ],
       trailer: { Root: ref(1) },
     });
+
+  // Content that closes more than it opens, or opens more than it closes.
+  // Renderers ignore a Q without a q, so on every page "Dock Harbor Nine"
+  // is drawn at 20 pt from (40, 200): Harbor 91.12 to 152.24.
+  const line = "40 200 Td\n(Dock Harbor Nine) Tj\n";
+  pages(
+    "unbalanced-content.pdf",
+    [
+      // 0: a stray Q between the font and the text it is for.
+      `BT\n/F1 20 Tf\nET\nQ\nBT\n${line}ET\n`,
+      // 1: several, before, between and after, with a scale to lose.
+      "Q\n0.5 0 0 0.5 0 0 cm\nQ\nQ\nq\nQ\nQ\nBT\n/F1 40 Tf\n80 400 Td\n(Dock Harbor Nine) Tj\nET\nQ\n",
+      // 2: stray Q inside a text object.
+      "0.5 0 0 0.5 0 0 cm\nBT\n/F1 40 Tf\nQ\n80 400 Td\n(Dock Harbor) Tj\nQ\n( Nine) Tj\nET\n",
+      // 3: a q that stays open after a scale and a colour.
+      `q\n0.5 0 0 0.5 0 0 cm\n1 0 0 rg\nBT\n/F1 40 Tf\n80 400 Td\n(Dock Harbor Nine) Tj\nET\n`,
+      // 4: one that stays open after a clip that leaves only "Dock".
+      `BT\n/F1 20 Tf\n${line}ET\nq\n0 0 60 300 re\nW n\n`,
+      // 5: both at once.
+      `Q\n0.5 0 0 0.5 0 0 cm\nq\nBT\n/F1 40 Tf\n80 400 Td\n(Dock Harbor Nine) Tj\nET\nQ\nQ\nq\nq\n0 0 60 60 re\nW n\n3 0 0 3 10 10 cm\n`,
+      // 6: a text object, marked content and a path that never end.
+      `/Span BMC\n0 0 400 300 re\nBT\n/F1 20 Tf\n${line}`,
+      // 7: a Form with two Q too many, on a page with an open q.
+      `0.5 0 0 0.5 0 0 cm\nq\n2 0 0 2 0 0 cm\n/Closes Do\nQ\nq\n0 0 60 60 re\nW n\n`,
+      // 8: a Form that leaves a q open, on a page that does so too.
+      `2 0 0 2 0 0 cm\nQ\n0.5 0 0 0.5 0 0 cm\n/Opens Do\nq\n3 0 0 3 10 10 cm\n`,
+    ],
+    {
+      xobjects: { 7: { Closes: ref(10) }, 8: { Opens: ref(11) } },
+      objects: [
+        form(10, `Q\nBT\n/F1 20 Tf\n${line}ET\nQ\n`, [0, 150, 400, 300]),
+        form(11, `BT\n/F1 20 Tf\n${line}ET\nq\n0 0 60 60 re\nW n\n5 0 0 5 0 0 cm\n`),
+      ],
+    },
+  );
 
   // "Dock Harbor Nine" and then " Lane" in an operator of its own, one line
   // per setting of the text state. redact_text_rewrite.rs has the same list

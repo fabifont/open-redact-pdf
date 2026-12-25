@@ -1,6 +1,8 @@
 //! The mark painted over a redacted target, and its label.
 
-use crate::content::{format_number, serialize_operations, wrap_page_content};
+use crate::content::{
+    balance_drawn_forms, format_number, serialize_operations, wrapped_page_content,
+};
 use crate::redact::{ApplyReport, OverlayLabelClip};
 use pdf_content::Operation;
 use pdf_graphics::{Color, Matrix, Point, Quad};
@@ -325,8 +327,6 @@ pub(crate) fn compose_page_content(
     report: &mut ApplyReport,
 ) -> PdfResult<Vec<u8>> {
     let mut page = pages[page_index].clone();
-    let serialized_ops = serialize_operations(operations);
-    let mut content_bytes: Vec<u8> = Vec::with_capacity(serialized_ops.len() + 16);
     if plan.mode == RedactionMode::Redact {
         let any_label =
             plan.overlay_text.is_some() || targets.iter().any(|target| target.label.is_some());
@@ -341,7 +341,8 @@ pub(crate) fn compose_page_content(
             pages[page_index].resources = new_resources;
             page = pages[page_index].clone();
         }
-        wrap_page_content(&serialized_ops, &mut content_bytes);
+        balance_drawn_forms(file, operations, &page.resources)?;
+        let mut content_bytes = wrapped_page_content(operations);
         // The wrap restores the initial graphics state (identity
         // CTM, no clip), so the overlay can draw in mediabox space
         // directly — no need to compensate for whatever CTM the
@@ -369,10 +370,12 @@ pub(crate) fn compose_page_content(
                     }),
             );
         content_bytes.extend_from_slice(&overlay.bytes);
+        Ok(content_bytes)
     } else {
-        content_bytes.extend_from_slice(&serialized_ops);
+        // Nothing is painted after the content, so what it leaves open does
+        // no harm and it stays as the page had it.
+        Ok(serialize_operations(operations))
     }
-    Ok(content_bytes)
 }
 
 #[cfg(test)]

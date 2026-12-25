@@ -55,6 +55,131 @@ fn operations(saved: &[u8], page_index: usize) -> Vec<Operation> {
         .operations
 }
 
+/// On every page of the fixture "Harbor" is drawn from 91.12 to 152.24.
+/// The label is drawn in the same frame as the mark, so where the engine
+/// reads it back is where the mark is.
+#[test]
+fn content_that_does_not_balance_keeps_its_place_and_gets_its_mark() {
+    let original = fixture("unbalanced-content.pdf");
+    for mode in MODES {
+        let targets: Vec<_> = (0..9)
+            .map(|page_index| rect(page_index, 91.5, 200.0, 60.0, 14.4))
+            .collect();
+        let redacted = assert_redacted(&original, plan(targets, mode), "Harbor", &["Dock", "Nine"]);
+        assert_eq!(redacted.report.text_glyphs_removed, 9 * 6);
+        assert!(redacted.report.warnings.is_empty());
+    }
+}
+
+#[test]
+fn the_mark_is_painted_in_page_space_after_any_content() {
+    let original = fixture("unbalanced-content.pdf");
+    let targets = (0..9)
+        .map(|page_index| RedactionTarget::Rect {
+            page_index,
+            x: 91.5,
+            y: 200.0,
+            width: 60.0,
+            height: 14.4,
+            label: Some("Mark".to_string()),
+        })
+        .collect();
+    let redacted = assert_redacted(
+        &original,
+        plan(targets, RedactionMode::Redact),
+        "Harbor",
+        &["Dock", "Nine"],
+    );
+    let reopened = PdfDocument::open(&redacted.saved).expect("opens");
+    for page_index in 0..9 {
+        let found = reopened.search_text(page_index, "Mark").expect("searches");
+        assert_eq!(found.len(), 1, "page {page_index}");
+        let points = found[0].quads[0].points;
+        // fit_label_size: 60% of 14.4 is 8.64 pt, a quarter em in from the
+        // left edge is 91.5 + 2.16.
+        assert!(
+            (points[0].x - 93.66).abs() < 0.01 && (200.0..214.4).contains(&points[0].y),
+            "page {page_index}: the label is at {points:?}"
+        );
+        assert_overlay_starts_clean(&operations(&redacted.saved, page_index), page_index);
+    }
+}
+
+/// pdf.js lets a Form restore what its page saved, so a Form that still has
+/// a stray `Q` would undo the `q` around the page content. The Form on page
+/// 7 was rewritten for the target; here a target elsewhere leaves the Form
+/// alone, and it has to be balanced all the same.
+#[test]
+fn no_form_can_undo_the_state_around_the_page_content() {
+    let mut document = PdfDocument::open(&fixture("unbalanced-content.pdf")).expect("opens");
+    let before = document.page_glyphs(7).expect("extracts");
+    let report = document
+        .apply_redactions(plan(
+            vec![rect(7, 300.0, 20.0, 20.0, 20.0)],
+            RedactionMode::Redact,
+        ))
+        .expect("applies");
+    assert_eq!(report.form_xobjects_rewritten, 0);
+    let saved = document.save().expect("saves");
+    let parsed = pdf_objects::parse_pdf(&saved).expect("parses");
+    let mut forms = 0;
+    for object in parsed.file.objects.values() {
+        let pdf_objects::PdfObject::Stream(stream) = object else {
+            continue;
+        };
+        if stream.dict.get("Subtype").and_then(|value| value.as_name()) != Some("Form") {
+            continue;
+        }
+        let data = pdf_objects::decode_stream(stream).expect("decodes");
+        let content = pdf_content::parse_content_stream(&data).expect("parses");
+        let count = |operator| {
+            let is_it = |operation: &&Operation| operation.operator == operator;
+            content.operations.iter().filter(is_it).count()
+        };
+        assert!(count("Q") <= count("q"), "a Form has a stray Q");
+        forms += 1;
+    }
+    assert_eq!(forms, 2);
+    let after = PdfDocument::open(&saved).expect("opens").page_glyphs(7);
+    let quads = |glyphs: Vec<open_redact_pdf::GlyphInfo>| -> Vec<_> {
+        glyphs.into_iter().map(|glyph| glyph.quad).collect()
+    };
+    assert_eq!(quads(before), quads(after.expect("extracts")));
+}
+
+/// The mark begins when nothing the page opened is open any more: no saved
+/// state (a clip would hide the mark), text object, marked content (its
+/// layer could be switched off) or path (the mark would fill it).
+fn assert_overlay_starts_clean(operations: &[Operation], page_index: usize) {
+    let (mut saves, mut texts, mut marks, mut path) = (0i32, 0i32, 0i32, false);
+    let mut mark_starts = 0;
+    for (index, operation) in operations.iter().enumerate() {
+        match operation.operator.as_str() {
+            "q" => {
+                if index > 0 && saves == 0 {
+                    assert!(
+                        texts == 0 && marks == 0 && !path,
+                        "page {page_index}: the content leaves something open"
+                    );
+                    mark_starts += 1;
+                }
+                saves += 1;
+            }
+            "Q" => saves -= 1,
+            "BT" => texts += 1,
+            "ET" => texts -= 1,
+            "BMC" | "BDC" => marks += 1,
+            "EMC" => marks -= 1,
+            "m" | "re" => path = true,
+            "f" | "n" => path = false,
+            _ => {}
+        }
+        assert!(saves >= 0, "page {page_index}: a Q without a q");
+    }
+    assert_eq!(mark_starts, 1, "page {page_index}");
+    assert_eq!((saves, texts, marks), (0, 0, 0), "page {page_index}");
+}
+
 /// The list in the fixture: size, Tc, Tw, Tz and the scale of the matrix.
 #[test]
 fn text_after_a_removal_stays_for_every_setting_of_the_text_state() {
