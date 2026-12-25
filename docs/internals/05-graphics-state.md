@@ -144,13 +144,14 @@ Both implementations use `Vec` as the stack, which guarantees LIFO order and det
 
 ## 6. Page transform
 
-`PageBox::normalized_transform()` produces a matrix that converts from PDF user space into normalized page space. It applies three steps in order:
+`PageBox::normalized_transform()` produces a matrix that converts from PDF user space into normalized page space. It applies four steps in order:
 
 1. **Translate** the crop box origin to (0, 0) — removes any crop box offset from the page origin.
-2. **Apply page rotation** — PDF pages can be rotated 0, 90, 180, or 270 degrees. The rotation matrix is applied around the new origin.
+2. **Apply page rotation** — `/Rotate` is 0, 90, 180, or 270 degrees *clockwise*, while `Matrix::rotate_degrees` turns counter-clockwise like the PDF spec's rotation matrix, so the angle is negated here and nowhere else.
 3. **Fix-up translation** — after rotation the origin may have moved; a second translation brings it back to (0, 0).
+4. **Scale by `/UserUnit`** — page space is in points, user space need not be. This makes the transform a scaling one: a length measured in user space, a line width for example, has to go through it too.
 
-The result is a single matrix that callers multiply into their transform chain. No caller needs to reason about crop boxes or rotation independently.
+The result is a single matrix that callers multiply into their transform chain. No caller needs to reason about crop boxes, rotation or user units independently. The result has to be the page a viewer displays, because that is what a target is drawn on: until 0.11.0 the rotation went the wrong way, and a box over a word on a `/Rotate 90` page removed whatever lay diagonally opposite.
 
 ---
 

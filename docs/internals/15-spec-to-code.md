@@ -20,7 +20,7 @@ Spec references use ISO 32000-1:2008 section numbers.
 | Document catalog | ISO 32000 7.7.2 | `crates/pdf_objects/src/document.rs` | `DocumentCatalog`, `build_document` |
 | Page tree | ISO 32000 7.7.3 | `crates/pdf_objects/src/document.rs` | `collect_pages`, `PageInfo` |
 | Page objects | ISO 32000 7.7.3.3 | `crates/pdf_objects/src/document.rs` | `PageInfo { page_ref, resources, page_box, content_refs }` |
-| MediaBox / CropBox | ISO 32000 7.7.3.3 | `crates/pdf_graphics/src/geometry.rs` | `PageBox { media_box, crop_box, rotate }` |
+| MediaBox / CropBox / UserUnit | ISO 32000 7.7.3.3, 14.11.2 | `crates/pdf_graphics/src/geometry.rs` | `PageBox { media_box, crop_box, rotate, user_unit }`, `PageBox::visible_area` |
 | Coordinate systems | ISO 32000 8.3 | `crates/pdf_graphics/src/geometry.rs` | `Matrix`, `transform_point`, `PageBox::normalized_transform` |
 | CTM | ISO 32000 8.3.4 | `crates/pdf_text/src/interpret.rs`, `crates/pdf_redact/src/vector.rs`, `images.rs`, `forms.rs` | `ctm` variable, `cm` operator handler |
 | cm operator | ISO 32000 8.4.4 | `crates/pdf_text/src/interpret.rs` | `cm` handler: `ctm = matrix.multiply(ctm)` |

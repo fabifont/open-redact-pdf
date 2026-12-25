@@ -241,23 +241,63 @@ impl Matrix {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PageBox {
     pub media_box: Rect,
+    /// The area a viewer displays. [`PageBox::visible_area`] turns the
+    /// `/CropBox` a file declares into this.
     pub crop_box: Rect,
+    /// `/Rotate`: degrees clockwise.
     pub rotate: i32,
+    /// `/UserUnit`: points per user-space unit, 1 unless the page says
+    /// otherwise.
+    pub user_unit: f64,
 }
 
 impl PageBox {
+    /// The part of the media box a viewer displays: the crop box clipped to
+    /// it (ISO 32000-1 14.11.2.1), or the whole media box when there is no
+    /// crop box or nothing would be left of it.
+    pub fn visible_area(media_box: Rect, crop_box: Option<Rect>) -> Rect {
+        let media_box = media_box.normalize();
+        let Some(crop_box) = crop_box.map(Rect::normalize) else {
+            return media_box;
+        };
+        let x = crop_box.x.max(media_box.x);
+        let y = crop_box.y.max(media_box.y);
+        let max_x = crop_box.max_x().min(media_box.max_x());
+        let max_y = crop_box.max_y().min(media_box.max_y());
+        if x >= max_x || y >= max_y {
+            media_box
+        } else if (x, y, max_x, max_y)
+            == (crop_box.x, crop_box.y, crop_box.max_x(), crop_box.max_y())
+        {
+            crop_box
+        } else {
+            Rect {
+                x,
+                y,
+                width: max_x - x,
+                height: max_y - y,
+            }
+        }
+    }
+
+    /// From user space to page space: the page as it is displayed, in
+    /// points, with the origin at its lower left corner.
     pub fn normalized_transform(self) -> Matrix {
-        let media = self.crop_box.normalize();
-        let translate = Matrix::translate(-media.x, -media.y);
-        let rotate = Matrix::rotate_degrees(self.rotate);
+        let visible = self.crop_box.normalize();
+        let translate = Matrix::translate(-visible.x, -visible.y);
+        // `/Rotate` turns clockwise, `rotate_degrees` counter-clockwise.
+        let rotate = Matrix::rotate_degrees(360 - self.rotate.rem_euclid(360));
         let rotated = rotate.transform_rect(Rect {
             x: 0.0,
             y: 0.0,
-            width: media.width,
-            height: media.height,
+            width: visible.width,
+            height: visible.height,
         });
         let fixup = Matrix::translate(-rotated.x, -rotated.y);
-        translate.multiply(rotate).multiply(fixup)
+        translate
+            .multiply(rotate)
+            .multiply(fixup)
+            .multiply(Matrix::scale(self.user_unit, self.user_unit))
     }
 
     pub fn size(self) -> Size {
@@ -282,7 +322,39 @@ impl Color {
 
 #[cfg(test)]
 mod tests {
-    use super::{Matrix, Point, Rect};
+    use super::{Matrix, PageBox, Point, Rect};
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn page_rotation_turns_clockwise() {
+        // The upper left corner of an upright page is the upper right one
+        // of the page turned a quarter clockwise.
+        let corner = |rotate| {
+            PageBox {
+                media_box: rect(0.0, 0.0, 400.0, 300.0),
+                crop_box: rect(0.0, 0.0, 400.0, 300.0),
+                rotate,
+                user_unit: 1.0,
+            }
+            .normalized_transform()
+            .transform_point(Point::new(0.0, 300.0))
+        };
+        assert_eq!(corner(0), Point::new(0.0, 300.0));
+        assert_eq!(corner(90), Point::new(300.0, 400.0));
+        assert_eq!(corner(180), Point::new(400.0, 0.0));
+        assert_eq!(corner(270), Point::new(0.0, 0.0));
+        assert_eq!(corner(-90), corner(270));
+        assert_eq!(corner(450), corner(90));
+        assert_eq!(corner(45), corner(0));
+    }
 
     #[test]
     fn rect_normalization_flips_negative_dimensions() {

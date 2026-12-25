@@ -1,0 +1,61 @@
+%PDF-1.4
+%ÿÿÿÿ
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /Font << /F1 5 0 R >> /XObject << /Im 6 0 R >> >> /Contents 20 0 R /Annots [7 0 R] /Rotate 90 /CropBox [20 30 380 260] >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 611 278 278 278 469 556 333 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 278 556 500 722 500 500 500 334 260 334 584] >>
+endobj
+6 0 obj
+<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 4 >>
+stream
+
+<n 
+endstream
+endobj
+7 0 obj
+<< /Type /Annot /Subtype /Square /Rect [300 220 380 240] /Contents (Counter note) >>
+endobj
+20 0 obj
+<< /Length 161 >>
+stream
+BT /F1 14 Tf 40 200 Td (Pay Mario Rossi 4711 today) Tj ET
+BT /F1 12 Tf 30 40 Td (Other line stays here) Tj ET
+q 40 0 0 40 200 100 cm /Im Do Q
+300 100 20 20 re f
+endstream
+endobj
+xref
+0 21
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000000 00000 f 
+0000000325 00000 n 
+0000000841 00000 n 
+0000000988 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000001088 00000 n 
+trailer
+<< /Size 21 /Root 1 0 R >>
+startxref
+1300
+%%EOF

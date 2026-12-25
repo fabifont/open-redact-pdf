@@ -1,4 +1,271 @@
 //! Redaction coverage: page boxes, rotation, user units and target geometry.
 //! Fixtures come from `tests/fixtures/specs/page_space.mjs`.
+//!
+//! Positions are worked out by hand from the fixture's `/Widths`. "Rossi"
+//! follows "Pay Mario " (4779 units) and is 2500 units wide, so at 14 pt
+//! from x 40 it advances from 106.906 to 141.906. Every box below lies over
+//! the capital height of the word, in user space x 107.9 to 140.9 and
+//! y 200 to 209, taken through the page entries of its fixture:
+//!
+//! | page          | x' , y'              |
+//! |---------------|----------------------|
+//! | `/Rotate 90`  | `y`, `W - x`         |
+//! | `/Rotate 180` | `W - x`, `H - y`     |
+//! | `/Rotate 270` | `H - y`, `x`         |
+//!
+//! with `x`, `y` counted from the corner of the visible area, `W` and `H`
+//! its size, and `/UserUnit` multiplying the result. Those are the places
+//! `pdftotext -bbox`, Ghostscript and pdf.js show the word at.
 
 mod common;
+
+use common::{assert_redacted, fixture, rect};
+use open_redact_pdf::{ApplyReport, PdfDocument, RedactionMode, RedactionPlan, RedactionTarget};
+use pdf_objects::{PdfObject, PdfValue, decode_stream, parse_pdf};
+
+fn erase(targets: Vec<RedactionTarget>) -> RedactionPlan {
+    RedactionPlan {
+        targets,
+        mode: Some(RedactionMode::Erase),
+        ..Default::default()
+    }
+}
+
+fn apply(name: &str, plan: RedactionPlan) -> (ApplyReport, Vec<u8>) {
+    let mut document = PdfDocument::open(&fixture(name)).expect("the fixture opens");
+    let report = document.apply_redactions(plan).expect("the plan applies");
+    (report, document.save().expect("the document saves"))
+}
+
+/// `(fixture, page width, page height, the box over "Rossi")`.
+type Displayed = (&'static str, f64, f64, [f64; 4]);
+
+const DISPLAYED: &[Displayed] = &[
+    (
+        "page-rotate-90.pdf",
+        300.0,
+        400.0,
+        [200.0, 259.1, 9.0, 33.0],
+    ),
+    (
+        "page-rotate-180.pdf",
+        400.0,
+        300.0,
+        [259.1, 91.0, 33.0, 9.0],
+    ),
+    (
+        "page-rotate-270.pdf",
+        300.0,
+        400.0,
+        [91.0, 107.9, 9.0, 33.0],
+    ),
+    // `/Rotate -90` on the `/Pages` node is 270.
+    (
+        "page-rotate-inherited.pdf",
+        300.0,
+        400.0,
+        [91.0, 107.9, 9.0, 33.0],
+    ),
+    // Visible area 20..380 x 30..260.
+    (
+        "page-rotate-crop.pdf",
+        230.0,
+        360.0,
+        [170.0, 239.1, 9.0, 33.0],
+    ),
+    ("crop-inherited.pdf", 360.0, 230.0, [87.9, 170.0, 33.0, 9.0]),
+    // Clipped to the media box: all of it here,
+    (
+        "crop-larger-than-media.pdf",
+        400.0,
+        300.0,
+        [107.9, 200.0, 33.0, 9.0],
+    ),
+    // and 20..400 x 100..300 here.
+    (
+        "crop-partly-outside-media.pdf",
+        380.0,
+        200.0,
+        [87.9, 100.0, 33.0, 9.0],
+    ),
+    ("crop-disjoint.pdf", 400.0, 300.0, [107.9, 200.0, 33.0, 9.0]),
+    ("user-unit.pdf", 800.0, 600.0, [215.8, 400.0, 66.0, 18.0]),
+    (
+        "user-unit-third.pdf",
+        1200.0,
+        900.0,
+        [323.7, 600.0, 99.0, 27.0],
+    ),
+    (
+        "user-unit-rotate-crop.pdf",
+        460.0,
+        720.0,
+        [340.0, 478.2, 18.0, 66.0],
+    ),
+];
+
+#[test]
+fn page_size_is_the_size_of_the_displayed_page() {
+    for (name, width, height, _) in DISPLAYED {
+        let document = PdfDocument::open(&fixture(name)).expect("opens");
+        let size = document.page_size(0).expect("has a page");
+        assert_eq!((size.width, size.height), (*width, *height), "{name}");
+    }
+}
+
+#[test]
+fn a_box_on_the_displayed_page_removes_the_word_under_it() {
+    for (name, _, _, [x, y, width, height]) in DISPLAYED {
+        println!("{name}");
+        for mode in [RedactionMode::Redact, RedactionMode::Erase] {
+            let mut plan = erase(vec![rect(0, *x, *y, *width, *height)]);
+            plan.mode = Some(mode);
+            let redacted = assert_redacted(
+                &fixture(name),
+                plan,
+                "Rossi",
+                &["Pay Mario", "4711 today", "Other line stays here"],
+            );
+            let report = redacted.report;
+            assert_eq!(report.text_glyphs_removed, 5);
+            assert_eq!(report.path_paints_removed, 0);
+            assert_eq!(report.image_draws_masked + report.image_draws_removed, 0);
+            assert_eq!(report.annotations_removed, 0);
+        }
+    }
+}
+
+#[test]
+fn search_finds_the_word_where_the_page_shows_it() {
+    for (name, _, _, [x, y, width, height]) in DISPLAYED {
+        let document = PdfDocument::open(&fixture(name)).expect("opens");
+        let matches = document.search_text(0, "Rossi").expect("searches");
+        assert_eq!(matches.len(), 1, "{name}");
+        let found = matches[0].quads[0].bounding_rect();
+        // The box is inset by 1 pt along the word and lies inside the
+        // glyphs' height, which is 11.2 pt.
+        assert!(
+            found.x <= *x
+                && found.y <= *y
+                && found.max_x() >= x + width
+                && found.max_y() >= y + height,
+            "{name}: {found:?}"
+        );
+        assert!(
+            found.width * found.height < 2.0 * width * height,
+            "{name}: {found:?}"
+        );
+    }
+}
+
+/// Boxes over the lower left quarter of the image, the middle of the path
+/// and the middle of the note: x 201-219 y 101-119, x 305-315 y 105-115
+/// and x 330-350 y 225-235 in user space.
+#[test]
+fn images_paths_and_annotations_are_met_where_the_page_shows_them() {
+    let cases: [(&str, [[f64; 4]; 3]); 6] = [
+        (
+            "page-rotate-90.pdf",
+            [
+                [101.0, 181.0, 18.0, 18.0],
+                [105.0, 85.0, 10.0, 10.0],
+                [225.0, 50.0, 10.0, 20.0],
+            ],
+        ),
+        (
+            "page-rotate-180.pdf",
+            [
+                [181.0, 181.0, 18.0, 18.0],
+                [85.0, 185.0, 10.0, 10.0],
+                [50.0, 65.0, 20.0, 10.0],
+            ],
+        ),
+        (
+            "page-rotate-270.pdf",
+            [
+                [181.0, 201.0, 18.0, 18.0],
+                [185.0, 305.0, 10.0, 10.0],
+                [65.0, 330.0, 10.0, 20.0],
+            ],
+        ),
+        (
+            "crop-inherited.pdf",
+            [
+                [181.0, 71.0, 18.0, 18.0],
+                [285.0, 75.0, 10.0, 10.0],
+                [310.0, 195.0, 20.0, 10.0],
+            ],
+        ),
+        (
+            "user-unit.pdf",
+            [
+                [402.0, 202.0, 36.0, 36.0],
+                [610.0, 210.0, 20.0, 20.0],
+                [660.0, 450.0, 40.0, 20.0],
+            ],
+        ),
+        (
+            "user-unit-rotate-crop.pdf",
+            [
+                [142.0, 322.0, 36.0, 36.0],
+                [150.0, 130.0, 20.0, 20.0],
+                [390.0, 60.0, 20.0, 40.0],
+            ],
+        ),
+    ];
+    for (name, boxes) in cases {
+        let targets = boxes
+            .iter()
+            .map(|[x, y, width, height]| rect(0, *x, *y, *width, *height))
+            .collect();
+        let (report, saved) = apply(name, erase(targets));
+        assert_eq!(report.text_glyphs_removed, 0, "{name}");
+        assert_eq!(report.path_paints_removed, 1, "{name}");
+        assert_eq!(report.image_draws_masked, 1, "{name}");
+        assert_eq!(report.annotations_removed, 1, "{name}");
+        // The lower left sample is the third; the others keep their values.
+        assert_eq!(image_samples(&saved), [10, 60, 0, 160], "{name}");
+    }
+}
+
+fn image_samples(saved: &[u8]) -> Vec<u8> {
+    let parsed = parse_pdf(saved).expect("parses");
+    let mut images = parsed
+        .file
+        .objects
+        .values()
+        .filter_map(|object| match object {
+            PdfObject::Stream(stream)
+                if stream.dict.get("Subtype").and_then(PdfValue::as_name) == Some("Image") =>
+            {
+                Some(decode_stream(stream).expect("the image decodes"))
+            }
+            _ => None,
+        });
+    let samples = images.next().expect("an image");
+    assert!(images.next().is_none(), "the original image is gone");
+    samples
+}
+
+#[test]
+fn the_mark_covers_the_word_whatever_the_user_unit() {
+    // 1/3 has no short decimal form; four digits would move a mark at
+    // x 1200 by more than a tenth of a point.
+    let (_, saved) = apply(
+        "user-unit-third.pdf",
+        RedactionPlan {
+            targets: vec![rect(0, 1100.0, 800.0, 90.0, 90.0)],
+            ..Default::default()
+        },
+    );
+    let parsed = parse_pdf(&saved).expect("parses");
+    let content = pdf_content::parse_page_contents(&parsed.file, &parsed.pages[0]).expect("parses");
+    let scale = content
+        .operations
+        .iter()
+        .rev()
+        .find(|operation| operation.operator == "cm")
+        .and_then(|operation| operation.operands[0].as_number())
+        .expect("the mark is drawn through a matrix");
+    assert!((scale * 3.0 - 1.0).abs() < 1e-8, "{scale}");
+}

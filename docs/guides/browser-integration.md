@@ -38,8 +38,10 @@ The refusal arrives as a thrown error like any other unsupported condition, so a
 The demo converts preview coordinates into page-space using:
 
 - the rendered viewport scale
-- the normalized page height
+- the page height from `getPageSize`
 - a bottom-left page origin
+
+That is all: `getPageSize` and a PDF.js viewport at `scale: 1` describe the same page, rotated, cropped and `/UserUnit` pages included. Do not undo the page's rotation yourself. The demo compares the two sizes before it lets anyone draw, because targets drawn on a page the engine reads differently would miss.
 
 Do not pass screen-space pixels directly into the engine.
 

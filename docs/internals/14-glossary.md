@@ -31,7 +31,7 @@ A font that uses variable-width glyph codes (**CIDs**) instead of single-byte co
 A **stream** object (or array of stream objects) attached to a page via its `/Contents` entry. It contains a sequence of **operators** and **operands** in postfix notation that instruct a renderer how to draw the page. See `02-pdf-primer.md §8`.
 
 ### CropBox
-A rectangle (in **user space** points) defining the visible region of the page shown to users. Defaults to **MediaBox** when absent. This engine uses `CropBox` as the visible page boundary and removes the crop offset in **normalized page space**. See `02-pdf-primer.md §7`.
+A rectangle (in **user space** points) defining the visible region of the page shown to users. Defaults to **MediaBox** when absent. This engine clips it to the MediaBox, uses the result as the visible page boundary and removes the crop offset in **normalized page space**. See `02-pdf-primer.md §7`.
 
 ### CTM (Current Transformation Matrix)
 The accumulated affine matrix that maps **user space** coordinates to **device space** (or, in this engine, to **normalized page space**). Updated by the `cm` operator; saved and restored by `q`/`Q`. Represented as **`Matrix`** in the codebase. See `05-graphics-state.md §1`.

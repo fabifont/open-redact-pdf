@@ -32,7 +32,7 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 
 - **simple-text.pdf** — baseline Type1 Helvetica with `WinAnsiEncoding`
 - **multi-page.pdf** — multi-page traversal
-- **rotated-text.pdf** — page rotation + rotated CTMs
+- **rotated-text.pdf** — text turned a quarter by its text matrix (`Tm`), on an unrotated page
 - **vector-heavy.pdf** — path painting and vector bounds
 - **vector-vy-curves.pdf** — `v`/`y` Bezier shorthand coverage
 - **image-xobject.pdf** — Image XObject invocation redaction at the full-cover level; partial masking is covered by the in-test builders described below

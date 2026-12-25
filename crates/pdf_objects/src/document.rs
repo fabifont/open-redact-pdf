@@ -65,9 +65,7 @@ pub fn build_document(file: PdfFile) -> PdfResult<ParsedDocument> {
         &file,
         pages_ref,
         &mut pages,
-        None,
-        None,
-        None,
+        InheritedAttributes::default(),
         0,
         &mut visited,
     )?;
@@ -81,14 +79,56 @@ pub fn build_document(file: PdfFile) -> PdfResult<ParsedDocument> {
 
 const MAX_PAGE_TREE_DEPTH: usize = 64;
 
-#[allow(clippy::too_many_arguments)]
+/// The page attributes a `/Pages` node hands down (ISO 32000-1 7.7.3.4),
+/// each from the nearest ancestor that has it.
+#[derive(Clone, Copy, Default)]
+struct InheritedAttributes<'a> {
+    resources: Option<&'a PdfDictionary>,
+    media_box: Option<Rect>,
+    crop_box: Option<&'a PdfValue>,
+    rotate: Option<i32>,
+}
+
+impl<'a> InheritedAttributes<'a> {
+    /// These attributes as `node`, a `/Pages` node or a page, overrides them.
+    fn overridden_by(self, file: &'a PdfFile, node: &'a PdfDictionary) -> PdfResult<Self> {
+        Ok(Self {
+            resources: node
+                .get("Resources")
+                .map(|value| file.resolve_dict(value))
+                .transpose()?
+                .or(self.resources),
+            media_box: present(file, node, "MediaBox")?
+                .map(|value| parse_rect(file, value))
+                .transpose()?
+                .or(self.media_box),
+            crop_box: present(file, node, "CropBox")?.or(self.crop_box),
+            rotate: present(file, node, "Rotate")?
+                .map(parse_rotation)
+                .transpose()?
+                .or(self.rotate),
+        })
+    }
+}
+
+/// The resolved value of `key`. Null means the entry is absent (ISO 32000-1
+/// 7.3.7), and so does a reference to an object that is not there (7.3.10).
+fn present<'a>(
+    file: &'a PdfFile,
+    dictionary: &'a PdfDictionary,
+    key: &str,
+) -> PdfResult<Option<&'a PdfValue>> {
+    match dictionary.get(key).map(|value| file.resolve(value)) {
+        None | Some(Ok(PdfValue::Null) | Err(PdfError::MissingObject(_))) => Ok(None),
+        Some(value) => value.map(Some),
+    }
+}
+
 fn collect_pages(
     file: &PdfFile,
     node_ref: ObjectRef,
     output: &mut Vec<PageInfo>,
-    inherited_resources: Option<&PdfDictionary>,
-    inherited_media_box: Option<Rect>,
-    inherited_rotate: Option<i32>,
+    inherited: InheritedAttributes<'_>,
     depth: usize,
     visited: &mut std::collections::BTreeSet<ObjectRef>,
 ) -> PdfResult<()> {
@@ -103,21 +143,7 @@ fn collect_pages(
     let dictionary = file.get_dictionary(node_ref)?;
     match dictionary.get("Type").and_then(PdfValue::as_name) {
         Some("Pages") => {
-            let resources = dictionary
-                .get("Resources")
-                .map(|value| file.resolve_dict(value))
-                .transpose()?
-                .or(inherited_resources);
-            let media_box = dictionary
-                .get("MediaBox")
-                .map(|value| parse_rect(file.resolve(value)?))
-                .transpose()?
-                .or(inherited_media_box);
-            let rotate = dictionary
-                .get("Rotate")
-                .map(|value| parse_rotation(file.resolve(value)?))
-                .transpose()?
-                .or(inherited_rotate);
+            let inherited = inherited.overridden_by(file, dictionary)?;
             let kids = dictionary
                 .get("Kids")
                 .and_then(PdfValue::as_array)
@@ -131,43 +157,27 @@ fn collect_pages(
                         ));
                     }
                 };
-                collect_pages(
-                    file,
-                    kid_ref,
-                    output,
-                    resources,
-                    media_box,
-                    rotate,
-                    depth + 1,
-                    visited,
-                )?;
+                collect_pages(file, kid_ref, output, inherited, depth + 1, visited)?;
             }
         }
         Some("Page") => {
-            let resources = dictionary
-                .get("Resources")
-                .map(|value| file.resolve_dict(value))
-                .transpose()?
-                .or(inherited_resources)
+            let attributes = inherited.overridden_by(file, dictionary)?;
+            let resources = attributes
+                .resources
                 .cloned()
                 .ok_or_else(|| PdfError::Corrupt("page is missing Resources".to_string()))?;
-            let media_box = dictionary
-                .get("MediaBox")
-                .map(|value| parse_rect(file.resolve(value)?))
-                .transpose()?
-                .or(inherited_media_box)
+            let media_box = attributes
+                .media_box
                 .ok_or_else(|| PdfError::Corrupt("page is missing MediaBox".to_string()))?;
-            let crop_box = dictionary
-                .get("CropBox")
-                .map(|value| parse_rect(file.resolve(value)?))
-                .transpose()?
-                .unwrap_or(media_box);
-            let rotate = dictionary
-                .get("Rotate")
-                .map(|value| parse_rotation(file.resolve(value)?))
-                .transpose()?
-                .or(inherited_rotate)
-                .unwrap_or(0);
+            // A crop box that cannot be read counts as none, which is how
+            // pdf.js and poppler display the page.
+            let crop_box = attributes
+                .crop_box
+                .and_then(|value| parse_rect(file, value).ok());
+            let user_unit = present(file, dictionary, "UserUnit")?
+                .and_then(PdfValue::as_number)
+                .filter(|unit| unit.is_finite() && *unit > 0.0)
+                .unwrap_or(1.0);
             let content_refs = parse_contents_refs(dictionary)?;
             let annotation_refs = dictionary
                 .get("Annots")
@@ -190,8 +200,9 @@ fn collect_pages(
                 resources,
                 page_box: PageBox {
                     media_box,
-                    crop_box,
-                    rotate,
+                    crop_box: PageBox::visible_area(media_box, crop_box),
+                    rotate: attributes.rotate.unwrap_or(0),
+                    user_unit,
                 },
                 content_refs,
                 annotation_refs,
@@ -209,11 +220,11 @@ fn collect_pages(
 fn parse_rotation(value: &PdfValue) -> PdfResult<i32> {
     value
         .as_integer()
-        .map(|value| value as i32)
+        .map(|value| (value % 360) as i32)
         .ok_or_else(|| PdfError::Corrupt("Rotate is not an integer".to_string()))
 }
 
-fn parse_rect(value: &PdfValue) -> PdfResult<Rect> {
+fn parse_rect(file: &PdfFile, value: &PdfValue) -> PdfResult<Rect> {
     let array = value
         .as_array()
         .ok_or_else(|| PdfError::Corrupt("expected box array".to_string()))?;
@@ -222,18 +233,14 @@ fn parse_rect(value: &PdfValue) -> PdfResult<Rect> {
             "box array must contain four numbers".to_string(),
         ));
     }
-    let left = array[0]
-        .as_number()
-        .ok_or_else(|| PdfError::Corrupt("invalid box value".to_string()))?;
-    let bottom = array[1]
-        .as_number()
-        .ok_or_else(|| PdfError::Corrupt("invalid box value".to_string()))?;
-    let right = array[2]
-        .as_number()
-        .ok_or_else(|| PdfError::Corrupt("invalid box value".to_string()))?;
-    let top = array[3]
-        .as_number()
-        .ok_or_else(|| PdfError::Corrupt("invalid box value".to_string()))?;
+    let mut numbers = [0.0; 4];
+    for (slot, entry) in numbers.iter_mut().zip(array) {
+        *slot = file
+            .resolve(entry)?
+            .as_number()
+            .ok_or_else(|| PdfError::Corrupt("invalid box value".to_string()))?;
+    }
+    let [left, bottom, right, top] = numbers;
     Ok(Rect {
         x: left,
         y: bottom,

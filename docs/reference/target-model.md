@@ -8,10 +8,27 @@ The engine accepts page-space geometry targets, not screen-space UI artifacts.
 
 ## Coordinate system
 
-- Units are PDF user-space units after page normalization
-- Coordinates are page-local
-- The origin is the normalized page origin
-- Page rotation and crop translation are normalized before redaction logic runs
+Page space is the page a person sees in a viewer:
+
+- The page is the `/CropBox`, inherited if need be and clipped to the `/MediaBox`, turned clockwise by `/Rotate` and enlarged by `/UserUnit`
+- Units are points (1/72 inch) of that displayed page
+- The origin is its lower left corner, x runs right and y runs up
+- `page_size` / `getPageSize` is its size, which equals a PDF.js viewport at `scale: 1`
+
+Text, glyph, search and signature geometry come back in the same space. A box drawn on the preview only needs its y axis flipped and the preview's zoom divided out.
+
+Up to 0.11.0 coordinates differed on these pages, and plans stored for them have to be made again:
+
+| page | what 0.11.0 did | from a 0.11.0 point to today's |
+|---|---|---|
+| `/Rotate` 90 or 270 | turned the page the wrong way | `(width - x, height - y)`, with the size of the displayed page |
+| `/CropBox` inherited from `/Pages` | ignored it | unrotated: subtract the crop box's lower left corner, as seen from the media box's |
+| `/CropBox` reaching outside the `/MediaBox` | did not clip it | unrotated: subtract the clipped lower left corner, as seen from the crop box's |
+| `/UserUnit` | ignored it | multiply by the unit |
+
+With `/Rotate` as well, both corners are the ones of the displayed page.
+
+poppler ignores `/UserUnit`: multiply what `pdftotext -bbox` prints for such a page.
 
 ## Target types
 
