@@ -8,10 +8,11 @@ use crate::content::{
     operand_number, serialize_operations, write_page_contents_without_removal,
 };
 use crate::objects::{
-    DisplacedKind, DisplacedOriginal, collect_reachable_refs, prune_unreferenced_objects,
-    remove_neutralized_xobjects, report_surviving_originals, write_page_resources_inline,
+    DisplacedKind, DisplacedOriginal, prune_unreferenced_objects, remove_neutralized_xobjects,
+    report_surviving_originals, write_page_resources_inline,
 };
 use crate::ocg::{reject_hidden_optional_content, sanitize_hidden_optional_content};
+use crate::other_text::{strip_attachments, strip_metadata};
 use crate::signatures::{reject_signed_document, reject_signed_xfa_document, strip_signatures};
 use pdf_content::{Operation, PaintOperator, PathSegment, parse_page_contents};
 use pdf_graphics::{Color, Matrix, Point, Quad, Rect};
@@ -504,85 +505,6 @@ fn group_targets(plan: &NormalizedRedactionPlan) -> BTreeMap<usize, Vec<&Normali
             .push(target);
     }
     pages
-}
-
-fn strip_metadata(file: &mut PdfFile) -> PdfResult<()> {
-    // Resolve the Info reference before removing it so we can delete the object
-    let info_ref = match file.trailer.get("Info") {
-        Some(PdfValue::Reference(object_ref)) => Some(*object_ref),
-        _ => None,
-    };
-    file.trailer.remove("Info");
-    if let Some(info_ref) = info_ref {
-        file.objects.remove(&info_ref);
-    }
-
-    let root_ref = match file.trailer.get("Root") {
-        Some(PdfValue::Reference(object_ref)) => *object_ref,
-        _ => return Err(PdfError::Corrupt("trailer Root is missing".to_string())),
-    };
-
-    // Resolve the Metadata stream reference before removing it
-    let metadata_ref = file
-        .get_dictionary(root_ref)?
-        .get("Metadata")
-        .and_then(|v| match v {
-            PdfValue::Reference(r) => Some(*r),
-            _ => None,
-        });
-
-    if let PdfObject::Value(PdfValue::Dictionary(dictionary)) = file.get_object_mut(root_ref)? {
-        dictionary.remove("Metadata");
-    }
-    if let Some(metadata_ref) = metadata_ref {
-        file.objects.remove(&metadata_ref);
-    }
-    Ok(())
-}
-
-fn strip_attachments(file: &mut PdfFile) -> PdfResult<()> {
-    let root_ref = match file.trailer.get("Root") {
-        Some(PdfValue::Reference(object_ref)) => *object_ref,
-        _ => return Err(PdfError::Corrupt("trailer Root is missing".to_string())),
-    };
-    let names_ref = match file.get_dictionary(root_ref)?.get("Names") {
-        Some(PdfValue::Reference(names_ref)) => Some(*names_ref),
-        _ => None,
-    };
-
-    // Collect all object refs reachable from EmbeddedFiles so we can remove them
-    let mut refs_to_remove = Vec::new();
-    if let Some(names_ref) = names_ref {
-        if let Ok(names_dict) = file.get_dictionary(names_ref) {
-            if let Some(ef_value) = names_dict.get("EmbeddedFiles").cloned() {
-                collect_reachable_refs(
-                    file,
-                    &ef_value,
-                    &mut refs_to_remove,
-                    &mut BTreeSet::new(),
-                    &[],
-                );
-            }
-        }
-    }
-
-    // Remove Names key from the root catalog
-    if let PdfObject::Value(PdfValue::Dictionary(dictionary)) = file.get_object_mut(root_ref)? {
-        dictionary.remove("Names");
-    }
-
-    // Also remove EmbeddedFiles from the Names dictionary itself
-    if let Some(names_ref) = names_ref {
-        if let Ok(PdfObject::Value(PdfValue::Dictionary(names))) = file.get_object_mut(names_ref) {
-            names.remove("EmbeddedFiles");
-        }
-    }
-
-    // Remove all collected attachment objects from the file
-    for obj_ref in refs_to_remove {
-        file.objects.remove(&obj_ref);
-    }
-    Ok(())
 }
 
 /// One image stream and everything a single page asks of it: the pixel
