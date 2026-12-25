@@ -155,6 +155,19 @@ const fontObject = {
   },
 };
 
+// The same with every width given as 600/1000 em, for the pages whose subject
+// is where glyphs land relative to each other: one advance per glyph keeps
+// the gaps they are built from readable.
+const evenFontObject = {
+  id: 5,
+  value: {
+    ...fontObject.value,
+    FirstChar: 32,
+    LastChar: 126,
+    Widths: Array.from({ length: 95 }, () => 600),
+  },
+};
+
 // Font set only via gs operator (ExtGState Font entry), no Tf in the content stream
 writeFixture("extgstate-font.pdf", {
   objects: [
@@ -608,7 +621,7 @@ writeFixture("diagonal-text.pdf", {
         data: `BT\n/F1 18 Tf\n${rotationTm(45, 100, 200)}\n(Diagonal Secret) Tj\nET\n`,
       },
     },
-    fontObject,
+    evenFontObject,
   ],
   trailer: { Root: { ref: [1, 0] } },
 });
@@ -798,8 +811,7 @@ writeFixture("type0-utf16-h.pdf", {
 // single-byte character code 32 only, so the simple Helvetica line must
 // pick up the extra 20 units on its space while the Identity-H line,
 // whose space is the two-byte code <0020>, must not. Both fonts advance
-// 600/1000 em per glyph (Helvetica has no /Widths so the engine's 600
-// fallback applies; the CIDFont declares DW 600), which makes the two
+// 600/1000 em per glyph (/Widths of the one, /DW of the other), which makes the two
 // lines geometrically identical apart from the word spacing.
 writeFixture("word-spacing-tw.pdf", {
   objects: [
@@ -823,7 +835,7 @@ writeFixture("word-spacing-tw.pdf", {
           "BT\n/F2 12 Tf\n20 Tw\n72 660 Td\n<004300200044> Tj\nET\n",
       },
     },
-    fontObject,
+    evenFontObject,
     {
       id: 6,
       value: {
@@ -880,8 +892,7 @@ writeFixture("word-spacing-tw.pdf", {
 
 // Word gaps expressed purely by position, the way a layout engine that
 // places every word itself emits them: no space glyph appears anywhere in
-// the content stream. The engine advances 7.2pt per glyph here (12pt
-// Helvetica with no /Widths, so the 600-unit fallback applies), so
+// the content stream. The font's /Widths advance 7.2pt per glyph at 12pt, so
 // "Mario" occupies 72..108 and the Td that follows puts "Rossi" at 112
 // for a 4pt gap. The second line is the control: "Pa" ends at 86.4 and
 // "olo" starts at 86.9, a 0.5pt gap that sits below the word-break
@@ -912,7 +923,7 @@ writeFixture("positional-word-gaps.pdf", {
           "1 0 0 1 72 660 Tm\n(Pa) Tj\n14.9 0 Td\n(olo) Tj\nET\n",
       },
     },
-    fontObject,
+    evenFontObject,
   ],
   trailer: { Root: { ref: [1, 0] } },
 });
@@ -943,7 +954,7 @@ writeFixture("tj-kerned-words.pdf", {
           "1 0 0 1 72 660 Tm\n[(Ro) -20 (ssi)] TJ\nET\n",
       },
     },
-    fontObject,
+    evenFontObject,
   ],
   trailer: { Root: { ref: [1, 0] } },
 });

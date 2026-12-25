@@ -333,8 +333,11 @@ fn rotated_page_text_is_searchable_in_reading_order() {
     // stacked per-glyph boxes of a quarter-turn line collapse into a
     // single rotated box instead of fourteen. The corners are emitted
     // along the writing direction first: the line advances up the page,
-    // so corner 0 to corner 1 runs from y 200.0 to y 351.2 at the
-    // column's right edge.
+    // so corner 0 to corner 1 runs up the column's right edge. The font is
+    // Helvetica without /Widths, so the advances are the AFM's:
+    //   "Rotated " 722 556 278 556 278 556 556 278 = 3780, 68.04pt at 18pt
+    //   "Secret"   667 556 500 333 556 278         = 2890, 52.02pt
+    // The line runs from y 200 to 320.06, "Secret" from 268.04.
     assert_eq!(
         matches[0].quads.len(),
         1,
@@ -345,8 +348,8 @@ fn rotated_page_text_is_searchable_in_reading_order() {
         matches[0].quads[0],
         [
             (202.16, 200.0),
-            (202.16, 351.2),
-            (187.76, 351.2),
+            (202.16, 320.06),
+            (187.76, 320.06),
             (187.76, 200.0),
         ],
         "rotated \"Rotated Secret\"",
@@ -377,10 +380,10 @@ fn rotated_page_text_is_searchable_in_reading_order() {
     assert_quad_corners(
         secret[0].quads[0],
         [
-            (202.16, 286.4),
-            (202.16, 351.2),
-            (187.76, 351.2),
-            (187.76, 286.4),
+            (202.16, 268.04),
+            (202.16, 320.06),
+            (187.76, 320.06),
+            (187.76, 268.04),
         ],
         "rotated \"Secret\"",
     );
@@ -463,8 +466,11 @@ fn diagonal_match_quads_follow_the_line_instead_of_its_diagonal() {
 fn horizontal_match_quads_are_unchanged_by_direction_aware_coalescing() {
     // The whole point of measuring extents in the line's own frame is
     // that for an upright line the frame is the page's, so the output has
-    // to be the same numbers the axis-aligned coalescer produced. These
-    // two quads are copied from the pre-change engine.
+    // to be the axis-aligned box of the glyphs. The font is Helvetica
+    // without /Widths, 24pt from x 72, so by the AFM:
+    //   "Secret " 667 556 500 333 556 278 278 = 3168, 76.032pt
+    //   "Alpha"   667 222 556 556 556         = 2557, 61.368pt
+    //   "Beta"    667 556 278 556             = 2057, 49.368pt
     let document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
     let matches = document
         .search_text(0, "Alpha Beta")
@@ -479,10 +485,10 @@ fn horizontal_match_quads_are_unchanged_by_direction_aware_coalescing() {
     assert_quad_corners(
         matches[0].quads[0],
         [
-            (172.8, 697.12),
-            (244.8, 697.12),
-            (244.8, 716.32),
-            (172.8, 716.32),
+            (148.032, 697.12),
+            (209.4, 697.12),
+            (209.4, 716.32),
+            (148.032, 716.32),
         ],
         "simple-text row 1",
     );
@@ -490,8 +496,8 @@ fn horizontal_match_quads_are_unchanged_by_direction_aware_coalescing() {
         matches[0].quads[1],
         [
             (72.0, 665.12),
-            (129.6, 665.12),
-            (129.6, 684.32),
+            (121.368, 665.12),
+            (121.368, 684.32),
             (72.0, 684.32),
         ],
         "simple-text row 2",
@@ -934,6 +940,8 @@ fn text_item_offsets_are_bytes_not_char_counts() {
 
 #[test]
 fn rectangle_redaction_removes_target_text_but_preserves_other_text() {
+    // By the Helvetica AFM "Secret" runs from x 72 to 141.36 and "Alpha"
+    // starts at 148.032, so a box that ends at 141 takes the one word.
     let mut document = PdfDocument::open(&fixture("simple-text.pdf")).expect("fixture should open");
     let report = document
         .apply_redactions(RedactionPlan {
@@ -941,7 +949,7 @@ fn rectangle_redaction_removes_target_text_but_preserves_other_text() {
                 page_index: 0,
                 x: 70.0,
                 y: 695.0,
-                width: 95.0,
+                width: 71.0,
                 height: 30.0,
                 label: None,
             }],
@@ -951,7 +959,7 @@ fn rectangle_redaction_removes_target_text_but_preserves_other_text() {
             ..Default::default()
         })
         .expect("redaction should succeed");
-    assert!(report.text_glyphs_removed > 0);
+    assert_eq!(report.text_glyphs_removed, 6);
 
     let saved = document.save().expect("save should succeed");
     let reopened = PdfDocument::open(&saved).expect("saved pdf should reopen");
@@ -959,6 +967,7 @@ fn rectangle_redaction_removes_target_text_but_preserves_other_text() {
         .extract_text(0)
         .expect("reopened text extraction should succeed");
     assert!(!extracted.text.contains("Secret"));
+    assert!(extracted.text.contains("Alpha"));
     assert!(extracted.text.contains("Beta Gamma"));
 
     // Verify that old content stream objects are removed from the output:
@@ -1789,7 +1798,7 @@ fn a_rotated_search_match_gives_its_label_the_whole_line_to_fit_in() {
     // so what the coalescer hands back decides what a label has to fit
     // into. Fourteen per-glyph boxes gave the label a 14.4 x 10.8 frame
     // and it was reported clipped; the single rotated quad gives it the
-    // line's own 64.8 x 14.4 frame, running up the page, and it fits.
+    // line's own 52.02 x 14.4 frame, running up the page, and it fits.
     let mut document =
         PdfDocument::open(&fixture("rotated-text.pdf")).expect("fixture should open");
     let matches = document
@@ -2659,8 +2668,13 @@ fn multi_row_match_quads_coalesce_without_panicking() {
     // Grouping by visual line is also what stops a cross-row match from
     // coming back as one box spanning every row it touches. The three
     // rows are emitted top to bottom, and each row's quad starts where
-    // that row's *matched* text starts: row 1 at x 91.2, where "Alpha"
-    // begins, not at x 72.0 where the unmatched "Row " prefix sits.
+    // that row's *matched* text starts: row 1 at x 90.224, where "Alpha"
+    // begins, not at x 72.0 where the unmatched "Row " prefix sits. 8pt
+    // Helvetica without /Widths, by the AFM:
+    //   "Row "       722 556 722 278           = 2278, 18.224pt
+    //   "Alpha 1000" 667 222 3 x 556 278 4 x 556 = 5059, 40.472pt
+    //   "Row Beta 2000"  2278 2057 278 4 x 556 = 6837, 54.696pt
+    //   "Row Gamma"  2278 778 556 833 833 556  = 5834, 46.672pt
     assert_eq!(
         matches[0].quads.len(),
         3,
@@ -2668,9 +2682,9 @@ fn multi_row_match_quads_coalesce_without_panicking() {
         matches[0].quads
     );
     for (index, (min_x, min_y, max_x, max_y)) in [
-        (91.2, 699.04, 139.2, 705.44),
-        (72.0, 698.04, 134.4, 704.44),
-        (72.0, 697.04, 115.2, 703.44),
+        (90.224, 699.04, 130.696, 705.44),
+        (72.0, 698.04, 126.696, 704.44),
+        (72.0, 697.04, 118.672, 703.44),
     ]
     .into_iter()
     .enumerate()
@@ -8105,8 +8119,8 @@ fn an_indirect_font_subtype_still_selects_the_font_program() {
 
 #[test]
 fn indirect_first_char_and_widths_still_give_the_glyphs_their_advances() {
-    // Widths that do not load fall back to a flat 600 units for every
-    // code, which moves every glyph after the first one. Match geometry
+    // A /Widths entry read as absent gives the codes the widths of standard
+    // Helvetica, which moves every glyph after the first one. Match geometry
     // is built from those advances, so a redaction rect derived from a
     // search lands next to the text instead of on it.
     let document = PdfDocument::open(&build_single_font_page_pdf(
@@ -8329,10 +8343,8 @@ fn an_indirect_differences_code_does_not_shift_the_names_after_it() {
 
 #[test]
 fn an_indirect_widths_entry_still_gives_its_code_the_right_advance() {
-    // A width read as absent silently becomes a flat 600 units, which
-    // moves every glyph after it. Match geometry is built from those
-    // advances, so a redaction rect derived from a search lands beside
-    // the text instead of on it.
+    // An element is as legal behind a reference as it is in place. Read as
+    // unreadable, it would refuse a page that every viewer shows.
     let document = PdfDocument::open(&build_single_font_page_pdf(
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding \
           /FirstChar 65 /LastChar 66 /Widths [6 0 R 1000] >>",

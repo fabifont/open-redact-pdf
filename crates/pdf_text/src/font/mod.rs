@@ -3,12 +3,13 @@
 pub(crate) mod cmap;
 pub(crate) mod encoding;
 pub(crate) mod scope;
-mod std14;
+pub(crate) mod std14;
 
 use std::collections::BTreeMap;
 
 use crate::font::cmap::{CodeMap, CompositeEncoding, load_composite_encoding, load_to_unicode_map};
 use crate::font::encoding::{SimpleEncoding, decode_simple_byte, parse_simple_encoding};
+use crate::font::std14::StandardFont;
 use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
 
 /// A dictionary entry, resolved through the file when it is an indirect
@@ -29,8 +30,14 @@ pub(crate) fn resolved_entry<'a>(
 
 #[derive(Debug, Clone)]
 pub(crate) struct SimpleFont {
-    pub(crate) widths: Vec<f64>,
-    pub(crate) first_char: u16,
+    /// `/BaseFont`, for error messages.
+    pub(crate) name: String,
+    /// The advance of each of the 256 codes, in 1/1000 em. `None` means it
+    /// is not known, and then showing the code is an error: there is no
+    /// number that would not move the rest of the line away from its ink.
+    pub(crate) widths: Vec<Option<f64>>,
+    /// Why a `None` in `widths` is one, for error messages.
+    pub(crate) unknown_width: &'static str,
     pub(crate) unicode_map: BTreeMap<u16, String>,
     pub(crate) encoding: SimpleEncoding,
     /// `/Ascent` and `/Descent` of the font descriptor as written, in
@@ -111,34 +118,16 @@ fn read_font(file: &PdfFile, font_dict: &PdfDictionary, name: &str) -> PdfResult
         // A multiple master instance is a Type1 font in everything read
         // here (9.6.2.3).
         "Type1" | "MMType1" | "TrueType" => {
-            let first_char = resolved_entry(file, font_dict, "FirstChar")
-                .and_then(PdfValue::as_integer)
-                .unwrap_or(0) as u16;
-            // Each element resolves too: a width read as absent silently
-            // becomes 600 units, which moves every glyph after it and
-            // moves the match geometry a redaction rect is derived from
-            // along with them.
-            let widths = resolved_entry(file, font_dict, "Widths")
-                .and_then(PdfValue::as_array)
-                .map(|widths| {
-                    widths
-                        .iter()
-                        .map(|value| {
-                            file.resolve(value)
-                                .ok()
-                                .and_then(PdfValue::as_number)
-                                .unwrap_or(600.0)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let unicode_map = load_to_unicode_map(file, font_dict)?;
             let encoding = parse_simple_encoding(file, font_dict);
-            let (ascent, descent) = vertical_extent(file, font_descriptor(file, font_dict));
+            let descriptor = font_descriptor(file, font_dict);
+            let (widths, unknown_width) =
+                simple_widths(file, font_dict, descriptor, name, &encoding);
+            let (ascent, descent) = vertical_extent(file, descriptor);
             Ok(LoadedFont::Simple(SimpleFont {
+                name: name.to_string(),
                 widths,
-                first_char,
-                unicode_map,
+                unknown_width,
+                unicode_map: load_to_unicode_map(file, font_dict)?,
                 encoding,
                 ascent,
                 descent,
@@ -169,19 +158,103 @@ fn vertical_extent(
     (entry("Ascent"), entry("Descent"))
 }
 
+/// The advance of each code of a simple font, and the reason to give when a
+/// code without one is shown.
+///
+/// There are three sources and no fallback: the `/Widths` array, the
+/// descriptor's `/MissingWidth` for a code outside it (9.8.1, 0 when
+/// absent), and the AFM widths of a standard font that leaves `/Widths` out
+/// (9.6.2.2).
+fn simple_widths(
+    file: &PdfFile,
+    font_dict: &PdfDictionary,
+    descriptor: Option<&PdfDictionary>,
+    name: &str,
+    encoding: &SimpleEncoding,
+) -> (Vec<Option<f64>>, &'static str) {
+    // Something that is not an array is no `/Widths` to Ghostscript,
+    // poppler and pdf.js alike.
+    let Some(elements) = resolved_entry(file, font_dict, "Widths").and_then(PdfValue::as_array)
+    else {
+        if descriptor.is_some_and(|descriptor| has_font_program(file, descriptor)) {
+            return (
+                vec![None; 256],
+                "it embeds a font program but has no /Widths",
+            );
+        }
+        return match StandardFont::from_base_font(name) {
+            Some(standard) => (
+                standard.widths(encoding),
+                "it has no /Widths and the standard font has no such glyph",
+            ),
+            None => (
+                vec![None; 256],
+                "it has no /Widths and is not one of the standard 14 fonts",
+            ),
+        };
+    };
+
+    let number = |value: &PdfValue| file.resolve(value).ok().and_then(PdfValue::as_number);
+    let missing_width = match descriptor.and_then(|own| resolved_entry(file, own, "MissingWidth")) {
+        None | Some(PdfValue::Null) => Some(0.0),
+        Some(value) => value.as_number(),
+    };
+    let bound = |key, default| match resolved_entry(file, font_dict, key) {
+        None | Some(PdfValue::Null) => Some(default),
+        Some(value) => value.as_integer(),
+    };
+    let unreadable = "its /Widths gives the code no usable number";
+    let (Some(first_char), Some(last_char)) = (bound("FirstChar", 0), bound("LastChar", i64::MAX))
+    else {
+        return (vec![None; 256], unreadable);
+    };
+    let widths = (0..256i64)
+        .map(|code| {
+            let element = usize::try_from(code.saturating_sub(first_char))
+                .ok()
+                .and_then(|index| elements.get(index));
+            match element {
+                Some(element) if code <= last_char => number(element),
+                // The array runs past `/LastChar`. Ghostscript and poppler
+                // go by `/LastChar`, pdf.js by the array, so the two have to
+                // agree.
+                Some(element) => missing_width.filter(|width| number(element) == Some(*width)),
+                // pdf.js and poppler lay an empty array out at zero,
+                // Ghostscript by the font.
+                None if elements.is_empty() => None,
+                None => missing_width,
+            }
+        })
+        .collect();
+    (widths, unreadable)
+}
+
+fn has_font_program(file: &PdfFile, descriptor: &PdfDictionary) -> bool {
+    ["FontFile", "FontFile2", "FontFile3"]
+        .iter()
+        .any(|key| match descriptor.get(*key) {
+            // A reference to a missing object is null (7.3.10).
+            Some(PdfValue::Reference(reference)) => file.get_object(*reference).is_ok(),
+            Some(value) => *value != PdfValue::Null,
+            None => false,
+        })
+}
+
 pub(crate) fn decode_font_glyphs(font: &LoadedFont, bytes: &[u8]) -> PdfResult<Vec<DecodedGlyph>> {
     match font {
-        LoadedFont::Simple(font) => Ok(bytes
+        LoadedFont::Simple(font) => bytes
             .iter()
             .copied()
             .enumerate()
             .map(|(byte_index, byte)| {
-                let width_units = font
-                    .widths
-                    .get(u16::from(byte).saturating_sub(font.first_char) as usize)
-                    .copied()
-                    .unwrap_or(600.0);
-                DecodedGlyph {
+                let width_units = font.widths[usize::from(byte)].ok_or_else(|| {
+                    let message = format!(
+                        "text is shown whose advance width is not known: {}",
+                        font.unknown_width
+                    );
+                    name_the_font(&font.name, PdfError::Unsupported(message))
+                })?;
+                Ok(DecodedGlyph {
                     text: decode_simple_byte(font, byte),
                     width_units,
                     byte_start: byte_index,
@@ -189,9 +262,9 @@ pub(crate) fn decode_font_glyphs(font: &LoadedFont, bytes: &[u8]) -> PdfResult<V
                     // Simple-font codes are always single-byte, so the raw
                     // code alone decides whether `Tw` applies (9.3.3).
                     applies_word_spacing: byte == 0x20,
-                }
+                })
             })
-            .collect()),
+            .collect(),
         LoadedFont::Composite(font) => decode_composite_glyphs(font, bytes),
         LoadedFont::Refused(error) => Err(error.clone()),
     }
@@ -496,11 +569,11 @@ mod tests {
 
     use super::{
         CompositeFont, DecodedGlyph, LoadedFont, SimpleFont, decode_composite_glyphs,
-        decode_font_glyphs,
+        decode_font_glyphs, load_single_font,
     };
     use crate::font::cmap::CompositeEncoding;
     use crate::font::encoding::{SimpleEncoding, SimpleEncodingBase};
-    use pdf_objects::{PdfFile, PdfValue, XrefForm};
+    use pdf_objects::{PdfDictionary, PdfFile, PdfValue, XrefForm};
 
     fn empty_composite(encoding: CompositeEncoding) -> CompositeFont {
         CompositeFont {
@@ -516,8 +589,9 @@ mod tests {
 
     fn simple_font(differences: BTreeMap<u8, String>) -> SimpleFont {
         SimpleFont {
-            widths: vec![278.0; 256],
-            first_char: 0,
+            name: String::new(),
+            widths: vec![Some(278.0); 256],
+            unknown_width: "",
             unicode_map: BTreeMap::new(),
             encoding: SimpleEncoding {
                 base: SimpleEncodingBase::WinAnsi,
@@ -722,6 +796,68 @@ mod tests {
             "SMP must skip ToUnicode"
         );
         assert_eq!(glyph_text(&glyphs[1]), "Z", "BMP must use ToUnicode");
+    }
+
+    fn widths_of(font: &[(&str, PdfValue)], descriptor: &[(&str, PdfValue)]) -> Vec<Option<f64>> {
+        let dictionary = |entries: &[(&str, PdfValue)]| -> PdfDictionary {
+            entries
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.clone()))
+                .collect()
+        };
+        let file = PdfFile {
+            version: "1.7".to_string(),
+            objects: BTreeMap::new(),
+            trailer: BTreeMap::new(),
+            max_object_number: 0,
+            xref_form: XrefForm::Classic,
+        };
+        let mut font = dictionary(font);
+        for (key, name) in [("Subtype", "Type1"), ("BaseFont", "Helvetica")] {
+            font.insert(key.to_string(), PdfValue::Name(name.to_string()));
+        }
+        let descriptor = PdfValue::Dictionary(dictionary(descriptor));
+        font.insert("FontDescriptor".to_string(), descriptor);
+        match load_single_font(&file, &font) {
+            Ok(LoadedFont::Simple(font)) => font.widths,
+            other => panic!("not a simple font: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_widths_array_answers_only_for_the_codes_it_covers() {
+        use PdfValue::{Array, Integer, Name, Null};
+        let array = || Array(vec![Integer(100), Null, Integer(300), Integer(400)]);
+        // Codes 65 to 67, and an element too many.
+        let codes = [
+            ("Widths", array()),
+            ("FirstChar", Integer(65)),
+            ("LastChar", Integer(67)),
+        ];
+        let widths = widths_of(&codes, &[]);
+        assert_eq!(
+            widths[64..70],
+            [Some(0.0), Some(100.0), None, Some(300.0), None, Some(0.0)]
+        );
+        // The element too many says what /MissingWidth says.
+        let widths = widths_of(&codes, &[("MissingWidth", Integer(400))]);
+        assert_eq!(widths[67..70], [Some(300.0), Some(400.0), Some(400.0)]);
+
+        let name = || Name("x".to_string());
+        // Unreadable bounds leave every code open, an unreadable
+        // /MissingWidth the codes outside the array.
+        for key in ["FirstChar", "LastChar"] {
+            let widths = widths_of(&[("Widths", array()), (key, name())], &[]);
+            assert!(widths.iter().all(Option::is_none), "{key}");
+        }
+        let widths = widths_of(&codes[..2], &[("MissingWidth", name())]);
+        assert_eq!(widths[64..66], [None, Some(100.0)]);
+        // An empty array is not read alike by the renderers, something that
+        // is no array counts as no /Widths, and an embedded program rules the
+        // AFM out.
+        assert_eq!(widths_of(&[("Widths", Array(vec![]))], &[])[65], None);
+        assert_eq!(widths_of(&[("Widths", name())], &[])[65], Some(667.0));
+        assert_eq!(widths_of(&[], &[("FontFile3", name())])[65], None);
     }
 
     #[test]

@@ -121,7 +121,7 @@ The value of a **signature field**'s `/V`: the dictionary holding the signature 
 An interactive form field whose effective `/FT` is `/Sig`, reached from the catalog's `/AcroForm /Fields` and possibly nested under parent fields. `/FT` is inheritable through `/Parent`, so a terminal signature field may carry no `/FT` of its own. The field may be *merged* with its widget annotation into one dictionary or *split* from it through `/Kids`. A field with no `/V` has never been signed and protects nothing. The engine walks these in `crates/pdf_objects/src/signatures.rs`; see `04-object-model.md §6`.
 
 ### Simple font (Type1, TrueType)
-A font that uses one byte per glyph code. Width data comes from the `Widths` array indexed by `code - FirstChar`. This engine decodes simple font text as ASCII; non-ASCII codes without a `ToUnicode` map produce replacement characters.
+A font that uses one byte per glyph code. Width data comes from the `Widths` array indexed by `code - FirstChar`, or from the built-in AFM table for a standard 14 font without one. See `06-text-system.md §1`.
 
 ### Stream
 A PDF object consisting of a dictionary followed by a sequence of bytes (possibly compressed). Streams are used for page content, images, fonts, and the xref table itself. Represented as **`PdfStream`** in the codebase. See `02-pdf-primer.md §3`.
@@ -154,7 +154,7 @@ A dictionary at the end of each PDF revision that provides the root entries: `/R
 The coordinate system in which a page's content stream is written. Origin is conventionally at the bottom-left; y increases upward. All drawing operators express coordinates in user space. Units are points (1 point = 1/72 inch). See `05-graphics-state.md §1`.
 
 ### Width units
-Glyph advance width expressed in 1/1000 em (text units). Looked up from the font's `Widths` array (simple fonts) or `DW`/`W` entries (composite fonts). Used to advance the **text matrix** after each glyph and to compute kern compensation during redaction.
+Glyph advance width expressed in 1/1000 em (text units). Looked up from the font's `Widths` array or the AFM table of the standard 14 fonts (simple fonts), or `DW`/`W` entries (composite fonts). Used to advance the **text matrix** after each glyph and to compute kern compensation during redaction.
 
 ### XObject
 A self-contained reusable content unit referenced by name and invoked with the `Do` operator. Two subtypes are relevant: **Image XObject** (raster pixels) and **Form XObject** (arbitrary operators). See `02-pdf-primer.md §13`.

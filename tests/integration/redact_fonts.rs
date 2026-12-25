@@ -135,6 +135,128 @@ fn stream(entries: &str, data: &str) -> String {
     )
 }
 
+#[test]
+fn standard_fonts_without_widths_are_laid_out_by_the_afm() {
+    let original = fixture("std14-no-widths.pdf");
+    // "Will pay " in the other faces.
+    const HELVETICA_BOLD: &[f64] = &[
+        944.0, 278.0, 278.0, 278.0, 278.0, 611.0, 556.0, 556.0, 278.0,
+    ];
+    const TIMES_ROMAN: &[f64] = &[
+        944.0, 278.0, 278.0, 278.0, 250.0, 500.0, 444.0, 500.0, 250.0,
+    ];
+    const TIMES_BOLD: &[f64] = &[
+        1000.0, 278.0, 278.0, 278.0, 250.0, 556.0, 500.0, 500.0, 250.0,
+    ];
+    const TIMES_ITALIC: &[f64] = &[
+        833.0, 278.0, 278.0, 278.0, 250.0, 500.0, 500.0, 444.0, 250.0,
+    ];
+    const TIMES_BOLD_ITALIC: &[f64] = &[
+        889.0, 278.0, 278.0, 278.0, 250.0, 500.0, 500.0, 444.0, 250.0,
+    ];
+    const COURIER: &[f64] = &[600.0; 9];
+    let lines = [
+        Line::new(0, "Nora", WILL_PAY, NORA),
+        Line::new(1, "Otto", HELVETICA_BOLD, &[778.0, 333.0, 333.0, 611.0]),
+        Line::new(2, "Ivan", TIMES_ROMAN, &[333.0, 500.0, 444.0, 500.0]),
+        Line::new(3, "Lena", TIMES_BOLD, &[667.0, 444.0, 556.0, 500.0]),
+        Line::new(4, "Milo", TIMES_ITALIC, &[833.0, 278.0, 278.0, 500.0]),
+        Line::new(5, "Vera", TIMES_BOLD_ITALIC, &[667.0, 444.0, 389.0, 500.0]),
+        Line::new(6, "Hugo", COURIER, &[600.0; 4]),
+        // The aliases Arial,Bold, TimesNewRomanPSMT and CourierNew.
+        Line::new(7, "Rita", HELVETICA_BOLD, &[722.0, 278.0, 333.0, 556.0]),
+        Line::new(8, "Emil", TIMES_ROMAN, &[611.0, 778.0, 278.0, 278.0]),
+        Line::new(9, "Jana", COURIER, &[600.0; 4]),
+    ];
+    for line in &lines {
+        let mut neighbours = vec!["Will pay", "in May"];
+        neighbours.extend(lines.iter().map(|other| other.word));
+        neighbours.retain(|neighbour| *neighbour != line.word);
+        line.check(&original, &neighbours);
+    }
+}
+
+#[test]
+fn symbolic_standard_fonts_have_their_own_widths() {
+    let original = page_with(
+        "/Font << /F1 5 0 R /F2 6 0 R >>",
+        &["/F1 (abgd lmnop xyz)", "/F2 (1234 5678 ABC)"],
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>",
+        ],
+    );
+    // Symbol: alpha beta gamma delta space, lambda mu nu omicron pi.
+    Line::new(
+        0,
+        "lmnop",
+        &[631.0, 549.0, 411.0, 494.0, 250.0],
+        &[549.0, 576.0, 521.0, 549.0, 549.0],
+    )
+    .check(&original, &["abgd", "xyz", "1234 5678 ABC"]);
+    // ZapfDingbats: a17 a18 a19 a20 space, a21 a22 a23 a24.
+    Line::new(
+        1,
+        "5678",
+        &[945.0, 974.0, 755.0, 846.0, 278.0],
+        &[762.0, 761.0, 571.0, 677.0],
+    )
+    .check(&original, &["1234", "ABC", "abgd lmnop xyz"]);
+}
+
+#[test]
+fn the_afm_is_read_through_the_fonts_encoding() {
+    let original = fixture("std14-encodings.pdf");
+    // /Differences put `i` at 0x40 and `a` at 0x23.
+    Line::new(0, "Nora", WILL_PAY, NORA).check(&original, &["Will pay", "Ivan"]);
+    // MacRomanEncoding 0x8E is eacute.
+    Line::new(1, "Ivan", &[556.0, 556.0, 278.0], IVAN).check(&original, &["Nora"]);
+
+    // Without /Encoding, 0x27 is quoteright (222), not quotesingle (191).
+    let original = page_with(
+        "/Font << /F1 5 0 R >>",
+        &["/F1 ('''' Otto in May)"],
+        &["<< /Type /Font /Subtype /TrueType /BaseFont /Arial >>"],
+    );
+    Line::new(
+        0,
+        "Otto",
+        &[222.0, 222.0, 222.0, 222.0, 278.0],
+        &[778.0, 278.0, 278.0, 556.0],
+    )
+    .check(&original, &["in May"]);
+}
+
+#[test]
+fn a_code_outside_the_widths_array_has_the_missing_width() {
+    let original = fixture("widths-missing-width.pdf");
+    // /FirstChar 65: the space is /MissingWidth 278.
+    Line::new(0, "Nora", WILL_PAY, NORA).check(&original, &["Will pay", "Otto"]);
+    // /LastChar 109 (`m`): `p`, `y`, `t` and `o` are /MissingWidth 500.
+    Line::new(
+        1,
+        "Otto",
+        &[
+            944.0, 222.0, 222.0, 222.0, 278.0, 500.0, 556.0, 500.0, 278.0,
+        ],
+        &[778.0, 500.0, 500.0, 500.0],
+    )
+    .check(&original, &["Will pay", "Nora"]);
+
+    // No descriptor: `space` to `@` are 0 wide, also in a standard font.
+    // Every other code of this font is 500.
+    let widths = ["500"; 58].join(" ");
+    let original = page_with(
+        "/Font << /F1 5 0 R >>",
+        &["/F1 (Will pay Ivan in May)"],
+        &[&format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding \
+             /FirstChar 65 /LastChar 122 /Widths [{widths}] >>"
+        )],
+    );
+    Line::new(0, "Ivan", &[500.0; 7], &[500.0; 4]).check(&original, &["Will pay", "in May"]);
+}
+
 /// The message with which a page is refused by extraction, search and apply
 /// alike.
 fn refusal(original: &[u8]) -> String {
@@ -152,6 +274,64 @@ fn refusal(original: &[u8]) -> String {
     match extract {
         PdfError::Unsupported(message) => message,
         other => panic!("expected an Unsupported error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_width_that_cannot_be_known_is_refused_where_it_is_shown() {
+    let refused = |font: &str, shown: &str| {
+        refusal(&page_with(
+            "/Font << /F1 5 0 R >>",
+            &[&format!("/F1 {shown}")],
+            &[
+                font,
+                "<< /Type /FontDescriptor /FontName /ABCDEF+DemoSans /FontFile3 7 0 R >>",
+                &stream("/Subtype /Type1C", "not a font program"),
+            ],
+        ))
+    };
+    for (font, shown, says) in [
+        // A null and a name in /Widths.
+        (
+            "/BaseFont /Helvetica /FirstChar 78 /Widths [722 null]",
+            "(NO)",
+            ["font Helvetica", "/Widths"],
+        ),
+        (
+            "/BaseFont /Helvetica /FirstChar 78 /Widths [722 /x]",
+            "(NO)",
+            ["font Helvetica", "/Widths"],
+        ),
+        (
+            "/BaseFont /ABCDEF+DemoSans /FontDescriptor 6 0 R",
+            "(Nora)",
+            ["font ABCDEF+DemoSans", "embeds"],
+        ),
+        // A program embedded under a standard name rules the AFM out too.
+        (
+            "/BaseFont /Helvetica /FontDescriptor 6 0 R",
+            "(Nora)",
+            ["font Helvetica", "embeds"],
+        ),
+        (
+            "/BaseFont /DemoSans",
+            "(Nora)",
+            ["font DemoSans", "standard 14"],
+        ),
+        // A tab: 278 wide in Ghostscript, 0 in poppler and pdf.js.
+        (
+            "/BaseFont /Helvetica",
+            "(No\\tra)",
+            ["font Helvetica", "no such glyph"],
+        ),
+    ] {
+        let message = refused(
+            &format!("<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding {font} >>"),
+            shown,
+        );
+        for part in says {
+            assert!(message.contains(part), "{font}: {message}");
+        }
     }
 }
 

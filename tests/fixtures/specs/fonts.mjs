@@ -5,6 +5,12 @@
 // pages whose text the oracles of tests/differential read otherwise on
 // purpose, are built in tests/integration/redact_fonts.rs instead.
 //
+// - std14-no-widths.pdf: one line in each Latin standard font and in three
+//   aliases, no /Widths anywhere.
+// - std14-encodings.pdf: Helvetica without /Widths under /Differences and
+//   under MacRomanEncoding.
+// - widths-missing-width.pdf: codes outside /FirstChar../LastChar, below it on
+//   the first line and above it on the second, with /MissingWidth.
 // - fonts-unused.pdf: a Type3 font, an embedded and an unknown font without
 //   /Widths, none of them used. The text is in an MMType1 font whose /Widths
 //   hold a null for a code that is not shown.
@@ -13,6 +19,19 @@
 // - tounicode-layouts.pdf: one ToUnicode CMap per page, each laid out in
 //   another legal way: all on one line, CR line ends, an array split over
 //   lines, a ligature written as a range, /ToUnicode given as a name.
+
+const LATIN_FONTS = [
+  ["/Helvetica", "Nora"],
+  ["/Helvetica-BoldOblique", "Otto"],
+  ["/Times-Roman", "Ivan"],
+  ["/Times-Bold", "Lena"],
+  ["/Times-Italic", "Milo"],
+  ["/Times-BoldItalic", "Vera"],
+  ["/Courier-Bold", "Hugo"],
+  ["/Arial,Bold", "Rita"],
+  ["/TimesNewRomanPSMT", "Emil"],
+  ["/CourierNew", "Jana"],
+];
 
 // Helvetica, 32 to 126, from the AFM file.
 const HELVETICA = [
@@ -75,6 +94,64 @@ export default function ({ writeFixture, basePageObjects, pdfString }) {
     });
   const fontsOf = (count, firstId = 20) =>
     Object.fromEntries(Array.from({ length: count }, (_, i) => [`F${i + 1}`, { ref: [firstId + i, 0] }]));
+
+  write(
+    "std14-no-widths.pdf",
+    [
+      {
+        resources: { Font: fontsOf(LATIN_FONTS.length) },
+        content: lineContent(LATIN_FONTS.map(([, who], i) => [`F${i + 1}`, pdfString(`Will pay ${who} in May`)])),
+      },
+    ],
+    LATIN_FONTS.map(([baseFont], i) => ({ id: 20 + i, value: font(baseFont) })),
+  );
+
+  write(
+    "std14-encodings.pdf",
+    [
+      {
+        resources: { Font: fontsOf(2) },
+        content: lineContent([
+          ["F1", "(W@ll p#y Nora @n May)"],
+          ["F2", "(\\216\\216 Ivan in May)"],
+        ]),
+      },
+    ],
+    [
+      {
+        id: 20,
+        value: font("/Helvetica", {
+          Encoding: { Type: "/Encoding", BaseEncoding: "/WinAnsiEncoding", Differences: [35, "/a", 64, "/i"] },
+        }),
+      },
+      { id: 21, value: font("/Helvetica", { Encoding: "/MacRomanEncoding" }) },
+    ],
+  );
+
+  write(
+    "widths-missing-width.pdf",
+    [
+      {
+        resources: { Font: fontsOf(2) },
+        content: lineContent([
+          ["F1", "(Will pay Nora in May)"],
+          ["F2", "(Will pay Otto in May)"],
+        ]),
+      },
+    ],
+    [
+      {
+        id: 20,
+        value: font("/Helvetica", { ...helveticaWidths(65, 122), FontDescriptor: { ref: [30, 0] } }),
+      },
+      {
+        id: 21,
+        value: font("/Helvetica", { ...helveticaWidths(32, 109), FontDescriptor: { ref: [31, 0] } }),
+      },
+      { id: 30, value: descriptor("/Helvetica", { MissingWidth: 278 }) },
+      { id: 31, value: descriptor("/Helvetica", { MissingWidth: 500 }) },
+    ],
+  );
 
   const oneNull = helveticaWidths(32, 126);
   oneNull.Widths["Z".charCodeAt(0) - 32] = null;
