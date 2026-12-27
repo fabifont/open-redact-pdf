@@ -133,6 +133,17 @@ export default function ({ writeFixture }) {
     text(60, 60, "Paid in March"),
   ]);
 
+  // LOD as holes in a panel with round corners, all in one path.
+  page("vector-knocked-out.pdf", [
+    "0.2 0.2 0.6 rg",
+    "50 190 m 340 190 l 345.523 190 350 194.477 350 200 c",
+    "350 230 l 350 235.523 345.523 240 340 240 c",
+    "50 240 l 44.477 240 40 235.523 40 230 c",
+    "40 200 l 40 194.477 44.477 190 50 190 c h",
+    `${letters(60, 200)} f*`,
+    `0 g ${text(60, 60, "Paid in March")}`,
+  ]);
+
   // A column of names on a background drawn as one line 200 points wide.
   page("vector-thick-line.pdf", [
     "0.9 G 200 w 40 150 m 360 150 l S",

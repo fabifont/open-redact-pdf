@@ -18,6 +18,10 @@ use pdf_targets::NormalizedPageTarget;
 /// of the target could still tell which letter it was.
 const WHOLE_SHAPE_SHARE: f64 = 0.25;
 
+/// From this share of the shape around it on, a hole makes that shape a frame
+/// and is no letter. Then only what targets cover of the frame counts.
+const FRAME_SHARE: f64 = 0.75;
+
 /// What a target leaves of the width of a thick line is kept from this many
 /// points on.
 const NARROWEST_BAND: f64 = 0.5;
@@ -639,9 +643,10 @@ impl PaintJob<'_> {
         if fills {
             let mut painted = subpaths.clone();
             if fill_met {
-                let whole = outcome.whole_shapes(&subpaths, &in_fill, matrix, &near, |subpath| {
-                    subpath.is_rectangle()
-                });
+                let whole =
+                    outcome.whole_shapes(&subpaths, &in_fill, matrix, &near, true, |subpath| {
+                        subpath.is_rectangle()
+                    });
                 painted.clear();
                 for (index, whole) in whole.into_iter().enumerate() {
                     if !whole {
@@ -652,9 +657,11 @@ impl PaintJob<'_> {
             outcome.write_path(&painted, if even_odd { "f*" } else { "f" });
         }
         if strokes {
-            let whole = outcome.whole_shapes(&subpaths, &in_stroke, matrix, &near, |subpath| {
-                subpath.segments.len() == 1 || Subpath::upright_sides(&subpath.outline()).is_some()
-            });
+            let whole =
+                outcome.whole_shapes(&subpaths, &in_stroke, matrix, &near, false, |subpath| {
+                    subpath.segments.len() == 1
+                        || Subpath::upright_sides(&subpath.outline()).is_some()
+                });
             let mut kept = Vec::new();
             let mut pieces = Vec::new();
             for (index, subpath) in subpaths.iter().enumerate() {
@@ -819,6 +826,7 @@ impl Outcome {
         met: &[bool],
         matrix: Matrix,
         targets: &[Quad],
+        fills: bool,
         is_plain: impl Fn(&Subpath) -> bool,
     ) -> Vec<bool> {
         let boxes: Vec<Option<Rect>> = subpaths
@@ -832,6 +840,8 @@ impl Outcome {
                 && inner.max_x() <= outer.max_x() + slack
                 && inner.max_y() <= outer.max_y() + slack
         };
+        let area = |shape: &Rect| shape.width * shape.height;
+        let mut shares: Vec<Option<f64>> = vec![None; subpaths.len()];
         let mut whole = vec![false; subpaths.len()];
         for (index, inner) in boxes.iter().enumerate() {
             let Some(inner) = inner.filter(|_| met[index] && !whole[index]) else {
@@ -840,18 +850,53 @@ impl Outcome {
             if is_plain(&subpaths[index]) {
                 continue;
             }
-            let mut outer = inner;
-            for (candidate, subpath) in boxes.iter().zip(subpaths) {
-                if let Some(candidate) = candidate {
-                    if holds(candidate, &outer) && !is_plain(subpath) {
-                        outer = *candidate;
+            // The largest shape around it, itself included, that targets
+            // cover enough of: a letter with its hole, but not the panel
+            // the letter is a hole in.
+            let mut outer: Option<Rect> = None;
+            for (candidate, around) in boxes.iter().enumerate() {
+                let Some(around) = around.filter(|around| holds(around, &inner)) else {
+                    continue;
+                };
+                if outer.is_some_and(|outer| area(&outer) >= area(&around))
+                    || is_plain(&subpaths[candidate])
+                {
+                    continue;
+                }
+                let share = *shares[candidate].get_or_insert_with(|| {
+                    let is_hole_of_frame = fills
+                        && boxes.iter().zip(subpaths).any(|(frame, subpath)| {
+                            frame.is_some_and(|frame| {
+                                area(&frame) > area(&around)
+                                    && area(&around) > FRAME_SHARE * area(&frame)
+                                    && holds(&frame, &around)
+                                    && !is_plain(subpath)
+                            })
+                        });
+                    if is_hole_of_frame {
+                        return 0.0;
                     }
+                    around.to_quad().transform(matrix).covered_fraction(targets)
+                });
+                if share >= WHOLE_SHAPE_SHARE {
+                    outer = Some(around);
                 }
             }
-            let covered = outer.to_quad().transform(matrix).covered_fraction(targets);
-            if covered < WHOLE_SHAPE_SHARE {
+            let Some(mut outer) = outer else {
                 continue;
+            };
+            // Without its hole a shape is painted there. When the hole takes up
+            // much of it that could hide what showed through, so the two go
+            // together.
+            while let Some(around) = boxes.iter().flatten().find(|around| {
+                area(around) > area(&outer)
+                    && area(&outer) >= WHOLE_SHAPE_SHARE * area(around)
+                    && fills
+                    && holds(around, &outer)
+            }) {
+                outer = *around;
             }
+            let covered = outer.to_quad().transform(matrix).covered_fraction(targets);
             self.reaches_outside |= covered < 1.0 - 1e-6;
             for (whole, inner) in whole.iter_mut().zip(&boxes) {
                 *whole |= inner.is_some_and(|inner| holds(&outer, &inner));

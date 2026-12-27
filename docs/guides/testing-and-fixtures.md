@@ -36,7 +36,7 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 - **rotated-text.pdf** — text turned a quarter by its text matrix (`Tm`), on an unrotated page
 - **vector-heavy.pdf** — path painting and vector bounds
 - **vector-vy-curves.pdf** — `v`/`y` Bezier shorthand coverage
-- **vector-header-cells.pdf**, **vector-table-grid.pdf**, **vector-rounded-panel.pdf**, **vector-opaque-cover.pdf**, **vector-scaled-stroke.pdf**, **vector-dashed-rule.pdf**, **vector-outlined-text.pdf**, **vector-hairline.pdf**, **vector-thick-line.pdf**: paths that are cut where a target meets them. **vector-form-line-width.pdf**: a Form that strokes with the line width of its page. Described in `tests/fixtures/specs/vector.mjs`, tested in `tests/integration/redact_vector.rs`
+- **vector-header-cells.pdf**, **vector-table-grid.pdf**, **vector-rounded-panel.pdf**, **vector-opaque-cover.pdf**, **vector-scaled-stroke.pdf**, **vector-dashed-rule.pdf**, **vector-outlined-text.pdf**, **vector-hairline.pdf**, **vector-thick-line.pdf**, **vector-knocked-out.pdf**: paths that are cut where a target meets them. **vector-form-line-width.pdf**: a Form that strokes with the line width of its page. Described in `tests/fixtures/specs/vector.mjs`, tested in `tests/integration/redact_vector.rs`
 - **image-xobject.pdf** — Image XObject invocation redaction at the full-cover level; partial masking is covered by the in-test builders described below
 - **inline-image.pdf** — inline `BI`/`ID`/`EI` + `BDC` with dictionary operand
 - **annotations.pdf** — annotation dict removal

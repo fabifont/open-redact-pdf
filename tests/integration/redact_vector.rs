@@ -931,6 +931,92 @@ fn a_signature_of_no_width_leaves_no_point_in_the_target() {
 }
 
 #[test]
+fn a_letter_knocked_out_of_a_panel_goes_as_a_whole() {
+    // The O is a hole from x 80 to 106 and y 200 to 230, and the target covers
+    // 22 of its 30 points. The panel is far larger.
+    let (report, saved) = apply(
+        &fixture("vector-knocked-out.pdf"),
+        vec![rect(0, 79.0, 204.0, 28.0, 22.0)],
+    );
+    assert_eq!(report.path_paints_removed, 1);
+    assert_eq!(report.warnings.len(), 1);
+    // The panel gets the target as a hole, and the L and the D follow whole:
+    // two outlines before, the L and the D with its counter behind.
+    assert_draws(
+        &saved,
+        "40 200 l
+         40 194.477 44.477 190 50 190 c
+         h
+         78.999 203.999 m
+         78.999 226.001 l
+         107.001 226.001 l
+         107.001 203.999 l
+         h
+         60 200 m
+         76 200 l
+         76 204 l
+         64 204 l
+         64 230 l
+         60 230 l
+         h
+         110 200 m",
+    );
+}
+
+#[test]
+fn a_shape_is_not_filled_when_its_hole_goes() {
+    // A frame with round corners. The target covers a part of the edge of its
+    // hole and more than a quarter of the hole, but less of the frame: with
+    // the hole alone gone the frame would be a solid block.
+    let round = |x: f64, y: f64, width: f64, height: f64| {
+        let (right, top) = (x + width, y + height);
+        format!(
+            "{} {y} m {right} {y} {right} {y} {right} {} c {right} {top} l {x} {top} l {x} {y} l h",
+            right - 4.0,
+            y + 4.0
+        )
+    };
+    let frame = format!(
+        "{} {} f*",
+        round(100.0, 100.0, 60.0, 60.0),
+        round(110.0, 110.0, 40.0, 40.0)
+    );
+    let (report, saved) = apply(
+        &page(&frame, "", &[]),
+        vec![rect(0, 109.0, 120.0, 30.0, 20.0)],
+    );
+    assert_eq!(report.path_paints_removed, 1);
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(drawing(&saved), "");
+
+    // The thin border of a cell is no letter. The target covers 78 * 18 of
+    // the 198 * 28 inside, and 79 * 18 of the 200 * 30 with the border, which
+    // is less than a quarter: only its left side goes.
+    let border = format!(
+        "{} {} f*",
+        round(100.0, 100.0, 200.0, 30.0),
+        round(101.0, 101.0, 198.0, 28.0)
+    );
+    let (report, saved) = apply(
+        &page(&border, "", &[]),
+        vec![rect(0, 95.0, 106.0, 84.0, 18.0)],
+    );
+    assert_eq!(report.path_paints_removed, 1);
+    assert_eq!(report.warnings, [""; 0]);
+    assert_draws(&saved, "296 100 m\n300 100 300 100 300 104 c");
+    assert_draws(&saved, "295 101 m\n299 101 299 101 299 105 c");
+
+    // In a square tile a shape of that size is judged by itself.
+    let tile = format!("100 100 50 50 re {} f*", round(103.0, 103.0, 44.0, 44.0));
+    let (report, saved) = apply(
+        &page(&tile, "", &[]),
+        vec![rect(0, 102.0, 115.0, 30.0, 20.0)],
+    );
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(drawing(&saved), "");
+}
+
+#[test]
 fn a_column_of_targets_on_one_thick_line_leaves_a_band_between_two() {
     let targets = (0..13).map(|row| rect(0, 60.0, 57.0 + 14.0 * f64::from(row), 30.0, 11.0));
     let redacted = assert_redacted(
