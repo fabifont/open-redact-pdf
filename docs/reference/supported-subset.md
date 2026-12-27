@@ -28,7 +28,7 @@ This project intentionally targets a narrow, explicit MVP.
 - Clipping path operators (`W`, `W*`)
 - Color operators for device and general color spaces (`rg`/`RG`, `g`/`G`, `k`/`K`, `cs`/`CS`, `sc`/`SC`, `scn`/`SCN`)
 - Paths of lines, rectangles and curves (`m`, `l`, `c`, `v`, `y`, `re`, `h`), filled by either rule, stroked and dashed: a target is cut out of them exactly, whatever the matrix and line width
-- Marked-content operators as safe pass-through (`BMC`, `BDC`, `EMC`, `MP`, `DP`)
+- Marked-content operators (`BMC`, `BDC`, `EMC`, `MP`, `DP`). Marked content and structure elements lose `/ActualText`, `/Alt`, `/E` and `/Phoneme` when something in them was removed
 - Compatibility sections (`BX` / `EX`) — recognized operators inside the section are processed normally, and unrecognized operators are passed through per PDF § 7.8.2 instead of rejecting the page
 - ExtGState font entries (fonts set via `gs` operator). Text shown with an entry whose font cannot be loaded is refused
 - Image XObject invocation detection
@@ -49,8 +49,9 @@ This project intentionally targets a narrow, explicit MVP.
 - `overlayText` support for `redact` mode — labels are stamped in the orientation of one concrete target quad using Helvetica sized from exact WinAnsi advances and AFM-derived vertical ink metrics, with contrast-aware black or white text color against the fill. Every target can also carry its own `label`, which takes precedence over `overlayText`; labels are clipped to that concrete quad when even the smallest allowed size overflows, and each clipped label is listed in `overlayLabelsClipped` / `overlay_labels_clipped`. Quad groups use their largest non-degenerate parallelogram member; a labelled target without such a member is rejected explicitly
 - Overlay label text limited to `WinAnsiEncoding` (Windows-1252), matching the Helvetica overlay font's `/Encoding /WinAnsiEncoding`
 - Digital signature detection and removal. Every apply scans the document's signature structures first: the `/AcroForm` field tree walked through `/Kids` with `/FT` inherited from `/Parent`, plus the catalog's `/Perms /DocMDP`, `/Perms /UR3` and `/DSS`. A document carrying at least one *signed* structure is refused with `Unsupported` before anything is modified. `allowInvalidatingSignatures` / `allow_invalidating_signatures` opts in to removing them instead, and what was removed comes back in `signaturesRemoved` / `signatures_removed`. The same scan is readable without applying anything through `signatures()` / `getSignatures`, which is the recommended pre-check. A document is signed, and therefore refused, exactly when an effective `/FT /Sig` field has a `/V` that resolves to a dictionary with a present, non-zero `/Contents`, or with a `/ByteRange` that is malformed (not four non-negative integers with `b > 0` and `c > b`); or when catalog `/Perms /DocMDP` or `/UR3` resolves to a dictionary carrying a `/ByteRange`. `/SigFlags` is evidence only and never the trigger
-- Metadata stripping for supported document layouts
-- Attachment stripping for supported embedded-file layouts
+- Metadata stripping: `/Info`, every XMP stream and the document's `/PieceInfo`
+- Attachment stripping: the `/EmbeddedFiles` name tree, `/Collection` and `/AF` lists. A file that a file attachment annotation on an untouched page also uses stays
+- Navigation stripping (`stripNavigation`): the outline, named destinations, page labels and the information about article threads, with links by name rewritten to their destination
 
 ## Explicitly unsupported or incomplete
 
@@ -66,6 +67,7 @@ This project intentionally targets a narrow, explicit MVP.
 - Incremental update of a signed document, which is the only shape in which a signature could have been preserved. The writer is a full-save rewrite; see the failure model below
 - A target that removes something from a Form XObject that draws itself is rejected explicitly.
 - Redaction targets that intersect an Image XObject invoked inside a Form XObject are rejected explicitly. Page-level Image XObjects retain the documented full-removal and partial-mask behavior; nested Form resources do not yet support the copy-on-write rewrite required to remove the recoverable original raster bytes
+- Text in the cell of a tiling pattern that a path, a line, a letter or a stencil is painted with under a target, and text in a soft mask that lies under one, on the page or in any Form it draws. The error names the pattern or the graphics state
 - Form redaction deeper than `MAX_FORM_REDACTION_DEPTH = 8` is rejected explicitly
 - Bidirectional reordering. Line clustering is angle-agnostic, but within a line the reading model is "advance direction, start to end", so a right-to-left script comes back in logical-position order rather than in bidi display order
 - Text in a Type3 font. A page is refused when it shows text with one, not when its resources merely name one; the same goes for every font named below

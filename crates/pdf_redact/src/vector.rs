@@ -5,6 +5,9 @@
 
 mod cut;
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
 use crate::content::{matrix_from_operands, operand_number};
 use crate::other_text::{PaintSource, paint_source_contains_text};
 use cut::{Blade, Pen, Segment, Stroke, bounds};
@@ -47,9 +50,9 @@ pub(crate) fn neutralize_vector_operations(
 
 /// `resources` are those of the content stream `operations` came from.
 ///
-/// The stream starts with the default line width, pen, colours and no soft
-/// mask. [`neutralize_vector_operations_in_state`] takes the ones a Form
-/// inherits from the place it is drawn at.
+/// The stream starts with the default line width, pen and colours.
+/// [`neutralize_vector_operations_in_state`] takes the ones a Form inherits
+/// from the place it is drawn at.
 pub(crate) fn neutralize_vector_operations_with_ctm(
     file: &PdfFile,
     resources: &PdfDictionary,
@@ -85,6 +88,7 @@ pub(crate) fn neutralize_vector_operations_in_state<'a>(
         .flat_map(|target| target.quads.iter().copied())
         .collect();
     let mut walk = PaintWalk::new(state);
+    let textless = RefCell::default();
     let mut path = Path::default();
     let mut changed = 0usize;
     let mut reaches_outside = 0usize;
@@ -114,6 +118,7 @@ pub(crate) fn neutralize_vector_operations_in_state<'a>(
             operator: &operation.operator,
             page_transform,
             targets: &targets,
+            textless: &textless,
         };
         if let Some(outcome) = job.redact(&path)? {
             changed += usize::from(operation.operator != "n");
@@ -149,8 +154,8 @@ pub(crate) fn neutralize_vector_operations_in_state<'a>(
     Ok(changed)
 }
 
-/// Where a colour or a soft mask comes from: its name, and the resources to
-/// look the name up in, which inside a Form can be those of a caller.
+/// Where a pattern comes from: its name, and the resources to look the name
+/// up in, which inside a Form can be those of a caller.
 type Source<'a> = Option<(&'a PdfDictionary, String)>;
 
 /// The graphics state a path is painted in, as far as it decides what the
@@ -167,7 +172,6 @@ pub(crate) struct PaintState<'a> {
     dash: Option<(Vec<PdfValue>, f64)>,
     fill_pattern: Source<'a>,
     stroke_pattern: Source<'a>,
-    soft_mask: Source<'a>,
 }
 
 impl PaintState<'_> {
@@ -181,7 +185,6 @@ impl PaintState<'_> {
             dash: None,
             fill_pattern: None,
             stroke_pattern: None,
-            soft_mask: None,
         }
     }
 
@@ -263,11 +266,6 @@ impl<'a> PaintWalk<'a> {
                 }
                 if let Some([array, phase]) = entry("D").and_then(PdfValue::as_array) {
                     state.set_dash(file.resolve(array).ok(), file.resolve(phase).ok());
-                }
-                match entry("SMask") {
-                    Some(PdfValue::Dictionary(_)) => state.soft_mask = Some((resources, name)),
-                    Some(PdfValue::Name(_)) => state.soft_mask = None,
-                    _ => {}
                 }
             }
             _ => {}
@@ -508,6 +506,9 @@ struct PaintJob<'a> {
     operator: &'a str,
     page_transform: Matrix,
     targets: &'a [Quad],
+    /// The patterns found to show no text. Many paths can use one, and its
+    /// cell can be long.
+    textless: &'a RefCell<BTreeSet<(*const PdfDictionary, String)>>,
 }
 
 impl PaintJob<'_> {
@@ -699,10 +700,11 @@ impl PaintJob<'_> {
         Ok(Some(outcome))
     }
 
-    /// Fails when what is painted under a target shows text of its own, or
+    /// Fails when a pattern painted under a target shows text of its own, or
     /// cannot be checked for it: a cut would leave that text in the file.
+    /// The text of soft masks is looked at before any step changes the page,
+    /// see [`crate::other_text::refuse_text_behind_paint`].
     fn refuse_text(&self, fill_met: bool, stroke_met: bool) -> PdfResult<()> {
-        let mut sources = Vec::new();
         for (met, pattern) in [
             (fill_met, &self.state.fill_pattern),
             (stroke_met, &self.state.stroke_pattern),
@@ -710,29 +712,26 @@ impl PaintJob<'_> {
             let Some((resources, name)) = pattern.as_ref().filter(|_| met) else {
                 continue;
             };
+            let key = (std::ptr::from_ref(*resources), name.clone());
+            if self.textless.borrow().contains(&key) {
+                continue;
+            }
             let kind = named_resource(self.file, resources, "Pattern", name)
                 .and_then(|pattern| self.file.resolve(pattern.get("PatternType")?).ok())
                 .and_then(PdfValue::as_number);
             // A shading has no content stream.
-            if kind != Some(2.0) {
-                sources.push((resources, PaintSource::TilingPattern(name)));
-            }
-        }
-        if let Some((resources, name)) = self.state.soft_mask.as_ref() {
-            if fill_met || stroke_met {
-                sources.push((resources, PaintSource::SoftMask(name)));
-            }
-        }
-        for (resources, source) in sources {
-            if paint_source_contains_text(self.file, resources, source)? {
-                let what = match source {
-                    PaintSource::TilingPattern(name) => format!("tiling pattern /{name}"),
-                    PaintSource::SoftMask(name) => format!("soft mask of graphics state /{name}"),
-                };
+            if kind != Some(2.0)
+                && paint_source_contains_text(
+                    self.file,
+                    resources,
+                    PaintSource::TilingPattern(name),
+                )?
+            {
                 return Err(PdfError::Unsupported(format!(
-                    "{what} shows text under a redaction target"
+                    "tiling pattern /{name} shows text under a redaction target"
                 )));
             }
+            self.textless.borrow_mut().insert(key);
         }
         Ok(())
     }

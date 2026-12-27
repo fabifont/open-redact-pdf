@@ -74,6 +74,14 @@ export type RedactionPlan = {
   stripMetadata?: boolean;
   stripAttachments?: boolean;
   /**
+   * When `true`, remove the outline, named destinations, page labels and the
+   * information about article threads: text about the pages that can repeat
+   * what a page says. Links by name get their destination instead, so they
+   * still work. By default they stay, and the report has a warning when they
+   * quote removed text. The warning does not repeat the text.
+   */
+  stripNavigation?: boolean;
+  /**
    * When `true`, opt in to stripping Optional Content Group content that is
    * off in the default configuration. By default, documents whose catalog
    * declares hidden-by-default OCGs are rejected because hidden layers may

@@ -61,6 +61,7 @@ User-facing `RedactionPlan` values are converted to `NormalizedRedactionPlan` be
   - `remove_annotations` → `true`
   - `strip_metadata` → `false`
   - `strip_attachments` → `false`
+  - `strip_navigation` → `false`
   - `sanitize_hidden_ocgs` → `false`
 
 Normalization is the only place where input validation occurs. All downstream pipeline stages receive already-validated data.

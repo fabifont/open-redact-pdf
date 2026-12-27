@@ -66,8 +66,8 @@ This page documents the current known limitations of the engine, organized by su
   - Dashes with round or square caps can stick out by half the line width where a dashed line is cut close to a corner. Along a curve the dashes behind a cut can shift by the difference between two ways of measuring the curve, far less than a point.
   - Of a curved stroke slightly more than the target covers is lost, and of a thick curved line the parts beside the target too. A straight line that runs at an angle to the target is cut square to itself, so of a thick one the corners beside the target go as well.
   - Fill and stroke in one operator (`B`) are written as two once the path is cut. With transparency the overlap of the two then shows darker.
-  - Paint made of a tiling pattern or under a soft mask is refused over a target when it shows text or cannot be checked.
-  - Inside a Form, a line width, dash pattern, pattern colour or soft mask that comes from the caller is not seen.
+  - Paint made of a tiling pattern is refused over a target when the pattern shows text or cannot be checked; see the entry on patterns and soft masks below.
+  - Inside a Form, a line width, dash pattern or pattern colour that comes from the caller is not seen.
 - _(resolved)_ The `'` and `"` text operators hold the place of what they lose, like `Tj` and `TJ`. They are written out as `T*` and `TJ`, with `Tw` and `Tc` before them for `"`.
 - **The size of a gap stays readable:** `redact` and `erase` mode keep the line in place, so the total width of what went is in the file, as one number per run. The width of each letter can still be told when the page shows its letters with one operator each. `strip` mode keeps no width within an operator.
 - **A stray `Q` inside a Form in pdf.js:** pdf.js lets it restore what the page saved, unlike poppler and Ghostscript, and may draw text at another place than extraction reports. A target drawn over that place can miss the text.
@@ -87,6 +87,8 @@ This page documents the current known limitations of the engine, organized by su
 - **A form field keeps its value while another widget shows it:** a target on one of several widgets removes that widget only. The value in the field stays, with a warning.
 - **NoZoom annotations are tested at their `/Rect`:** a viewer that keeps their size on screen draws them larger on the page when it zooms out.
 - **Inline images can only be avoided, not redacted:** a `BI`/`ID`/`EI` run is captured whole and re-emitted verbatim, so a redaction elsewhere on the page leaves it intact (it used to be destroyed), and OCG sanitization carries it through the same way. But one that intersects a target refuses the apply under both fallback policies, because its samples live in the content stream rather than in an XObject, so neither partial masking nor invocation-level removal can reach them. Inside a Form XObject that has to be rewritten, `BI` is refused outright.
+- **Text in patterns and soft masks is refused, not edited:** a path, letter or stencil painted with a tiling pattern under a target is refused when any text is in the cell, even if none of it falls under the target. A mask is judged by where its glyphs are, whether or not anything is painted through them. One that cannot be read is refused on every page that sets it, wherever the target is, because nothing says where its text would be.
+- **Descriptions are removed by position, not by wording:** an `/Alt`, a comment or a field value outside the removed content can repeat the removed words. Only the outline, destination names, page labels and thread titles are compared with them, and a word of one or two letters is not. A mark beside the removed letters counts as outside too: when a word is split over two marks and only one loses letters, the `/ActualText` of the other can still spell the word.
 
 ### Digital signatures
 

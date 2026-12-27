@@ -65,6 +65,12 @@ pair = { lost = 2 }
 search = { lost = 2 }
 every = { lost = 1 }
 
+["navigation-text.pdf"]
+cause = "design: without stripNavigation links keep the name of their destination, and the apply warns; search asks for it"
+tight = { bytes = 1 }
+loose = { bytes = 1 }
+pair = { bytes = 1 }
+
 ["signed-approval.pdf"]
 cause = "design: the signature the plan consents to lose has a visible frame"
 tight = { graphics = 4 }
@@ -162,6 +168,5 @@ loose = { text_gs = 1 }
 search = { refused = 1, search_off = 1 }
 
 ["Buddy.pdf"]
-cause = "RC10, design: the description of a figure contains a word of the page"
-search = { navigation = 5 }
+cause = "design: the description of a figure contains a word of the page"
 every = { bytes = 1 }

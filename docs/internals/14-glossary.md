@@ -43,7 +43,7 @@ The final output coordinate system — pixels on a screen or dots on a printer. 
 Document Modification Detection and Prevention: the transform method of a certification signature, the one signature that declares which later changes are permitted. It appears as a `/Reference` entry with `/TransformMethod /DocMDP` inside the **signature dictionary**, and the certified document's catalog names that same dictionary from `/Perms /DocMDP`. Its `/TransformParams /P` is 1 (no changes allowed), 2 (form fill-in and signing) or 3 (also annotations), recorded by the scan as `doc_mdp_permissions`. Compare `/UR3`, the usage-rights entry that enables Reader features rather than restricting changes.
 
 ### Embedded file
-A file attached to a PDF document via the `Names/EmbeddedFiles` name tree. Embedded files exist outside the **content stream** and are invisible to content-stream redaction. The engine always removes them when `strip_attachments` is enabled.
+A file attached to a PDF document via the `Names/EmbeddedFiles` name tree. Embedded files exist outside the **content stream** and are invisible to content-stream redaction. `strip_attachments` removes them, except a file that an annotation on an untouched page also uses.
 
 ### Encoding (built-in)
 The `Encoding` table inside a font program rather than inside the PDF font dictionary. PDF 32000-1 § 9.6.6.2 makes it the base encoding of a simple font whose dictionary names none. This engine reads it for bare CFF programs embedded as `/FontFile3` with `/Subtype /Type1C`, mapping code → GID through the table, GID → SID through the CFF charset, and SID → glyph name through the predefined standard strings or the font's String INDEX. See `06-text-system.md §1` and `crates/pdf_text/src/cff_encoding.rs`.

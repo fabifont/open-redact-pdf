@@ -67,11 +67,13 @@ Running before the per-page loop is what makes `signatures_removed` and `annotat
 
 ### `strip_metadata`
 
-Removes the `Info` dictionary from the trailer and the `Metadata` stream from the document catalog. Both can contain author names, creation timestamps, software identifiers, and other identifying information.
+Removes `/Info` from the trailer and every XMP `/Metadata` stream: the catalog's, and those of single pages, images, Forms and fonts. The catalog's `/PieceInfo`, private data of the authoring program, goes with them. Both can contain author names, titles, creation timestamps and software identifiers. An entry called `Metadata` is only taken when it names a metadata stream, because it can also be the name of a resource.
 
 ### `strip_attachments`
 
-Walks the `Names/EmbeddedFiles` name tree via depth-first search with cycle detection (to handle malformed PDFs with circular references). Removes all reachable embedded file objects. Attached files can contain the original unredacted source document or other sensitive material.
+Removes the attached files: the `/EmbeddedFiles` tree under the catalog's `/Names`, the `/Collection` that presents it, and every `/AF` list of associated files, which usually names the same files. The other trees under `/Names`, destinations above all, stay. `/Names` goes only when nothing is left in it.
+
+A file is deleted when nothing else in the document reaches it. One that a file attachment annotation also uses stays with that annotation. On a page the plan touches, the annotation step removes every file attachment annotation.
 
 ## 3. Phase 2: Per-page processing
 
@@ -178,7 +180,7 @@ Strip mode takes the bytes out, keeps the operator, and lets the rest of the lin
 
 ## 5. Vector neutralization
 
-`vector.rs` follows the graphics state (`PaintWalk`) and collects each path from its first construction operator to its paint operator. `vector/cut.rs` holds the geometry. The state is the CTM, the line width, caps, joins, miter limit and dash pattern (from their operators or from `gs`), whether a colour is a pattern, and the active soft mask.
+`vector.rs` follows the graphics state (`PaintWalk`) and collects each path from its first construction operator to its paint operator. `vector/cut.rs` holds the geometry. The state is the CTM, the line width, caps, joins, miter limit and dash pattern (from their operators or from `gs`), and whether a colour is a pattern.
 
 The path stays in its own user space and the targets are mapped into that space. There the pen is a circle whatever the matrix does to it, and every coordinate that is not cut keeps the number the file has.
 
@@ -205,13 +207,13 @@ Dashes start anew in every subpath, so each piece of a dashed line gets a phase 
 
 **Paths that paint nothing**, ended by `n` or by the end of the stream, are dropped if they touch a target. They are not counted.
 
-**Patterns and soft masks.** The content stream of a tiling pattern (8.7.3) or of a soft mask group (11.6.5.3) can show text. `other_text::paint_source_contains_text` answers that before anything painted with one is cut; unless it says no, the apply is refused. A shading pattern has no content stream and is cut like a colour.
+**Patterns.** The content stream of a tiling pattern (8.7.3) can show text. `other_text::paint_source_contains_text` answers that before anything painted with one is cut; unless it says no, the apply is refused. A shading pattern has no content stream and is cut like a colour. The text of soft masks (11.6.5.3) is judged once for the whole page before this step, by where its glyphs are: `refuse_text_behind_paint`, below.
 
 A matrix without an inverse draws the path as a line or a dot. If that meets a target the whole path goes.
 
 `path_paints_removed` counts the painted paths that lost all or part of their paint.
 
-A Form starts with the graphics state at its `Do` (8.10.1). `neutralize_vector_operations_in_state` takes that state, and a caller gets it by running a `PaintWalk` over its own operations. `forms.rs` still passes only the matrix, so inside a Form the line width, dash pattern, colours and soft mask of the caller are not seen.
+A Form starts with the graphics state at its `Do` (8.10.1). `neutralize_vector_operations_in_state` takes that state, and a caller gets it by running a `PaintWalk` over its own operations. `forms.rs` still passes only the matrix, so inside a Form the line width, dash pattern and pattern colours of the caller are not seen.
 
 ## 6. Image neutralization
 
@@ -287,6 +289,26 @@ Before any page is touched, `validate_overlay_labels` runs `overlay_label::encod
 If the clamped size still overflows the local width, or if its AFM-derived glyph ink height still overflows the local height, the fit is marked clipped. Per-byte y-bounds include descenders and accented caps; the baseline is chosen to center the combined ink box vertically. The concrete quad's `W n` clip means an overflowing label is visually truncated rather than painted outside the redacted area, and each clipped target is reported as an `OverlayLabelClip { page_index, target_index }` where `target_index` is the target's `plan_index`, its position in the caller's original `targets` vector. The clip is a visual bound only: the full label string is in the `Tj` operand, so it extracts and searches in full.
 
 Per-byte advance widths come from the AFM table that extraction uses for standard Helvetica (`pdf_text::helvetica_winansi_width`), vertical ink bounds from the same AFM file. Euro, whose original AFM entry has no ink box, uses the full Helvetica font bounding box conservatively. Undefined cp1252 slots are not emitted by the encoder and use the same fallback.
+
+## 8b. Text beside the glyphs
+
+`other_text.rs` and the modules under `other_text/` deal with the copies of a page's text that no text-showing operator draws.
+
+**Marked content and the page, `clean_page`, after the new content stream is written.** The stream of the page and of each rewritten Form is compared with its original, mark by mark (`marks.rs`). It does not matter which step made a difference: a removed glyph, path or image, a masked image, or a change inside a Form that is drawn there. Every `BDC` around a difference loses `/ActualText`, `/Alt`, `/E` and `/Phoneme` (ISO 32000-1 14.9.3 to 14.9.5). A named property list is written into the content stream without them, and dropped from the page's own copy of `/Properties` when no mark uses the name any more. If other pages share or inherit the dictionary it came from, it stays there, and a warning says so when it quotes removed text. A `DP` point or a `BDC` with nothing painted in it covers nothing that could change. It loses the text when a changed mark is right around it, or when the text quotes what was removed. An image that was masked keeps its name; it is told by its object number, which is above every number the file had when the page's first step began.
+
+**The structure tree, `structure.rs`, once after the last page.** `clean_page` leaves what it found in `PageRemovals::changes`, because a walk through the tree and a sweep of the file cost more than the rest of a page. The `/MCID` of each changed mark is looked up twice, through the `/K` entries from the root and through the `/ParentTree`, and the elements of both answers lose the same four entries. So do all their ancestors, whose text stands for everything below. The title `/T` goes only when it quotes removed text. An `/MCR /Stm` or `/OBJR` that names a rewritten Form is pointed at the copy; otherwise it would keep the original in the file. The `/OBJR` of an annotation the page no longer has is dropped. A mark in a Form can also be listed as a mark of the page, if the page does not use the number itself. Where neither lookup finds an owner, elements lose the text that quotes removed text, wherever they are, and a warning says so. A page or Form with `/StructParents` that the parent tree has no entry for, or a tree nested more than 128 deep, cannot be read: then every element of the document loses its replacement text and a warning says so.
+
+**Hidden layers.** `sanitize_hidden_ocgs` strips its layers before any page is looked at. It records the marks each content stream lost something from (`StrippedLayers`) and cleans the same property lists and elements, on pages without a target too.
+
+**Annotations.** A pop-up whose annotation was removed goes too, and a reply loses its `/IRT`, because either would keep the removed annotation in the file. So does a pop-up that no annotation of the page claims, by `/Parent` or `/Popup`. When the plan keeps annotations, one that lies on a removed glyph loses `/Contents`, `/RC` and `/Subj`. Its appearance stays.
+
+**The page dictionary.** `/Thumb`, a picture of the page as it was, and `/PieceInfo`, the private data of the program that made it, are removed from every touched page.
+
+**Navigation, `clean_navigation`, once after the last page.** With `strip_navigation`, `/Outlines`, both kinds of named destinations, `/PageLabels` and the `/I` of each article thread are removed. Links and actions that used a name are given the destination itself first, so they still work. Without it, titles, names and label prefixes are compared with the removed text, and one warning names the kinds that quote it, never the text. A word counts from four bytes up wherever it occurs, and one of three only when it stands alone.
+
+**Patterns and soft masks, `refuse_text_behind_paint`.** The Form step asks first, before anything on the page is changed. One walk follows the page and every Form it draws, as extraction does: from the place of each `Do`, with the colours current there, and with the resources of the callers behind the Form's own. A paint is refused when it is made with a tiling pattern whose cell shows text and meets a target, wherever in the cell the text is. That is a filled path, a line with its width, a stencil image, or a letter that a target removes. The text of a soft mask is placed where the mask puts it, and refused when a target meets one of its glyphs, whether or not anything is painted through it there, because poppler extracts it either way. For the same reason a Form is searched for masks even when no target meets its box. A page whose resources lead to no pattern cell and no mask is not walked. `paint_source_contains_text` is the same question without the geometry, for a step that wants to cut a paint.
+
+What a step unlinks here is deleted by `prune_unreachable_objects`, so an object that something else uses stays.
 
 ## 9. Annotation removal
 

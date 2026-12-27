@@ -707,7 +707,7 @@ fn reach<'v>(
     }
 }
 
-fn push_direct_refs(value: &PdfValue, queue: &mut Vec<ObjectRef>) {
+pub(crate) fn push_direct_refs(value: &PdfValue, queue: &mut Vec<ObjectRef>) {
     match value {
         PdfValue::Reference(object_ref) => queue.push(*object_ref),
         PdfValue::Array(items) => {

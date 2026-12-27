@@ -4,8 +4,11 @@
 //! This is the sensitive text itself: it must not reach a warning, an error
 //! or a log.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 
+use crate::other_text::PageChanges;
 use crate::text_ops::GlyphRemovalMap;
 use pdf_objects::ObjectRef;
 use pdf_text::Glyph;
@@ -19,7 +22,34 @@ pub(crate) type RemovedContent = BTreeMap<usize, PageRemovals>;
 pub(crate) struct PageRemovals {
     pub(crate) page: StreamRemovals,
     /// One entry per rewritten copy of a Form, nested ones included.
-    pub(crate) forms: Vec<FormRemovals>,
+    pub(crate) forms: FormStep,
+    /// What `clean_page` leaves to the step after the last page. The cell is
+    /// there because the pages' loop hands the removals out read-only.
+    pub(crate) changes: OnceCell<PageChanges>,
+}
+
+/// What the Form step did, which is the first to change anything on a page.
+#[derive(Default)]
+pub(crate) struct FormStep {
+    /// The largest object number in the file when the step began: whatever
+    /// has a larger one was made for this page or a later one. The trailer's
+    /// `/Size` says that only in a file whose trailer is right.
+    pub(crate) last_object_before: u32,
+    pub(crate) copies: Vec<FormRemovals>,
+}
+
+impl Deref for FormStep {
+    type Target = Vec<FormRemovals>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.copies
+    }
+}
+
+impl DerefMut for FormStep {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.copies
+    }
 }
 
 /// What was removed from one content stream.
