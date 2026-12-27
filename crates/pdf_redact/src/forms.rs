@@ -278,6 +278,7 @@ impl FormPass<'_> {
                     targets_select_glyph(
                         self.targets,
                         &glyph.selection,
+                        glyph.ink_fills_selection(),
                         self.plan.min_glyph_overlap,
                     )
                 })

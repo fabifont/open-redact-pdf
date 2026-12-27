@@ -48,7 +48,7 @@ User-facing `RedactionPlan` values are converted to `NormalizedRedactionPlan` be
 
 - Validates page indices against the document page count.
 - Validates that every target is finite and has a positive extent. It need not lie on the page.
-- Validates that `min_glyph_overlap` is between 0 and 0.5.
+- Validates that `min_glyph_overlap` is between 0 and 0.2.
 - Validates that `QuadGroup` lists are non-empty.
 - Converts each `Rect` to a single-quad `NormalizedPageTarget` (four corners derived from x, y, width, height).
 - Converts each `QuadGroup` to a single `NormalizedPageTarget` carrying the full quad list and a pre-computed axis-aligned union bounding box.
@@ -81,11 +81,16 @@ Image masking maps each target quad into image space by itself. One that is slan
 
 ### Which glyphs a target selects
 
-`targets_select_glyph(targets, selection, min_glyph_overlap)` is the one rule, for the page and for Forms. It tests the glyph's selection quad, not the upright box around it, so a box on one slanted line leaves the lines beside it alone.
+`targets_select_glyph(targets, selection, ink_fills_quad, min_glyph_overlap)` is the one rule, for the page and for Forms. It tests the glyph's selection quad, not the upright box around it, so a box on one slanted line leaves the lines beside it alone.
 
 By default any contact selects, with one exception: the outer twentieth of the advance at either end does not count. It is never more than a twentieth of the quad's height (0.04 to 0.05 em on the usual quad), because the quad can be much wider than the letter when it holds character spacing. That is the white space a letter keeps beside its strokes, and without the exception a box around one word would take the first letter of the next as soon as it was a hair too wide. There is no such allowance above and below, since an underscore or a macron is a sliver of ink at the very edge of the quad. Checked against 4,051 glyphs of 16 AFM files: a box drawn tightly around the ink still selects all but one of the glyphs it selected before, a tie accent whose ink lies almost entirely outside its own advance.
 
-The plan option `minGlyphOverlap` asks for more: the targets of the page must together cover that share of the quad's area, from 0 to 0.5. `Quad::covered_fraction` measures it exactly, by cutting every target out of the quad and adding up what is left, so overlapping targets do not count twice. It exists for hand-drawn boxes: with 10 pt type on 11 pt leading, a box 2 pt too tall on each side grazes the rows above and below. The default does not spare them, because the engine cannot tell a graze from a deliberate box around a comma, and removing too much is the mistake that does not leak.
+The plan option `minGlyphOverlap` exists for hand-drawn boxes: with 10 pt type on 11 pt leading, a box 2 pt too tall on each side grazes the rows above and below. The default does not spare them, because removing too much is the mistake that does not leak. A plain "cover at least this share of the quad" would leak: the ink of a hyphen is a ninth of its quad, so a box drawn exactly around it would leave it in the file. Two questions come before the share:
+
+1. **Can the ink be a sliver of the quad?** `Glyph::ink_fills_selection` says no for letters, digits and spaces. Everything else goes with any contact. A box that comes from the row below and ends at the top of an underscore hides all of it and covers a quarter of its quad, less in a font that draws it lower, so no share is safe for signs. For a plain letter, a target over all the ink covers more than half of the quad whichever way it enters. For a raised or lowered one that `/ToUnicode` gives the plain character (the OpenType features `sups`, `subs`, `sinf`, `numr`, `ordn`) it can be as little as 0.219, the least of 1.25 million outlines in 1,469 font files. That is why `MAX_GLYPH_OVERLAP` is 0.2. A unit test in `interpret.rs` holds the extremes measured against every band `character_band` gives a letter. A letter whose quad is higher than its own band, because the font states a tall or deep line, does not count as one.
+2. **Does a target lie in the quad with at least half of its own height?** Then it was drawn on this row, however thin it is, and selects. This also catches a tight box around a sign whose character map calls it a letter, although the quad was made for the letter and the sign may stick out: an accent called "a" does by up to half. It costs no neighbours, because a box of a row's height that lies half in a quad covers far more than 0.2 of it. What it cannot catch is such a sign under a box from the next row; `renamed-glyphs.pdf` pins that limit.
+
+What is left are letters that are only touched from above or below. Targets that reach nothing but the side margin are not counted, here or in the default rule. Those targets have to cover the share of the quad's height between them. `span_across` measures each in the glyph's own frame, where the quad is the unit square, and only over the glyph's advance: a box along a line it follows badly lies elsewhere at its far end. What reaches furthest up from the bottom and what reaches furthest down from the top are added, so overlapping targets do not count twice. The share is of the height and not of the area, because a box that takes half of the advance is on this row and has to remove the glyph.
 
 ### Targets outside the page
 

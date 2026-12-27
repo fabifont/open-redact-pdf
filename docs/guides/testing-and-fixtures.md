@@ -167,11 +167,11 @@ Four questions are asked per document and kind of target:
 
 The kinds of target are the word itself, the word plus 2 pt, two adjacent words, the engine's own search quads, any sign that is drawn as text but that poppler reads no word for, and all occurrences of a repeated word in one plan. Every word of a fixture is a target. From a local document a fixed set of 40 is drawn.
 
-All limits are zero except one. A box drawn 2 pt too large may touch the lines above and below, and the engine then removes what it touches. How many words that may cost is measured for each local document and listed as `loose_lost_max` in `thresholds.toml`. On the fixtures it is zero, and a fixture that loses one has an entry in the registry.
+All limits are zero except one. A box on tight rows may touch the lines above and below, and the engine then removes what it touches. How many words that may cost is measured for each kind of target and document and listed under `lost_max` in `thresholds.toml`; a document that is not listed may lose none. The word itself and the word plus 2 pt are also graded with `minGlyphOverlap` at the recommended 0.2 (`tight_sparing`, `loose_sparing`), where the bounds are lower.
 
 `known-redaction-failures.toml` lists the failures that are known, each with its cause and measured counts, and follows the convention above: a listed test xfails only while it is out of bounds. A higher count than the listed one fails. After a fix, print the new entries with `redaction.py --toml` and remove what is gone.
 
-The harness is tested too. Engines that are broken on purpose have to fail on files the real engine handles correctly: one that removes nothing, one that removes the whole page, one that leaves a repeated name in `/ActualText`, one whose black box is too large, one that loses a logo on another page, one that shifts a word by half a point, and one that takes a neighbour with every loose box.
+The harness is tested too. Engines that are broken on purpose have to fail on files the real engine handles correctly: one that removes nothing, one that removes the whole page, one that leaves a repeated name in `/ActualText`, one whose black box is too large, one that loses a logo on another page, one that shifts a word by half a point, one that takes a neighbour with every loose box, and one that ignores `minGlyphOverlap`.
 
 `tests/differential/README.md` explains each count and what the gate cannot see.
 
@@ -184,7 +184,7 @@ The committed corpus used to be unable to detect the word-break defect at all: e
 
 ### Gate status
 
-Gate R has its own status, because its xfails are engine defects that are being fixed. On the committed fixtures it reports **1,194 passed, 496 skipped, 76 xfailed**, its self-tests included. 24 fixtures have an entry in the registry. 10 of them name a root cause in the engine that is still open: letters of tight rows (RC13), Forms drawn twice or using their caller's resources (RC7), dropped paths (RC8) and a ligature search misses (RC12). The other entries are limits of the oracles or by design. A skip is a document without a target of that kind, mostly `unread` and `every`. These numbers go down as entries leave the registry, so read them from a run rather than from here.
+Gate R has its own status, because its xfails are engine defects that are being fixed. On the committed fixtures it reports **1,658 passed, 512 skipped, 95 xfailed**, its self-tests included. 20 fixtures have an entry in the registry. 5 of them name a root cause in the engine that is still open: Forms drawn twice or using their caller's resources (RC7), dropped paths (RC8), pages with an unmatched `Q` in redact mode (RC4) and a ligature search misses (RC12). The other entries are limits of the oracles or by design. A skip is a document without a target of that kind, mostly `unread` and `every`. These numbers go down as entries leave the registry, so read them from a run rather than from here.
 
 Without gate R (`--ignore tests/differential/test_redaction.py`), `python3 -m pytest tests/differential --corpus all` reported **479 passed, 38 skipped, 2 xfailed** on version 0.11.0, the last time all of the local corpus was run. Every gate in `test_extract_spacing.py` and `test_encoding.py` is a plain assertion, so a regression there fails rather than quietly returning to xfail. Gate E's last holdout was the encoding hole in `sanitized-4.pdf`, closed by reading the built-in encoding of embedded Type1C font programs; `KNOWN_ENCODING_HOLE` is now an empty registry kept for the next one. Gate E also carries a second, inverted registry: `DELIBERATELY_UNDECODABLE` names fixtures whose bytes have no decodable source by construction, where the gate asserts that the replacement characters are *present* so the fixture cannot silently stop reproducing what it was built for.
 
@@ -200,7 +200,7 @@ Gate F scores, measured per document:
 | `marzo.pdf` | 360/360 | 359/360 |
 | `sanitized-4.pdf` | 644/644 | 658/660 |
 
-`just test-diff` does not parametrize the gates over the local corpus, but the pins run whenever those files are present, so on a machine that has them it reports a few passes more, and one xfail, the cluster-split pin. On a checkout without them the pins skip and it is, again without gate R, **691 passed, 56 skipped, 0 xfailed**.
+`just test-diff` does not parametrize the gates over the local corpus, but the pins run whenever those files are present, so on a machine that has them it reports a few passes more, and one xfail, the cluster-split pin. On a checkout without them the pins skip and it is, again without gate R, **714 passed, 60 skipped, 0 xfailed**.
 
 ### Local corpus privacy
 

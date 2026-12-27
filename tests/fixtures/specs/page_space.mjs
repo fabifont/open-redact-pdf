@@ -161,4 +161,87 @@ export default function ({ writeFixture }) {
       ].join("\n"),
     ],
   });
+
+  // Signs whose ink is a sliver of the line's height, on rows 11 pt apart,
+  // on a turned and on a slanted line. Nothing else in the file is spelled with them.
+  //   "_"  baseline (40, 200), between two rows
+  //   ","  baseline (300, 60), running up the page
+  //   "*"  baseline (60, 60), slanted by 0.3
+  page("small-signs.pdf", {
+    contents: [
+      [
+        "BT /F1 10 Tf 40 211 Td (Quay pages Ajax) Tj ET",
+        "BT /F1 10 Tf 40 200 Td (Ada_Nolan 4711 due) Tj ET",
+        "BT /F1 10 Tf 40 189 Td (LOWER ROW BELOW) Tj ET",
+        "BT /F1 10 Tf 0 1 -1 0 300 60 Tm (Zoe,Kant) Tj ET",
+        "BT /F1 10 Tf 1 0 0.3 1 60 60 Tm (Kim*Lund) Tj ET",
+        "",
+      ].join("\n"),
+    ],
+  });
+
+  // Every sign of ASCII that is no letter or digit, 20 pt, alone in a cell:
+  // eight to a row from (30, 60), 45 pt apart, rows 60 pt apart.
+  const SIGNS = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+  page("all-signs.pdf", {
+    contents: [
+      `${[...SIGNS]
+        .map((sign, index) => {
+          const [x, y] = [30 + 45 * (index % 8), 60 + 60 * Math.floor(index / 8)];
+          const code = sign.charCodeAt(0).toString(16);
+          return `BT /F1 20 Tf ${x} ${y} Td <${code}> Tj ET`;
+        })
+        .join("\n")}\n`,
+    ],
+  });
+
+  // Glyphs whose /ToUnicode names another character than they show, 20 pt,
+  // alone in a cell: eight to a row from (30, 60), 45 pt apart, rows 60 pt
+  // apart. First raised letters and digits called by their plain ones, as
+  // fonts with superscript forms do, then signs that are called "a".
+  //   ordfeminine ordmasculine onesuperior twosuperior threesuperior
+  //   underscore comma quotesinglbase quotesingle quoteright grave acute
+  //   dieresis cedilla
+  const RENAMED = [
+    ["aa", "a"], ["ba", "o"], ["b9", "1"], ["b2", "2"], ["b3", "3"],
+    ...["5f", "2c", "82", "27", "92", "60", "b4", "a8", "b8"].map((code) => [code, "a"]),
+  ];
+  page("renamed-glyphs.pdf", {
+    page: { Resources: { Font: { F1: ref(8) } } },
+    contents: [
+      `${RENAMED.map(([code], index) => {
+        const [x, y] = [30 + 45 * (index % 8), 60 + 60 * Math.floor(index / 8)];
+        return `BT /F1 20 Tf ${x} ${y} Td <${code}> Tj ET`;
+      }).join("\n")}\n`,
+    ],
+    extra: [
+      {
+        id: 8,
+        value: {
+          Type: "/Font",
+          Subtype: "/Type1",
+          BaseFont: "/Helvetica",
+          Encoding: "/WinAnsiEncoding",
+          ToUnicode: ref(9),
+        },
+      },
+      {
+        id: 9,
+        stream: {
+          dict: {},
+          data: [
+            "begincmap",
+            "1 begincodespacerange",
+            "<00> <FF>",
+            "endcodespacerange",
+            `${RENAMED.length} beginbfchar`,
+            ...RENAMED.map(([code, text]) => `<${code}> <00${text.charCodeAt(0).toString(16)}>`),
+            "endbfchar",
+            "endcmap",
+            "",
+          ].join("\n"),
+        },
+      },
+    ],
+  });
 }

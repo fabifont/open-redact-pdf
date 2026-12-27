@@ -353,7 +353,12 @@ impl<'a> PaintWalk<'a, '_> {
         if self.removed.is_none() {
             let glyphs = analyze_page_text(self.file, 0, self.page)?.glyphs;
             let removed = glyphs.into_iter().filter(|glyph| {
-                targets_select_glyph(self.targets, &glyph.selection, self.min_glyph_overlap)
+                targets_select_glyph(
+                    self.targets,
+                    &glyph.selection,
+                    glyph.ink_fills_selection(),
+                    self.min_glyph_overlap,
+                )
             });
             let places = removed.map(|glyph| (glyph.invocation, glyph.operation_index));
             self.removed = Some(places.collect());
@@ -461,7 +466,7 @@ impl<'a> PaintWalk<'a, '_> {
         let to_page = ctm.multiply(self.page_transform);
         if glyphs
             .iter()
-            .any(|quad| targets_select_glyph(self.targets, &quad.transform(to_page), 0.0))
+            .any(|quad| targets_select_glyph(self.targets, &quad.transform(to_page), false, 0.0))
         {
             return Err(PdfError::Unsupported(format!(
                 "text in the soft mask of graphics state /{name} lies under a redaction target \

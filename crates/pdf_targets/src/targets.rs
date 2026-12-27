@@ -1,4 +1,4 @@
-use pdf_graphics::{Color, Point, Quad, Rect};
+use pdf_graphics::{Color, Matrix, Point, Quad, Rect};
 use pdf_objects::{PdfError, PdfResult};
 use serde::{Deserialize, Serialize};
 
@@ -172,12 +172,15 @@ pub struct RedactionPlan {
     /// removing. Defaults to refusing (`None` / `Some(false)`).
     #[serde(rename = "allowInvalidatingSignatures")]
     pub allow_invalidating_signatures: Option<bool>,
-    /// Share of a glyph's selection box the targets of its page must cover
-    /// together before it is removed, from 0 (any contact, the default) to
-    /// 0.5. Raising it spares the neighbouring rows a loosely drawn box
-    /// grazes. The box spans the glyph's advance and the height of a
-    /// letter, so a target drawn tightly around a full stop or a hyphen
-    /// covers little of it: with a value above 0 such a glyph can stay.
+    /// How much of a letter a target has to cover when it comes from the row
+    /// above or below, as a share of the height of the letter's selection
+    /// box: from 0 (any contact, the default) to 0.2. Raising it spares the
+    /// neighbouring rows a loosely drawn box grazes; 0.2 spares the most.
+    ///
+    /// It only concerns letters, digits and spaces, and only targets that
+    /// lie outside the box with more than half of their height. Punctuation
+    /// and signs, and whatever a target drawn on the glyph's own row
+    /// touches, go at any value.
     ///
     /// Anything outside the range is refused with `UnsupportedOption`. See
     /// [`targets_select_glyph`] for the exact rule.
@@ -231,6 +234,13 @@ const SIDE_BEARING: (f64, f64) = (0.05, 0.001);
 /// for one, and a share of that space could be more than the whole letter.
 const MAX_SIDE_BEARING: f64 = 0.05;
 
+/// The highest `minGlyphOverlap` a plan may ask for. A target over all the ink
+/// of a letter or digit has to cover more of its selection quad than this,
+/// whichever side it enters from. That is a close matter for raised and
+/// lowered forms, which fonts give the character of the plain one: a
+/// superscript letter can cover as little as 0.22 of the quad.
+const MAX_GLYPH_OVERLAP: f64 = 0.2;
+
 /// Whether the targets of one page select a glyph for removal, given the
 /// glyph's selection quad, whose first edge is the advance. The one rule for
 /// that question, on the page and inside Forms alike.
@@ -239,21 +249,105 @@ const MAX_SIDE_BEARING: f64 = 0.05;
 /// than [`SIDE_BEARING`]. It is the quad itself that is met, not the upright
 /// box around it, which for slanted text also holds pieces of other glyphs.
 ///
-/// With `min_glyph_overlap`, the plan option of that name, above 0, the
-/// targets must also cover that share of the quad's area between them, which
-/// is why the question is asked of all of them at once. Raising the option
-/// can only take glyphs out of the selection.
+/// `min_glyph_overlap`, the plan option of that name, spares the letters a
+/// loose box grazes in the rows above and below. Above 0, contact is not
+/// enough when
+///
+/// - the glyph is one whose ink reaches through most of its quad
+///   (`ink_fills_quad`, which is `Glyph::ink_fills_selection` in `pdf_text`).
+///   What covers the whole of such ink covers more than
+///   [`MAX_GLYPH_OVERLAP`] of the quad, so no value the option may have lets
+///   a covered glyph stay. A comma or an underscore can lie wholly under a
+///   target that barely enters its quad;
+/// - and every target that touches the glyph lies outside the quad, above or
+///   below it, with more than half of its height. Any other target was drawn
+///   on this row.
+///
+/// Then the targets must cover that share of the quad's height between them,
+/// which is why the question is asked of all of them at once. How much of the
+/// advance they cover makes no difference. Raising the option can only take
+/// glyphs out of the selection.
 pub fn targets_select_glyph(
     targets: &[&NormalizedPageTarget],
     selection: &Quad,
+    ink_fills_quad: bool,
     min_glyph_overlap: f64,
 ) -> bool {
     let core = inset(selection, SIDE_BEARING);
-    targets.iter().any(|target| target.intersects_quad(&core))
-        && (min_glyph_overlap <= 0.0
-            || selection.covered_fraction(targets.iter().flat_map(|target| &target.quads))
-                // Half a glyph is half a glyph, whatever the rounding.
-                >= min_glyph_overlap - 1e-9)
+    let mut touching = targets
+        .iter()
+        .flat_map(|target| &target.quads)
+        .filter(|quad| quad.intersects_quad(&core))
+        .peekable();
+    if touching.peek().is_none() {
+        return false;
+    }
+    if min_glyph_overlap <= 0.0 || !ink_fills_quad {
+        return true;
+    }
+    let Some(to_glyph) = glyph_frame(selection).inverse() else {
+        return true;
+    };
+    // Where the targets that enter the quad from below end, and where those
+    // that enter it from above do.
+    let (mut from_below, mut from_above) = (0.0_f64, 1.0_f64);
+    for quad in touching {
+        let (low, high) = span_across(quad, to_glyph);
+        let inside = high.min(1.0) - low.max(0.0);
+        if 2.0 * inside >= high - low {
+            return true;
+        }
+        if low < 0.0 {
+            from_below = from_below.max(high);
+        }
+        if high > 1.0 {
+            from_above = from_above.min(low);
+        }
+    }
+    // A fifth of a glyph is a fifth of a glyph, whatever the rounding.
+    from_below + (1.0 - from_above) >= min_glyph_overlap - 1e-9
+}
+
+/// From a glyph's own frame to page space. In that frame its selection quad
+/// is the unit square: x runs along the advance, y across the line.
+fn glyph_frame(selection: &Quad) -> Matrix {
+    let [origin, end, _, top] = selection.points;
+    Matrix {
+        a: end.x - origin.x,
+        b: end.y - origin.y,
+        c: top.x - origin.x,
+        d: top.y - origin.y,
+        e: origin.x,
+        f: origin.y,
+    }
+}
+
+/// From where to where `target` reaches across the line, in the glyph's
+/// frame, over the glyph's own advance. A box along a line at a slight angle
+/// to the text lies elsewhere at its far end, which says nothing about this
+/// glyph.
+fn span_across(target: &Quad, to_glyph: Matrix) -> (f64, f64) {
+    let outline = target
+        .outline()
+        .map(|corner| to_glyph.transform_point(corner));
+    let mut span = (f64::INFINITY, f64::NEG_INFINITY);
+    for (index, from) in outline.iter().enumerate() {
+        let to = outline[(index + 1) % 4];
+        // Where the edge enters and leaves the advance, 0 to 1. The corners
+        // of the shape cut out there are among these points.
+        for x in [from.x, to.x, 0.0, 1.0] {
+            if (0.0..=1.0).contains(&x) && x >= from.x.min(to.x) && x <= from.x.max(to.x) {
+                let share = if to.x == from.x {
+                    0.0
+                } else {
+                    (x - from.x) / (to.x - from.x)
+                };
+                let y = from.y + (to.y - from.y) * share;
+                span = (span.0.min(y), span.1.max(y));
+            }
+        }
+    }
+    span
 }
 
 /// `quad` without the outer share of its first edge at both ends, up to
@@ -317,10 +411,10 @@ pub fn normalize_plan(
     }
 
     let min_glyph_overlap = plan.min_glyph_overlap.unwrap_or(0.0);
-    if !(0.0..=0.5).contains(&min_glyph_overlap) {
-        return Err(PdfError::UnsupportedOption(
-            "minGlyphOverlap must be between 0 and 0.5".to_string(),
-        ));
+    if !(0.0..=MAX_GLYPH_OVERLAP).contains(&min_glyph_overlap) {
+        return Err(PdfError::UnsupportedOption(format!(
+            "minGlyphOverlap must be between 0 and {MAX_GLYPH_OVERLAP}"
+        )));
     }
 
     let plan_mode = plan.mode;
@@ -506,13 +600,18 @@ mod tests {
         .to_quad()
     }
 
-    /// Whether boxes select a glyph of 10 pt type that advances 6 pt from
+    /// Whether boxes select a letter of 10 pt type that advances 6 pt from
     /// the origin, on a selection quad from -1.2 to 6.8.
     fn selects(boxes: &[[f64; 4]], min_glyph_overlap: f64) -> bool {
+        selects_ink(boxes, true, min_glyph_overlap)
+    }
+
+    fn selects_ink(boxes: &[[f64; 4]], ink_fills_quad: bool, min_glyph_overlap: f64) -> bool {
         let targets: Vec<_> = boxes.iter().map(|rect| target(&[*rect])).collect();
         targets_select_glyph(
             &targets.iter().collect::<Vec<_>>(),
             &quad([0.0, -1.2, 6.0, 8.0]),
+            ink_fills_quad,
             min_glyph_overlap,
         )
     }
@@ -528,6 +627,7 @@ mod tests {
             [0.1, 6.27, 3.13, 0.57],
         ] {
             assert!(selects(&[ink], 0.0), "{ink:?}");
+            assert!(selects_ink(&[ink], false, 0.5), "{ink:?}");
         }
         // A strip across the letter, however thin.
         assert!(selects(&[[-5.0, 3.0, 20.0, 0.01]], 0.0));
@@ -549,12 +649,15 @@ mod tests {
         let ink = target(&[[0.67, 0.0, 0.88, 7.2]]);
         for spacing in [0.0, 10.0, 30.0, 300.0] {
             let selection = quad([0.0, -1.2, 2.22 + spacing, 8.0]);
-            assert!(targets_select_glyph(&[&ink], &selection, 0.0), "{spacing}");
+            assert!(
+                targets_select_glyph(&[&ink], &selection, true, 0.0),
+                "{spacing}"
+            );
         }
     }
 
     #[test]
-    fn min_glyph_overlap_is_the_share_of_the_glyph_all_targets_cover() {
+    fn min_glyph_overlap_is_the_share_of_the_height_all_targets_cover() {
         // 2 of the 8 pt of height.
         let quarter = [-5.0, -3.2, 20.0, 4.0];
         assert!(selects(&[quarter], 0.25));
@@ -562,7 +665,115 @@ mod tests {
         // A second box over the same part adds nothing, one over another
         // part does.
         assert!(!selects(&[quarter, quarter], 0.26));
+        assert!(!selects(&[quarter, [-5.0, -4.0, 20.0, 4.6]], 0.26));
         assert!(selects(&[quarter, [-5.0, 4.8, 20.0, 9.0]], 0.5));
+        // How much of the advance it covers does not count: 0.5 of 6 pt.
+        assert!(selects(&[[-5.0, -3.2, 5.5, 4.0]], 0.25));
+        assert!(selects(&[[-5.0, -9.0, 5.5, 20.0]], 0.5));
+    }
+
+    #[test]
+    fn a_target_inside_the_band_selects_whatever_it_covers() {
+        for min_glyph_overlap in [0.05, 0.2, 0.5] {
+            // A hyphen of a font that calls it a letter, and a hairline.
+            assert!(selects(&[[0.44, 2.32, 2.42, 0.9]], min_glyph_overlap));
+            assert!(selects(&[[-5.0, 3.0, 20.0, 0.01]], min_glyph_overlap));
+            // Level with the bottom, but for a coordinate rounded down.
+            assert!(selects(&[[-5.0, -1.21, 20.0, 0.3]], min_glyph_overlap));
+            // An acute accent that is called an "a" sticks out by 0.54 of
+            // its 1.41 pt, an underscore by 0.05 of 0.5.
+            assert!(selects(&[[1.22, 5.93, 1.97, 1.41]], min_glyph_overlap));
+            assert!(selects(&[[0.0, -1.25, 5.56, 0.5]], min_glyph_overlap));
+            // One that lies outside for the most part does not become a
+            // target of this row because it is thin.
+            assert!(!selects(&[[-5.0, -1.4, 20.0, 0.3]], min_glyph_overlap));
+        }
+    }
+
+    #[test]
+    fn a_target_on_the_side_bearing_alone_does_not_count() {
+        // From the row below up into a tenth of the letter, and over the
+        // outer 0.2 pt of its 6: neither takes it, so both do not.
+        let from_below = [-5.0, -3.2, 20.0, 2.8];
+        let beside = [-9.0, 0.0, 9.2, 5.0];
+        assert!(!selects(&[beside], 0.0));
+        assert!(!selects(&[from_below], 0.2));
+        assert!(!selects(&[from_below, beside], 0.2));
+    }
+
+    #[test]
+    fn a_sign_goes_with_any_contact() {
+        // An underscore boxed from the row below: 5 of its 80 units of quad.
+        let below = [-5.0, -9.0, 20.0, 8.2];
+        assert!(selects_ink(&[below], false, 0.5));
+        assert!(!selects(&[below], 0.06));
+        // Its white space at the sides stays white space.
+        assert!(!selects_ink(&[[-9.0, -2.0, 9.29, 10.0]], false, 0.5));
+    }
+
+    #[test]
+    fn the_band_is_measured_across_the_line_of_the_glyph() {
+        // The glyph of `selects` on a line that runs up at 3:4:5, slanted by
+        // 0.3, and mirrored as a negative font size does it.
+        for flip in [1.0, -1.0] {
+            let place = |x: f64, y: f64| {
+                let (x, y) = (flip * (x + 0.3 * y), flip * y);
+                Point::new(100.0 + 0.8 * x - 0.6 * y, 50.0 + 0.6 * x + 0.8 * y)
+            };
+            let along = |[left, bottom, right, top]: [f64; 4]| Quad {
+                points: [
+                    place(left, bottom),
+                    place(right, bottom),
+                    place(right, top),
+                    place(left, top),
+                ],
+            };
+            let selects = |shape: Quad, min_glyph_overlap: f64| {
+                let target = NormalizedPageTarget {
+                    page_index: 0,
+                    quads: vec![shape],
+                    bounds: shape.bounding_rect(),
+                    label: None,
+                    plan_index: 0,
+                };
+                let selection = along([0.0, -1.2, 6.0, 6.8]);
+                targets_select_glyph(&[&target], &selection, true, min_glyph_overlap)
+            };
+            assert!(selects(along([1.0, 2.3, 4.0, 3.2]), 0.5));
+            assert!(selects(along([-50.0, -5.0, 60.0, 0.4]), 0.2 - 1e-6));
+            assert!(!selects(along([-50.0, -5.0, 60.0, 0.4]), 0.21));
+            // The corners in an order that is no outline.
+            let [a, b, c, d] = along([-50.0, -5.0, 60.0, 30.0]).points;
+            assert!(selects(
+                Quad {
+                    points: [a, b, d, c]
+                },
+                0.5
+            ));
+        }
+    }
+
+    #[test]
+    fn only_the_part_of_a_target_over_the_glyph_counts() {
+        // A thin strip that crosses the glyph within its band and leaves it
+        // far away, along a line the target follows badly.
+        let strip = Quad {
+            points: [
+                Point::new(-60.0, -5.0),
+                Point::new(60.0, 10.0),
+                Point::new(60.0, 10.5),
+                Point::new(-60.0, -4.5),
+            ],
+        };
+        let target = NormalizedPageTarget {
+            page_index: 0,
+            quads: vec![strip],
+            bounds: strip.bounding_rect(),
+            label: None,
+            plan_index: 0,
+        };
+        let selection = quad([0.0, -1.2, 6.0, 8.0]);
+        assert!(targets_select_glyph(&[&target], &selection, true, 0.5));
     }
 
     #[test]
@@ -703,10 +914,10 @@ mod tests {
 
     #[test]
     fn glyph_overlap_and_navigation_options_parse_and_default() {
-        let json = r#"{"targets": [], "minGlyphOverlap": 0.25, "stripNavigation": true}"#;
+        let json = r#"{"targets": [], "minGlyphOverlap": 0.15, "stripNavigation": true}"#;
         let plan: RedactionPlan = serde_json::from_str(json).unwrap();
         let normalized = normalize_plan(plan, &[]).unwrap();
-        assert_eq!(normalized.min_glyph_overlap, 0.25);
+        assert_eq!(normalized.min_glyph_overlap, 0.15);
         assert!(normalized.strip_navigation);
 
         let plan: RedactionPlan = serde_json::from_str(r#"{"targets": []}"#).unwrap();

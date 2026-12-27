@@ -45,7 +45,12 @@ pub(crate) fn warn_outside_visible_area(
             let is_blank = glyph.has_text && glyph.text.is_whitespace();
             !is_blank
                 && !glyph.selection.intersects_rect(&visible)
-                && !targets_select_glyph(targets, &glyph.selection, min_glyph_overlap)
+                && !targets_select_glyph(
+                    targets,
+                    &glyph.selection,
+                    glyph.ink_fills_selection(),
+                    min_glyph_overlap,
+                )
         })
         .count();
     if staying > 0 {

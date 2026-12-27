@@ -476,9 +476,252 @@ fn a_loose_box_removes_what_it_grazes_unless_told_otherwise() {
     assert_eq!(redacted.report.text_glyphs_removed, 5);
 }
 
+/// Values of `minGlyphOverlap` up to the highest one it takes.
+const OVERLAPS: [f64; 4] = [0.05, 0.08, 0.12, 0.2];
+
+/// The words of `small-signs.pdf` without its signs, for the asserts.
+const AROUND_THE_SIGNS: &[&str] = &[
+    "Quay pages Ajax",
+    "Ada",
+    "Nolan 4711 due",
+    "LOWER ROW BELOW",
+    "Zoe",
+    "Kant",
+    "Kim",
+    "Lund",
+];
+
+/// A box in the text space of a line, given its text matrix.
+fn on_line([a, b, c, d, x, y]: [f64; 6], [left, bottom, right, top]: [f64; 4]) -> RedactionTarget {
+    let place = |along: f64, up: f64| Point::new(x + a * along + c * up, y + b * along + d * up);
+    RedactionTarget::Quad {
+        page_index: 0,
+        points: [
+            place(left, bottom),
+            place(right, bottom),
+            place(right, top),
+            place(left, top),
+        ],
+        label: None,
+    }
+}
+
+const COMMA_LINE: [f64; 6] = [0.0, 1.0, -1.0, 0.0, 300.0, 60.0];
+const ASTERISK_LINE: [f64; 6] = [1.0, 0.0, 0.3, 1.0, 60.0, 60.0];
+
+#[test]
+fn a_tight_box_removes_a_small_sign_whatever_the_overlap() {
+    // From the AFM, at 10 pt. "Ada" advances 17.79 and "_" has its ink from
+    // 0 to 5.56 across and -1.25 to -0.75 up. "Zoe" advances 17.23 and ","
+    // lies at 0.87 to 1.91 and -1.47 to 1.06. "Kim" advances 17.22 and "*"
+    // lies at 0.39 to 3.49 and 4.31 to 7.18.
+    let boxes = [
+        ("_", rect(0, 57.79, 198.75, 5.56, 0.5)),
+        (",", on_line(COMMA_LINE, [18.10, -1.47, 19.14, 1.06])),
+        ("*", on_line(ASTERISK_LINE, [17.61, 4.31, 20.71, 7.18])),
+    ];
+    for min_glyph_overlap in OVERLAPS {
+        for (sign, target) in &boxes {
+            let plan = RedactionPlan {
+                min_glyph_overlap: Some(min_glyph_overlap),
+                ..erase(vec![target.clone()])
+            };
+            let redacted =
+                assert_redacted(&fixture("small-signs.pdf"), plan, sign, AROUND_THE_SIGNS);
+            assert_eq!(redacted.report.text_glyphs_removed, 1, "{sign}");
+        }
+    }
+}
+
+#[test]
+fn a_box_from_the_next_row_takes_the_sign_it_covers_and_spares_the_letters() {
+    // Along the whole row, from 0.4 em below the baseline to the top of the
+    // underscore. The letters of the row reach down to -0.12 em, so it covers
+    // 0.045 of their 0.8 em; the capitals below reach up to 196.6, 0.6 of
+    // their 8.8 pt. That is less than 0.08 of either.
+    let row = rect(0, 30.0, 196.0, 120.0, 3.25);
+    // The same on the turned line: 0.07 of 0.8 em, 0.0875.
+    let turned_row = on_line(COMMA_LINE, [-10.0, -5.0, 60.0, -0.5]);
+    for min_glyph_overlap in [0.12, 0.2] {
+        for (sign, target) in [("_", &row), (",", &turned_row)] {
+            let plan = RedactionPlan {
+                min_glyph_overlap: Some(min_glyph_overlap),
+                ..erase(vec![target.clone()])
+            };
+            let redacted =
+                assert_redacted(&fixture("small-signs.pdf"), plan, sign, AROUND_THE_SIGNS);
+            assert_eq!(redacted.report.text_glyphs_removed, 1, "{sign}");
+        }
+    }
+}
+
+/// The ink of the signs of `all-signs.pdf` in 1/1000 em, in their order in
+/// the file: `B` of Adobe's Helvetica AFM.
+const SIGN_INK: [[f64; 4]; 32] = [
+    [90.0, 0.0, 187.0, 718.0],    // !
+    [70.0, 463.0, 285.0, 718.0],  // "
+    [28.0, 0.0, 529.0, 688.0],    // #
+    [32.0, -115.0, 520.0, 775.0], // $
+    [39.0, -19.0, 850.0, 703.0],  // %
+    [44.0, -15.0, 645.0, 718.0],  // &
+    [59.0, 463.0, 132.0, 718.0],  // '
+    [68.0, -207.0, 299.0, 733.0], // (
+    [34.0, -207.0, 265.0, 733.0], // )
+    [39.0, 431.0, 349.0, 718.0],  // *
+    [39.0, 0.0, 545.0, 505.0],    // +
+    [87.0, -147.0, 191.0, 106.0], // ,
+    [44.0, 232.0, 289.0, 322.0],  // -
+    [87.0, 0.0, 191.0, 106.0],    // .
+    [-17.0, -19.0, 295.0, 737.0], // /
+    [87.0, 0.0, 191.0, 516.0],    // :
+    [87.0, -147.0, 191.0, 516.0], // ;
+    [48.0, 11.0, 536.0, 495.0],   // <
+    [39.0, 115.0, 545.0, 390.0],  // =
+    [48.0, 11.0, 536.0, 495.0],   // >
+    [56.0, 0.0, 492.0, 727.0],    // ?
+    [147.0, -19.0, 868.0, 737.0], // @
+    [63.0, -196.0, 250.0, 722.0], // [
+    [-17.0, -19.0, 295.0, 737.0], // \
+    [28.0, -196.0, 215.0, 722.0], // ]
+    [-14.0, 264.0, 483.0, 688.0], // ^
+    [0.0, -125.0, 556.0, -75.0],  // _
+    [14.0, 593.0, 211.0, 734.0],  // `
+    [42.0, -196.0, 292.0, 722.0], // {
+    [94.0, -19.0, 167.0, 737.0],  // |
+    [42.0, -196.0, 292.0, 722.0], // }
+    [61.0, 180.0, 523.0, 326.0],  // ~
+];
+
+#[test]
+fn no_sign_stays_under_a_box_that_covers_its_ink() {
+    let glyphs = |bytes: &[u8]| {
+        let document = PdfDocument::open(bytes).expect("opens");
+        document.page_glyphs(0).expect("extracts").len()
+    };
+    let original = fixture("all-signs.pdf");
+    assert_eq!(glyphs(&original), SIGN_INK.len());
+    // Just the ink; from 1 em below to the top of the ink; from the bottom
+    // of the ink to 1.5 em above.
+    for (below, above) in [(None, None), (Some(-1000.0), None), (None, Some(1500.0))] {
+        for min_glyph_overlap in [0.0].into_iter().chain(OVERLAPS) {
+            for (index, [left, bottom, right, top]) in SIGN_INK.into_iter().enumerate() {
+                let (bottom, top) = (below.unwrap_or(bottom), above.unwrap_or(top));
+                let x = 30.0 + 45.0 * (index % 8) as f64 + left * 0.02;
+                let y = 60.0 + 60.0 * (index / 8) as f64 + bottom * 0.02;
+                let target = rect(0, x, y, (right - left) * 0.02, (top - bottom) * 0.02);
+                let plan = RedactionPlan {
+                    min_glyph_overlap: Some(min_glyph_overlap),
+                    ..erase(vec![target])
+                };
+                let (report, saved) = apply("all-signs.pdf", plan);
+                let case = format!("sign {index}, {below:?}, {above:?}, {min_glyph_overlap}");
+                assert_eq!(report.text_glyphs_removed, 1, "{case}");
+                assert_eq!(glyphs(&saved), SIGN_INK.len() - 1, "{case}");
+            }
+        }
+    }
+}
+
+/// The ink of the glyphs of `renamed-glyphs.pdf` in 1/1000 em, in their order
+/// in the file: `B` of Adobe's Helvetica AFM.
+const RENAMED_INK: [[f64; 4]; 14] = [
+    [24.0, 405.0, 346.0, 737.0],  // ordfeminine, called "a"
+    [25.0, 405.0, 341.0, 737.0],  // ordmasculine, called "o"
+    [43.0, 281.0, 222.0, 703.0],  // onesuperior, called "1"
+    [4.0, 281.0, 323.0, 703.0],   // twosuperior, called "2"
+    [5.0, 270.0, 325.0, 714.0],   // threesuperior, called "3"
+    [0.0, -125.0, 556.0, -75.0],  // underscore, called "a" like the rest
+    [87.0, -147.0, 191.0, 106.0], // comma
+    [53.0, -149.0, 157.0, 106.0], // quotesinglbase
+    [59.0, 463.0, 132.0, 718.0],  // quotesingle
+    [53.0, 463.0, 157.0, 718.0],  // quoteright
+    [14.0, 593.0, 211.0, 734.0],  // grave
+    [122.0, 593.0, 319.0, 734.0], // acute
+    [40.0, 604.0, 293.0, 706.0],  // dieresis
+    [45.0, -225.0, 259.0, 0.0],   // cedilla
+];
+/// The ones that really are a letter or a digit.
+const RAISED: usize = 5;
+
+/// Applies `plan`, a box over glyph `index` of `renamed-glyphs.pdf` from
+/// `bottom` to `top` in 1/1000 em. The number of glyphs removed, or `None`
+/// when the engine does not take the overlap.
+fn remove_renamed(index: usize, bottom: f64, top: f64, min_glyph_overlap: f64) -> Option<usize> {
+    let [left, _, right, _] = RENAMED_INK[index];
+    let x = 30.0 + 45.0 * (index % 8) as f64 + left * 0.02;
+    let y = 60.0 + 60.0 * (index / 8) as f64 + bottom * 0.02;
+    let plan = RedactionPlan {
+        min_glyph_overlap: Some(min_glyph_overlap),
+        ..erase(vec![rect(
+            0,
+            x,
+            y,
+            (right - left) * 0.02,
+            (top - bottom) * 0.02,
+        )])
+    };
+    let mut document = PdfDocument::open(&fixture("renamed-glyphs.pdf")).expect("opens");
+    match document.apply_redactions(plan) {
+        Ok(report) => {
+            let saved = document.save().expect("saves");
+            let left = PdfDocument::open(&saved).expect("opens");
+            let left = left.page_glyphs(0).expect("extracts").len();
+            assert_eq!(left + report.text_glyphs_removed, RENAMED_INK.len());
+            Some(report.text_glyphs_removed)
+        }
+        Err(PdfError::UnsupportedOption(_)) => None,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn no_raised_letter_or_digit_stays_under_a_box_that_covers_its_ink() {
+    for step in 0..=50 {
+        let min_glyph_overlap = f64::from(step) / 100.0;
+        for (index, [_, bottom, _, top]) in RENAMED_INK.into_iter().enumerate().take(RAISED) {
+            for (bottom, top) in [(bottom, top), (-1000.0, top), (bottom, 1500.0)] {
+                let removed = remove_renamed(index, bottom, top, min_glyph_overlap);
+                assert!(
+                    removed.is_none_or(|count| count == 1),
+                    "glyph {index}, {bottom} to {top}, {min_glyph_overlap}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_box_drawn_on_the_row_removes_a_sign_that_is_called_a_letter() {
+    for min_glyph_overlap in OVERLAPS {
+        for (index, [_, bottom, _, top]) in RENAMED_INK.into_iter().enumerate().skip(RAISED) {
+            assert_eq!(
+                remove_renamed(index, bottom, top, min_glyph_overlap),
+                Some(1),
+                "glyph {index}, {min_glyph_overlap}"
+            );
+        }
+    }
+}
+
+/// The limit that `docs/reference/target-model.md` states. By its character
+/// the underscore is an "a", whose box starts at -0.12 em and is 0.8 em high.
+/// A box from the row below that ends at the top of its ink, -0.075 em,
+/// covers 0.045 em of it, a share of 0.056.
+#[test]
+fn an_underscore_that_is_called_a_letter_can_stay_under_a_box_from_the_next_row() {
+    let underscore = 5;
+    for (min_glyph_overlap, removed) in [(0.0, 1), (0.05, 1), (0.06, 0), (0.2, 0)] {
+        assert_eq!(
+            remove_renamed(underscore, -1000.0, -75.0, min_glyph_overlap),
+            Some(removed),
+            "{min_glyph_overlap}"
+        );
+    }
+}
+
 #[test]
 fn min_glyph_overlap_is_range_checked() {
-    for value in [-0.1, 0.51, f64::NAN, f64::INFINITY] {
+    for value in [-0.1, 0.21, f64::NAN, f64::INFINITY] {
         let mut document = PdfDocument::open(&fixture("tight-leading.pdf")).expect("opens");
         let error = document
             .apply_redactions(loose_box(Some(value)))

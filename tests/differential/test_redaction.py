@@ -13,7 +13,8 @@ its counts into four questions per document and kind of target:
 Targets are the word (`tight`), the word plus 2 pt (`loose`), two adjacent
 words (`pair`), the engine's own search quads (`search`), any sign drawn as
 text that poppler reads no word for (`unread`), and all occurrences of a word
-that is shown more than once (`every`).
+that is shown more than once (`every`). The first two are drawn again with the
+recommended `minGlyphOverlap` (`tight_sparing`, `loose_sparing`).
 
 A failure this suite knows about is listed in known-redaction-failures.toml
 with its cause and its measured count. The listed test xfails only while it
@@ -40,6 +41,7 @@ from redaction import (
     EVERY,
     LIMITS,
     LOOSE,
+    LOOSE_SPARING,
     SEARCH,
     TIGHT,
     UNREAD,
@@ -78,7 +80,9 @@ def _check(binary, pdf, variant, names):
     if not grade.targets:
         pytest.skip(f"{pdf.name} has no {variant} target")
     known = KNOWN.get(pdf.name, {})
-    listed = known.get(variant, {})
+    # Sparing neighbours cures nothing else, so the entry for the same box
+    # without the option holds for the box with it.
+    listed = known.get(variant) or known.get(redaction.SPARING.get(variant), {})
     beyond = grade.beyond_limits()
     out = [name for name in names if name in beyond]
     worse = [name for name in out if beyond[name] > listed.get(name, 0)]
@@ -363,7 +367,28 @@ def test_only_a_measured_document_may_lose_words():
     assert not grade.beyond_limits()
     grade.add(Counter({(redaction.LOST, 1): 1}))
     assert grade.beyond_limits() == {redaction.LOST: 3}
-    assert set(LIMITS["loose_lost_max"]) <= set(conftest.LOCAL_CORPUS)
+    for variant, documents in LIMITS["lost_max"].items():
+        assert variant in VARIANTS
+        for name in documents:
+            assert (FIXTURES / name).exists() or name in conftest.LOCAL_CORPUS, name
+
+
+@pytest.mark.poppler
+@pytest.mark.ghostscript
+@pytest.mark.qpdf
+def test_control_engine_that_ignores_the_overlap_fails(devtool_bin, tmp_path):
+    """On rows 11 points apart, as if `minGlyphOverlap` were not given."""
+    forget = (
+        "    data = json.load(open(plan))\n"
+        "    data.pop('minGlyphOverlap', None)\n"
+        "    json.dump(data, open(plan, 'w'))\n"
+    )
+    pdf = FIXTURES / "tight-leading.pdf"
+    engine = _broken_engine(tmp_path, devtool_bin, forget)
+    broken = redaction.grade(redaction.open_document(engine, pdf), LOOSE_SPARING)
+    assert broken.beyond_limits() == {redaction.LOST: LIMITS["lost_max"][LOOSE][pdf.name]}
+    right = redaction.grade(redaction.open_document(devtool_bin, pdf), LOOSE_SPARING)
+    assert not right.beyond_limits()
 
 
 @pytest.mark.poppler
