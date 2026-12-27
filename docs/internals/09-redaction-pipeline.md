@@ -4,7 +4,9 @@
 
 `apply_redactions(file, pages, plan)` in `crates/pdf_redact/src/redact.rs`.
 
-Accepts the parsed PDF file, the extracted page representations, and a `NormalizedRedactionPlan`. Returns a modified in-memory PDF ready for serialization by `pdf_writer`.
+Accepts the parsed PDF file, the extracted page representations, and a `NormalizedRedactionPlan`, and leaves a redacted document in their place, ready for serialization by `pdf_writer`.
+
+All steps below work on a clone. It replaces the caller's document after the last of them, so an error at any point leaves that document as it was, byte for byte when saved. The price is the memory of a second document while the apply runs. Page resources are shared between the two until one changes.
 
 ## 2. Phase 1: Global operations
 
@@ -12,7 +14,7 @@ Global operations run once before any per-page work, in the order below.
 
 ### `validate_overlay_labels`
 
-Encodes every label the plan carries and derives each labelled target's concrete text frame. Both can fail, and both are asked before the document is touched, so a plan rejected for an unencodable character or unusable geometry leaves the file exactly as it was.
+Encodes every label the plan carries and derives each labelled target's concrete text frame. Both can fail, and both are cheap, so they are asked first.
 
 ### `scan_signatures` and the signature gate
 
@@ -22,17 +24,17 @@ The document's signature structures are scanned once (`pdf_objects::signatures::
 
 `reject_signed_xfa_document` runs next and fires **even under the opt-in**. An `/AcroForm /XFA` document keeps its form and signature state in XML this engine does not rewrite, so removing the field tree would still emit a document presenting as signed at the XFA layer. It is keyed on a signed entry, not on any signature field: an XFA form carrying an unsigned placeholder protects nothing.
 
-Both checks are read-only and both run before any mutation, so a refused plan leaves the document byte-identical. Only signed structures are counted. A `/FT /Sig` field with no `/V` and a signing-in-progress reservation (an all-zero `/ByteRange` and `/Contents`) protect nothing, so refusing on either would reject every ordinary e-signature template and teach callers to set the opt-in unconditionally, which would destroy the option's meaning.
+Only signed structures are counted. A `/FT /Sig` field with no `/V` and a signing-in-progress reservation (an all-zero `/ByteRange` and `/Contents`) protect nothing, so refusing on either would reject every ordinary e-signature template and teach callers to set the opt-in unconditionally, which would destroy the option's meaning.
 
 ### `preflight_image_support`
 
-Runs only under `UnsupportedImageFallback::Error`, which is the default. `apply_redactions` mutates in place, so by the time the per-page mask loop reaches an image whose codec the mask path cannot rewrite, earlier pages, the Form rewrites, and the metadata strip have already run, and a refusal there would hand the caller a half-redacted document. The pre-flight walks the same image invocations the neutralizer will walk, and for each partial overlap runs `check_partial_mask_support`: the base image's resolved `ImageSpec` through `check_mask_support`, then the same question for an `/SMask` target and for a stencil `/Mask` stream. Nothing is decoded and nothing is written.
+Runs only under `UnsupportedImageFallback::Error`, which is the default. It asks before the pages are worked through what the per-page mask loop would only find out at the image itself: whether its codec can be rewritten. The pre-flight walks the same image invocations the neutralizer will walk, and for each partial overlap runs `check_partial_mask_support`: the base image's resolved `ImageSpec` through `check_mask_support`, then the same question for an `/SMask` target and for a stencil `/Mask` stream. Nothing is decoded and nothing is written.
 
 It shares one gate with the apply path (`image_spec::check_mask_support`) precisely so the two cannot answer differently. Any support decision a dictionary alone can settle belongs on both sides; a check only the apply path knows about is drift the promise cannot survive.
 
-One non-codec condition is refused here as well, for the same transactional reason rather than as a codec fallback: an inline image intersecting a target. It is not a policy question at all, since under `Remove` the neutralizer refuses the identical image mid-loop. An XObject this engine cannot handle (a direct one, an unknown subtype, a reference to something that is not a stream) is refused here when the page draws it. One that is only named, or that is not in the file, is not.
+One condition that is no codec question is refused here as well: an inline image intersecting a target. It is not a policy question at all, since under `Remove` the neutralizer refuses the identical image mid-loop. An XObject this engine cannot handle (a direct one, an unknown subtype, a reference to something that is not a stream) is refused here when the page draws it. One that is only named, or that is not in the file, is not.
 
-The residue the pre-flight cannot see, and which therefore still surfaces mid-apply, is everything that needs a decode or a deeper walk: a `DCTDecode` image that fails once decoded, an intersecting image inside a Form XObject, an unsupported operator (`ensure_supported_operators` runs per page inside the loop), and an unreadable font (`analyze_page_text`). Pre-flighting the operator check is a one-line change and is deliberately not made: the pre-flight is scoped to the question the fallback option governs.
+The residue the pre-flight cannot see, and which therefore surfaces later, is everything that needs a decode or a deeper walk: a `DCTDecode` image that fails once decoded, an intersecting image inside a Form XObject, an unsupported operator (`ensure_supported_operators` runs per page inside the loop), and an unreadable font (`analyze_page_text`).
 
 ### `reject_hidden_optional_content` / `sanitize_hidden_optional_content`
 
@@ -51,7 +53,7 @@ The sanitization pass re-serializes the page from its parsed operations, so it c
 
 ### `strip_signatures`
 
-Mutation begins here, and only when the plan opted in and the scan found something signed. This is the first phase that writes.
+The first step that writes, and only when the plan opted in and the scan found something signed.
 
 It removes, for each signed structure: the field, unlinked from `/AcroForm /Fields` or from its parent's `/Kids` with an emptied parent unlinked in turn; the `/V` signature dictionary and everything it names, including the PKCS#7 `/Contents` blob, which carries the signer's certificate chain, common name and often their email; the widget annotations, unlinked from both the page dictionary's `/Annots` and `PageInfo::annotation_refs`; the widgets' `/AP` appearance streams, which are the visible "signed by X" stamp; the catalog's `/Perms /DocMDP` and `/UR3`, dropping `/Perms` when it empties; the catalog's `/DSS` validation store, which holds the signers' certificates and is reachable from nothing else; and `/AcroForm /SigFlags`, dropping `/AcroForm` entirely when `/Fields` empties. Both the direct and indirect spellings of `/AcroForm`, `/Perms`, `/Fields`, `/Kids` and `/Annots` are handled, because a rewrite that handled only one would silently do nothing on the other.
 
@@ -60,8 +62,6 @@ Nothing is deleted by name. Everything the structure owns is collected as a swee
 The sweep walks forward from the trailer, as the one in §7 does. To ask whether anything still points at a candidate would not do: a signature field's `/Kids` and its widget's `/Parent` point at each other, so once both are unlinked they keep each other alive, and the saved file would still carry the blob hanging off the pair. The walk makes the same promise about shared objects: anything another live path still names is still reachable.
 
 The result is then verified rather than assumed. `verify_signatures_removed` checks that each signed structure's field, `/V` and widgets are actually gone from `file.objects`, and fails the apply with `Unsupported` naming the survivor if any is not. This is what keeps the promise that a reported `RemovedSignature` is a structure gone from the saved bytes: unlink-then-sweep removes a signature only when nothing the trailer still reaches names it, and this engine does not rewrite every structure a PDF may point from. The ordinary case is a tagged document, where a `/StructTreeRoot` element carrying `/K << /Type /OBJR /Obj <widget> >>` keeps the widget alive, the widget keeps its `/V` alive, and the signer's certificate chain would ship inside a file whose report said it was removed. Only the core references are checked, never the whole candidate set, because a `/DR` resource or an `/AP` stream another field still names is supposed to survive.
-
-Unlike the phase 1 gates, this check runs after mutation has begun, so a document refused here can already be partly rewritten. That is the same residual class as an image that only fails once decoded, and the alternative is a report that lies.
 
 Running before the per-page loop is what makes `signatures_removed` and `annotations_removed` disjoint by construction: see §9.
 

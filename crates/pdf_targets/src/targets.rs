@@ -22,10 +22,10 @@ pub enum RedactionMode {
 /// - `Error`: refuse the whole apply with `Unsupported`. A read-only
 ///   pre-flight catches the conditions visible in the image
 ///   dictionaries (filter, colour space, bit depth, decode array,
-///   filter parameters, alpha) before any byte moves; failures only a
-///   full decode can reveal, such as a corrupt JPEG stream or a fax
-///   stream whose parameters contradict the image's own dimensions,
-///   can still surface after earlier pages were rewritten.
+///   filter parameters, alpha) before any page is rewritten; failures
+///   only a full decode can reveal, such as a corrupt JPEG stream or a
+///   fax stream whose parameters contradict the image's own dimensions,
+///   come later. The document is unchanged after either.
 ///   **(default)**
 /// - `Remove`: drop each such image invocation entirely and record a
 ///   warning.

@@ -138,8 +138,7 @@ fn kind_label(kind: SignatureKind) -> &'static str {
 /// The result is verified before it is returned, and a signature that
 /// survived fails the whole apply rather than being reported as removed
 /// (see [`verify_signatures_removed`]). That check is the only part of
-/// this pass that can fail, and it fails after mutation has begun, so a
-/// document refused here may already be partly rewritten.
+/// this pass that can fail.
 pub(crate) fn strip_signatures(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
@@ -209,11 +208,6 @@ pub(crate) fn strip_signatures(
 /// whole candidate set: a `/DR` resource dictionary or an `/AP` stream
 /// another field still names is *supposed* to survive, which is what
 /// `stripping_a_signature_leaves_the_rest_of_the_form_alone` pins.
-///
-/// Unlike the phase 1 gates this runs after mutation has begun, so the
-/// document can be partly rewritten when it fires. That is the same
-/// residual class as an image that only fails once decoded, and the
-/// alternative is a report that lies.
 fn verify_signatures_removed(file: &PdfFile, scan: &SignatureScan) -> PdfResult<()> {
     for entry in scan.entries.iter().filter(|entry| entry.signed) {
         let survivor = entry

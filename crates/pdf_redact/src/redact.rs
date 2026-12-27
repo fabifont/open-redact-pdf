@@ -128,13 +128,32 @@ pub struct PageRedactionPlan {
     pub target_count: usize,
 }
 
+/// Applies `plan` to the document `file` and `pages` describe.
+///
+/// The work is done on a copy that takes the document's place at the end, so
+/// after an error both are exactly what they were. The copy costs as much
+/// memory as the document takes, for as long as the apply runs.
 pub fn apply_redactions(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
     plan: &NormalizedRedactionPlan,
 ) -> PdfResult<ApplyReport> {
-    // Reject unencodable overlay labels before touching the document, so a
-    // rejected plan leaves the file exactly as it was.
+    let mut new_file = file.clone();
+    let mut new_pages = pages.to_vec();
+    let report = rewrite_document(&mut new_file, &mut new_pages, plan)?;
+    *file = new_file;
+    for (page, new_page) in pages.iter_mut().zip(new_pages) {
+        *page = new_page;
+    }
+    Ok(report)
+}
+
+fn rewrite_document(
+    file: &mut PdfFile,
+    pages: &mut [PageInfo],
+    plan: &NormalizedRedactionPlan,
+) -> PdfResult<ApplyReport> {
+    // The cheap questions first: labels that cannot be encoded.
     validate_overlay_labels(plan)?;
 
     let mut report = ApplyReport::default();
@@ -142,9 +161,7 @@ pub fn apply_redactions(
 
     // Scanned once, before anything is decided, and reused by both the
     // refusal and the strip. The walk is a catalog lookup plus a field
-    // tree, far cheaper than the image pre-flight below, so asking the
-    // signature question first costs nothing and buys a refusal that
-    // leaves the document byte-identical.
+    // tree, far cheaper than the image pre-flight below.
     let signature_scan = scan_signatures(file, pages)?;
     if !plan.allow_invalidating_signatures {
         reject_signed_document(&signature_scan)?;
@@ -155,11 +172,8 @@ pub fn apply_redactions(
     reject_signed_xfa_document(&signature_scan)?;
 
     // Under the default policy an image the mask path cannot rewrite
-    // fails the apply, and `apply_redactions` mutates in place: by the
-    // time the mask loop reaches such an image, earlier pages, earlier
-    // groups, the Form rewrites and the metadata strip have all already
-    // run. Asking the read-only question first is what keeps a refusal
-    // from handing the caller a half-redacted document.
+    // fails the apply. The loop over the pages can take long to get to it,
+    // so the question is asked first as far as dictionaries can answer it.
     if plan.unsupported_image_fallback == UnsupportedImageFallback::Error {
         preflight_image_support(file, pages, &page_targets)?;
     }
@@ -170,9 +184,8 @@ pub fn apply_redactions(
         reject_hidden_optional_content(file)?;
     }
 
-    // Every read-only gate has passed; mutation begins here. The strip
-    // runs before the per-page loop so `remove_annotations` never sees a
-    // signature widget, which is what makes `signatures_removed` and
+    // Before the per-page loop, so `remove_annotations` never sees a
+    // signature widget. That makes `signatures_removed` and
     // `annotations_removed` disjoint by construction.
     if plan.allow_invalidating_signatures && signature_scan.is_signed() {
         report.signatures_removed = strip_signatures(file, pages, &signature_scan)?;

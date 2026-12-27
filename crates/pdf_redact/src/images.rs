@@ -112,8 +112,7 @@ fn resolve_supported_alpha(
 
 /// The two `/DecodeParms` shapes `decode_stream` refuses, asked of the
 /// dictionary instead of the decoded bytes. Both are answerable before
-/// anything moves, so leaving them to the decode is what turns a
-/// refusal into a half-redacted document:
+/// any page is rewritten:
 ///
 /// - the per-filter array spelling, which the decoder does not thread
 ///   through a chain (`pdf_objects::stream`);
@@ -544,17 +543,16 @@ fn walk_image_invocations<'a>(
     Ok(())
 }
 
-/// Read-only pass over every targeted page, run before any mutation when
+/// Read-only pass over every targeted page, run before the first is rewritten when
 /// the plan's fallback policy is [`UnsupportedImageFallback::Error`].
 /// Fails on the first partially overlapped image the mask path cannot
 /// rewrite, whether the blocker is the image's own format or that of an
-/// alpha channel hanging off it, so a rejected plan leaves the document
-/// exactly as it was instead of half redacted.
+/// alpha channel hanging off it, so such a plan is refused without the work
+/// on the pages before it.
 ///
 /// Every question asked here is answered from dictionaries alone, which
 /// is what lets it run ahead of the apply at all. That is also the limit
-/// of what it can promise. These still fail inside the per-page loop,
-/// after earlier pages have been written:
+/// of what it can promise. These still fail inside the per-page loop:
 ///
 /// - a blocker only a decode can reveal: a corrupt JPEG, a 16-bit one,
 ///   an alpha whose samples cannot be written exactly;
@@ -578,8 +576,8 @@ fn walk_image_invocations<'a>(
 /// cannot be computed stays on the removal path whatever the policy says,
 /// because there is no image format to opt into or out of.
 ///
-/// An inline image intersecting a target is refused here for the same
-/// transactional reason, but note it is not a codec fallback: this pass
+/// An inline image intersecting a target is refused here as well, but note
+/// it is not a codec fallback: this pass
 /// only runs under [`UnsupportedImageFallback::Error`], and under
 /// `Remove` the neutralizer still refuses the same inline image
 /// mid-loop. There is no policy under which an intersecting inline image

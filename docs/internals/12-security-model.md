@@ -56,7 +56,7 @@ Two further limits of the policy:
 - **Field tree depth limit**: `MAX_FIELD_TREE_DEPTH = 64` bounds the signature scan's `/Kids` recursion the same way
 - **Cycle detection**: applied in page tree traversal, `Prev` chain following, reachable-ref collection, and the signature field tree
 - **Conservative annotation removal**: annotations without a `Rect` are removed (except Links)
-- **Read-only gates before mutation**: the overlay-label check, the signature scan and its two refusals, the image pre-flight, and the optional-content check all run before a single byte of the document changes, so a plan rejected by any of them leaves the file byte-identical
+- **All or nothing**: `apply_redactions` works on a copy of the document and puts it in the original's place at the end, so whatever fails, and whenever, the caller's document is what it was. The gates that need only read (overlay labels, the signature scan, the image pre-flight, optional content) still run first, because they are cheap
 - **A malformed form is not an empty one**: `scan_signatures` returns `Corrupt` on a `/Fields` that is not an array, a `/Kids` entry that is not a reference, a cycle, or an over-deep tree, instead of the `Ok` on an unreadable catalog that the optional-content gate returns. Reading a broken `/AcroForm` as "no signatures" is the one wrong answer that fails silently
 
 ## 5. The "fail explicitly" philosophy
@@ -131,7 +131,7 @@ Writing encrypted PDFs is out of scope: the save path always emits a plaintext, 
 - **Glyph names outside the Adobe Glyph List subset**: a `/Differences` entry naming a glyph that neither the in-tree AGL subset nor the rules of the glyph list (`uni0414`, `f_i`) explain decodes to `U+FFFD`, so that character cannot be found by text search. Geometry-based targeting still covers it
 - **Text in invisible mode (`Tr=3`)**: included in glyphs for redaction but excluded from search results — this is correct behavior, since you must be able to redact what you cannot see
 - **`save()` invalidates signatures silently**: it is permitted on a signed document, carries no report, and emits a file whose `/ByteRange` spans no longer describe it. Call `signatures()` first; see §3
-- **The signature strip can fail after mutation has begun**: `verify_signatures_removed` runs after the unlink-and-sweep, and a reference from a structure this engine does not rewrite (a tagged document's `/StructTreeRoot` reaching a widget through an `/OBJR` is the ordinary case) keeps the signature alive and fails the apply. That is the safe direction, a refusal rather than a false report, but it is a refusal the caller receives with the handle already partly rewritten. It joins the pre-existing mid-apply class: a `DCTDecode` image that only fails once decoded, an unsupported operator, and an unreadable font. Reopen from the original bytes rather than saving the handle
+- **The signature strip can fail**: `verify_signatures_removed` runs after the unlink-and-sweep, and a reference from a structure this engine does not rewrite (a tagged document's `/StructTreeRoot` reaching a widget through an `/OBJR` is the ordinary case) keeps the signature alive and fails the apply. That is the safe direction, a refusal rather than a false report.
 - **Signature detection is structural, never cryptographic**: no digest is checked, no certificate chain is built, and no revocation status is consulted. `signed` means the document's structure claims coverage, which is all a full-save writer needs to know and all the engine ever asks
 
 ## 8. Why it was coded this way

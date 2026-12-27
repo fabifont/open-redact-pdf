@@ -16,6 +16,30 @@ pub fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+/// A file with these objects, by number and body. The first is the catalog.
+pub fn numbered_pdf(objects: &[(u32, String)]) -> Vec<u8> {
+    let mut output = String::from("%PDF-1.7\n");
+    let mut rows = String::new();
+    for (number, body) in objects {
+        rows.push_str(&format!("{number} 1\n{:010} 00000 n \n", output.len()));
+        output.push_str(&format!("{number} 0 obj\n{body}\nendobj\n"));
+    }
+    let xref = output.len();
+    let size = objects.iter().map(|(number, _)| number + 1).max();
+    output.push_str(&format!(
+        "xref\n0 1\n0000000000 65535 f \n{rows}trailer\n<< /Size {} /Root 1 0 R >>\n\
+         startxref\n{xref}\n%%EOF\n",
+        size.expect("there are objects")
+    ));
+    output.into_bytes()
+}
+
+/// The body of a stream object.
+pub fn stream_body(dict: &str, data: &str) -> String {
+    let length = data.len();
+    format!("<< {dict} /Length {length} >>\nstream\n{data}\nendstream")
+}
+
 /// A rectangle in page space. Prefer coordinates worked out from the
 /// fixture or the AFM over ones read back from the engine.
 pub fn rect(page_index: usize, x: f64, y: f64, width: f64, height: f64) -> RedactionTarget {

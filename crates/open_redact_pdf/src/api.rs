@@ -410,7 +410,12 @@ impl PdfDocument {
         search_page_regex(&extracted, pattern, options)
     }
 
-    /// Applies a redaction plan in place to the opened document.
+    /// Applies a redaction plan to the opened document.
+    ///
+    /// It succeeds as a whole or changes nothing: after an error the
+    /// document is what it was before the call, and can be saved, read or
+    /// redacted with another plan. The work is done on a copy, so the
+    /// document is in memory twice for as long as this runs.
     pub fn apply_redactions(&mut self, plan: pdf_targets::RedactionPlan) -> PdfResult<ApplyReport> {
         let normalized = self.normalize_plan(plan)?;
         let report = apply_redactions(&mut self.parsed.file, &mut self.parsed.pages, &normalized)?;

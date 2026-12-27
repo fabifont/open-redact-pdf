@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{assert_absent_from_bytes, assert_redacted, fixture, rect};
+use common::{assert_absent_from_bytes, assert_redacted, fixture, numbered_pdf, rect, stream_body};
 use open_redact_pdf::{
     ApplyReport, GlyphInfo, PdfDocument, RedactionMode, RedactionPlan, RedactionTarget,
     UnsupportedImageFallback,
@@ -315,11 +315,6 @@ fn page_drawing(xobjects: &str, content: &str, objects: &[(u32, String)]) -> Vec
     ];
     all.extend_from_slice(objects);
     numbered_pdf(&all)
-}
-
-fn stream_body(dict: &str, data: &str) -> String {
-    let length = data.len();
-    format!("<< {dict} /Length {length} >>\nstream\n{data}\nendstream")
 }
 
 /// A Form whose own /Resources name a font and `xobjects`.
@@ -838,24 +833,6 @@ fn form_fields() -> Vec<u8> {
              /K << /Type /OBJR /Pg 3 0 R /Obj 10 0 R >> >>",
         ),
     ])
-}
-
-/// A file with these objects, by number and body. The first is the catalog.
-fn numbered_pdf(objects: &[(u32, String)]) -> Vec<u8> {
-    let mut output = String::from("%PDF-1.7\n");
-    let mut rows = String::new();
-    for (number, body) in objects {
-        rows.push_str(&format!("{number} 1\n{:010} 00000 n \n", output.len()));
-        output.push_str(&format!("{number} 0 obj\n{body}\nendobj\n"));
-    }
-    let xref = output.len();
-    let size = objects.iter().map(|(number, _)| number + 1).max();
-    output.push_str(&format!(
-        "xref\n0 1\n0000000000 65535 f \n{rows}trailer\n<< /Size {} /Root 1 0 R >>\n\
-         startxref\n{xref}\n%%EOF\n",
-        size.expect("there are objects")
-    ));
-    output.into_bytes()
 }
 
 /// How many entries of `/AcroForm /Fields` and of page 1's `/Annots` the

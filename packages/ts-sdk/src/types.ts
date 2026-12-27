@@ -97,10 +97,9 @@ export type RedactionPlan = {
    * apply: the blockers readable from the image dictionaries (filter
    * chain, colour space, bit depth, `/Decode`, the `/DecodeParms`
    * shape, and the same checks on an alpha) are caught before any page
-   * is modified, so a plan rejected for one of those leaves the
-   * document untouched. A JPEG that only fails once decoded, a fax
-   * stream whose parameters contradict the image's own dimensions, and
-   * other malformed-content errors, are still reported mid-apply.
+   * is rewritten. A JPEG that only fails once decoded, or a fax stream
+   * whose parameters contradict the image's own dimensions, is reported
+   * later. Either way the document is unchanged.
    * `"remove"` drops each such image invocation entirely and records a
    * warning.
    */

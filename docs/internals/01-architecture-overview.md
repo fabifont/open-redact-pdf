@@ -105,7 +105,7 @@ Every match, whichever path found it, goes through the same recovery: byte offse
 
 The content stream is rewritten with the matched operators removed or replaced. Annotation objects covering the target area are deleted from the page's `/Annots` array. Document-level metadata fields (Author, Subject, Keywords, Producer, Creator) are cleared from the Info dictionary and the XMP metadata stream.
 
-**Output:** The modified `ParsedDocument` (mutated in place).
+**Output:** The modified `ParsedDocument`. The work is done on a copy that takes its place at the end, so an error leaves it unchanged.
 
 ### Stage 6: Write
 
@@ -150,7 +150,7 @@ pdf_targets::normalize_plan()  ◄── RedactionPlan from caller
   NormalizedRedactionPlan
         │
         ▼
-pdf_redact::apply_redactions() ◄── mutates ParsedDocument
+pdf_redact::apply_redactions() ◄── replaces ParsedDocument, or leaves it alone
         │
         ▼
   ParsedDocument (modified)
