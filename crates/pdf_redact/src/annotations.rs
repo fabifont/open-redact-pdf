@@ -1,6 +1,6 @@
 //! Annotations that meet a redaction target, and the form fields they show.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::objects::{DictLocation, Displaced, catalog_ref, dict_at_mut};
 use pdf_graphics::{Matrix, Point, Rect};
@@ -26,7 +26,10 @@ pub(crate) fn remove_annotations(
     displaced: &mut Displaced,
 ) -> PdfResult<usize> {
     let mut removed: BTreeSet<ObjectRef> = BTreeSet::new();
-    let mut popups: Vec<(ObjectRef, ObjectRef)> = Vec::new();
+    // Either of the two can be the only one that names the other.
+    let mut popups: BTreeSet<ObjectRef> = BTreeSet::new();
+    let mut pairs: BTreeSet<(ObjectRef, ObjectRef)> = BTreeSet::new();
+    let mut open_under_target: BTreeSet<ObjectRef> = BTreeSet::new();
     for annotation_ref in &page.annotation_refs {
         let dict = match file.get_dictionary(*annotation_ref) {
             Ok(dict) => dict,
@@ -53,16 +56,26 @@ pub(crate) fn remove_annotations(
             removed.insert(*annotation_ref);
             displaced.form_values |= subtype == "Widget";
         }
-        if let ("Popup", Some(PdfValue::Reference(parent))) = (subtype, dict.get("Parent")) {
-            popups.push((*annotation_ref, *parent));
-            let is_open = entry(file, dict, "Open").and_then(PdfValue::as_bool);
-            if intersects && is_open == Some(true) && page.annotation_refs.contains(parent) {
-                removed.insert(*parent);
+        if subtype == "Popup" {
+            popups.insert(*annotation_ref);
+            if let Some(PdfValue::Reference(note)) = dict.get("Parent") {
+                pairs.insert((*annotation_ref, *note));
             }
+            let is_open = entry(file, dict, "Open").and_then(PdfValue::as_bool);
+            if intersects && is_open == Some(true) {
+                open_under_target.insert(*annotation_ref);
+            }
+        } else if let Some(PdfValue::Reference(popup)) = dict.get("Popup") {
+            pairs.insert((*popup, *annotation_ref));
         }
     }
-    for (popup, parent) in popups {
-        if removed.contains(&parent) {
+    for (popup, note) in &pairs {
+        if open_under_target.contains(popup) && page.annotation_refs.contains(note) {
+            removed.insert(*note);
+        }
+    }
+    for (popup, note) in pairs {
+        if popups.contains(&popup) && removed.contains(&note) {
             removed.insert(popup);
         }
     }
@@ -111,35 +124,36 @@ pub(crate) fn fields_without_widgets(
         .copied()
         .filter(|object_ref| is_widget(file, *object_ref))
         .collect();
+    if widgets.is_empty() {
+        return;
+    }
+    let listed = fields_by_kid(file);
     let mut keeps_value = false;
-    for widget in widgets {
-        let mut child = widget;
-        while let Ok(dict) = file.get_dictionary(child) {
-            let is_field = dict.contains_key("T");
-            let Some(PdfValue::Reference(parent)) = dict.get("Parent") else {
-                break;
+    let mut children = widgets;
+    while let Some(child) = children.pop() {
+        let Ok(dict) = file.get_dictionary(child) else {
+            continue;
+        };
+        let is_field = dict.contains_key("T");
+        let mut parents = listed.get(&child).cloned().unwrap_or_default();
+        if let Some(PdfValue::Reference(parent)) = dict.get("Parent") {
+            parents.insert(*parent);
+        }
+        for parent in parents {
+            if dead.contains(&parent) {
+                continue;
+            }
+            let Ok(parent_dict) = file.get_dictionary(parent) else {
+                continue;
             };
-            let Ok(parent_dict) = file.get_dictionary(*parent) else {
-                break;
-            };
-            let has_other_kids = entry(file, parent_dict, "Kids")
-                .and_then(PdfValue::as_array)
-                .into_iter()
-                .flatten()
-                .any(|kid| match kid {
-                    PdfValue::Reference(kid) => {
-                        !dead.contains(kid) && file.objects.contains_key(kid)
-                    }
-                    _ => false,
-                });
+            let has_other_kids = kids(file, parent_dict)
+                .any(|kid| !dead.contains(&kid) && file.objects.contains_key(&kid));
             if has_other_kids {
                 keeps_value |= !is_field;
-                break;
+            } else if !is_widget(file, parent) {
+                dead.insert(parent);
+                children.push(parent);
             }
-            if is_widget(file, *parent) || !dead.insert(*parent) {
-                break;
-            }
-            child = *parent;
         }
     }
     if keeps_value {
@@ -148,6 +162,48 @@ pub(crate) fn fields_without_widgets(
                 .to_string(),
         );
     }
+}
+
+fn kids<'a>(file: &'a PdfFile, field: &'a PdfDictionary) -> impl Iterator<Item = ObjectRef> + 'a {
+    let kids = entry(file, field, "Kids").and_then(PdfValue::as_array);
+    kids.into_iter().flatten().filter_map(|kid| match kid {
+        PdfValue::Reference(kid) => Some(*kid),
+        _ => None,
+    })
+}
+
+/// The fields of the form that name each object as a kid. The way down is
+/// the one a viewer starts from (ISO 32000-1 12.7.2); a widget whose
+/// `/Parent` is missing or wrong is found by it alone.
+fn fields_by_kid(file: &PdfFile) -> BTreeMap<ObjectRef, BTreeSet<ObjectRef>> {
+    let mut fields: BTreeMap<ObjectRef, BTreeSet<ObjectRef>> = BTreeMap::new();
+    let form = catalog_ref(file)
+        .and_then(|catalog| file.get_dictionary(catalog))
+        .ok()
+        .and_then(|catalog| entry(file, catalog, "AcroForm")?.as_dictionary());
+    let listed = form.and_then(|form| entry(file, form, "Fields")?.as_array());
+    let mut queue: Vec<ObjectRef> = listed
+        .into_iter()
+        .flatten()
+        .filter_map(|field| match field {
+            PdfValue::Reference(field) => Some(*field),
+            _ => None,
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    while let Some(field) = queue.pop() {
+        if !seen.insert(field) {
+            continue;
+        }
+        let Ok(dict) = file.get_dictionary(field) else {
+            continue;
+        };
+        for kid in kids(file, dict) {
+            fields.entry(kid).or_default().insert(field);
+            queue.push(kid);
+        }
+    }
+    fields
 }
 
 /// Removes `/AcroForm /XFA`, which holds the values of all form fields a

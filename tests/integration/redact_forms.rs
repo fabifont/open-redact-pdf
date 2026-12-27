@@ -889,6 +889,23 @@ fn a_removed_widget_takes_its_field_and_value_along() {
 }
 
 #[test]
+fn a_field_whose_widget_does_not_name_it_goes_with_the_widget() {
+    // Only the /Kids of the field say that the widget belongs to it.
+    let original = edited(&form_fields(), "/Parent 11 0 R", "");
+    let (_, saved) = apply(&original, plan(vec![rect(0, 50.0, 205.0, 20.0, 10.0)]));
+    assert_eq!(fields_and_annotations(&saved), (2, 5));
+    assert_absent_from_bytes(&saved, "Meadow");
+    assert_no_dangling_reference(&saved);
+
+    // The same with one of two widgets: the value stays, and it is said.
+    let original = edited(&form_fields(), "/Parent 13 0 R", "");
+    let (report, saved) = apply(&original, plan(vec![rect(0, 50.0, 155.0, 20.0, 10.0)]));
+    assert_eq!(fields_and_annotations(&saved), (3, 5));
+    let warning = "a form field keeps its value";
+    assert!(report.warnings.iter().any(|entry| entry.contains(warning)));
+}
+
+#[test]
 fn a_field_shown_twice_keeps_its_value_until_both_widgets_go() {
     let original = form_fields();
     let left = rect(0, 50.0, 155.0, 20.0, 10.0);
@@ -943,6 +960,20 @@ fn an_open_popup_under_a_target_takes_the_note_whose_text_it_shows() {
         "/Subtype /Popup /Open true",
     );
     let (report, saved) = apply(&original, plan(vec![rect(0, 300.0, 70.0, 5.0, 5.0)]));
+    assert_eq!(report.annotations_removed, 2);
+    assert_absent_from_bytes(&saved, "Lantern");
+}
+
+#[test]
+fn a_popup_only_its_note_names_goes_with_it() {
+    let original = edited(&form_fields(), "/Parent 16 0 R  ", "/Contents (Pier)");
+    let (report, saved) = apply(&original, plan(vec![rect(0, 45.0, 105.0, 5.0, 5.0)]));
+    assert_eq!(report.annotations_removed, 2);
+    assert_absent_from_bytes(&saved, "Lantern");
+    assert_absent_from_bytes(&saved, "Pier");
+
+    let open = edited(&original, "/Contents (Pier)", "/Open true");
+    let (report, saved) = apply(&open, plan(vec![rect(0, 300.0, 70.0, 5.0, 5.0)]));
     assert_eq!(report.annotations_removed, 2);
     assert_absent_from_bytes(&saved, "Lantern");
 }
