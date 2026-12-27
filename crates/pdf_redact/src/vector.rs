@@ -771,14 +771,29 @@ impl Blades {
             return vec![subpath.clone()];
         }
         let mut pieces = vec![outline.to_vec()];
-        for (index, blade) in cutting.iter().enumerate() {
-            let mut others = cutting.iter().enumerate();
-            let is_alone = others.all(|(other, area)| other == index || !area.overlaps(blade));
-            let mut left = Vec::new();
-            for piece in pieces {
-                left.append(&mut blade.cut_area(piece, is_alone));
+        // First the cuts that divide a piece, until every target left lies
+        // in one piece and clear of the others: those become holes.
+        let mut holes = cutting.clone();
+        loop {
+            let count = holes.len();
+            let mut whole = Vec::new();
+            for blade in holes {
+                let overlaps =
+                    |other: &&Blade| !std::ptr::eq(*other, blade) && other.overlaps(blade);
+                let divides = |piece: &Vec<Segment>| blade.probe(piece).0;
+                if cutting.iter().any(overlaps) || pieces.iter().any(divides) {
+                    pieces = blade.cut_all(pieces, false);
+                } else {
+                    whole.push(blade);
+                }
             }
-            pieces = left;
+            holes = whole;
+            if holes.len() == count {
+                break;
+            }
+        }
+        for blade in holes {
+            pieces = blade.cut_all(pieces, true);
         }
         pieces
             .into_iter()

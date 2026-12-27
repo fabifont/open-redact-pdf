@@ -57,7 +57,8 @@ This page documents the current known limitations of the engine, organized by su
 - _(resolved)_ Paths are cut, not dropped, where they meet a target; see `09-redaction-pipeline.md §5`. What remains:
   - A shape that is no rectangle and lies for a quarter or more under targets goes whole, so that no letter drawn as an outline stays readable. A badge or a logo of that size goes with it, with a warning. A letter made of upright rectangles, such as an `l` without serifs, is cut like a table cell, and one that is covered for less than a quarter keeps what is beside the target.
   - The rectangle of a clip stays in the file.
-  - Of a curved stroke slightly more than the target covers is lost, and of a thick curved line the parts beside the target too.
+  - The shading operator `sh` fills the clip area and is no path: its colours stay under a target.
+  - Of a curved stroke slightly more than the target covers is lost, and of a thick curved line the parts beside the target too. A straight line that runs at an angle to the target is cut square to itself, so of a thick one the corners beside the target go as well.
   - Fill and stroke in one operator (`B`) are written as two once the path is cut. With transparency the overlap of the two then shows darker.
   - Paint made of a tiling pattern or under a soft mask is refused over a target when it shows text or cannot be checked.
   - Inside a Form, a line width, dash pattern, pattern colour or soft mask that comes from the caller is not seen.

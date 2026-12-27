@@ -195,7 +195,7 @@ The path stays in its own user space and the targets are mapped into that space.
 | fill and stroke in one operator | each cut by its own edges, the fill first |
 | a letter-like shape, see below | nothing |
 
-The cut is exact, for curves and slanted shapes too: a Bézier curve is split at the parameter where it crosses the side. It keeps the winding number of every point outside the target and makes it zero inside, so the filling rule still holds. For curves in a stroke the ends of the cut are found by halving, and up to 1/512 of the curve more is lost at each end. The cut runs 0.001 points outside the target, so that a second apply of the same plan finds nothing.
+The cut is exact, for curves and slanted shapes too: a Bézier curve is split at the parameter where it crosses the side. It keeps the winding number of every point outside the target and makes it zero inside, so the filling rule still holds. No side of the result runs through a target or through an empty area, not even as two sides that cancel out, because renderers show those as a hairline: what a cut leaves of a concave shape becomes separate outlines, and holes are added after all cuts that divide an outline. For curves in a stroke the ends of the cut are found by halving, and up to 1/512 of the curve more is lost at each end. The cut runs 0.001 points outside the target, so that a second apply of the same plan finds nothing.
 
 Dashes start anew in every subpath, so each piece of a dashed line gets a phase of its own, and the dashes behind the target stay where they were.
 

@@ -539,6 +539,174 @@ fn a_hole_in_a_shape_is_not_paint() {
     assert_eq!(report.path_paints_removed, 1);
 }
 
+/// The sides of the outlines in the saved file, which has only upright ones.
+fn sides(saved: &[u8]) -> Vec<[[f64; 2]; 2]> {
+    let mut sides = Vec::new();
+    let (mut start, mut at) = ([0.0; 2], [0.0; 2]);
+    for operation in operations(saved) {
+        let numbers: Vec<f64> = operation
+            .operands
+            .iter()
+            .filter_map(PdfValue::as_number)
+            .collect();
+        let next = match operation.operator.as_str() {
+            "m" => {
+                start = [numbers[0], numbers[1]];
+                at = start;
+                continue;
+            }
+            "l" => [numbers[0], numbers[1]],
+            "h" => start,
+            "c" | "re" => panic!("the page has one outline and it is cut"),
+            _ => continue,
+        };
+        sides.push([at, next]);
+        at = next;
+    }
+    sides
+}
+
+/// How often upright sides wind around a point.
+fn turns(sides: &[[[f64; 2]; 2]], [x, y]: [f64; 2]) -> i32 {
+    let mut turns = 0;
+    for [from, to] in sides {
+        if from[0] > x && (from[1] > y) != (to[1] > y) {
+            turns += if to[1] > y { 1 } else { -1 };
+        }
+    }
+    turns
+}
+
+/// Every side has paint next to it all along. Two sides that cancel out
+/// where nothing is painted show as a hairline.
+fn assert_sides_border_paint(sides: &[[[f64; 2]; 2]], context: &str) {
+    for [from, to] in sides {
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+        assert!(dx == 0.0 || dy == 0.0, "{context}: a slanted side");
+        let length = dx.abs() + dy.abs();
+        if length < 0.05 {
+            continue;
+        }
+        let (ox, oy) = (0.0002 * dy / length, 0.0002 * dx / length);
+        for step in 0..23 {
+            let share = 0.013 + f64::from(step) / 23.0;
+            let (x, y) = (from[0] + share * dx, from[1] + share * dy);
+            assert!(
+                turns(sides, [x + ox, y + oy]) != 0 || turns(sides, [x - ox, y - oy]) != 0,
+                "{context}: {from:?} to {to:?} runs through nothing at ({x}, {y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_arm_is_cut_without_a_line_across_the_gap() {
+    // A U with its arms from x 100 to 160 and from x 240 to 300. The cut
+    // through the left one runs along lines that meet the right one too.
+    let original = page(
+        "100 50 m 300 50 l 300 250 l 240 250 l 240 100 l 160 100 l 160 250 l 100 250 l h f",
+        "",
+        &[],
+    );
+    let (report, saved) = apply(&original, vec![rect(0, 90.0, 150.0, 30.0, 20.0)]);
+    assert_eq!(report.path_paints_removed, 1);
+    let sides = sides(&saved);
+    assert_sides_border_paint(&sides, "U");
+    for (point, expected) in [
+        ([110.0, 160.0], 0),
+        ([140.0, 160.0], 1),
+        ([200.0, 160.0], 0),
+        ([270.0, 160.0], 1),
+        ([110.0, 200.0], 1),
+        ([200.0, 75.0], 1),
+    ] {
+        assert_eq!(turns(&sides, point), expected, "{point:?}");
+    }
+}
+
+#[test]
+fn many_targets_leave_no_line_where_nothing_is_painted() {
+    // Boxes inside a shape, over its edges, overlapping, and in rows with
+    // the same upper and lower edge, as search makes them.
+    let shapes = [
+        ("20 20 360 260 re f", vec![[20.0, 20.0, 380.0, 280.0]]),
+        (
+            "20 20 m 380 20 l 380 280 l 280 280 l 280 80 l 240 80 l 240 280 l \
+             140 280 l 140 60 l 100 60 l 100 280 l 20 280 l h f",
+            vec![
+                [20.0, 20.0, 380.0, 60.0],
+                [20.0, 60.0, 100.0, 280.0],
+                [140.0, 60.0, 380.0, 80.0],
+                [140.0, 80.0, 240.0, 280.0],
+                [280.0, 80.0, 380.0, 280.0],
+            ],
+        ),
+    ];
+    let mut seed = 7u64;
+    let mut next = |from: f64, to: f64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        from + (to - from) * (seed >> 40) as f64 / (1u64 << 24) as f64
+    };
+    for round in 0..80 {
+        let (content, painted) = &shapes[round % 2];
+        let in_rows = round % 4 > 1;
+        let boxes: Vec<[f64; 4]> = (0..2 + round / 8)
+            .map(|_| {
+                let (x, y) = (next(0.0, 360.0), next(0.0, 280.0));
+                let (width, height) = (next(8.0, 80.0), next(5.0, 40.0));
+                if in_rows {
+                    let y = (y / 14.0).floor() * 14.0;
+                    [x, y, x + width, y + 12.0]
+                } else {
+                    [x, y, x + width, y + height]
+                }
+            })
+            .collect();
+        let targets = boxes
+            .iter()
+            .map(|[x0, y0, x1, y1]| rect(0, *x0, *y0, x1 - x0, y1 - y0));
+        let (report, saved) = apply(&page(content, "", &[]), targets.collect());
+        if report.path_paints_removed == 0 {
+            continue;
+        }
+        let context = format!("round {round}, {boxes:?}");
+        let sides = sides(&saved);
+        assert_sides_border_paint(&sides, &context);
+        for [from, to] in &sides {
+            for [x0, y0, x1, y1] in &boxes {
+                assert!(
+                    from[0].max(to[0]) <= *x0
+                        || from[0].min(to[0]) >= *x1
+                        || from[1].max(to[1]) <= *y0
+                        || from[1].min(to[1]) >= *y1,
+                    "{context}: {from:?} to {to:?} runs through a target"
+                );
+            }
+        }
+        for _ in 0..200 {
+            let point = [next(0.0, 400.0), next(0.0, 300.0)];
+            let within = |[x0, y0, x1, y1]: &[f64; 4], margin: f64| {
+                point[0] > x0 - margin
+                    && point[0] < x1 + margin
+                    && point[1] > y0 - margin
+                    && point[1] < y1 + margin
+            };
+            let is_covered = boxes.iter().any(|area| within(area, 0.0));
+            if !is_covered && boxes.iter().any(|area| within(area, 0.01)) {
+                continue;
+            }
+            let is_painted = !is_covered && painted.iter().any(|area| within(area, 0.0));
+            assert_eq!(
+                turns(&sides, point),
+                i32::from(is_painted),
+                "{context}: {point:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_target_is_cut_out_through_a_turned_matrix() {
     // The square stands on its corner at (200, 100); its centre is

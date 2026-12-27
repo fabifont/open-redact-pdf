@@ -312,9 +312,9 @@ impl Blade {
     /// this area as often as `outline` does, and around none inside.
     ///
     /// With `as_hole` an outline that goes round the area stays as it is and
-    /// gets a counterpart. Where the cuts of two targets overlap that would
-    /// leave outlines that cancel each other out, which renderers can show
-    /// as a hairline.
+    /// gets a counterpart. A later cut through that outline would run across
+    /// the hole, where renderers can show it as a hairline, so holes come
+    /// last.
     pub(super) fn cut_area(&self, outline: Vec<Segment>, as_hole: bool) -> Vec<Vec<Segment>> {
         let (has_edge, turns) = self.probe(&outline);
         if !has_edge && (as_hole || turns == 0) {
@@ -332,10 +332,9 @@ impl Blade {
             return pieces;
         }
         let mut pieces = Vec::new();
-        let mut rest = outline;
+        let mut rest = vec![outline];
         for index in 0..self.corners.len() {
             let (from, to) = self.edge(index);
-            let piece = clip(&rest, to, from);
             let slack = TOUCH * self.extent(from, to).1;
             // An outline that only touches the line leaves nothing but that
             // line behind.
@@ -343,10 +342,24 @@ impl Blade {
                 let mut points = segment.points.iter();
                 points.any(|point| cross(to, from, *point) > slack)
             };
-            if piece.iter().any(is_beyond) {
-                pieces.push(piece);
+            let mut inner = Vec::new();
+            for outline in rest {
+                for piece in divide(&outline, to, from) {
+                    if piece.iter().any(is_beyond) {
+                        pieces.push(piece);
+                    }
+                }
+                inner.append(&mut divide(&outline, from, to));
             }
-            rest = clip(&rest, from, to);
+            rest = inner;
+        }
+        pieces
+    }
+
+    pub(super) fn cut_all(&self, outlines: Vec<Vec<Segment>>, as_hole: bool) -> Vec<Vec<Segment>> {
+        let mut pieces = Vec::with_capacity(outlines.len());
+        for outline in outlines {
+            pieces.append(&mut self.cut_area(outline, as_hole));
         }
         pieces
     }
@@ -467,6 +480,72 @@ fn clip(outline: &[Segment], from: Point, to: Point) -> Vec<Segment> {
         }
     }
     kept
+}
+
+/// The same part as separate outlines, which have no sides in common that
+/// cancel each other out: of a U cut through both arms there are two pieces
+/// and no line between them.
+fn divide(outline: &[Segment], from: Point, to: Point) -> Vec<Vec<Segment>> {
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    // What runs along the line itself is drawn anew where it is needed.
+    let on_line = 1e-9 * (dx * dx + dy * dy);
+    let mut runs: Vec<Vec<Segment>> = Vec::new();
+    for segment in outline {
+        for stretch in segment.crossings(from, to).windows(2) {
+            let part = segment.between(stretch[0], stretch[1]);
+            if cross(from, to, part.middle()) <= on_line {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(run) if run[run.len() - 1].end() == part.start() => run.push(part),
+                _ => runs.push(vec![part]),
+            }
+        }
+    }
+    let Some(last) = runs.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    // Every run ends on the line and goes on with another that starts there.
+    // With both sorted along the line no two connections overlap in opposite
+    // directions.
+    let along = |point: Point| point.x * dx + point.y * dy;
+    let end = |run: usize| runs[run][runs[run].len() - 1].end();
+    let start = |run: usize| runs[run][0].start();
+    let mut ends: Vec<usize> = (0..runs.len()).collect();
+    let mut starts = ends.clone();
+    let mut next = vec![0; runs.len()];
+    // The point the outline begins at can be anywhere.
+    if end(last) == start(0) {
+        ends.pop();
+        starts.remove(0);
+    }
+    ends.sort_by(|a, b| along(end(*a)).total_cmp(&along(end(*b))));
+    starts.sort_by(|a, b| along(start(*a)).total_cmp(&along(start(*b))));
+    for (from, to) in ends.into_iter().zip(starts) {
+        next[from] = to;
+    }
+    let mut outlines = Vec::new();
+    for first in 0..runs.len() {
+        let mut whole: Vec<Segment> = Vec::new();
+        let mut run = first;
+        while !runs[run].is_empty() {
+            let more = std::mem::take(&mut runs[run]);
+            if let Some(last) = whole.last().map(Segment::end) {
+                if last != more[0].start() {
+                    whole.push(Segment::line(last, more[0].start()));
+                }
+            }
+            whole.extend(more);
+            run = next[run];
+        }
+        if let Some(last) = whole.last().map(Segment::end) {
+            if last != whole[0].start() {
+                whole.push(Segment::line(last, whole[0].start()));
+            }
+            outlines.push(whole);
+        }
+    }
+    outlines
 }
 
 pub(super) struct Pen {
