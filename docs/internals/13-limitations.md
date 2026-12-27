@@ -46,6 +46,7 @@ This page documents the current known limitations of the engine, organized by su
   - Text drawn invisibly (`Tr 3`), as under a scanned page. A target drawn over it does remove it.
   - Codes the font gives no character or a wrong one, such as a subset font without `/ToUnicode` whose glyphs are called `g27`. If the font lies, search believes it.
   - Another spelling: `Mueller` or `Muller` for `Müller`, `strasse` for `Straße`, a digit for a letter, a typing error. Accents count.
+  - A query pasted from a viewer that copies an accent as a character of its own (`Mu¨ller`). In a query such an accent is not put on its letter; type `Müller`.
   - A combining accent outside the table of Latin-1, Latin Extended-A and Vietnamese matches a query with the same two characters only. No NFC or NFKC runs, so full-width letters, superscripts (`¹`), fractions and Arabic presentation forms do not match their plain forms.
   - A word whose letters are not on one visual line: set along a curve, in vertical columns, or with letters raised far above the others.
   - Letters more than 1.5 glyph heights apart, and a match that needs one doubtful gap of the page read as a space and another as none, unless extraction shows them so.
