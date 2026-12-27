@@ -66,12 +66,12 @@ pub(super) fn clean_structure(
     let mut cleaner = Cleaner {
         pages,
         page_at: BTreeMap::new(),
-        forms_at: BTreeMap::new(),
+        form_at: BTreeMap::new(),
+        form_places: Vec::new(),
         removed_text,
         owners: BTreeSet::new(),
         found: Vec::new(),
         visited: BTreeSet::new(),
-        unreadable: BTreeSet::new(),
         too_deep: false,
         detached,
     };
@@ -79,10 +79,14 @@ pub(super) fn clean_structure(
         cleaner.page_at.insert(page.page_ref, index);
         cleaner
             .found
-            .push(vec![BTreeSet::new(); page.forms.len() + 1]);
+            .push(vec![Found::default(); page.forms.len() + 1]);
         for (form_index, form) in page.forms.iter().enumerate() {
-            let places = cleaner.forms_at.entry(form.original).or_default();
-            places.push((index, form_index));
+            let new = cleaner.form_places.len();
+            let at = *cleaner.form_at.entry(form.original).or_insert(new);
+            if at == new {
+                cleaner.form_places.push(Vec::new());
+            }
+            cleaner.form_places[at].push((index, form_index));
         }
     }
     if let RootAt::Object(root_ref) = root.at {
@@ -111,9 +115,10 @@ pub(super) fn clean_structure(
     let (mut unreadable, mut unowned) = (cleaner.too_deep, false);
     for (index, page) in pages.iter().enumerate() {
         for (stream_index, stream) in page.streams().enumerate() {
-            if !stream.mcids.is_subset(&cleaner.found[index][stream_index]) {
+            let found = &cleaner.found[index][stream_index];
+            if stream.mcids.iter().any(|mcid| !found.mcids.contains(mcid)) {
                 unowned = true;
-                unreadable |= cleaner.unreadable.contains(&(index, stream_index));
+                unreadable |= found.leads_nowhere;
             }
         }
     }
@@ -190,22 +195,30 @@ impl Root {
     }
 }
 
+/// What was found out about the owners of one changed stream.
+#[derive(Clone, Default)]
+struct Found {
+    /// The changed `/MCID`s an owner was found for.
+    mcids: BTreeSet<usize>,
+    /// The stream has a `/StructParents` the parent tree does not know.
+    leads_nowhere: bool,
+}
+
 struct Cleaner<'a> {
     pages: &'a [&'a PageChanges],
     /// Positions in `pages`.
     page_at: BTreeMap<ObjectRef, usize>,
-    /// By original, the page and the position in its `forms`.
-    forms_at: BTreeMap<ObjectRef, Vec<(usize, usize)>>,
+    /// By original, the position in `form_places`, which has the page and the
+    /// position in its `forms`.
+    form_at: BTreeMap<ObjectRef, usize>,
+    form_places: Vec<Vec<(usize, usize)>>,
     removed_text: &'a RemovedText,
     /// The elements the parent tree names for changed content.
     owners: BTreeSet<ObjectRef>,
-    /// The changed `/MCID`s an owner was found for: for each page one set
-    /// per stream, in the order of [`PageChanges::streams`].
-    found: Vec<Vec<BTreeSet<usize>>>,
+    /// For each page one per stream, in the order of
+    /// [`PageChanges::streams`].
+    found: Vec<Vec<Found>>,
     visited: BTreeSet<ObjectRef>,
-    /// The streams whose `/StructParents` leads nowhere, by the indices of
-    /// `found`.
-    unreadable: BTreeSet<(usize, usize)>,
     too_deep: bool,
     detached: &'a mut Vec<PdfValue>,
 }
@@ -242,9 +255,7 @@ impl Cleaner<'_> {
             let refs = refs.chain([page.page_ref]);
             for (stream_index, (stream_ref, stream)) in refs.zip(page.streams()).enumerate() {
                 let own = parents(stream_ref);
-                if own.is_none() {
-                    self.unreadable.insert((index, stream_index));
-                }
+                self.found[index][stream_index].leads_nowhere = own.is_none();
                 for mcid in &stream.mcids {
                     let owner = |parents: Option<&[PdfValue]>| match parents?.get(*mcid)? {
                         PdfValue::Reference(owner) => Some(*owner),
@@ -255,7 +266,7 @@ impl Cleaner<'_> {
                         owner(of_page.filter(|_| is_free))
                     };
                     if let Some(owner) = owner(own).or_else(through_page) {
-                        self.found[index][stream_index].insert(*mcid);
+                        self.found[index][stream_index].mcids.insert(*mcid);
                         self.owners.insert(owner);
                     }
                 }
@@ -386,7 +397,9 @@ impl Cleaner<'_> {
     /// The changed Forms with this original that `page` draws, or any page
     /// when the tree does not say which.
     fn forms(&self, original: ObjectRef, page: Option<ObjectRef>) -> Vec<(usize, usize)> {
-        let places = self.forms_at.get(&original).into_iter().flatten().copied();
+        let places = self.form_at.get(&original);
+        let places = places.map_or(&[][..], |at| &self.form_places[*at]);
+        let places = places.iter().copied();
         let here =
             places.filter(|(index, _)| page.is_none_or(|page| self.pages[*index].page_ref == page));
         here.collect()
@@ -425,7 +438,7 @@ impl Cleaner<'_> {
         let form = page.forms.get(stream_index).map(|form| &form.stream);
         let changed = form.unwrap_or(&page.page).mcids.contains(&mcid);
         if changed {
-            self.found[index][stream_index].insert(mcid);
+            self.found[index][stream_index].mcids.insert(mcid);
         }
         changed
     }

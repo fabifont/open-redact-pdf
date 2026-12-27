@@ -98,9 +98,8 @@ pub(crate) fn refuse_text_behind_paint(
         drawing: Vec::new(),
         path: Vec::new(),
         in_mask: false,
-        contents: BTreeMap::new(),
-        with_text: BTreeMap::new(),
-        mask_glyphs: BTreeMap::new(),
+        read: BTreeMap::new(),
+        streams: Vec::new(),
         removed: None,
     };
     walk.run(operations, State::new(Matrix::identity()))
@@ -134,7 +133,6 @@ fn names_a_paint_stream(file: &PdfFile, resources: &PdfDictionary) -> bool {
 
 /// A tiling pattern as the current colour: its cell, and the resources that
 /// were in force where it was set.
-#[derive(Clone)]
 struct Tiles<'a> {
     name: String,
     cell: StreamAt<'a>,
@@ -147,8 +145,8 @@ struct State<'a> {
     ctm: Matrix,
     line_width: f64,
     text_mode: i64,
-    fill: Option<Tiles<'a>>,
-    stroke: Option<Tiles<'a>>,
+    fill: Option<Rc<Tiles<'a>>>,
+    stroke: Option<Rc<Tiles<'a>>>,
     /// False inside a Form whose box no target meets: what it paints there
     /// is clipped away.
     in_reach: bool,
@@ -167,8 +165,21 @@ impl State<'_> {
     }
 }
 
-/// A stream together with the resources its names are looked up in.
-type StreamInScope = (ObjectRef, Vec<*const PdfDictionary>);
+/// What was read of one stream. A page can use the same one thousands of
+/// times.
+#[derive(Default)]
+struct ReadStream {
+    operations: Option<Rc<Vec<Operation>>>,
+    in_scope: Vec<ReadInScope>,
+}
+
+/// What a stream shows depends on the resources its names are looked up in.
+struct ReadInScope {
+    scopes: Vec<*const PdfDictionary>,
+    shows_text: PdfResult<bool>,
+    /// Of a mask: its glyphs, in its own space.
+    glyphs: Option<Rc<Vec<Quad>>>,
+}
 
 struct PaintWalk<'a, 'b> {
     file: &'a PdfFile,
@@ -184,12 +195,11 @@ struct PaintWalk<'a, 'b> {
     /// The `Do` operations that lead here: the `invocation` of a glyph.
     path: Vec<usize>,
     in_mask: bool,
-    // What was read once; a page can use the same stream thousands of times.
-    contents: BTreeMap<ObjectRef, Rc<Vec<Operation>>>,
-    with_text: BTreeMap<StreamInScope, PdfResult<bool>>,
-    mask_glyphs: BTreeMap<StreamInScope, Rc<Vec<Quad>>>,
+    /// Positions in `streams`.
+    read: BTreeMap<ObjectRef, usize>,
+    streams: Vec<ReadStream>,
     /// The text-showing operations a target takes glyphs from.
-    removed: Option<BTreeSet<(InvocationPath, usize)>>,
+    removed: Option<Vec<(InvocationPath, usize)>>,
 }
 
 impl<'a> PaintWalk<'a, '_> {
@@ -235,18 +245,18 @@ impl<'a> PaintWalk<'a, '_> {
                 operator @ ("f" | "F" | "f*" | "S" | "s" | "B" | "B*" | "b" | "b*" | "n") => {
                     let Some(area) = path.take() else { continue };
                     if !matches!(operator, "S" | "s" | "n") && self.meets(&state, area) {
-                        self.refuse_tiles(state.fill.as_ref())?;
+                        self.refuse_tiles(state.fill.as_deref())?;
                     }
                     if !matches!(operator, "f" | "F" | "f*" | "n")
                         && self.meets(&state, stroked(area, &state, self.page_transform))
                     {
-                        self.refuse_tiles(state.stroke.as_ref())?;
+                        self.refuse_tiles(state.stroke.as_deref())?;
                     }
                 }
                 "Tj" | "TJ" | "'" | "\"" => {
-                    let fill = state.fill.as_ref();
+                    let fill = state.fill.as_deref();
                     let fill = fill.filter(|_| matches!(state.text_mode, 0 | 2 | 4 | 6));
-                    let stroke = state.stroke.as_ref();
+                    let stroke = state.stroke.as_deref();
                     let stroke = stroke.filter(|_| matches!(state.text_mode, 1 | 2 | 5 | 6));
                     // The glyphs of a mask under a target are refused anyway.
                     if fill.or(stroke).is_some() && !self.in_mask && self.loses_glyphs(index)? {
@@ -267,14 +277,16 @@ impl<'a> PaintWalk<'a, '_> {
 
     /// The pattern `scn` selects. A shading has no content stream, and a
     /// name nobody defines paints nothing.
-    fn tiles(&self, name: Option<&str>) -> PdfResult<Option<Tiles<'a>>> {
+    fn tiles(&self, name: Option<&str>) -> PdfResult<Option<Rc<Tiles<'a>>>> {
         let Some(name) = name else { return Ok(None) };
         let value = entry(self.file, &self.scopes, "Pattern", name)?;
         let cell = value.and_then(|value| stream_at(self.file, value));
-        Ok(cell.map(|cell| Tiles {
-            name: name.to_string(),
-            cell,
-            scopes: self.scopes.clone(),
+        Ok(cell.map(|cell| {
+            Rc::new(Tiles {
+                name: name.to_string(),
+                cell,
+                scopes: self.scopes.clone(),
+            })
         }))
     }
 
@@ -294,7 +306,7 @@ impl<'a> PaintWalk<'a, '_> {
 
     fn refuse_tiles(&mut self, tiles: Option<&Tiles<'a>>) -> PdfResult<()> {
         let Some(tiles) = tiles else { return Ok(()) };
-        match self.shows_text(tiles.cell, &tiles.scopes) {
+        match self.in_scope(tiles.cell, &tiles.scopes).shows_text.clone() {
             Ok(false) => Ok(()),
             Ok(true) => Err(PdfError::Unsupported(format!(
                 "text in tiling pattern /{} is painted under a redaction target and cannot be \
@@ -305,16 +317,34 @@ impl<'a> PaintWalk<'a, '_> {
         }
     }
 
-    fn shows_text(
-        &mut self,
-        stream: StreamAt<'a>,
-        scopes: &[&'a PdfDictionary],
-    ) -> PdfResult<bool> {
+    fn read(&mut self, stream_ref: ObjectRef) -> &mut ReadStream {
+        let index = *self.read.entry(stream_ref).or_insert(self.streams.len());
+        if index == self.streams.len() {
+            self.streams.push(ReadStream::default());
+        }
+        &mut self.streams[index]
+    }
+
+    fn in_scope(&mut self, stream: StreamAt<'a>, scopes: &[&'a PdfDictionary]) -> &mut ReadInScope {
         let file = self.file;
-        let answer = self.with_text.entry(in_scope(stream, scopes));
-        let answer =
-            answer.or_insert_with(|| shows_text(file, stream, scopes, &mut BTreeSet::new(), 0));
-        answer.clone()
+        let known = &mut self.read(stream.0).in_scope;
+        let same = |read: &ReadInScope| {
+            let pairs = read.scopes.iter().zip(scopes);
+            read.scopes.len() == scopes.len()
+                && pairs.into_iter().all(|(a, b)| std::ptr::eq(*a, *b))
+        };
+        let index = known.iter().position(same).unwrap_or(known.len());
+        if index == known.len() {
+            known.push(ReadInScope {
+                scopes: scopes
+                    .iter()
+                    .map(|scope| std::ptr::from_ref(*scope))
+                    .collect(),
+                shows_text: shows_text(file, stream, scopes, &mut BTreeSet::new(), 0),
+                glyphs: None,
+            });
+        }
+        &mut known[index]
     }
 
     /// Whether a target takes a glyph out of the operation `index` of the
@@ -328,11 +358,13 @@ impl<'a> PaintWalk<'a, '_> {
             let places = removed.map(|glyph| (glyph.invocation, glyph.operation_index));
             self.removed = Some(places.collect());
         }
-        let place = (self.path.as_slice().into(), index);
+        let is_here = |(path, operation): &(InvocationPath, usize)| {
+            *operation == index && **path == *self.path
+        };
         Ok(self
             .removed
             .as_ref()
-            .is_some_and(|places| places.contains(&place)))
+            .is_some_and(|places| places.iter().any(is_here)))
     }
 
     /// `Do`: a Form, or a stencil, which is painted in the current colour.
@@ -359,7 +391,7 @@ impl<'a> PaintWalk<'a, '_> {
                 && state.in_reach
                 && self.meets_quad(&quad)
             {
-                self.refuse_tiles(state.fill.as_ref())?;
+                self.refuse_tiles(state.fill.as_deref())?;
             }
             return Ok(());
         }
@@ -383,11 +415,11 @@ impl<'a> PaintWalk<'a, '_> {
                 "Form XObjects nested more than {MAX_DEPTH} deep"
             )));
         }
-        let operations = match self.contents.get(&stream_ref) {
+        let operations = match &self.read(stream_ref).operations {
             Some(known) => Rc::clone(known),
             None => {
                 let parsed = Rc::new(parse_content_stream(&decode_stream(stream)?)?.operations);
-                self.contents.insert(stream_ref, Rc::clone(&parsed));
+                self.read(stream_ref).operations = Some(Rc::clone(&parsed));
                 parsed
             }
         };
@@ -407,15 +439,19 @@ impl<'a> PaintWalk<'a, '_> {
     fn mask(&mut self, group: StreamAt<'a>, name: &str, ctm: Matrix) -> PdfResult<()> {
         let refused = |error| refusal("the soft mask of graphics state", name, &error);
         let scopes = self.scopes.clone();
-        if self.drawing.contains(&group.0) || !self.shows_text(group, &scopes).map_err(refused)? {
+        if self.drawing.contains(&group.0) {
             return Ok(());
         }
-        let key = in_scope(group, &scopes);
-        let glyphs = match self.mask_glyphs.get(&key) {
+        let file = self.file;
+        let read = self.in_scope(group, &scopes);
+        if !read.shows_text.clone().map_err(refused)? {
+            return Ok(());
+        }
+        let glyphs = match &read.glyphs {
             Some(known) => Rc::clone(known),
             None => {
-                let found = Rc::new(glyphs_of(self.file, group, &scopes).map_err(refused)?);
-                self.mask_glyphs.insert(key, Rc::clone(&found));
+                let found = Rc::new(glyphs_of(file, group, &scopes).map_err(refused)?);
+                read.glyphs = Some(Rc::clone(&found));
                 found
             }
         };
@@ -442,11 +478,6 @@ impl<'a> PaintWalk<'a, '_> {
         }
         Ok(())
     }
-}
-
-fn in_scope((stream_ref, _): StreamAt<'_>, scopes: &[&PdfDictionary]) -> StreamInScope {
-    let scopes = scopes.iter().map(|scope| std::ptr::from_ref(*scope));
-    (stream_ref, scopes.collect())
 }
 
 /// The box of `path` grown by the points a path operator adds.

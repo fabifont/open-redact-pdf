@@ -7,7 +7,7 @@ mod paint_source;
 mod removed_text;
 mod structure;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::content::serialize_operations;
 use crate::objects::{
@@ -201,7 +201,7 @@ fn drop_page_extras(
 pub(crate) struct StrippedLayers {
     /// The `/MCID`s of the marks each content stream lost something from.
     /// Two pages can share a stream, which is stripped only once.
-    mcids: BTreeMap<ObjectRef, BTreeSet<usize>>,
+    mcids: Vec<(ObjectRef, BTreeSet<usize>)>,
     pages: Vec<PageChanges>,
     text: RemovedText,
     detached: Vec<PdfValue>,
@@ -249,14 +249,15 @@ impl StrippedLayers {
             &self.text,
             &mut self.detached,
         );
-        self.mcids.entry(content_ref).or_default().extend(mcids);
+        self.mcids.push((content_ref, mcids));
     }
 
     /// Called when the streams of `page` are written.
     pub(crate) fn finish_page(&mut self, file: &mut PdfFile, page: &mut PageInfo) -> PdfResult<()> {
-        let streams = page.content_refs.iter();
-        let mcids: Vec<_> = streams
-            .filter_map(|content_ref| self.mcids.get(content_ref))
+        let mcids = self.mcids.iter();
+        let mcids: Vec<_> = mcids
+            .filter(|(content_ref, _)| page.content_refs.contains(content_ref))
+            .map(|(_, mcids)| mcids)
             .collect();
         if mcids.is_empty() {
             return Ok(());
