@@ -460,7 +460,7 @@ fn rewire_page_xobject(
     // Mirror the change into the page object's /Resources so the
     // writer emits the updated XObject pointer.
     let page_ref = pages[page_index].page_ref;
-    let updated_resources = pages[page_index].resources.clone();
+    let updated_resources = PdfDictionary::clone(&pages[page_index].resources);
     write_page_resources_inline(file, page_ref, updated_resources, stale)
 }
 
@@ -1115,9 +1115,10 @@ pub(crate) fn redact_page_images(
     let mut neutralized_names = outcome.neutralized_names;
     neutralized_names.extend(partial_mask_fallback_names);
     if !neutralized_names.is_empty() {
-        displaced
-            .xobject_removals
-            .push((pages[page_index].resources.clone(), neutralized_names));
+        displaced.xobject_removals.push((
+            PdfDictionary::clone(&pages[page_index].resources),
+            neutralized_names,
+        ));
     }
     Ok(())
 }

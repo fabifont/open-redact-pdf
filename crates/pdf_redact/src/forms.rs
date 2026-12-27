@@ -585,7 +585,7 @@ pub(crate) fn override_page_xobject_refs(
             PdfValue::Reference(redaction.new_ref),
         );
     }
-    let mut new_resources = page.resources.clone();
+    let mut new_resources = PdfDictionary::clone(&page.resources);
     new_resources.insert(
         "XObject".to_string(),
         PdfValue::Dictionary(new_xobject.clone()),
@@ -594,7 +594,7 @@ pub(crate) fn override_page_xobject_refs(
     // Keep the in-memory PageInfo.resources cache in sync with what we
     // write to the page object so any later rewrite (e.g. partial image
     // mask) reads the post-override state instead of a stale snapshot.
-    page.resources = new_resources.clone();
+    page.resources = new_resources.clone().into();
 
     let page_ref = page.page_ref;
     write_page_resources_inline(file, page_ref, new_resources, stale)

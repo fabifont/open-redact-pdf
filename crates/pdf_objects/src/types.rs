@@ -1,10 +1,37 @@
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PdfError, PdfResult};
 
 pub type PdfDictionary = BTreeMap<String, PdfValue>;
+
+/// A dictionary that many pages read and one may change: cloning it copies
+/// nothing, and the first change through a clone gives that clone a copy.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SharedDictionary(Arc<PdfDictionary>);
+
+impl From<PdfDictionary> for SharedDictionary {
+    fn from(dictionary: PdfDictionary) -> Self {
+        Self(Arc::new(dictionary))
+    }
+}
+
+impl Deref for SharedDictionary {
+    type Target = PdfDictionary;
+
+    fn deref(&self) -> &PdfDictionary {
+        &self.0
+    }
+}
+
+impl DerefMut for SharedDictionary {
+    fn deref_mut(&mut self) -> &mut PdfDictionary {
+        Arc::make_mut(&mut self.0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ObjectRef {
@@ -196,5 +223,19 @@ impl PdfFile {
     pub fn insert_object(&mut self, object_ref: ObjectRef, object: PdfObject) {
         self.max_object_number = self.max_object_number.max(object_ref.object_number);
         self.objects.insert(object_ref, object);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PdfDictionary, PdfValue, SharedDictionary};
+
+    #[test]
+    fn a_change_to_a_shared_dictionary_stays_with_its_owner() {
+        let page = SharedDictionary::from(PdfDictionary::from([("A".to_string(), PdfValue::Null)]));
+        let mut other = page.clone();
+        assert!(std::ptr::eq(&*page, &*other), "nothing is copied yet");
+        other.insert("B".to_string(), PdfValue::Null);
+        assert_eq!((page.len(), other.len()), (1, 2));
     }
 }

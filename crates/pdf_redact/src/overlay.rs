@@ -338,7 +338,7 @@ pub(crate) fn compose_page_content(
                 &page.resources,
                 overlay_font_ref.expect("overlay font must be allocated when labels are present"),
             )?;
-            pages[page_index].resources = new_resources;
+            pages[page_index].resources = new_resources.into();
             page = pages[page_index].clone();
         }
         wrap_page_content(&serialized_ops, &mut content_bytes);

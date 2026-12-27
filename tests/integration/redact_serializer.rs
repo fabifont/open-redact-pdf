@@ -1140,6 +1140,60 @@ fn hostile_sizes_are_refused_in_bounded_memory() {
     assert!(contains(&saved, nested(256).as_bytes()));
 }
 
+/// Generators give all pages one dictionary with every image of the document.
+/// A copy for each of 3,000 pages is nine million references.
+#[test]
+fn pages_that_share_resources_share_the_copy() {
+    let count = 3_000;
+    let names: String = (0..count)
+        .map(|image| format!("/I{image} 6 0 R "))
+        .collect();
+    let kids: String = (0..count)
+        .map(|page| format!("{} 0 R ", 10 + page))
+        .collect();
+    let mut objects = vec![
+        catalog(),
+        (
+            2,
+            0,
+            format!("<< /Type /Pages /Count {count} /Kids [{kids}] /MediaBox [0 0 612 792] /Resources 7 0 R >>"),
+        ),
+        (4, 0, line("Secret Alpha")),
+        (5, 0, font()),
+        (
+            6,
+            0,
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 1 >>\nstream\n0\nendstream"
+                .to_string(),
+        ),
+        (7, 0, format!("<< /Font << /F1 5 0 R >> /XObject << {names} >> >>")),
+    ];
+    for page in 0..count {
+        objects.push((
+            10 + page,
+            0,
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_string(),
+        ));
+    }
+    let original = assemble(&objects);
+    let saved = open_and_save(&original, 8_000_000 + 40 * original.len()).expect("opens");
+
+    // A label adds a font to the resources of the first page and of no other.
+    let mut document = PdfDocument::open(&saved).expect("opens");
+    let plan = RedactionPlan {
+        overlay_text: Some("label".to_string()),
+        mode: Some(RedactionMode::Redact),
+        ..secret()
+    };
+    document.apply_redactions(plan).expect("applies");
+    let file = parse_pdf(&document.save().expect("saves")).expect("opens");
+    let fonts = |page: usize| {
+        let fonts = file.pages[page].resources.get("Font").expect("fonts");
+        file.file.resolve_dict(fonts).expect("a dictionary").len()
+    };
+    assert_eq!((fonts(0), fonts(1), fonts(2_999)), (2, 1, 1));
+}
+
 /// Parse, write, parse: the objects of every committed fixture, and of the
 /// file written from them, are the same.
 #[test]

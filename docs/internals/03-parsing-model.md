@@ -78,7 +78,7 @@ Compressed objects always have generation 0. The materialized object is keyed by
 
 ### Stage 6: `build_document`
 
-Validates the object table and page tree structure, then builds the final `ParsedDocument`. Every page gets its own copy of its resources and its lists of contents and annotations; together they may hold `MAX_VALUES` values, so ten thousand pages that share one huge dictionary are refused rather than copied. Details in section 5 below.
+Validates the object table and page tree structure, then builds the final `ParsedDocument`. Every page gets its own lists of contents and annotations. The resources are copied out of the file once for all the pages that share them (`SharedDictionary`), and a page that is redacted gets a copy of its own at the first change. Generators often give every page one dictionary with all the images of the document, and a copy for each page would grow with the square of the page count. What is copied is paid for from the budget of section 9. Details in section 5 below.
 
 ---
 
