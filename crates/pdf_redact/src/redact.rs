@@ -298,6 +298,9 @@ pub fn apply_redactions(
             &mut overlay_font_ref,
             &mut report,
         )?;
+        // The cleaning reads the page once more. A page can be large enough
+        // that a third copy of it matters.
+        drop(operations);
 
         // Defer old content stream removal; write new content immediately
         let old_content_refs = std::mem::take(&mut pages[page_index].content_refs);

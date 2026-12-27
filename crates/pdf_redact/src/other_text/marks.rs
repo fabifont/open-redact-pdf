@@ -270,21 +270,23 @@ fn changed_marks(
     let (mut old_start, mut new_start) = (0, 0);
     let ends = old.iter().copied().chain([before.len()]);
     for (old_end, new_end) in ends.zip(new.iter().copied().chain([after.len()])) {
-        let a: Vec<_> = (old_start.min(old_end)..old_end)
+        let mut a = (old_start.min(old_end)..old_end)
             .filter(|index| !stray_old.contains(index))
-            .map(|index| &before[index])
-            .collect();
-        let b: Vec<_> = (new_start..new_end)
+            .map(|index| &before[index]);
+        let mut b = (new_start..new_end)
             .filter(|index| !stray_new.contains(index))
-            .map(|index| &after[index])
-            .collect();
+            .map(|index| &after[index]);
         // Where the stream ended, a path and a text object may be closed too.
-        let closes = |entry: &&Operation| matches!(&*entry.operator, "n" | "ET");
-        let same = (a.len() == b.len()
-            || (old_end == before.len() && a.len() < b.len() && b[a.len()..].iter().all(closes)))
-            && a.iter()
-                .zip(&b)
-                .all(|(a, b)| is_same_operation(a, b, draws_the_same));
+        let closes =
+            |entry: &Operation| old_end == before.len() && matches!(&*entry.operator, "n" | "ET");
+        let same = loop {
+            match (a.next(), b.next()) {
+                (Some(a), Some(b)) if is_same_operation(a, b, draws_the_same) => {}
+                (None, Some(b)) if closes(b) => {}
+                (None, None) => break true,
+                _ => break false,
+            }
+        };
         if !same {
             changed = true;
             if let Some((_, inner)) = open.last_mut() {

@@ -89,21 +89,31 @@ pub(crate) fn neutralize_vector_operations<'a>(
     }
 
     if !rewrites.is_empty() {
-        // Each changed path is written where its last operator was.
-        let mut written: Vec<Option<Vec<Operation>>> = Vec::new();
-        written.resize_with(operations.len(), || None);
-        for (indices, new) in rewrites {
-            for index in &indices {
-                written[*index] = Some(Vec::new());
-            }
-            if let Some(last) = indices.last() {
-                written[*last] = Some(new);
-            }
+        // Each changed path is written where its last operator was. A page
+        // can have millions of operations, so nothing is kept for the others
+        // and the new list does not grow step by step.
+        let mut count = operations.len();
+        for (indices, new) in &rewrites {
+            count += new.len();
+            count -= indices.len();
         }
-        for (operation, new) in std::mem::take(operations).into_iter().zip(written) {
-            match new {
-                Some(new) => operations.extend(new),
-                None => operations.push(operation),
+        let mut rewrites = rewrites.into_iter().peekable();
+        let mut position = 0;
+        let old = std::mem::replace(operations, Vec::with_capacity(count));
+        for (index, operation) in old.into_iter().enumerate() {
+            // The paths come one after the other.
+            let Some((indices, _)) = rewrites.peek() else {
+                operations.push(operation);
+                continue;
+            };
+            if indices[position] != index {
+                operations.push(operation);
+                continue;
+            }
+            position += 1;
+            if position == indices.len() {
+                position = 0;
+                operations.extend(rewrites.next().into_iter().flat_map(|(_, new)| new));
             }
         }
     }
