@@ -23,6 +23,7 @@ This project intentionally targets a narrow, explicit MVP.
 - Page tree traversal with inherited resources, media boxes, crop boxes, and page rotation. Page space is the displayed page: the crop box clipped to the media box, turned clockwise by `/Rotate`, scaled by `/UserUnit`
 - Inline images (`BI`/`ID`/`EI`) are captured whole during content stream parsing and re-emitted verbatim, so a redaction elsewhere on the page leaves them intact. An inline image intersecting a redaction target is refused with `Unsupported` under every fallback policy: its samples live in the content stream itself, so neither partial masking nor invocation-level removal can reach them. Inline images inside a Form XObject that has to be rewritten are refused the same way.
 - Dictionary operands in content streams (e.g., `BDC` with `<</MCID 0>>`)
+- Operators with more operands than they take: the last ones count, as in poppler, Ghostscript and pdf.js, and the others are dropped
 - Common text operators
 - Common path, paint, and graphics-state operators (`q`, `Q`, `cm`, `gs`, `w`, `J`, `j`, `M`, `d`, `ri`, `i`)
 - Clipping path operators (`W`, `W*`)

@@ -826,6 +826,25 @@ fn a_hidden_layer_goes_with_the_streams_it_runs_through() {
     }
 }
 
+/// More operands than an operator takes: renderers go by the last ones. The
+/// engine read "Vale" here, where "Nora" is to be seen, and left it there.
+#[test]
+fn the_last_operands_are_the_ones_that_count() {
+    let content = "BT /F1 12 Tf 9 9 20 60 Td (Vale) (Nora) Tj ET 7 1 0 0 1 200 0 cm /X /Fm Do";
+    let original = sheet(content, "", &[]);
+    let mut document = PdfDocument::open(&original).expect("opens");
+    assert_eq!(document.search_text(0, "Nora").expect("searches").len(), 2);
+    assert_eq!(document.search_text(0, "Vale").expect("searches").len(), 1);
+    // The Form for the third time, at (200, 0).
+    assert_eq!(document.search_text(0, "Tarn").expect("searches").len(), 3);
+    let plan = RedactionPlan {
+        targets: vec![over_nora(), rect(0, 19.0, 57.0, 27.0, 14.0)],
+        ..Default::default()
+    };
+    document.apply_redactions(plan).expect("applies");
+    common::assert_absent_from_bytes(&document.save().expect("saves"), "Nora");
+}
+
 /// What each target removed, as (glyphs, text, paths, images, annotations).
 fn removed_by_target(case: &Case) -> Vec<(usize, String, usize, usize, usize)> {
     let report = case.apply(|_, _| {}).expect("applies");

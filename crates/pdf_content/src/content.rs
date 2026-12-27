@@ -217,6 +217,10 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
             });
             continue;
         }
+        if let Some(count) = operand_count(&operator) {
+            let surplus = operands.len().saturating_sub(count);
+            operands.drain(..surplus);
+        }
         operations.push(Operation {
             operator,
             operands: std::mem::take(&mut operands),
@@ -230,6 +234,24 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
     Ok(ContentStream {
         decoded: bytes.to_vec(),
         operations,
+    })
+}
+
+/// How many operands an operator takes (ISO 32000-1 annex A), or `None` when
+/// that varies or the operator is not known.
+///
+/// When there are more, poppler, Ghostscript and pdf.js take the last ones, so
+/// `(a) (b) Tj` shows "b". Dropping the others here is what makes extraction,
+/// the rewrite and the check of it agree with them.
+fn operand_count(operator: &str) -> Option<usize> {
+    Some(match operator {
+        "gs" | "w" | "J" | "j" | "M" | "ri" | "i" | "Tc" | "Tw" | "TL" | "Ts" | "Tz" | "Tr"
+        | "Tj" | "TJ" | "'" | "g" | "G" | "cs" | "CS" | "Do" => 1,
+        "d" | "Td" | "TD" | "Tf" | "m" | "l" => 2,
+        "\"" | "rg" | "RG" => 3,
+        "v" | "y" | "re" | "k" | "K" => 4,
+        "c" | "cm" | "Tm" => 6,
+        _ => return None,
     })
 }
 
