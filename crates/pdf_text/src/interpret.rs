@@ -590,22 +590,25 @@ fn character_band(character: char) -> Option<(f64, f64)> {
     })
 }
 
-/// The tallest band [`character_band`] gives a letter, in em, and a little
-/// for rounding.
+/// The tallest selection box, in em, that a letter without a
+/// [`character_band`] still fills: one of [`UNKNOWN_BAND`] and a usual
+/// descent and ascent.
 const TALLEST_LETTER_BAND: f64 = 1.48;
 
 impl Glyph {
-    /// Whether the ink reaches through most of `selection` from bottom to
-    /// top, so that a target cannot cover all of it and only little of the
-    /// box.
+    /// Whether the ink reaches through so much of `selection` from bottom to
+    /// top that a target over all of it covers more than a fifth of the
+    /// box, whether it comes from above or below.
     ///
-    /// True for Latin, Greek and Cyrillic letters and for digits: they are
-    /// at least as high as an "x", in a box that is made for a letter. Also
-    /// for a space, which has no ink to cover. False for punctuation,
-    /// accents and signs, which can be a sliver at the edge of their box,
-    /// for scripts with letters like that, for codes without a character,
-    /// and for fonts of large delimiters, whose box is as high as the
-    /// tallest sign in the font.
+    /// True for Latin, Greek and Cyrillic letters and for digits, in a box
+    /// that is made for the character. Their ink is at least as high as an
+    /// "x", or that of a superscript or subscript, which fonts often give
+    /// the same character. Also true for a space, which has no ink to cover.
+    /// False for punctuation, accents and signs, which can be a sliver at
+    /// the edge of their box, for scripts with letters like that, for codes
+    /// without a character, and when the font states an extent that makes
+    /// the box higher than the character needs, as fonts of large
+    /// delimiters do.
     pub fn ink_fills_selection(&self) -> bool {
         // Without the signs and combining marks between the letters.
         let is_letter_or_space = matches!(
@@ -629,7 +632,9 @@ impl Glyph {
             (top.x - bottom.x).hypot(top.y - bottom.y)
         };
         let em = height(&self.quad) / (LAYOUT_BAND.1 - LAYOUT_BAND.0);
-        self.has_text && is_letter_or_space && height(&self.selection) <= TALLEST_LETTER_BAND * em
+        let tallest = character_band(self.text)
+            .map_or(TALLEST_LETTER_BAND, |(bottom, top)| top - bottom + 0.001);
+        self.has_text && is_letter_or_space && height(&self.selection) <= tallest * em
     }
 }
 
@@ -971,13 +976,14 @@ mod tests {
         }
     }
 
-    /// More than half of the band, the most `minGlyphOverlap` can ask for,
-    /// lies under a target that covers all of a letter, whichever way it
-    /// comes in. The lowest letter stands on the baseline and is as high as
-    /// the "x" of a font with a small one, 0.4 em. A band above 0.76 em is
-    /// for accents and ascenders, which reach at least 0.6 em.
+    /// More than a fifth of the band, the most `minGlyphOverlap` can ask
+    /// for, lies under a target that covers all of a letter or digit,
+    /// whichever way it comes in. That has to hold for raised and lowered
+    /// forms too. In 1,469 font files the ink of the highest superscripts
+    /// starts at 0.51 em, or at 0.47 em with a tail, and that of the lowest
+    /// subscripts ends at 0.07 em, or at 0.14 em with an accent.
     #[test]
-    fn a_target_over_a_whole_letter_covers_more_than_half_of_its_band() {
+    fn a_target_over_a_whole_letter_covers_more_than_a_fifth_of_its_band() {
         for code in 0x30..=0x1EFF {
             let Some(character) = char::from_u32(code) else {
                 continue;
@@ -989,11 +995,27 @@ mod tests {
             {
                 continue;
             }
-            let half = (top - bottom) / 2.0;
-            assert!(top > half, "{character:?} from above");
-            let ink_top = if top > 0.76 { 0.6 } else { 0.4 };
-            assert!(ink_top - bottom > half, "{character:?} from below");
+            let fifth = 0.2 * (top - bottom);
+            let highest = if "gpqy".contains(character) {
+                0.47
+            } else {
+                0.51
+            };
+            assert!(top - highest > fifth, "{character:?} from above");
+            let lowest = if top > 0.76 { 0.14 } else { 0.07 };
+            assert!(lowest - bottom > fifth, "{character:?} from below");
         }
+    }
+
+    #[test]
+    fn a_letter_whose_font_makes_its_selection_higher_does_not_fill_it() {
+        // Font lines that reach up to 1.25 em, and down to -0.6 em.
+        assert!(!glyph('a', true, (-0.12, 1.25)).ink_fills_selection());
+        assert!(!glyph('4', true, (-0.6, 0.76)).ink_fills_selection());
+        assert!(glyph('a', true, LAYOUT_BAND).ink_fills_selection());
+        // Without a band of its own, as high as an ordinary line may be.
+        assert!(glyph('ж', true, (-0.3, 1.1)).ink_fills_selection());
+        assert!(!glyph('ж', true, (-0.4, 1.19)).ink_fills_selection());
     }
 
     #[test]
