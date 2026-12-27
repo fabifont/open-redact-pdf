@@ -68,10 +68,113 @@ export default function ({ writeFixture }) {
       trailer: { Root: ref(1) },
     });
 
+  // One Tj for each glyph and the pen moved in between, the way Chromium
+  // writes CSS letter-spacing. `place` gives the x of each glyph.
+  const glyphByGlyph = (text, y, place) => {
+    let pen = 40;
+    let x = 40;
+    const operations = [`1 0 0 1 40 ${y} Tm`];
+    [...text].forEach((character, index) => {
+      const at = place(character, index, pen);
+      operations.push(`${Number((at - x).toFixed(4))} 0 Td (${character}) Tj`);
+      x = at;
+      pen = at;
+    });
+    return operations.join("\n");
+  };
+  const tracked = (text, y, size, tracking) => {
+    let next = 40;
+    return glyphByGlyph(text, y, (character) => {
+      const at = next;
+      next += (width(character) * size) / 1000 + tracking;
+      return at;
+    });
+  };
+  const boxed = (text, y, size, pitch) =>
+    glyphByGlyph(
+      text,
+      y,
+      (character, index) => 40 + index * pitch + (pitch - (width(character) * size) / 1000) / 2,
+    );
+
+  page("letter-spacing.pdf", [
+    "/F1 16 Tf",
+    // 2.25 pt after each glyph, spaces included.
+    tracked("Nora Quist", 250, 16, 2.25),
+    // A quarter em between letters, and no space glyph between the words.
+    "1 0 0 1 40 220 Tm",
+    "[(V) -250 (A) -250 (L) -250 (E) -528 (D) -250 (U) -250 (N) -250 (E)] TJ",
+    // A form with a box of 14 pt for each character.
+    "/F1 12 Tf",
+    boxed("47110815", 190, 12, 14),
+    boxed("LINUS", 170, 12, 14),
+    // Figures that may be a number or three numbers.
+    "1 0 0 1 40 150 Tm",
+    "[(1) -278 (2) -278 (3)] TJ",
+    // Character spacing.
+    "3 Tc 1 0 0 1 40 130 Tm (Meadow Lane) Tj 0 Tc",
+    // Spaces that are only gaps: words, and the signs of a formula.
+    "1 0 0 1 40 110 Tm",
+    "[(Harbor) -278 (Nine)] TJ",
+    "1 0 0 1 40 90 Tm",
+    "[(a) -278 (=) -278 (b) -222 (+) -222 (c)] TJ",
+  ]);
+
+  page("ligatures-and-quotes.pdf", [
+    "/F1 20 Tf",
+    "1 0 0 1 40 240 Tm (Grif\\001n Dune \\002ower) Tj",
+    "1 0 0 1 40 200 Tm (O\\005Dell Lena\\006Mae) Tj",
+    "1 0 0 1 40 160 Tm (Ren\\007e Vale) Tj",
+  ]);
+
+  // Accents as TeX sets them: the accent, a move back, the letter. Over a
+  // capital the accent is raised.
+  page("accents-over-letters.pdf", [
+    "/F1 20 Tf",
+    // e 556, acute 333: 111.5 to each side.
+    "1 0 0 1 40 240 Tm [(Ren) -111.5 (\\003) 444.5 (ee Dune)] TJ",
+    // E 667, acute 333: 167 to each side.
+    "1 0 0 1 40 200 Tm 5 Ts [-167 (\\003) 500] TJ 0 Ts (Emile Vale) Tj",
+    // O 778, dieresis 333: 222.5 to each side.
+    "1 0 0 1 40 160 Tm 5 Ts [-222.5 (\\004) 555.5] TJ 0 Ts (Odon Quist) Tj",
+    // dotlessi 278, acute 333: 27.5 over on each side.
+    "1 0 0 1 40 120 Tm [(Mar) 27.5 (\\003) 305.5 (\\010a Lane)] TJ",
+  ]);
+
   page("slanted-font-matrix.pdf", [
     "/F1 14 Tf",
     "1 0 0.4 1 40 240 Tm (Pay Nora Quist today) Tj",
     // The words are apart by a gap, which the slant must not hide.
     "1 0 0.4 1 40 200 Tm [(Linus) -278 (Vale)] TJ",
+  ]);
+
+  page(
+    "symbol-text.pdf",
+    [
+      "/F2 20 Tf 1 0 0 1 40 240 Tm (abgd WS) Tj",
+      "/F3 20 Tf 1 0 0 1 40 200 Tm (47 !\\254) Tj",
+      "/F1 20 Tf 1 0 0 1 40 160 Tm (Nora Quist) Tj",
+    ],
+    { F2: ref(6), F3: ref(7) },
+    [
+      { id: 6, value: { Type: "/Font", Subtype: "/Type1", BaseFont: "/Symbol" } },
+      { id: 7, value: { Type: "/Font", Subtype: "/Type1", BaseFont: "/ZapfDingbats" } },
+    ],
+  );
+
+  // A tab between two words and a code without a glyph inside a word, both
+  // without a width.
+  page("tab-in-text.pdf", [
+    "/F1 20 Tf",
+    "1 0 0 1 40 240 Tm (Name\\tNora Quist) Tj",
+    "1 0 0 1 40 200 Tm (Lin\\013us Vale) Tj",
+  ]);
+
+  page("line-end-hyphens.pdf", [
+    "/F1 20 Tf",
+    "1 0 0 1 40 240 Tm (Paid by Jean-) Tj",
+    "1 0 0 1 40 210 Tm (Pierre Vale, 079-) Tj",
+    "1 0 0 1 40 180 Tm (555 Dune, Over-) Tj",
+    "1 0 0 1 40 150 Tm (flow) Tj",
   ]);
 }

@@ -9,6 +9,23 @@ use pdf_graphics::{Quad, Rect};
 /// corpus: the usable plateau is 0.08 to 0.18, with word joining above 0.20.
 const WORD_GAP_HEIGHT_RATIO: f64 = 0.12;
 
+/// The widest gap, in glyph heights, that letter spacing is read into: a
+/// glyph height is 0.8 em, and headings are spaced by half an em at most.
+const TRACKING_HEIGHT_RATIO: f64 = 1.0;
+
+/// The same for search, which tries both readings. It reaches the letters of
+/// a form that has a box for each one.
+const MAYBE_TRACKING_HEIGHT_RATIO: f64 = 1.5;
+
+/// The widest gap between two glyphs standing alone that may be tracking
+/// when there is no third one to compare with: up to the size of a word
+/// space.
+const LONE_PAIR_HEIGHT_RATIO: f64 = 0.5;
+
+/// How far, in glyph heights, an accent may be from the place it has on a
+/// lower-case letter. TeX raises it by a quarter em over a capital.
+const ACCENT_SHIFT_HEIGHT_RATIO: f64 = 0.6;
+
 /// An item as the interpreter produces it: one show operator's text and
 /// geometry, plus the half-open range of `glyphs` that operator drew.
 /// Where those glyphs land in the visual text is not knowable until every
@@ -39,6 +56,7 @@ impl ExtractedPageText {
         let VisualDisplay {
             display_chars,
             display_to_glyph,
+            maybe_space,
             glyph_lines,
             line_dirs,
         } = build_visual_display(&glyphs);
@@ -56,6 +74,7 @@ impl ExtractedPageText {
             glyphs,
             display_chars,
             display_to_glyph,
+            maybe_space,
             glyph_lines,
             line_dirs,
         }
@@ -142,12 +161,14 @@ fn resolve_item_bytes(
 struct VisualDisplay {
     display_chars: Vec<char>,
     display_to_glyph: Vec<Option<usize>>,
+    maybe_space: Vec<bool>,
     glyph_lines: Vec<Option<u32>>,
     line_dirs: Vec<(f64, f64)>,
 }
 
 fn build_visual_display(glyphs: &[Glyph]) -> VisualDisplay {
-    let mut lines = build_visual_lines(glyphs);
+    let accents = attach_accents(glyphs);
+    let mut lines = build_visual_lines(glyphs, &accents);
     for line in &mut lines {
         let dir = line.dir;
         line.indices.sort_by(|left, right| {
@@ -179,37 +200,258 @@ fn build_visual_display(glyphs: &[Glyph]) -> VisualDisplay {
 
     let mut display_chars = Vec::new();
     let mut display_to_glyph = Vec::new();
+    let mut maybe_space = Vec::new();
+    let mut emit = |character: char, glyph_index: Option<usize>, maybe: bool| {
+        display_chars.push(character);
+        display_to_glyph.push(glyph_index);
+        maybe_space.push(maybe);
+    };
     for (line_index, line) in lines.iter().enumerate() {
         if line_index > 0 {
-            display_chars.push('\n');
-            display_to_glyph.push(None);
+            emit('\n', None, false);
         }
-        // (pen position after the previous glyph, its bbox height).
-        let mut previous: Option<(f64, f64)> = None;
+        let mut gaps = word_gaps(glyphs, line).into_iter();
         for glyph_index in &line.indices {
-            let glyph = &glyphs[*glyph_index];
-            let (along_start, along_end) = glyph_along_extent(glyph, line.dir);
-            if let Some((previous_end, previous_height)) = previous {
-                let gap = along_start - previous_end;
-                let threshold =
-                    previous_height.min(glyph.bbox.height).max(1.0) * WORD_GAP_HEIGHT_RATIO;
-                if gap > threshold {
-                    display_chars.push(' ');
-                    display_to_glyph.push(None);
-                }
-            }
-            display_chars.push(glyph.text);
-            display_to_glyph.push(Some(*glyph_index));
+            let marks = accents.marks_of(*glyph_index);
+            let gap = gaps.next().unwrap_or(WordGap::None);
+            let joined = gap == WordGap::MaybeTracking;
+            let character = match glyphs[*glyph_index].text {
+                // What an accent stands on when it replaces the dot.
+                'ı' if !marks.is_empty() => 'i',
+                'ȷ' if !marks.is_empty() => 'j',
+                other => other,
+            };
+            emit(character, Some(*glyph_index), joined && marks.is_empty());
             glyph_lines[*glyph_index] = Some(line_index as u32);
-            previous = Some((along_end + glyph.trailing_gap, glyph.bbox.height));
+            for (position, accent) in marks.iter().enumerate() {
+                let mark = combining_mark(glyphs[*accent].text).unwrap_or(glyphs[*accent].text);
+                emit(mark, Some(*accent), joined && position + 1 == marks.len());
+                glyph_lines[*accent] = Some(line_index as u32);
+            }
+            match gap {
+                WordGap::None | WordGap::MaybeTracking => {}
+                WordGap::Space => emit(' ', None, false),
+                WordGap::MaybeSpace => emit(' ', None, true),
+            }
         }
     }
     VisualDisplay {
         display_chars,
         display_to_glyph,
+        maybe_space,
         glyph_lines,
         line_dirs,
     }
+}
+
+/// What the gap between two neighbours of a line reads as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordGap {
+    None,
+    Space,
+    /// Shown as a space, but it can be letter spacing.
+    MaybeSpace,
+    /// Shown as nothing, because it looks like letter spacing. It can be a
+    /// space.
+    MaybeTracking,
+}
+
+/// Reads the gap after each glyph of a line but the last.
+///
+/// A gap is measured from where the pen was left, so character spacing (`Tc`)
+/// is not part of it. A producer can also space letters by moving the pen
+/// itself, as Chromium does for CSS `letter-spacing`, and then every glyph
+/// stands alone. In a run of such glyphs the common gap is the tracking and
+/// a word starts where the pen moved further than that. The run is measured
+/// by its gaps and by the distance between the starts and between the centres
+/// of its glyphs, because the boxes of a form have equal pitches and not
+/// equal gaps. Where the run has space glyphs, those are its words.
+///
+/// Single letters that really are words look the same (`1 2 3`), so the
+/// result says where it is not sure, and search tries both.
+fn word_gaps(glyphs: &[Glyph], line: &LineCluster) -> Vec<WordGap> {
+    // Pair `k` lies between the glyphs `k` and `k + 1` of the line.
+    let count = line.indices.len().saturating_sub(1);
+    let glyph_at = |index: usize| &glyphs[line.indices[index]];
+    let is_space = |index: usize| glyph_at(index).text.is_whitespace();
+    // The gap, the distance of the starts and the distance of the centres, in
+    // glyph heights.
+    let measures = |pair: usize| {
+        let (left, right) = (glyph_at(pair), glyph_at(pair + 1));
+        let height = left.bbox.height.min(right.bbox.height).max(1.0);
+        let one = glyph_along_extent(left, line.dir);
+        let other = glyph_along_extent(right, line.dir);
+        [
+            (other.0 - (one.1 + left.trailing_gap)) / height,
+            (other.0 - one.0) / height,
+            (other.0 + other.1 - one.0 - one.1) / (2.0 * height),
+        ]
+    };
+    let mut gaps = vec![WordGap::None; count];
+    for (pair, gap) in gaps.iter_mut().enumerate() {
+        if measures(pair)[0] > WORD_GAP_HEIGHT_RATIO {
+            *gap = WordGap::Space;
+        }
+    }
+
+    let mut end = 0;
+    while end < count {
+        let mut first = end;
+        while end < count
+            && gaps[end] == WordGap::Space
+            && measures(end)[0] <= MAYBE_TRACKING_HEIGHT_RATIO
+        {
+            end += 1;
+        }
+        let mut last = end;
+        end = last.max(first + 1);
+        // A glyph at the end of the run that touches its other neighbour
+        // belongs to a word that is not spaced.
+        let touches = |pair: usize| {
+            gaps.get(pair) == Some(&WordGap::None) && !is_space(pair) && !is_space(pair + 1)
+        };
+        if first < last && touches(first.wrapping_sub(1)) {
+            first += 1;
+        }
+        if first < last && touches(last) {
+            last -= 1;
+        }
+
+        // The least measure but one, so that a kerned pair does not make words
+        // of all the others. In a short run the second can be the word gap.
+        let mut regular = [[f64::INFINITY; 2]; 3];
+        let mut writes_spaces = false;
+        let mut formula = false;
+        for pair in first..last {
+            for (value, least) in measures(pair).into_iter().zip(&mut regular) {
+                if value < least[0] {
+                    *least = [value, least[0]];
+                } else {
+                    least[1] = least[1].min(value);
+                }
+            }
+            // A producer that writes a space glyph between spaced words leaves
+            // no word to the gaps.
+            writes_spaces |= pair > first && is_space(pair);
+            // A formula is set with a space around each sign.
+            formula |= pair > first && "+<=>*/|±·×÷∈−∗∼≈≠≤≥⋅".contains(glyph_at(pair).text);
+        }
+        let rank = usize::from(last - first > 4);
+        let is_tracking = |pair: usize| {
+            let measures = measures(pair);
+            writes_spaces || (0..3).any(|k| measures[k] <= regular[k][rank] + WORD_GAP_HEIGHT_RATIO)
+        };
+        let several = (first..last).filter(|pair| is_tracking(*pair)).count() > 1;
+        let widest = if writes_spaces {
+            MAYBE_TRACKING_HEIGHT_RATIO
+        } else {
+            TRACKING_HEIGHT_RATIO
+        };
+        for (pair, gap) in gaps.iter_mut().enumerate().take(last).skip(first) {
+            let width = measures(pair)[0];
+            if !is_tracking(pair) || !(several || width <= LONE_PAIR_HEIGHT_RATIO) {
+                continue;
+            }
+            *gap = if several && !formula && width <= widest {
+                WordGap::MaybeTracking
+            } else {
+                WordGap::MaybeSpace
+            };
+        }
+    }
+    gaps
+}
+
+/// The accents a page draws over or under a letter as glyphs of their own:
+/// for each glyph, the glyph of the letter it stands on.
+#[derive(Debug, Default)]
+struct Accents(Vec<Option<usize>>);
+
+/// How far apart in drawing order an accent and its letter may be: a letter
+/// can have two.
+const ACCENT_REACH: usize = 2;
+
+impl Accents {
+    fn is_accent(&self, glyph_index: usize) -> bool {
+        self.0.get(glyph_index).copied().flatten().is_some()
+    }
+
+    fn marks_of(&self, base: usize) -> Vec<usize> {
+        (base.saturating_sub(ACCENT_REACH)..=base + ACCENT_REACH)
+            .filter(|index| self.0.get(*index) == Some(&Some(base)))
+            .collect()
+    }
+}
+
+/// Finds the letter each accent stands on. TeX draws `é` as an acute accent,
+/// a move back and an `e`; others draw a combining mark after the letter,
+/// with no width. Such an accent is no character of its own to a reader, and
+/// one raised over a capital would even make a line of its own.
+fn attach_accents(glyphs: &[Glyph]) -> Accents {
+    let base_of = |index: usize| -> Option<usize> {
+        let accent = &glyphs[index];
+        if !accent.visible || !accent.has_text {
+            return None;
+        }
+        combining_mark(accent.text)?;
+        let dir = glyph_baseline_dir(accent);
+        let (along, perp) = glyph_axis_coords(accent, dir);
+        let extent = glyph_along_extent(accent, dir);
+        let centre_offset = |base_index: usize| -> Option<f64> {
+            let base = glyphs.get(base_index)?;
+            let base_dir = glyph_baseline_dir(base);
+            let (start, end) = glyph_along_extent(base, dir);
+            let height = base.bbox.height.min(accent.bbox.height);
+            let slack = height * 0.02;
+            let (base_along, base_perp) = glyph_axis_coords(base, dir);
+            let stands_on = base.visible
+                && base.has_text
+                && base.text.is_alphabetic()
+                && dir.0 * base_dir.0 + dir.1 * base_dir.1 > 0.999
+                && (start - slack..=end + slack).contains(&along)
+                && (perp - base_perp).abs() <= height * ACCENT_SHIFT_HEIGHT_RATIO;
+            stands_on.then(|| (base_along - along).abs())
+        };
+        // An accent without a width says nothing about its centre, and is
+        // drawn after its letter.
+        let has_width = extent.1 - extent.0 > accent.bbox.height * 0.05;
+        let mut nearest: Option<(usize, f64)> = None;
+        for distance in 1..=ACCENT_REACH {
+            for base in [index.checked_sub(distance), Some(index + distance)] {
+                let Some(base) = base else { continue };
+                let Some(offset) = centre_offset(base) else {
+                    continue;
+                };
+                if nearest.is_none_or(|(_, least)| has_width && offset < least) {
+                    nearest = Some((base, offset));
+                }
+            }
+        }
+        nearest.map(|(base, _)| base)
+    };
+    Accents((0..glyphs.len()).map(base_of).collect())
+}
+
+/// The combining mark for an accent, given as that or as a character of its
+/// own.
+fn combining_mark(character: char) -> Option<char> {
+    Some(match character {
+        '\u{300}'..='\u{36F}' => character,
+        '`' | 'ˋ' => '\u{300}',
+        '´' | 'ˊ' => '\u{301}',
+        '^' | 'ˆ' => '\u{302}',
+        '~' | '˜' => '\u{303}',
+        '¯' | 'ˉ' => '\u{304}',
+        '˘' => '\u{306}',
+        '˙' => '\u{307}',
+        '¨' => '\u{308}',
+        '˚' => '\u{30A}',
+        '˝' => '\u{30B}',
+        'ˇ' => '\u{30C}',
+        '¸' => '\u{327}',
+        '˛' => '\u{328}',
+        _ => return None,
+    })
 }
 
 /// Per-line aggregates maintained during the greedy grouping pass.
@@ -227,9 +469,9 @@ struct LineCluster {
     height_ref: f64,
 }
 
-fn build_visual_lines(glyphs: &[Glyph]) -> Vec<LineCluster> {
+fn build_visual_lines(glyphs: &[Glyph], accents: &Accents) -> Vec<LineCluster> {
     let mut indices = (0..glyphs.len())
-        .filter(|i| glyphs[*i].visible && glyphs[*i].has_text)
+        .filter(|i| glyphs[*i].visible && glyphs[*i].has_text && !accents.is_accent(*i))
         .collect::<Vec<_>>();
     // Deterministic sort: primary perpendicular coordinate descending,
     // secondary along-baseline start ascending, with no threshold-based
@@ -474,14 +716,14 @@ pub(crate) fn glyph_perp_extent(glyph: &Glyph, dir: (f64, f64)) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        WORD_GAP_HEIGHT_RATIO, build_visual_lines, glyph_along_extent, glyph_axis_coords,
+        Accents, WORD_GAP_HEIGHT_RATIO, build_visual_lines, glyph_along_extent, glyph_axis_coords,
         glyph_baseline_dir,
     };
     use crate::search::search_page_text;
     use crate::test_glyphs::{
         make_glyph, make_glyph_with_height, make_rotated_glyph, make_transformed_glyph, page_of,
     };
-    use crate::text::Glyph;
+    use crate::text::{ExtractedPageText, Glyph};
     use pdf_graphics::Matrix;
 
     #[test]
@@ -519,7 +761,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let page = page_of("Angled", glyphs);
             assert_eq!(
-                build_visual_lines(&page.glyphs).len(),
+                build_visual_lines(&page.glyphs, &Accents::default()).len(),
                 1,
                 "{degrees} degrees: the line must stay in one cluster"
             );
@@ -559,7 +801,7 @@ mod tests {
         }
         let page = page_of("ABCDEF", glyphs);
         assert_eq!(
-            build_visual_lines(&page.glyphs).len(),
+            build_visual_lines(&page.glyphs, &Accents::default()).len(),
             2,
             "a row that restarts must not join the row above it"
         );
@@ -648,7 +890,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
         );
-        let lines = build_visual_lines(&glyphs);
+        let lines = build_visual_lines(&glyphs, &Accents::default());
         assert_eq!(lines.len(), 4, "three body lines and one stamp");
         assert_eq!(
             lines.iter().map(|line| line.indices.len()).max(),
@@ -736,7 +978,7 @@ mod tests {
             "the two glyphs must be perpendicular-coincident for this test to bite"
         );
         let page = page_of("AB", vec![horizontal, rotated]);
-        let lines = build_visual_lines(&page.glyphs);
+        let lines = build_visual_lines(&page.glyphs, &Accents::default());
         assert_eq!(lines.len(), 2, "different writing axes must not merge");
     }
 
@@ -820,7 +1062,7 @@ mod tests {
     #[test]
     fn line_indices_follow_display_order_not_cluster_order() {
         let glyphs = mixed_direction_glyphs();
-        let clusters = build_visual_lines(&glyphs);
+        let clusters = build_visual_lines(&glyphs, &Accents::default());
         assert_eq!(clusters.len(), 4, "three body lines and one stamp");
         assert_eq!(
             clusters[3].dir,
@@ -972,6 +1214,91 @@ mod tests {
             (0.08..=0.18).contains(&WORD_GAP_HEIGHT_RATIO),
             "word gap ratio {WORD_GAP_HEIGHT_RATIO} left the measured 0.08 to 0.18 plateau"
         );
+    }
+
+    /// Glyphs of 9.5 x 12 with the given gap before each.
+    fn page_with_gaps(glyphs: &[(char, f64)]) -> ExtractedPageText {
+        let mut pen = 0.0;
+        let glyphs = glyphs
+            .iter()
+            .map(|(character, gap)| {
+                let glyph = make_glyph(*character, pen + gap, 0.0);
+                pen += gap + 9.5;
+                glyph
+            })
+            .collect();
+        page_of("", glyphs)
+    }
+
+    #[test]
+    fn a_word_gap_is_measured_from_the_common_gap_of_a_spaced_run() {
+        for (glyphs, expected, what) in [
+            (
+                &[('a', 0.0), ('b', 3.0), ('c', 3.0), ('d', 7.0), ('e', 3.0)][..],
+                "abc de",
+                "a wider gap is the word",
+            ),
+            (
+                &[('a', 0.0), ('b', 3.0)],
+                "a b",
+                "two glyphs do not make a rule",
+            ),
+            (
+                &[('a', 0.0), ('b', 3.0), ('c', 3.0), ('d', 0.0)],
+                "a b cd",
+                "a word that is not spaced ends the run",
+            ),
+            (
+                &[('a', 0.0), ('=', 3.0), ('b', 3.0), ('+', 3.0), ('c', 3.0)],
+                "a = b + c",
+                "a formula keeps its spaces",
+            ),
+            (
+                &[('1', 0.0), ('2', 20.0), ('3', 20.0)],
+                "1 2 3",
+                "columns are too far apart",
+            ),
+            (
+                &[('a', 0.0), ('b', 3.0), (' ', 5.0), ('c', 9.0), ('d', 14.0)],
+                "ab cd",
+                "space glyphs leave no word to the gaps",
+            ),
+        ] {
+            assert_eq!(page_with_gaps(glyphs).text, expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_combining_mark_without_a_width_stands_on_the_letter_before_it() {
+        let mut mark = make_glyph('\u{301}', 19.5, 0.0);
+        mark.bbox.x -= 0.01;
+        mark.bbox.width = 0.01;
+        mark.quad = mark.bbox.to_quad();
+        let page = page_of(
+            "",
+            vec![
+                make_glyph('f', 0.0, 0.0),
+                make_glyph('e', 10.0, 0.0),
+                mark,
+                make_glyph('s', 19.5, 0.0),
+            ],
+        );
+        assert_eq!(page.text, "fe\u{301}s");
+        assert_eq!(page.display_to_glyph, [Some(0), Some(1), Some(2), Some(3)]);
+        assert_eq!(search_page_text(&page, "f\u{E9}s").len(), 1);
+    }
+
+    #[test]
+    fn an_accent_beside_a_letter_is_a_character_of_its_own() {
+        let page = page_of(
+            "",
+            vec![
+                make_glyph('x', 0.0, 0.0),
+                make_glyph('^', 9.5, 0.0),
+                make_glyph('2', 19.0, 0.0),
+            ],
+        );
+        assert_eq!(page.text, "x^2");
     }
 
     #[test]

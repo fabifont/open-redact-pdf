@@ -187,7 +187,13 @@ pub struct ExtractedPageText {
     pub display_chars: Vec<char>,
     /// For each entry of `display_chars`, the index into `glyphs` the
     /// character came from, or `None` for a synthetic space or line break.
+    /// The character is the glyph's own, except for an accent drawn as a
+    /// glyph of its own, which is the combining mark after its letter.
     pub display_to_glyph: Vec<Option<usize>>,
+    /// Parallel to `display_chars`: `true` on a synthetic space that may be
+    /// letter spacing, and on a character after which a gap was taken for
+    /// letter spacing and may be a space. Search tries both, and the page as shown.
+    pub(crate) maybe_space: Vec<bool>,
     /// For each entry of `glyphs`, the visual line it joined, numbered in
     /// the order the lines are emitted into `display_chars`, or `None` for
     /// a glyph the visual pass left out (invisible glyphs). Indexes

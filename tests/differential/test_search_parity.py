@@ -59,24 +59,13 @@ GATE_F_SINGLE, GATE_F_MULTI = "F-single", "F-multi"
 # Unicode-aware "all letters": no digits, no underscore, no punctuation.
 ALPHABETIC = re.compile(r"[^\W\d_]+")
 
-_LIGATURE = (
-    "poppler decomposes U+FB01 to the ASCII pair fi while the engine keeps "
-    "the ligature codepoint it read from ToUnicode, so the oracle's pair "
-    "query is unfindable by construction. Search performs no Unicode "
-    "normalization by design, which is recorded in docs/internals/"
-    "13-limitations.md; NFKC on both sides of this gate would hide the "
-    "divergence rather than grade it"
-)
-
 # Pages poppler cannot grade on gate F, keyed by fixture and then by half of
 # the gate, following the ORACLE_DIVERGENT convention in
 # test_extract_spacing.py so that a clearing sweep finds every registry.
 #
-# Only the pair half of encoding-differences.pdf is exempt. Its single-word
-# bank is one query that passes, and leaving that graded is the whole point
-# of splitting the registry by half rather than by file: measured on the
-# committed corpus, single-word is 88/88 with this entry in place and the
-# pair half is 48/48, against 48/49 without it.
+# It is empty. Its one entry was the pair half of encoding-differences.pdf,
+# where poppler spells a ligature out: search matches ligatures by their
+# letters now.
 #
 # diagonal-text.pdf needs no entry. Poppler shreds its 45-degree line into
 # fragments shorter than min_single_word_len, so the page produces no bank
@@ -86,17 +75,11 @@ _LIGATURE = (
 # type0-utf16-h.pdf self-skips on an empty bank because poppler reads
 # nothing there.
 #
-# This entry is permanent. No task deletes it; a future engine that folded
-# ligatures in the search index would.
-#
 # Unlike the registries below it, this one skips rather than xfails, and so
-# carries no floor. That is only acceptable because the exempted bank is a
-# single query: there is no room under it for a regression to hide. Should
-# a file ever be exempted here with a bank of more than one query, it needs
-# the floor treatment the pair registries get.
-ORACLE_DIVERGENT_F = {
-    "encoding-differences.pdf": {GATE_F_MULTI: _LIGATURE},
-}
+# carries no floor. That is only acceptable for a bank of a single query,
+# which leaves no room for a regression to hide. A file with a larger bank
+# needs the floor treatment the pair registries get.
+ORACLE_DIVERGENT_F = {}
 
 # Files with a known visual-line clustering defect, kept as a named registry
 # next to the ones in test_extract_spacing.py and test_encoding.py.

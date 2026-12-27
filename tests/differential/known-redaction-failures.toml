@@ -22,6 +22,10 @@
 # the fixes of RC1 to RC5, RC11 and RC14 in, the four local documents at the
 # end still on version 0.11.0.
 
+["accents-over-letters.pdf"]
+cause = "design: an accent and the letter under it overlap, so a target on the accent alone takes both"
+unread = { lost = 1 }
+
 ["cff-truncated-program.pdf"]
 cause = "oracle: the font program is cut short on purpose and poppler reads other letters"
 search = { search_none = 1 }
@@ -41,10 +45,6 @@ cause = "oracle: poppler cuts 45-degree text into upright boxes that overlap the
 tight = { lost = 9 }
 loose = { lost = 9 }
 search = { ink_left = 5, lost = 2, search_off = 8, text = 1 }
-
-["encoding-differences.pdf"]
-cause = "RC12"
-search = { search_none = 1 }
 
 ["form-invocations.pdf"]
 cause = "RC7"

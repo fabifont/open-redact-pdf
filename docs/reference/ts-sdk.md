@@ -295,6 +295,21 @@ type SignatureKind =
 - `"placeholder"`: a signing-in-progress reservation. The value is present but covers nothing, so nothing is protected. This is an affirmative shape and never a fallthrough for "not signed": it requires a signature blob that is absent or all-zero, so a real one is never labelled a placeholder.
 - `"unsigned"`: a signature field carrying no value.
 
+### What `searchText` matches
+
+A literal query is matched by what a reader sees:
+
+- Upper and lower case are equal, and any run of spaces and line breaks is one space.
+- A ligature is its letters: `office` finds a page that draws `ﬃ`. A glyph can only be removed whole, so a match on part of a ligature covers all of it.
+- An accented letter is the same whether the page draws one character or a letter and an accent. Accents count: `Muller` does not find `Müller`.
+- Straight and typographic quotes are equal, and so are hyphens, dashes and the minus sign.
+- Letter-spaced words are words. Where a gap can be letter spacing or a space, both match.
+- A hyphen at the end of a line matches as part of the text and as a mark of the line break.
+
+Search cannot promise to find every place a name is shown: a scan, outlined or invisible text, a font with a wrong character map or another spelling is missed. Look at the page after a search-driven redaction.
+
+`searchRegex` keeps the page's case and runs over the page both as it is and in plain spelling (letters for ligatures, `'` and `"` for quotes, `-` for dashes, `...` for an ellipsis). Write patterns in plain spelling.
+
 ### `SearchOptions`
 
 Accepted by `searchText` and `searchRegex`. Every field is optional; an omitted object means the defaults.

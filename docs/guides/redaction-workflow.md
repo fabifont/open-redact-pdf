@@ -45,6 +45,8 @@ Manual rectangle authoring is a UI convenience layer. The engine still receives 
 
 Search works in visual glyph order and returns quad groups. These can be passed directly into `apply_redactions`. A quad has the shape of the glyphs it was built from, also on rotated and slanted text, so it removes the match and not its neighbours.
 
+No matches does not mean the text is not there. See [what a literal search matches](../reference/ts-sdk.md#what-searchtext-matches).
+
 ## Redaction modes
 
 The `mode` field on `RedactionPlan` controls the visual and structural output:

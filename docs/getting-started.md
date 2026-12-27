@@ -95,7 +95,7 @@ applyRedactions(handle, {
 const output = savePdf(handle);
 ```
 
-`searchText` matches a literal query, case-insensitively and across line breaks: the page's whitespace runs and the query's both collapse to a single space, and a word the page hyphenated across a break is joined back together before matching, so `overflow` finds a page that prints `Over-` then `flow`. Two ways to narrow or widen that:
+`searchText` matches a literal query, case-insensitively and across line breaks: the page's whitespace runs and the query's both collapse to a single space, and a word the page hyphenated across a break is joined back together before matching, so `overflow` finds a page that prints `Over-` then `flow`. Ligatures, separate accents, quotes and dashes match their plain spelling. Two ways to narrow or widen that:
 
 ```ts
 // Whole words only. `eta` no longer matches inside `Beta`.

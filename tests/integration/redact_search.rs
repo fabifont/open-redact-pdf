@@ -8,9 +8,9 @@
 
 mod common;
 
-use common::fixture;
+use common::{assert_redacted, fixture, search_targets};
 use open_redact_pdf::{
-    GlyphInfo, PdfDocument, RedactionMode, RedactionPlan, RedactionTarget, TextMatch,
+    GlyphInfo, PdfDocument, RedactionMode, RedactionPlan, RedactionTarget, SearchOptions, TextMatch,
 };
 
 fn open(name: &str) -> PdfDocument {
@@ -19,6 +19,15 @@ fn open(name: &str) -> PdfDocument {
 
 fn search(name: &str, query: &str) -> Vec<TextMatch> {
     open(name).search_text(0, query).expect("the page extracts")
+}
+
+fn regex(name: &str, pattern: &str) -> Vec<String> {
+    open(name)
+        .search_regex(0, pattern, &SearchOptions::default())
+        .expect("the pattern compiles")
+        .into_iter()
+        .map(|found| found.text)
+        .collect()
 }
 
 fn same_place(old: &GlyphInfo, new: &GlyphInfo) -> bool {
@@ -74,6 +83,107 @@ fn assert_found(name: &str, query: &str, glyphs: &str) {
 }
 
 #[test]
+fn letter_spaced_words_are_words() {
+    let name = "letter-spacing.pdf";
+    let text = open(name).extract_text(0).expect("extracts").text;
+    assert_eq!(
+        text,
+        "Nora Quist\nVALE DUNE\n47110815\nLINUS\n123\nMeadow Lane\nHarbor Nine\na = b + c"
+    );
+    for (query, glyphs) in [
+        ("Nora", "Nora"),
+        ("nora quist", "Nora Quist"),
+        // The space between the two words is only a gap.
+        ("Vale Dune", "VALEDUNE"),
+        ("Dune", "DUNE"),
+        // One box for each character, the narrow I in the middle of its own.
+        ("4711", "4711"),
+        ("47110815", "47110815"),
+        ("Linus", "LINUS"),
+        ("Meadow Lane", "Meadow Lane"),
+        ("Harbor Nine", "HarborNine"),
+    ] {
+        assert_found(name, query, glyphs);
+    }
+}
+
+#[test]
+fn a_gap_that_can_be_letter_spacing_or_a_space_is_searched_as_both() {
+    let name = "letter-spacing.pdf";
+    for (query, glyphs) in [
+        ("123", "123"),
+        ("1 2 3", "123"),
+        ("2 3", "23"),
+        ("a = b + c", "a=b+c"),
+        ("a=b+c", "a=b+c"),
+        ("4 7 1 1", "4711"),
+        ("V A L E", "VALE"),
+    ] {
+        assert_found(name, query, glyphs);
+    }
+    // A gap in ordinary text is a space and nothing else.
+    assert!(search(name, "HarborNine").is_empty());
+    assert!(search(name, "ValeDune").is_empty());
+    assert_eq!(regex(name, r"\b\d{3}\b"), ["123"]);
+    assert_eq!(regex(name, r"\b1 \d 3\b"), ["123"]);
+}
+
+#[test]
+fn a_ligature_is_its_letters() {
+    let name = "ligatures-and-quotes.pdf";
+    assert_found(name, "Griffin", "Grif\u{FB01}n");
+    assert_found(name, "FLOWER", "\u{FB02}ower");
+    assert_found(name, "\u{FB02}ower", "\u{FB02}ower");
+    // A glyph can only go whole.
+    assert_found(name, "lower", "\u{FB02}ower");
+    assert_eq!(regex(name, "Gr[a-z]+"), ["Grif\u{FB01}n"]);
+    assert_eq!(regex(name, "\u{FB02}ower"), ["\u{FB02}ower"]);
+}
+
+#[test]
+fn quotes_and_hyphens_match_as_they_are_typed() {
+    let name = "ligatures-and-quotes.pdf";
+    for query in ["O'Dell", "O\u{2019}Dell", "o\u{2018}dell"] {
+        assert_found(name, query, "O\u{2019}Dell");
+    }
+    for query in ["Lena-Mae", "Lena\u{2013}Mae", "lena\u{2010}mae"] {
+        assert_found(name, query, "Lena\u{2013}Mae");
+    }
+    assert_eq!(regex(name, "[A-Z]'[A-Z][a-z]+"), ["O\u{2019}Dell"]);
+    assert_eq!(regex(name, "O\u{2019}Dell"), ["O\u{2019}Dell"]);
+}
+
+#[test]
+fn an_accented_letter_is_one_letter_however_the_page_draws_it() {
+    // By a glyph name, as one character.
+    let name = "ligatures-and-quotes.pdf";
+    assert_found(name, "Ren\u{E9}e", "Ren\u{E9}e");
+    assert_found(name, "Rene\u{301}e", "Ren\u{E9}e");
+
+    // As an accent and a letter, raised over a capital, over a letter wider
+    // than the accent, and on a dotless i.
+    let name = "accents-over-letters.pdf";
+    let text = open(name).extract_text(0).expect("extracts").text;
+    assert_eq!(
+        text,
+        "Rene\u{301}e Dune\nE\u{301}mile Vale\nO\u{308}don Quist\nMari\u{301}a Lane"
+    );
+    for (query, glyphs) in [
+        ("Ren\u{E9}e", "Ren\u{B4}ee"),
+        ("Rene\u{301}e", "Ren\u{B4}ee"),
+        ("\u{E9}mile", "\u{B4}Emile"),
+        ("\u{C9}MILE VALE", "\u{B4}Emile Vale"),
+        ("\u{D6}don", "\u{A8}Odon"),
+        ("Mar\u{ED}a", "Mar\u{B4}\u{131}a"),
+    ] {
+        assert_found(name, query, glyphs);
+    }
+    assert_eq!(regex(name, "^Ren\u{E9}e").len(), 1);
+    // An accent counts.
+    assert!(search("ligatures-and-quotes.pdf", "Renee").is_empty());
+}
+
+#[test]
 fn a_match_on_slanted_text_has_the_shape_of_its_glyphs() {
     let name = "slanted-font-matrix.pdf";
     for (query, glyphs) in [
@@ -105,4 +215,54 @@ fn a_match_on_slanted_text_has_the_shape_of_its_glyphs() {
             point.y
         );
     }
+}
+
+#[test]
+fn a_symbol_is_found_by_the_character_it_shows() {
+    let name = "symbol-text.pdf";
+    assert_found(name, "\u{3B2}\u{3B3}", "\u{3B2}\u{3B3}");
+    assert_found(name, "\u{3A9}", "\u{3A9}");
+    assert_found(name, "\u{2714}", "\u{2714}");
+    assert_found(name, "\u{2460}", "\u{2460}");
+    // The code of alpha is that of a, which only Nora has.
+    assert_eq!(search(name, "a").len(), 1);
+}
+
+#[test]
+fn a_code_without_a_character_does_not_break_a_match() {
+    let name = "tab-in-text.pdf";
+    assert_found(name, "Name Nora", "Name Nora");
+    assert_found(name, "Linus", "Lin\u{FFFD}us");
+}
+
+#[test]
+fn a_hyphen_at_a_line_end_is_part_of_the_name_or_of_the_break() {
+    let name = "line-end-hyphens.pdf";
+    for (query, glyphs) in [
+        ("Jean-Pierre", "Jean-Pierre"),
+        ("jeanpierre", "Jean-Pierre"),
+        ("079-555", "079-555"),
+        ("overflow", "Over-flow"),
+        ("over-flow", "Over-flow"),
+    ] {
+        assert_found(name, query, glyphs);
+    }
+    // Half of a word that the break split is still no word.
+    let whole_words = SearchOptions {
+        word_boundary: true,
+    };
+    let halves = open(name)
+        .search_text_with_options(0, "flow", &whole_words)
+        .expect("searches");
+    assert!(halves.is_empty(), "{halves:?}");
+}
+
+#[test]
+fn every_occurrence_goes_through_the_shared_check() {
+    let original = fixture("letter-spacing.pdf");
+    let plan = RedactionPlan {
+        targets: search_targets(&original, "Nora"),
+        ..Default::default()
+    };
+    assert_redacted(&original, plan, "Nora", &["Quist", "VALE DUNE", "47110815"]);
 }

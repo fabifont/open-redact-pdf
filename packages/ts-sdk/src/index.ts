@@ -229,7 +229,12 @@ export function getSignatures(handle: PdfHandle): DocumentSignatures {
  * Matching is case-insensitive, and whitespace-insensitive in both
  * directions: the query's whitespace runs and the page's both collapse to
  * a single space, so a query matches across a line break without knowing
- * where the break fell.
+ * where the break fell. Ligatures match their letters, separate accents the
+ * accented letter, and quotes and dashes each other. Letter-spaced words are
+ * words. Accents count: `Muller` does not find `Müller`.
+ *
+ * An empty result is no proof that the text is nowhere on the page: scans,
+ * outlined or invisible text and fonts with a wrong character map are missed.
  *
  * Pass {@link SearchOptions} to require whole-word matches. Omitting the
  * argument, or passing `undefined`, uses the defaults.
