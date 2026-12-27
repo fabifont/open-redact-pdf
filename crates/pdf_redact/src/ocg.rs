@@ -96,14 +96,18 @@ pub(crate) fn sanitize_hidden_optional_content(
             continue;
         }
         layers.note_text(file, page, &|operations| {
-            hidden_ocg_operations(operations, &hidden_names)
+            hidden_ocg_operations(operations, &hidden_names, &mut Vec::new())
         });
+        // The streams of a page are one content (ISO 32000-1 7.8.2), so a
+        // layer can begin in one and end in another.
+        let mut open = Vec::new();
         for content_ref in page.content_refs.clone() {
             rewrite_content_stream_stripping_hidden_ocgs(
                 file,
                 page,
                 content_ref,
                 &hidden_names,
+                &mut open,
                 &mut layers,
             )?;
         }
@@ -220,6 +224,7 @@ fn rewrite_content_stream_stripping_hidden_ocgs(
     page: &PageInfo,
     content_ref: ObjectRef,
     hidden_names: &BTreeSet<String>,
+    open: &mut Vec<bool>,
     layers: &mut StrippedLayers,
 ) -> PdfResult<()> {
     let stream = match file.objects.get(&content_ref) {
@@ -229,7 +234,7 @@ fn rewrite_content_stream_stripping_hidden_ocgs(
     let decoded = decode_stream(&stream)?;
     let parsed = parse_content_stream(&decoded)?;
     let mut operations = parsed.operations;
-    let hidden = hidden_ocg_operations(&operations, hidden_names);
+    let hidden = hidden_ocg_operations(&operations, hidden_names, open);
     if !hidden.contains(&true) {
         return Ok(());
     }
@@ -265,12 +270,17 @@ fn rewrite_content_stream_stripping_hidden_ocgs(
 /// `hidden_names`, the opening and closing operators included. Sections
 /// nested inside a hidden one are hidden too; unrelated ones (Span,
 /// Artifact, etc.) are not.
-fn hidden_ocg_operations(operations: &[Operation], hidden_names: &BTreeSet<String>) -> Vec<bool> {
-    // For each open section whether it is the hidden one. Tracks nesting so
-    // that a `BDC /OC /hidden` inside a `BMC /Span` still ends at its own
-    // `EMC`.
-    let mut open: Vec<bool> = Vec::new();
-    let mut inside = false;
+///
+/// `open` says for each section that is open whether it is the hidden one: at
+/// the start of `operations`, and when this returns at their end. It tracks
+/// nesting so that a `BDC /OC /hidden` inside a `BMC /Span` still ends at its
+/// own `EMC`.
+fn hidden_ocg_operations(
+    operations: &[Operation],
+    hidden_names: &BTreeSet<String>,
+    open: &mut Vec<bool>,
+) -> Vec<bool> {
+    let mut inside = open.contains(&true);
     let mut hidden = Vec::with_capacity(operations.len());
     for operation in operations {
         let was_inside = inside;

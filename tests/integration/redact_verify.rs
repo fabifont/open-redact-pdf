@@ -605,6 +605,47 @@ fn a_popup_nobody_owns_is_forgotten_by_the_engine_too() {
     assert_eq!(page.get("Annots"), Some(&PdfValue::Array(vec![left])));
 }
 
+/// A layer that begins in one content stream and ends in the next. Its second
+/// half used to stay, and to become visible.
+#[test]
+fn a_hidden_layer_goes_with_the_streams_it_runs_through() {
+    let show = |text: &str, y: u32| format!("BT /F1 12 Tf 20 {y} Td ({text}) Tj ET");
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents [4 0 R 6 0 R 7 0 R] \
+                /Resources << /Font << /F1 5 0 R >> /Properties << /Hid 8 0 R >> >> >>";
+    let layers = "<< /Type /Catalog /Pages 2 0 R \
+                  /OCProperties << /OCGs [8 0 R] /D << /OFF [8 0 R] >> >> >>";
+    let first = format!("{} /OC /Hid BDC {}", show("Nora", 260), show("Tarn", 230));
+    let last = format!("{} EMC {}", show("Vale", 170), show("Quill", 140));
+    let original = numbered_pdf(&[
+        (1, layers.to_string()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string()),
+        (3, page.to_string()),
+        (4, stream_body("", &first)),
+        (
+            5,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ),
+        (6, stream_body("", &show("Tarn", 200))),
+        (7, stream_body("", &last)),
+        (8, "<< /Type /OCG /Name (Hidden) >>".to_string()),
+    ]);
+    // With a target on the page and without any.
+    for (targets, text) in [(vec![over_nora()], "Quill"), (vec![], "Nora\nQuill")] {
+        let mut document = PdfDocument::open(&original).expect("opens");
+        let plan = RedactionPlan {
+            targets,
+            sanitize_hidden_ocgs: Some(true),
+            ..Default::default()
+        };
+        document.apply_redactions(plan).expect("applies");
+        let left = document.extract_text(0).expect("extracts").text;
+        assert_eq!(
+            left.split_whitespace().collect::<Vec<_>>(),
+            text.lines().collect::<Vec<_>>()
+        );
+    }
+}
+
 /// What each target removed, as (glyphs, text, paths, images, annotations).
 fn removed_by_target(case: &Case) -> Vec<(usize, String, usize, usize, usize)> {
     let report = case.apply(|_, _| {}).expect("applies");
