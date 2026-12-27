@@ -838,12 +838,12 @@ fn a_mark_without_an_owner_costs_the_text_that_quotes_it() {
             text(dictionary(&parsed, 23).get("Alt")).as_deref(),
             Some("A lake")
         );
-        assert!(
-            report.warnings[0].contains("structure tree"),
-            "{:?}",
-            report.warnings
-        );
-        assert!(!report.warnings[0].contains("Nora"));
+        // An element that names the page is looked at anyway.
+        assert_eq!(report.warnings.len(), usize::from(!entries.contains("/Pg")));
+        for warning in &report.warnings {
+            assert!(warning.contains("structure tree"), "{warning}");
+            assert!(!warning.contains("Nora"));
+        }
     }
 }
 
@@ -872,10 +872,11 @@ fn a_mark_of_a_form_that_the_tree_gives_to_the_page_leads_to_its_element() {
         let (report, _) = without_nora(&sheet("/X1 Do"), target());
         assert!(report.warnings.is_empty());
         // A mark of the page with the same number is the one the tree means;
-        // then nothing owns the Form's, and the text goes as a quotation.
+        // then nothing owns the Form's, and the text goes as a quotation. The
+        // element that names the page loses it without a warning.
         let both = sheet("/X1 Do /Span << /MCID 0 >> BDC 0 0 5 5 re f EMC");
         let (report, _) = without_nora(&both, target());
-        assert_eq!(report.warnings.len(), 1);
+        assert_eq!(report.warnings.len(), usize::from(!entries.contains("/Pg")));
     }
 }
 

@@ -7,6 +7,7 @@ use super::marks::{ChangedStream, as_mcid};
 use super::navigation::tree_pairs;
 use super::removed_text::{RemovedText, quoting_strings};
 use super::{REPLACEMENT_TEXT, detach};
+use crate::needles::Needles;
 use crate::objects::{DictLocation, catalog_ref, dict_at_mut};
 use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfValue};
 
@@ -29,6 +30,8 @@ pub(crate) struct PageChanges {
     pub(super) annotations: Option<BTreeSet<ObjectRef>>,
     /// What was cut out of the page on the way, for the sweep at the end.
     pub(super) detached: Vec<PdfValue>,
+    /// The removed runs of text that the page does not show any more.
+    pub(super) needles: Needles,
 }
 
 impl PageChanges {
@@ -43,6 +46,10 @@ impl PageChanges {
 /// and off its ancestors, whose text stands for their whole content
 /// (14.9.3, 14.9.4). Points `/MCR` and `/OBJR` entries at the redacted copy
 /// of a Form, and drops the `/OBJR` of an annotation that is gone.
+///
+/// An element of one of the pages that says a removed run of text loses its
+/// replacement text as well, whatever it owns: the description of a figure
+/// can repeat a name that stands beside it.
 ///
 /// Changed content without an owner costs every element the text that quotes
 /// what was removed. When the tree cannot be read, every element loses its
@@ -349,7 +356,9 @@ impl Cleaner<'_> {
                 };
                 if entry.contains_key("S") {
                     let changed = self.visit_kids(file, entry, page, depth + 1);
-                    if changed {
+                    let page = page.and_then(|page| self.page_at.get(&page));
+                    let page = page.map(|index| self.pages[*index]);
+                    if changed || page.is_some_and(|page| page.needles.are_in_list(file, entry)) {
                         self.silence(entry);
                     }
                     changed

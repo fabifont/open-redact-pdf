@@ -25,6 +25,7 @@ mod walk;
 
 use std::collections::BTreeSet;
 
+use crate::needles::{Needles, Prose};
 use crate::ocg::collect_hidden_ocg_refs;
 use crate::overlay_label::encode_overlay_label;
 use crate::redact::{ApplyReport, group_targets};
@@ -36,7 +37,6 @@ use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfObject, PdfResult, 
 use pdf_targets::{
     NormalizedPageTarget, NormalizedRedactionPlan, RedactionMode, targets_select_glyph,
 };
-use residue::{Needles, Prose};
 use walk::{Event, PageView, Path, Text};
 
 /// How far a code may move, in points.
@@ -234,6 +234,13 @@ impl Seen {
     }
 }
 
+fn add_to(prose: &mut Prose, text: &Text<'_>) {
+    let Matrix { c, d, e, f, .. } = text.frame;
+    let advance = Point::new(text.code.width_units / 1000.0, 0.0);
+    let end = text.frame.transform_point(advance);
+    prose.push(&text.code.text, Point::new(e, f), end, c.hypot(d));
+}
+
 /// What a page has to show after the apply.
 struct Expected {
     codes: Vec<Seen>,
@@ -279,10 +286,10 @@ impl PageCheck<'_> {
                             return self.fail(LEDGER, "text was removed that no target touches");
                         }
                         found += 1;
-                        gone.push(&text.code.text, text.code.width_units, text.frame);
+                        add_to(&mut gone, &text);
                     } else {
                         gone.end_run();
-                        left.push(&text.code.text, text.code.width_units, text.frame);
+                        add_to(&mut left, &text);
                         if self.is_selected(&text, 0.998, self.plan.min_glyph_overlap) {
                             return self.fail(EMPTINESS, "text under a target was left");
                         }

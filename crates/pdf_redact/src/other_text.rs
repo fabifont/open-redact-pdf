@@ -10,6 +10,7 @@ mod structure;
 use std::collections::BTreeSet;
 
 use crate::content::serialize_operations;
+use crate::needles::Needles;
 use crate::objects::{
     DictLocation, catalog_ref, dict_at, dict_at_mut, prune_unreachable_objects, push_direct_refs,
     remove_ref_from_array, write_page_resources_inline,
@@ -124,7 +125,8 @@ pub(crate) fn strip_attachments(file: &mut PdfFile) -> PdfResult<()> {
 /// Removes from a touched page what repeats the content the apply took out:
 ///
 /// - the replacement text of marked content that changed, on the page and in
-///   its Forms;
+///   its Forms, and of any other mark there that says a removed run of text
+///   the page does not show any more;
 /// - the text of annotations that lie on removed glyphs, when the plan keeps
 ///   them;
 /// - `/Thumb`, a picture of the page as it was, and `/PieceInfo`, the
@@ -162,6 +164,7 @@ pub(crate) fn clean_page(
         forms,
         annotations: Some(annotations),
         detached,
+        needles: removals.needles.clone(),
     };
     if removals.changes.set(changes).is_err() {
         unreachable!("a page is cleaned once");
@@ -258,6 +261,7 @@ impl StrippedLayers {
             forms: Vec::new(),
             annotations: None,
             detached: Vec::new(),
+            needles: Needles::default(),
         };
         self.pages.push(page_changes);
         let left = parse_page_contents(file, page)?.operations;
@@ -315,6 +319,7 @@ fn clean_forms(
             &mut resources,
             &|old, new| is_same_draw(file, &draws, &copies, last_object_before, old, new),
             removed_text,
+            &removals.needles,
             detached,
         );
         let private = detach(&mut dict, &["PieceInfo"], detached);
@@ -374,6 +379,7 @@ fn clean_page_content(
             is_same_draw(file, resources, &copies, last_object_before, old, new)
         },
         removed_text,
+        &removals.needles,
         detached,
     );
     if edited {

@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 use super::removed_text::RemovedText;
 use super::{REPLACEMENT_TEXT, detach};
+use crate::needles::Needles;
 use pdf_content::Operation;
 use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfValue};
 
@@ -31,6 +32,7 @@ pub(crate) struct ChangedStream {
 ///
 /// `draws_the_same` answers for a `Do` whether what it draws now, by its new
 /// name, is what it drew by its old one.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn clean_stream(
     file: &PdfFile,
     before: &[Operation],
@@ -38,6 +40,7 @@ pub(super) fn clean_stream(
     resources: &mut PdfDictionary,
     draws_the_same: &dyn Fn(&str, &str) -> bool,
     removed_text: &RemovedText,
+    needles: &Needles,
     detached: &mut Vec<PdfValue>,
 ) -> (ChangedStream, bool) {
     let (changed, marks) = changed_marks(before, after, draws_the_same);
@@ -71,6 +74,14 @@ pub(super) fn clean_stream(
         });
         let gone: Vec<usize> = gone.map(|(index, _)| index).collect();
         speaking.extend(gone);
+    }
+    for (index, operation) in after.iter().enumerate() {
+        let list = property_list(file, &lists, operation);
+        if matches!(operation.operator.as_str(), "BDC" | "DP")
+            && list.is_some_and(|list| needles.are_in_list(file, list))
+        {
+            speaking.insert(index);
+        }
     }
     let silenced = silence_marks(file, after, speaking, resources, removed_text, detached);
     result.dropped_lists = drop_unused_lists(file, after, resources, detached);

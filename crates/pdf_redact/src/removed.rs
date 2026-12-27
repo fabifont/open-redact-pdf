@@ -8,6 +8,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 
+use crate::needles::Needles;
 use crate::other_text::PageChanges;
 use crate::text_ops::GlyphRemovalMap;
 use pdf_objects::ObjectRef;
@@ -19,6 +20,8 @@ pub(crate) type RemovedContent = BTreeMap<usize, PageRemovals>;
 /// What was removed from one page and from the Forms it draws.
 #[derive(Default)]
 pub(crate) struct PageRemovals {
+    /// The removed runs of text that the page does not show any more.
+    pub(crate) needles: Needles,
     pub(crate) page: StreamRemovals,
     /// One entry per rewritten copy of a Form, nested ones included.
     pub(crate) forms: FormStep,

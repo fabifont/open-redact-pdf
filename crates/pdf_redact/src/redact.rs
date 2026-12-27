@@ -278,7 +278,7 @@ fn rewrite_document(
             plan.min_glyph_overlap,
             &mut report.warnings,
         );
-        report_text(
+        let needles = report_text(
             &extracted,
             &targets,
             plan.min_glyph_overlap,
@@ -287,7 +287,10 @@ fn rewrite_document(
         let (page_glyphs, form_glyph_groups) = partition_glyphs(extracted.glyphs);
 
         let mut operations = parsed.operations.clone();
-        let mut page_removals = PageRemovals::default();
+        let mut page_removals = PageRemovals {
+            needles,
+            ..PageRemovals::default()
+        };
         redact_page_forms(
             file,
             pages,

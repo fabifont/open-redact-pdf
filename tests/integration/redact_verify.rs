@@ -86,7 +86,8 @@ const IMAGE: u32 = 9;
 /// One page with the check's whole field of view on it: "Nora Quill" and
 /// "Vale Road" on two lines, "Tarn" in a Form drawn at two places, a rule, a
 /// gray image with a ramp, and what else `extra` puts in the page dictionary
-/// and `objects` in the file.
+/// and `objects` in the file. Object 20 is the outline and 30 the root of the
+/// structure tree, if they are there.
 fn sheet(content: &str, extra: &str, objects: &[(u32, String)]) -> Vec<u8> {
     let content = format!(
         "BT /F1 12 Tf 20 260 Td (Nora Quill) Tj 0 -30 Td (Vale Road) Tj ET \
@@ -101,7 +102,7 @@ fn sheet(content: &str, extra: &str, objects: &[(u32, String)]) -> Vec<u8> {
     let mut all = vec![
         (
             1,
-            "<< /Type /Catalog /Pages 2 0 R /Outlines 20 0 R >>".into(),
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 20 0 R /StructTreeRoot 30 0 R >>".into(),
         ),
         (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
         (3, page),
@@ -486,6 +487,51 @@ fn residue_replacement_text_of_a_mark_is_back() {
     let other = sheet(&content.replace("Nora", "Norah"), "", &[]);
     let case = case.on(other);
     case.refused("residue", edit_page("(Norah)", "(Nora)"));
+}
+
+/// Nobody can put a target over a description, so the apply cleans those
+/// that say the removed word, whatever they describe.
+#[test]
+fn residue_the_description_of_something_else_on_the_page_goes() {
+    let content = "/Figure << /MCID 0 /Alt (Nora) >> BDC 200 20 9 9 re f EMC \
+                   /Span << /MCID 1 /ActualText (Lake) >> BDC 220 20 9 9 re f EMC";
+    let element = |number: u32, alt: &str| {
+        let entries = "/Type /StructElem /S /Figure /P 30 0 R /Pg 3 0 R";
+        (
+            number,
+            format!("<< {entries} /K {} /Alt ({alt}) >>", number - 11),
+        )
+    };
+    let original = sheet(
+        content,
+        "",
+        &[
+            (30, "<< /Type /StructTreeRoot /K [11 0 R 12 0 R] >>".into()),
+            element(11, "NORA at the lake"),
+            element(12, "Lake"),
+        ],
+    );
+    let mut document = PdfDocument::open(&original).expect("opens");
+    let plan = RedactionPlan {
+        targets: vec![over_nora()],
+        ..Default::default()
+    };
+    document.apply_redactions(plan).expect("applies");
+    let saved = document.save().expect("saves");
+    common::assert_absent_from_bytes(&saved, "Nora");
+    common::assert_absent_from_bytes(&saved, "NORA");
+    let saved = parse_pdf(&saved).expect("opens").file;
+    let alt = |number| {
+        saved
+            .get_dictionary(ObjectRef::new(number, 0))
+            .unwrap()
+            .get("Alt")
+    };
+    assert_eq!(alt(11), None);
+    assert_eq!(
+        alt(12),
+        Some(&PdfValue::String(PdfString(b"Lake".to_vec())))
+    );
 }
 
 /// The refusals of the residue check that need no fault: another place on

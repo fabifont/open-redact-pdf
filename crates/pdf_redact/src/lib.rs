@@ -4,6 +4,7 @@ mod forms;
 mod image_mask;
 mod image_spec;
 mod images;
+mod needles;
 mod objects;
 mod ocg;
 mod other_text;

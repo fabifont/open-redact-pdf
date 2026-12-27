@@ -1,6 +1,7 @@
 //! What each target of the plan removed, for a caller to compare with what
 //! its own viewer shows under the box.
 
+use crate::needles::{Needles, Prose};
 use crate::redact::TargetReport;
 use pdf_graphics::Point;
 use pdf_targets::{NormalizedPageTarget, targets_select_glyph};
@@ -25,12 +26,23 @@ pub(crate) fn credit(
 /// The text is in reading order, with a space or a line break where the
 /// display has one or something that stays is in between. Invisible text,
 /// which the display does not have, comes last.
+///
+/// Returns the removed runs of text that the page does not show any more.
 pub(crate) fn report_text(
     page: &ExtractedPageText,
     targets: &[&NormalizedPageTarget],
     min_glyph_overlap: f64,
     reports: &mut [TargetReport],
-) {
+) -> Needles {
+    let (mut gone, mut left) = (Prose::default(), Prose::default());
+    let add_to = |prose: &mut Prose, glyph: &Glyph| {
+        let [start, end, _, top] = glyph.quad.points;
+        // The quad is 0.8 em high.
+        let em = (top.x - start.x).hypot(top.y - start.y) / 0.8;
+        if glyph.has_text {
+            prose.push(glyph.text.encode_utf8(&mut [0; 4]), start, end, em);
+        }
+    };
     // Pairs of a glyph and a target that removes it, in the order of the
     // glyphs.
     let mut removed: Vec<(usize, usize)> = Vec::new();
@@ -44,8 +56,11 @@ pub(crate) fn report_text(
             )
         };
         if !select(targets, min_glyph_overlap) {
+            gone.end_run();
+            add_to(&mut left, glyph);
             continue;
         }
+        add_to(&mut gone, glyph);
         let before = removed.len();
         // Two targets can each cover too little of a glyph and enough of it
         // together. Then both removed it.
@@ -120,6 +135,7 @@ pub(crate) fn report_text(
     for (report, line) in reports.iter_mut().zip(lines) {
         report.removed_text.push_str(line.text.trim());
     }
+    Needles::new(&gone, &left)
 }
 
 /// The text of one target while it is put together.
