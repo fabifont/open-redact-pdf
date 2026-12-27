@@ -303,7 +303,7 @@ A literal query is matched by what a reader sees:
 - A ligature is its letters: `office` finds a page that draws `ﬃ`. A glyph can only be removed whole, so a match on part of a ligature covers all of it.
 - An accented letter is the same whether the page draws one character or a letter and an accent. Accents count: `Muller` does not find `Müller`.
 - Straight and typographic quotes are equal, and so are hyphens, dashes and the minus sign.
-- Letter-spaced words are words. Where a gap can be letter spacing or a space, both match.
+- Letter-spaced words are words. Where a gap can be letter spacing or a space, both match, and a literal query decides on each gap by itself.
 - A hyphen at the end of a line matches as part of the text and as a mark of the line break.
 
 Search cannot promise to find every place a name is shown: a scan, outlined or invisible text, a font with a wrong character map or another spelling is missed. Look at the page after a search-driven redaction.

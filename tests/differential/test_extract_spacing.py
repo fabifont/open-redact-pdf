@@ -39,6 +39,10 @@ _TRACKED = (
     "poppler splits a letter-spaced word into its letters, at any spacing for "
     "one glyph per show operator; ORP keeps the word"
 )
+_NO_ROOM = (
+    "poppler leaves out a space glyph that shows no gap (AVA TAR); ORP keeps "
+    "it and search tries both"
+)
 _BREAK = (
     "poppler joins the lines at every hyphen, also Jean-Pierre and 079-555; "
     "ORP extracts the page as printed and joins only in search"
@@ -64,14 +68,17 @@ _NO_CHARACTER = (
 #   diagonal-text         4.0000   0.0000 / 0.0000         1.0000   0.2500
 #   cff-truncated-program 6.0000   0.0000 / 0.0000         2.0000   0.3333
 #   letter-spacing        1.4375   0.4286 / 0.3214         1.0000   0.6957
+#   kerned-letter-sp.     2.0000   0.3182 / 0.2500         1.0000   0.5000
+#   letter-sp.-rotate-*   1.4000   0.5714 / 0.5000         1.0000   0.7143
+#   word-space-in-tc      0.9000   0.8889 / 0.7273         1.0000   1.1111
 #   zero-advance          2.8333   0.2000 / 0.1875         1.0000   0.3529
 #   line-end-hyphens      0.7525   0.5714 / 0.3077         1.0750   1.4286
 #   tab-in-text           0.8364   0.5000 / 0.2857         1.0455   1.2500
 #
 # The combinations that are in band are deliberately not exempt: gate A on
 # the ocg and dense fixtures, gate C on the two dense layouts, gate G on
-# type0-utf16-h, and gate D on diagonal-text, letter-spacing and
-# zero-advance. A perfect gate C on
+# type0-utf16-h, and gate D on diagonal-text, the letter-spacing
+# pages, word-space-in-tc (gate A too) and zero-advance. A perfect gate C on
 # the dense layouts is the strongest regression signal the committed corpus
 # has for visual ordering.
 #
@@ -105,7 +112,8 @@ _NO_CHARACTER = (
 # an assert_eq! on the whole extracted string, diagonal-text by an
 # assert_eq! on the search match text, cff-truncated-program by an
 # assert_eq! on the whole extracted string, the ocg and dense fixtures by
-# contains assertions on the lines that matter, and letter-spacing,
+# contains assertions on the lines that matter, and the letter-spacing
+# pages, word-space-in-tc,
 # line-end-hyphens and tab-in-text by what search finds and removes in
 # tests/integration/redact_search.rs.
 ORACLE_DIVERGENT = {
@@ -118,6 +126,10 @@ ORACLE_DIVERGENT = {
     "diagonal-text.pdf": {GATE_A: _DIAGONAL, GATE_C: _DIAGONAL, GATE_G: _DIAGONAL},
     "slanted-lines.pdf": {GATE_A: _DIAGONAL, GATE_C: _DIAGONAL, GATE_G: _DIAGONAL},
     "letter-spacing.pdf": {GATE_A: _TRACKED, GATE_C: _TRACKED, GATE_G: _TRACKED},
+    "kerned-letter-spacing.pdf": {GATE_A: _TRACKED, GATE_C: _TRACKED, GATE_G: _TRACKED},
+    "letter-spacing-rotate-90.pdf": {GATE_A: _TRACKED, GATE_C: _TRACKED, GATE_G: _TRACKED},
+    "letter-spacing-rotate-270.pdf": {GATE_A: _TRACKED, GATE_C: _TRACKED, GATE_G: _TRACKED},
+    "word-space-in-tc.pdf": {GATE_C: _NO_ROOM, GATE_G: _NO_ROOM},
     "line-end-hyphens.pdf": {
         GATE_A: _BREAK,
         GATE_C: _BREAK,

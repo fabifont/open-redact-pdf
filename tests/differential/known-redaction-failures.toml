@@ -79,6 +79,17 @@ pair = { lost = 2 }
 search = { lost = 2 }
 every = { lost = 1 }
 
+["letter-spacing-rotate-270.pdf"]
+cause = "oracle: poppler reads the L and E of a spaced VALE as one word when the A before them is gone; unread is the accent, as in accents-over-letters"
+tight = { lost = 2 }
+loose = { lost = 2 }
+search = { lost = 2 }
+unread = { lost = 1 }
+
+["letter-spacing-rotate-90.pdf"]
+cause = "design: an accent and the letter under it overlap, so a target on the accent alone takes both"
+unread = { lost = 1 }
+
 ["signed-approval.pdf"]
 cause = "design: the signature the plan consents to lose has a visible frame"
 tight = { graphics = 4 }

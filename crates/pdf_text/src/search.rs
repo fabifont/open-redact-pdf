@@ -31,6 +31,8 @@ struct Reading {
 enum Gaps {
     /// Each as the page is shown, which can differ within one line.
     Shown,
+    /// Each as the query wants it, for a literal search.
+    Either,
     /// All as letter spacing, and a code without a character as nothing.
     Closed,
     /// All as a word space, and a code without a character too.
@@ -44,6 +46,9 @@ pub struct PageSearchIndex<'a> {
     /// The display characters each byte of `normalized_text` came from, as a
     /// half-open range. Empty for a space that the display does not have.
     normalized_to_display: Vec<(usize, usize)>,
+    /// With [`Gaps::Either`], where `normalized_text` may have one space more:
+    /// the byte offset, and whether the page as shown has it.
+    maybe_spaces: Vec<(usize, bool)>,
     display_chars: &'a [char],
     /// One flag per display character, `true` where the joining pass
     /// decided the character is a line-break artefact rather than text.
@@ -74,7 +79,7 @@ pub fn search_page_text(page: &ExtractedPageText, query: &str) -> Vec<TextMatch>
 /// - straight and typographic quotes are equal, and so are the hyphens,
 ///   dashes and the minus sign;
 /// - letter-spaced words are words. Where a gap can be either letter spacing
-///   or a word space, both readings match;
+///   or a word space, both match, each gap by itself;
 /// - a code that says no character is skipped or read as a space;
 /// - a hyphen at the end of a line is tried as part of the text and as a
 ///   mark of the line break.
@@ -96,11 +101,10 @@ pub fn search_page_text_with_options(
         }
         let mut found = Vec::new();
         let mut search_offset = 0usize;
-        while let Some(position) = index.normalized_text[search_offset..].find(&normalized_query) {
-            let start = search_offset + position;
-            let end = start + normalized_query.len();
+        while let Some(range) = index.find(&normalized_query, search_offset) {
+            let (start, end) = (range.start, range.end);
             let accepted = !options.word_boundary
-                || sits_on_word_boundaries(&index.normalized_text, &normalized_query, start, end);
+                || index.sits_on_word_boundaries(&normalized_query, start, end);
             if accepted {
                 found.extend(index.span(start, end));
                 search_offset = end;
@@ -137,8 +141,9 @@ pub fn search_page_text_with_options(
 /// quote as `'` or `"`, every dash as `-`, an ellipsis as three stops. A match
 /// in either counts, so a pattern written in plain spelling finds all of
 /// them. The pattern itself is not rewritten: one that spells `’` finds only
-/// that. Uncertain letter spacing and line-end hyphens are tried both ways, as
-/// in a literal search.
+/// that. Uncertain letter spacing is read as spaces, as none and as the page is
+/// shown, but not in every mixture of these, unlike in a literal search. Line-end
+/// hyphens are tried both ways.
 ///
 /// What the haystack cannot contain:
 ///
@@ -775,14 +780,20 @@ fn page_readings(page: &ExtractedPageText, fold_case: bool) -> Vec<PageSearchInd
     // The page as it is comes last: where it is in plain spelling already, the
     // index that stays is the one a query is put into plain spelling for.
     for (plain, gaps, keep_line_end_dash) in [
+        (true, Gaps::Either, false),
         (true, Gaps::Shown, false),
         (true, Gaps::Closed, false),
         (true, Gaps::Open, false),
+        (true, Gaps::Either, true),
         (true, Gaps::Shown, true),
         (true, Gaps::Closed, true),
         (true, Gaps::Open, true),
         (false, Gaps::Shown, false),
     ] {
+        // A literal query can decide on each gap by itself, a pattern cannot.
+        if plain && fold_case != (gaps == Gaps::Either) {
+            continue;
+        }
         let reading = Reading {
             fold_case,
             plain,
@@ -814,6 +825,7 @@ fn page_readings(page: &ExtractedPageText, fold_case: bool) -> Vec<PageSearchInd
 fn build_search_index(page: &ExtractedPageText, reading: Reading) -> PageSearchIndex<'_> {
     let joined = build_join_mask(&page.display_chars, reading.keep_line_end_dash);
     let mut text = PlainText::new(reading.fold_case, reading.plain);
+    let mut maybe_spaces = Vec::new();
     for (index, character) in page.display_chars.iter().copied().enumerate() {
         // A skipped character leaves the whitespace state exactly as it found
         // it. That is what makes the elision rule work without a rule of its
@@ -824,17 +836,18 @@ fn build_search_index(page: &ExtractedPageText, reading: Reading) -> PageSearchI
             continue;
         }
         let maybe_space = page.maybe_space[index];
-        let synthetic = page.display_to_glyph[index].is_none();
-        let doubtful_space = maybe_space && synthetic;
-        if doubtful_space || (reading.plain && says_no_character(page, index)) {
-            if reading.gaps == Gaps::Open || (doubtful_space && reading.gaps == Gaps::Shown) {
-                text.push(' ', (index, index + 1));
-            }
-        } else {
+        let doubtful_space = maybe_space && character.is_whitespace();
+        let left_open = doubtful_space || (reading.plain && says_no_character(page, index));
+        if !left_open {
             text.push(character, (index, index + 1));
-            if maybe_space && reading.gaps == Gaps::Open {
-                // Not on the page as shown, so it covers nothing.
-                text.push(' ', (index + 1, index + 1));
+        }
+        if left_open || maybe_space {
+            match reading.gaps {
+                Gaps::Either => maybe_spaces.push((text.text.len(), doubtful_space)),
+                Gaps::Closed => {}
+                Gaps::Shown if !doubtful_space => {}
+                // A gap that is not on the page as shown covers nothing.
+                _ => text.push(' ', (index + usize::from(!left_open), index + 1)),
             }
         }
     }
@@ -845,6 +858,7 @@ fn build_search_index(page: &ExtractedPageText, reading: Reading) -> PageSearchI
         other_mask,
         normalized_text: text.text,
         normalized_to_display: text.origins,
+        maybe_spaces,
         display_chars: &page.display_chars,
         joined,
     }
@@ -1043,6 +1057,74 @@ fn only_lowercase(character: char) -> Option<char> {
 }
 
 impl PageSearchIndex<'_> {
+    /// The first occurrence of a normalized query at or after `from`.
+    fn find(&self, query: &str, from: usize) -> Option<std::ops::Range<usize>> {
+        let text = &self.normalized_text;
+        if self.maybe_spaces.is_empty() {
+            let start = from + text[from..].find(query)?;
+            return Some(start..start + query.len());
+        }
+        let first = query.chars().next()?;
+        text[from..]
+            .match_indices(first)
+            .find_map(|(offset, _)| self.match_at(query, from + offset))
+    }
+
+    /// Reads each place that may have a space the way the query has it.
+    fn match_at(&self, query: &str, start: usize) -> Option<std::ops::Range<usize>> {
+        let mut end = start;
+        for byte in query.bytes() {
+            if self.normalized_text.as_bytes().get(end) == Some(&byte) {
+                end += 1;
+            } else if byte != b' ' || self.maybe_space_at(end).is_none() {
+                return None;
+            }
+        }
+        Some(start..end)
+    }
+
+    /// Whether the text may have a space at a byte offset, and if so whether
+    /// it is shown.
+    fn maybe_space_at(&self, offset: usize) -> Option<bool> {
+        let at = self
+            .maybe_spaces
+            .binary_search_by_key(&offset, |(at, _)| *at)
+            .ok()?;
+        Some(self.maybe_spaces[at].1)
+    }
+
+    /// [`sits_on_word_boundaries`], where a doubtful gap ends a word if it is
+    /// shown as a space. One that is taken for letter spacing does so only for
+    /// a match that reads every gap in it as a space: `2` is a word of `1 2 3`,
+    /// and `VAL` is none of a letter-spaced `VALE`.
+    fn sits_on_word_boundaries(&self, query: &str, start: usize, end: usize) -> bool {
+        // The spaces of the query that the text does not have.
+        let read_as_spaces = query.len() - (end - start);
+        let is_edge = |offset: usize| {
+            self.maybe_space_at(offset).is_some_and(|shown| {
+                shown
+                    || self
+                        .maybe_spaces
+                        .iter()
+                        .filter(|(at, _)| (start + 1..end).contains(at))
+                        .count()
+                        <= read_as_spaces
+            })
+        };
+        let from = if is_edge(start) { start } else { 0 };
+        let to = if is_edge(end) {
+            end
+        } else {
+            self.normalized_text.len()
+        };
+        sits_on_word_boundaries(
+            &self.normalized_text[from..to],
+            query,
+            start - from,
+            end - from,
+        )
+    }
+
     /// The match for a byte range of the normalized text. The one place that
     /// turns normalized offsets back into display positions, shared by every
     /// way of producing those offsets.

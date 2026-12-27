@@ -266,3 +266,85 @@ fn every_occurrence_goes_through_the_shared_check() {
     };
     assert_redacted(&original, plan, "Nora", &["Quist", "VALE DUNE", "47110815"]);
 }
+
+fn whole_words(name: &str, query: &str) -> usize {
+    let options = SearchOptions {
+        word_boundary: true,
+    };
+    let literal = open(name)
+        .search_text_with_options(0, query, &options)
+        .expect("searches");
+    let regex = open(name)
+        .search_regex(0, &format!(r"(?i)\b{query}\b"), &SearchOptions::default())
+        .expect("searches");
+    assert_eq!(literal.len(), regex.len(), "{name}: {query:?}");
+    literal.len()
+}
+
+#[test]
+fn a_kerned_pair_does_not_split_a_letter_spaced_word() {
+    let name = "kerned-letter-spacing.pdf";
+    let text = open(name).extract_text(0).expect("extracts").text;
+    assert_eq!(
+        text,
+        "VALERIA\nTOTAL DATE\nTavola Vela\nAVATAR To\nNora Quist VALE\nMeadow Lane Dune"
+    );
+    for query in [
+        "VALERIA", "TOTAL", "DATE", "Tavola", "Vela", "AVATAR", "To", "VALE", "Lane",
+    ] {
+        assert_eq!(whole_words(name, query), 1, "{query:?}");
+    }
+    // The column beside a spaced cell is not part of its last word.
+    assert_eq!(whole_words(name, "Quist"), 1);
+    assert_eq!(whole_words(name, "Nora Quist"), 1);
+    // Part of a spaced word is no word.
+    assert_eq!(whole_words(name, "AVA"), 0);
+    for (query, glyphs) in [
+        ("valeria", "VALERIA"),
+        ("total date", "TOTAL DATE"),
+        ("Tavola", "Tavola"),
+        ("Vela", "Vela"),
+        ("avatar to", "AVATAR To"),
+        ("Quist", "Quist"),
+        ("V A L E R I A", "VALERIA"),
+    ] {
+        assert_found(name, query, glyphs);
+    }
+}
+
+#[test]
+fn letter_spacing_and_accents_read_the_same_on_a_line_that_is_turned() {
+    for name in [
+        "letter-spacing-rotate-90.pdf",
+        "letter-spacing-rotate-270.pdf",
+    ] {
+        for (query, glyphs) in [
+            ("Linus", "Linus"),
+            ("Linus Vale", "LinusVALE"),
+            ("\u{C9}mile Dune", "\u{B4}Emile Dune"),
+            ("Quist", "Quist"),
+        ] {
+            assert_found(name, query, glyphs);
+        }
+        assert_eq!(whole_words(name, "vale"), 1, "{name}");
+    }
+}
+
+#[test]
+fn a_word_space_written_as_character_spacing_is_a_space() {
+    let name = "word-space-in-tc.pdf";
+    for (query, glyphs) in [
+        ("We offer", "Weoffer"),
+        ("Vale 4711", "VALE4711"),
+        ("4711", "4711"),
+        // The space glyph in it goes along.
+        ("AVATAR", "AVA TAR"),
+        ("Avatar Dune", "AVA TAR Dune"),
+    ] {
+        assert_found(name, query, glyphs);
+    }
+    for query in ["vale", "paid", "a", "bill", "paid a bill"] {
+        assert_eq!(whole_words(name, query), 1, "{query:?}");
+    }
+    assert_eq!(regex(name, r"\bAVATAR\b").len(), 1);
+}

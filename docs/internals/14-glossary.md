@@ -259,7 +259,7 @@ The mathematical convention chosen to match the PDF specification directly: poin
 ### Search index
 A per-page view built over **`ExtractedPageText`** that supports whitespace-normalizing search. It borrows the page's stored display arrays rather than rebuilding them, and maintains a mapping from byte positions in the normalized text back to glyph indices so that a match can be converted to a set of page-space quads.
 
-One is built for each way the page can be read, at most seven for a search (see **readings** in `07-search-geometry.md §3`). Those of a literal search are **lowercased** with `char::to_lowercase`. Those of a regex are **case-preserving**, because a pattern spells its own case and `[A-Z]` against a folded haystack would match nothing without saying so. Ligatures, separate accents, quotes and dashes are folded, diacritics are not, so "é" does not match "e". Offsets are not interchangeable between indexes, since folding can change a character's byte length.
+One is built for each way the page can be read, at most three for a literal search and seven for a regex (see **readings** in `07-search-geometry.md §3`). Those of a literal search are **lowercased** with `char::to_lowercase`. Those of a regex are **case-preserving**, because a pattern spells its own case and `[A-Z]` against a folded haystack would match nothing without saying so. Ligatures, separate accents, quotes and dashes are folded, diacritics are not, so "é" does not match "e". Offsets are not interchangeable between indexes, since folding can change a character's byte length.
 
 All apply a **join mask** and the same whitespace collapsing before emitting anything. See `07-search-geometry.md §3`.
 

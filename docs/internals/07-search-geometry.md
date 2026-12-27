@@ -18,7 +18,7 @@ Groups visible glyphs into lines with a greedy pass expressed in each line's own
 2. Pre-sort all glyphs by perpendicular coordinate descending, then by along-baseline start ascending, both measured in that glyph's own direction. Deriving both keys from a single glyph keeps the comparator a total order even on a page that mixes writing directions. For horizontal text the keys are exactly `center_y` and `bbox.x`, so nothing about upright documents changed.
 3. Walk the sorted list. For each glyph, scan existing lines in order. A glyph joins a line if all three conditions hold:
    - **Same writing axis.** The dot product of the two unit direction vectors exceeds `0.999`, which admits directions within about 2.6 degrees of each other. A glyph rotated away from the line, or running backwards along the same axis, starts a line of its own.
-   - **Perpendicular anchor check.** `|glyph_perp − line.anchor_perp| + 1e-6 < height_ref × 0.10`, where `anchor_perp` is the perpendicular coordinate of the first glyph placed on the line (fixed; never updated) and `height_ref` is the maximum `bbox.height` seen on the line so far, or the candidate glyph's height, whichever is larger. The anchor is fixed so the membership window cannot drift as glyphs accumulate.
+   - **Perpendicular anchor check.** `|glyph_perp − line.anchor_perp| + 1e-6 < height_ref × 0.10`, where `anchor_perp` is the perpendicular coordinate of the first glyph placed on the line (fixed; never updated) and `height_ref` is the maximum glyph height across the line seen on the line so far, or the candidate glyph's height, whichever is larger. The anchor is fixed so the membership window cannot drift as glyphs accumulate.
    - **Restart guard.** The glyph's along-baseline start is at most `1pt` behind the last-placed glyph's. This prevents a left-margin glyph from a lower row from joining a higher row once it passes the earlier row's watermark. It applies *only* to a glyph that is measurably off the line's anchor, more than `SAME_ROW_PERP_EPSILON = 1e-6` away. The guard reads the feeder order as if it were the along-baseline order, and that only holds between glyphs the feeder could actually order: on an off-axis line the projections mix x and y and every glyph agrees with the anchor to within floating-point residue, so the feeder order there is residue, not position. Applying the guard to those glyphs shredded angled lines into one cluster per glyph.
 4. If no existing line accepts the glyph, a new line opens with that glyph as its anchor and its direction.
 
@@ -36,9 +36,16 @@ After grouping:
 
 ### Letter spacing (`word_gaps`)
 
-A producer can space letters by moving the pen itself, as Chromium does for CSS `letter-spacing`. Then every gap is wider than the threshold and `Nora` would read `N o r a`. So a run of glyphs that each stand alone is judged by its own regular measure: the gap, the distance of the starts, or the distance of the centres (a form with one box for each character has equal pitches, not equal gaps). A pair is letter spacing when one of the three is within `0.12` of the regular one, and a word starts where the pen moved further. If the run draws space glyphs between its words, those are the word breaks. Gaps wider than one glyph height, and the signs of a formula, still show a space.
+A producer can space letters by moving the pen itself, as Chromium does for CSS `letter-spacing`. Then nearly every gap is wider than the threshold and `Nora` would read `N o r a`. `spaced_runs` finds the runs of neighbouring gaps that can be such text, and `word_gaps` judges each run by its own measures. All are in glyph heights (0.8 em), and the height is taken across the line, so a quarter turn reads like upright text.
 
-`1 2 3` set as three words has the same geometry as `123` letter-spaced, so the answer can be wrong either way. `maybe_space` marks every gap for which that is so, and search tries every reading of them listed in §3. Extraction has to choose, and shows letter spacing as nothing.
+- **Kerned pairs stay in the run.** `VA` or `To` in text spaced by 0.1 em can be as close as in ordinary text. A gap under the threshold belongs to the run when kerning (at most 0.2) can have made it of the gap beside it.
+- **The regular gap** is the one a third of the way up the sorted gaps of the run. A gap up to 0.2 wider is letter spacing. So is one whose distance of starts or of centres is regular, because a form with one box for each character has equal pitches and not equal gaps. A word starts where the pen moved further. If the run draws space glyphs between its words, it has to move 0.4 further.
+- **Ordinary words with narrow spaces** are no letter-spaced text: when more gaps are far under the wide ones than there are wide ones, the run is not tracked.
+- Gaps wider than one glyph height, and the signs of a formula, still show a space.
+
+Character spacing (`Tc`) is not a gap, with one exception. Ghostscript writes a word space as the `Tc` of a string of two glyphs and takes it back before the next one. So character spacing wider than 0.2 is a space when at most one of the pairs next to it shows a similar gap. The space glyph in `AVA TAR`, whose room `Tc` and `Tw` take back, is kept in the text and marked as doubtful.
+
+`1 2 3` set as three words has the same geometry as `123` letter-spaced, so the answer can be wrong either way. `maybe_space` marks every gap for which that is so, among them every gap of up to 0.2 em, and search tries both readings of each, see §3. Extraction has to choose, and shows letter spacing as nothing.
 
 ### Accents (`attach_accents`)
 
@@ -50,7 +57,7 @@ TeX draws `é` as an acute accent, a move back and an `e`; other producers draw 
 
 - `display_chars: Vec<char>` — the visually ordered character sequence including synthetic spaces and newlines.
 - `display_to_glyph: Vec<Option<usize>>` — parallel index array mapping each display position to the originating glyph index (or `None` for synthetic characters).
-- `maybe_space: Vec<bool>` — parallel flags for the gaps that can be letter spacing or a space: on a synthetic space that may be none, and on a character that may have a space after it.
+- `maybe_space: Vec<bool>` — parallel flags for the gaps that can be letter spacing or a space: on a space, synthetic or drawn, that may be none, and on another character that may have a space after it.
 
 All are stored on `ExtractedPageText`, along with `text` (the same characters as a `String`) and the item byte ranges resolved from them.
 
@@ -77,11 +84,11 @@ Accents are not folded: `Muller` does not find `Müller`. This is not NFKC, whos
 
 ### Readings
 
-Some things the page leaves open, and a match missed is text left on the page. So a search builds an index for each `Reading` that gives another text, at most seven, and reports the union of what it finds:
+Some things the page leaves open, and a match missed is text left on the page. So a search builds an index for each `Reading` that gives another text, at most three for a literal query and seven for a pattern, and reports the union of what it finds:
 
 | Question | Readings |
 |---|---|
-| Is a gap marked `maybe_space` a space? | every one, none, and each as extraction shows it, so that text copied from `PageText` is found |
+| Is a gap marked `maybe_space` a space? | A literal query decides on each gap by itself (`Gaps::Either`). A pattern runs over three texts: every gap a space, none, and each as extraction shows it |
 | What does a code without a character stand for? | nothing, or a space. Only one that stands alone or takes no room; several in a row are text the font does not let us read, and no match crosses them |
 | Does a hyphen at a line end belong to the text (`Jean-` / `Pierre`) or to the break (`Over-` / `flow`)? | both |
 | Is the page in plain spelling? | yes, and as it is, so that a regex that spells `’` or `ﬁ` finds it |
@@ -125,8 +132,8 @@ Both searches go through the readings of the page, produce byte ranges of each i
 ### Literal search (`search_page_text_with_options`)
 
 1. Normalize the query the same way the index was normalized (whitespace collapse, plain spelling, `to_lowercase`), over the **lowercased** index.
-2. Call `str::find()` on the normalized text to get a byte-offset range `[start, end)`.
-3. If `word_boundary` is set, test the occurrence's edges and reject it if it is glued to a surrounding word.
+2. Find it in the normalized text (`PageSearchIndex::find`) as a byte-offset range `[start, end)`. Where a gap is doubtful the index has no space and remembers the place, and a space of the query matches there. Without such a place this is `str::find()`.
+3. If `word_boundary` is set, test the occurrence's edges and reject it if it is glued to a surrounding word. A doubtful gap that is shown as a space ends a word. One taken for letter spacing does so only for a match without letter spacing in it: `2` is a word of `1 2 3`, and `VAL` is none of a letter-spaced `VALE`.
 4. Hand the accepted range to the shared recovery.
 
 A rejected occurrence resumes the scan one character past its *start*, not past its end. A query that overlaps itself can have an accepted occurrence beginning inside a rejected one, and skipping the whole rejected span would drop that match silently. Accepted matches stay non-overlapping either way, because a rejected occurrence emits nothing.

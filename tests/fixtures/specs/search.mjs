@@ -46,7 +46,7 @@ const helvetica = {
 };
 
 export default function ({ writeFixture }) {
-  const page = (name, content, fonts = {}, objects = []) =>
+  const page = (name, content, fonts = {}, objects = [], entries = {}) =>
     writeFixture(name, {
       objects: [
         { id: 1, value: { Type: "/Catalog", Pages: ref(2) } },
@@ -59,6 +59,7 @@ export default function ({ writeFixture }) {
             MediaBox: [0, 0, 400, 300],
             Contents: ref(4),
             Resources: { Font: { F1: ref(5), ...fonts } },
+            ...entries,
           },
         },
         { id: 4, stream: { dict: {}, data: `BT\n${content.join("\n")}\nET\n` } },
@@ -176,5 +177,68 @@ export default function ({ writeFixture }) {
     "1 0 0 1 40 210 Tm (Pierre Vale, 079-) Tj",
     "1 0 0 1 40 180 Tm (555 Dune, Over-) Tj",
     "1 0 0 1 40 150 Tm (flow) Tj",
+  ]);
+
+  // Letter-spaced and kerned, one Tj for each glyph as Chromium writes it.
+  // The kerning is that of the Helvetica AFM file.
+  const KERNING = { VA: -80, AV: -70, TA: -120, AT: -120, Ta: -120, To: -120, Ve: -80 };
+  KERNING.TO = KERNING.OT = KERNING.OV = KERNING.VO = KERNING.DA = -40;
+  const kerned = (text, y, size, tracking) => {
+    let next = 40;
+    return glyphByGlyph(text, y, (character, index) => {
+      const at = next;
+      const kern = KERNING[text.slice(index, index + 2)] ?? 0;
+      next += ((width(character) + kern) * size) / 1000 + tracking;
+      return at;
+    });
+  };
+  page("kerned-letter-spacing.pdf", [
+    "/F1 10 Tf",
+    kerned("VALERIA", 280, 10, 1),
+    kerned("TOTAL DATE", 260, 10, 1.2),
+    kerned("Tavola Vela", 240, 10, 1.5),
+    kerned("AVATAR To", 220, 10, 2),
+    // A column 6 pt after a spaced cell with a space glyph in it, as in a
+    // table header: narrower than the glyphs are high.
+    kerned("Nora Quist", 200, 10, 2),
+    "14 0 Td (V) Tj 7.87 0 Td (A) Tj 8.67 0 Td (L) Tj 7.56 0 Td (E) Tj",
+    // Narrow spaces between words that are not spaced.
+    "1 0 0 1 40 180 Tm",
+    "[(Meadow) -200 (Lane) -200 (Dune)] TJ",
+  ]);
+
+  // The same on lines that do not run across the page, with raised accents.
+  const spacedTurned = (text) =>
+    `[${[...text].map((c, i) => `(${c}) ${-260 - (KERNING[text.slice(i, i + 2)] ?? 0)}`).join(" ")}] TJ`;
+  const turned = (rotate) =>
+    page(
+      `letter-spacing-rotate-${rotate}.pdf`,
+      [
+        "/F1 12 Tf",
+        `1 0 0 1 40 260 Tm ${spacedTurned("Linus")}`,
+        `1 0 0 1 140 260 Tm ${spacedTurned("VALE")}`,
+        // E 667, acute 333: 167 to each side.
+        "1 0 0 1 40 220 Tm 3 Ts [-167 (\\003) 500] TJ 0 Ts (Emile Dune) Tj",
+        // A line up the page.
+        `0 1 -1 0 300 60 Tm ${spacedTurned("Quist")}`,
+      ],
+      {},
+      [],
+      { Rotate: rotate },
+    );
+  turned(90);
+  turned(270);
+
+  // Word spaces as Ghostscript writes them: the Tc of a string of two glyphs,
+  // taken back before the next one. And a space glyph that Tc and Tw leave
+  // no room for.
+  page("word-space-in-tc.pdf", [
+    "/F1 20 Tf",
+    "1 0 0 1 40 240 Tm (W) Tj 5.56 Tc (eo) Tj 0 Tc [278 (ffer VAL)] TJ",
+    "5.56 Tc (E4) Tj 0 Tc [278 (711)] TJ",
+    // A word of one letter has such a space on both sides.
+    "1 0 0 1 40 160 Tm (Pai) Tj 5.56 Tc (dab) Tj 0 Tc [278 (ill)] TJ",
+    // The space is 5.56 wide, and 2.7 + 1.82 + 2.7 go off it.
+    "1 0 0 1 40 200 Tm (AV) Tj -2.7 Tc -1.82 Tw (A T) Tj 0 Tc 0 Tw (AR Dune) Tj",
   ]);
 }

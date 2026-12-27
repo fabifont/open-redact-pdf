@@ -17,6 +17,18 @@ const TRACKING_HEIGHT_RATIO: f64 = 1.0;
 /// a form that has a box for each one.
 const MAYBE_TRACKING_HEIGHT_RATIO: f64 = 1.5;
 
+/// How much further than the tracking the pen may move, in glyph heights,
+/// inside a letter-spaced word. The other gaps of the run can be kerned below
+/// it, and a word adds a word space, 0.3 at least, to the tracking.
+const TRACKING_SLACK_HEIGHT_RATIO: f64 = 0.2;
+
+/// The most that kerning takes from a gap, in glyph heights (0.16 em).
+const KERN_HEIGHT_RATIO: f64 = 0.2;
+
+/// Up to this many glyph heights (0.2 em) a gap is narrower than the word
+/// space of any usual font, and tracking of a heading as often as not.
+const NARROW_GAP_HEIGHT_RATIO: f64 = 0.25;
+
 /// The widest gap between two glyphs standing alone that may be tracking
 /// when there is no third one to compare with: up to the size of a word
 /// space.
@@ -211,7 +223,7 @@ fn build_visual_display(glyphs: &[Glyph]) -> VisualDisplay {
             emit('\n', None, false);
         }
         let mut gaps = word_gaps(glyphs, line).into_iter();
-        for glyph_index in &line.indices {
+        for (position, glyph_index) in line.indices.iter().enumerate() {
             let marks = accents.marks_of(*glyph_index);
             let gap = gaps.next().unwrap_or(WordGap::None);
             let joined = gap == WordGap::MaybeTracking;
@@ -221,7 +233,12 @@ fn build_visual_display(glyphs: &[Glyph]) -> VisualDisplay {
                 'ȷ' if !marks.is_empty() => 'j',
                 other => other,
             };
-            emit(character, Some(*glyph_index), joined && marks.is_empty());
+            let doubtful = if character.is_whitespace() {
+                leaves_no_gap(glyphs, line, position)
+            } else {
+                joined && marks.is_empty()
+            };
+            emit(character, Some(*glyph_index), doubtful);
             glyph_lines[*glyph_index] = Some(line_index as u32);
             for (position, accent) in marks.iter().enumerate() {
                 let mark = combining_mark(glyphs[*accent].text).unwrap_or(glyphs[*accent].text);
@@ -256,110 +273,269 @@ enum WordGap {
     MaybeTracking,
 }
 
+/// Whether the space glyph at `position` of a line shows no gap, because the
+/// glyphs around it are as close as two letters. Ghostscript writes `VA T`
+/// with a `Tc` and a `Tw` that take the whole space back.
+fn leaves_no_gap(glyphs: &[Glyph], line: &LineCluster, position: usize) -> bool {
+    let glyph_at = |position: usize| {
+        let glyph = &glyphs[*line.indices.get(position)?];
+        (!glyph.text.is_whitespace()).then_some(glyph)
+    };
+    let (Some(left), Some(right)) = (glyph_at(position.wrapping_sub(1)), glyph_at(position + 1))
+    else {
+        return false;
+    };
+    PairGap::new(left, right, line.dir).shown <= WORD_GAP_HEIGHT_RATIO
+}
+
+/// The distances between two neighbours of a line, in glyph heights. The
+/// height is the one across the line, whichever way the line runs.
+struct PairGap {
+    /// From the end of the one to the start of the other.
+    shown: f64,
+    /// The same without character spacing: from where the pen was left.
+    moved: f64,
+    /// From start to start and from centre to centre.
+    pitches: [f64; 2],
+    /// Two characters of one glyph.
+    same_glyph: bool,
+    /// The first glyph has a width. Otherwise its advance is in the gap too,
+    /// and the gap says little.
+    has_width: bool,
+}
+
+impl PairGap {
+    fn new(left: &Glyph, right: &Glyph, dir: (f64, f64)) -> Self {
+        let height = glyph_height(left, dir)
+            .min(glyph_height(right, dir))
+            .max(1.0);
+        let one = glyph_along_extent(left, dir);
+        let other = glyph_along_extent(right, dir);
+        let shown = (other.0 - one.1) / height;
+        Self {
+            shown,
+            moved: shown - left.trailing_gap / height,
+            pitches: [
+                (other.0 - one.0) / height,
+                (other.0 + other.1 - one.0 - one.1) / (2.0 * height),
+            ],
+            same_glyph: one == other && one.0 < one.1,
+            has_width: left.width_units > 0.0,
+        }
+    }
+
+    fn is_wide(&self) -> bool {
+        self.moved > WORD_GAP_HEIGHT_RATIO
+    }
+}
+
 /// Reads the gap after each glyph of a line but the last.
 ///
 /// A gap is measured from where the pen was left, so character spacing (`Tc`)
 /// is not part of it. A producer can also space letters by moving the pen
-/// itself, as Chromium does for CSS `letter-spacing`, and then every glyph
-/// stands alone. In a run of such glyphs the common gap is the tracking and
-/// a word starts where the pen moved further than that. The run is measured
-/// by its gaps and by the distance between the starts and between the centres
-/// of its glyphs, because the boxes of a form have equal pitches and not
-/// equal gaps. Where the run has space glyphs, those are its words.
+/// itself, as Chromium does for CSS `letter-spacing`, and then nearly every
+/// glyph stands alone. In a run of such glyphs the common gap is the tracking
+/// and a word starts where the pen moved further than that. The run is also
+/// measured by the distance between the starts and between the centres of its
+/// glyphs, because the boxes of a form have equal pitches and not equal gaps.
+/// A kerned pair (`VA`, `To`) can be as close as in ordinary text and still
+/// belongs to its run.
+///
+/// The other way round, Ghostscript writes a word space as the `Tc` of a pair
+/// of glyphs. Character spacing that the pairs around it do not have is a gap.
 ///
 /// Single letters that really are words look the same (`1 2 3`), so the
 /// result says where it is not sure, and search tries both.
 fn word_gaps(glyphs: &[Glyph], line: &LineCluster) -> Vec<WordGap> {
     // Pair `k` lies between the glyphs `k` and `k + 1` of the line.
-    let count = line.indices.len().saturating_sub(1);
-    let glyph_at = |index: usize| &glyphs[line.indices[index]];
-    let is_space = |index: usize| glyph_at(index).text.is_whitespace();
-    // The gap, the distance of the starts and the distance of the centres, in
-    // glyph heights.
-    let measures = |pair: usize| {
-        let (left, right) = (glyph_at(pair), glyph_at(pair + 1));
-        let height = left.bbox.height.min(right.bbox.height).max(1.0);
-        let one = glyph_along_extent(left, line.dir);
-        let other = glyph_along_extent(right, line.dir);
-        [
-            (other.0 - (one.1 + left.trailing_gap)) / height,
-            (other.0 - one.0) / height,
-            (other.0 + other.1 - one.0 - one.1) / (2.0 * height),
-        ]
-    };
-    let mut gaps = vec![WordGap::None; count];
-    for (pair, gap) in gaps.iter_mut().enumerate() {
-        if measures(pair)[0] > WORD_GAP_HEIGHT_RATIO {
-            *gap = WordGap::Space;
+    let pairs = line
+        .indices
+        .windows(2)
+        .map(|pair| PairGap::new(&glyphs[pair[0]], &glyphs[pair[1]], line.dir))
+        .collect::<Vec<_>>();
+    let character = |index: usize| glyphs[line.indices[index]].text;
+    let is_space = |index: usize| character(index).is_whitespace();
+    let mut gaps = (0..pairs.len())
+        .map(|index| {
+            let pair = &pairs[index];
+            if pair.is_wide() {
+                return WordGap::Space;
+            }
+            // Character spacing that shows.
+            if !pair.has_width
+                || pair.shown <= KERN_HEIGHT_RATIO
+                || is_space(index)
+                || is_space(index + 1)
+            {
+                return WordGap::None;
+            }
+            // Two such gaps are around a word of one letter, more are tracking.
+            // So is one that the pen moves on from (`of` in tracked text).
+            let is_similar = |other: &&PairGap| other.shown > pair.shown / 2.0;
+            let before = pairs[..index].iter().rev().take_while(is_similar);
+            let after = pairs[index..].iter().take_while(is_similar);
+            let mut similar = 0;
+            let mut moved_on = false;
+            for other in before.take(3).chain(after.take(3)) {
+                similar += 1;
+                moved_on |= other.is_wide() && other.shown - other.moved > pair.shown / 2.0;
+            }
+            if similar <= 2 && similar < pairs.len() && !moved_on {
+                WordGap::MaybeSpace
+            } else {
+                WordGap::MaybeTracking
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let runs = spaced_runs(&pairs, |pair| is_space(pair) || is_space(pair + 1));
+    for run in runs {
+        let members = || run.clone().filter(|pair| !pairs[*pair].same_glyph);
+        // A producer that writes a space glyph between spaced words leaves
+        // no word of ordinary width to the gaps.
+        let writes_spaces = run.clone().skip(1).any(is_space);
+        // A formula is set with a space around each sign.
+        let formula = run
+            .clone()
+            .skip(1)
+            .any(|pair| "+<=>*/|±·×÷∈−∗∼≈≠≤≥⋅".contains(character(pair)));
+
+        // Two thirds of the gaps are the tracking or more: words have three
+        // letters and more, and kerned pairs are fewer still.
+        let count = |is_counted: &dyn Fn(f64) -> bool| {
+            members()
+                .filter(|pair| is_counted(pairs[*pair].moved))
+                .count()
+        };
+        let below = count(&|_| true).saturating_sub(1) / 3;
+        // Halving a range instead of sorting: a sort is a kilobyte of the
+        // bundle, and a thousandth of a glyph height is exact enough.
+        let (mut low, mut regular) = (-KERN_HEIGHT_RATIO, MAYBE_TRACKING_HEIGHT_RATIO);
+        for _ in 0..11 {
+            let middle = (low + regular) / 2.0;
+            if count(&|gap| gap <= middle) > below {
+                regular = middle;
+            } else {
+                low = middle;
+            }
+        }
+        let widest_letter_gap = regular
+            + if writes_spaces {
+                2.0 * TRACKING_SLACK_HEIGHT_RATIO
+            } else {
+                TRACKING_SLACK_HEIGHT_RATIO
+            };
+        // The least pitch but one, as in a short run the second can be the
+        // word gap.
+        let rank = usize::from(run.len() > 4);
+        let mut least = [[f64::INFINITY; 2]; 2];
+        let mut least_wide = f64::INFINITY;
+        for pair in members() {
+            for (least, pitch) in least.iter_mut().zip(pairs[pair].pitches) {
+                if pitch < least[0] {
+                    *least = [pitch, least[0]];
+                } else {
+                    least[1] = least[1].min(pitch);
+                }
+            }
+            if pairs[pair].is_wide() {
+                least_wide = least_wide.min(pairs[pair].moved);
+            }
+        }
+
+        // Kerning is for some pairs. Where most pairs are far closer than the
+        // wide ones, they are ordinary words with narrow spaces.
+        let wide = count(&|gap| gap >= least_wide);
+        let far = count(&|gap| gap < least_wide - KERN_HEIGHT_RATIO / 2.0);
+        let is_tracking = |pair: usize| {
+            let pair = &pairs[pair];
+            wide >= far
+                && (writes_spaces && !pair.has_width
+                    || pair.moved <= widest_letter_gap
+                    || (0..2).any(|kind| {
+                        pair.pitches[kind] <= least[kind][rank] + WORD_GAP_HEIGHT_RATIO
+                    }))
+        };
+        let several = members().filter(|pair| is_tracking(*pair)).count() > 1;
+        let widest = if writes_spaces {
+            MAYBE_TRACKING_HEIGHT_RATIO
+        } else {
+            TRACKING_HEIGHT_RATIO
+        };
+        for pair in members() {
+            let width = pairs[pair].moved;
+            let is_wide = pairs[pair].is_wide();
+            if is_tracking(pair) && (several || width <= LONE_PAIR_HEIGHT_RATIO) {
+                if several && !formula && width <= widest {
+                    gaps[pair] = WordGap::MaybeTracking;
+                } else if is_wide {
+                    gaps[pair] = WordGap::MaybeSpace;
+                }
+            } else if is_wide && width <= widest_letter_gap + WORD_GAP_HEIGHT_RATIO / 2.0 {
+                gaps[pair] = WordGap::MaybeSpace;
+            }
         }
     }
+    for (pair, gap) in pairs.iter().zip(&mut gaps) {
+        if *gap == WordGap::Space && pair.moved <= NARROW_GAP_HEIGHT_RATIO {
+            *gap = WordGap::MaybeSpace;
+        }
+    }
+    gaps
+}
 
+/// The runs of neighbouring pairs that can be letter-spaced text: wide gaps,
+/// and between and beside them gaps that kerning can have made of the same.
+fn spaced_runs(
+    pairs: &[PairGap],
+    beside_space: impl Fn(usize) -> bool,
+) -> Vec<std::ops::Range<usize>> {
+    let spaced = |pair: &PairGap| pair.is_wide() && pair.moved <= MAYBE_TRACKING_HEIGHT_RATIO;
+    let mut member = pairs.iter().map(spaced).collect::<Vec<_>>();
+    let mut start = 0;
+    while start < pairs.len() {
+        let mut end = start;
+        while end < pairs.len() && !pairs[end].is_wide() {
+            end += 1;
+        }
+        // The close pairs `start..end`, and the narrower gap beside them.
+        let beside = [start.wrapping_sub(1), end]
+            .iter()
+            .filter_map(|pair| pairs.get(*pair).filter(|pair| spaced(pair)))
+            .map(|pair| pair.moved)
+            .fold(f64::INFINITY, f64::min);
+        let kerned = pairs[start..end]
+            .iter()
+            .all(|pair| pair.same_glyph || pair.moved >= beside - KERN_HEIGHT_RATIO);
+        member[start..end].fill(kerned);
+        start = end + 1;
+    }
+
+    // A glyph at the end of a run that touches its other neighbour belongs to
+    // a word that is not spaced.
+    let touches = |pair: usize| {
+        pairs.get(pair).is_some_and(|pair| !pair.is_wide()) && !member[pair] && !beside_space(pair)
+    };
+    let mut runs = Vec::new();
     let mut end = 0;
-    while end < count {
+    while end < pairs.len() {
         let mut first = end;
-        while end < count
-            && gaps[end] == WordGap::Space
-            && measures(end)[0] <= MAYBE_TRACKING_HEIGHT_RATIO
-        {
+        while end < pairs.len() && member[end] {
             end += 1;
         }
         let mut last = end;
         end = last.max(first + 1);
-        // A glyph at the end of the run that touches its other neighbour
-        // belongs to a word that is not spaced.
-        let touches = |pair: usize| {
-            gaps.get(pair) == Some(&WordGap::None) && !is_space(pair) && !is_space(pair + 1)
-        };
         if first < last && touches(first.wrapping_sub(1)) {
             first += 1;
         }
         if first < last && touches(last) {
             last -= 1;
         }
-
-        // The least measure but one, so that a kerned pair does not make words
-        // of all the others. In a short run the second can be the word gap.
-        let mut regular = [[f64::INFINITY; 2]; 3];
-        let mut writes_spaces = false;
-        let mut formula = false;
-        for pair in first..last {
-            for (value, least) in measures(pair).into_iter().zip(&mut regular) {
-                if value < least[0] {
-                    *least = [value, least[0]];
-                } else {
-                    least[1] = least[1].min(value);
-                }
-            }
-            // A producer that writes a space glyph between spaced words leaves
-            // no word to the gaps.
-            writes_spaces |= pair > first && is_space(pair);
-            // A formula is set with a space around each sign.
-            formula |= pair > first && "+<=>*/|±·×÷∈−∗∼≈≠≤≥⋅".contains(glyph_at(pair).text);
-        }
-        let rank = usize::from(last - first > 4);
-        let is_tracking = |pair: usize| {
-            let measures = measures(pair);
-            writes_spaces || (0..3).any(|k| measures[k] <= regular[k][rank] + WORD_GAP_HEIGHT_RATIO)
-        };
-        let several = (first..last).filter(|pair| is_tracking(*pair)).count() > 1;
-        let widest = if writes_spaces {
-            MAYBE_TRACKING_HEIGHT_RATIO
-        } else {
-            TRACKING_HEIGHT_RATIO
-        };
-        for (pair, gap) in gaps.iter_mut().enumerate().take(last).skip(first) {
-            let width = measures(pair)[0];
-            if !is_tracking(pair) || !(several || width <= LONE_PAIR_HEIGHT_RATIO) {
-                continue;
-            }
-            *gap = if several && !formula && width <= widest {
-                WordGap::MaybeTracking
-            } else {
-                WordGap::MaybeSpace
-            };
+        if first < last {
+            runs.push(first..last);
         }
     }
-    gaps
+    runs
 }
 
 /// The accents a page draws over or under a letter as glyphs of their own:
@@ -397,11 +573,12 @@ fn attach_accents(glyphs: &[Glyph]) -> Accents {
         let dir = glyph_baseline_dir(accent);
         let (along, perp) = glyph_axis_coords(accent, dir);
         let extent = glyph_along_extent(accent, dir);
+        let accent_height = glyph_height(accent, dir);
         let centre_offset = |base_index: usize| -> Option<f64> {
             let base = glyphs.get(base_index)?;
             let base_dir = glyph_baseline_dir(base);
             let (start, end) = glyph_along_extent(base, dir);
-            let height = base.bbox.height.min(accent.bbox.height);
+            let height = glyph_height(base, dir).min(accent_height);
             let slack = height * 0.02;
             let (base_along, base_perp) = glyph_axis_coords(base, dir);
             let stands_on = base.visible
@@ -414,7 +591,7 @@ fn attach_accents(glyphs: &[Glyph]) -> Accents {
         };
         // An accent without a width says nothing about its centre, and is
         // drawn after its letter.
-        let has_width = extent.1 - extent.0 > accent.bbox.height * 0.05;
+        let has_width = extent.1 - extent.0 > accent_height * 0.05;
         let mut nearest: Option<(usize, f64)> = None;
         for distance in 1..=ACCENT_REACH {
             for base in [index.checked_sub(distance), Some(index + distance)] {
@@ -501,7 +678,7 @@ fn build_visual_lines(glyphs: &[Glyph], accents: &Accents) -> Vec<LineCluster> {
     for glyph_index in indices {
         let glyph = &glyphs[glyph_index];
         let glyph_dir = glyph_baseline_dir(glyph);
-        let glyph_height = glyph.bbox.height;
+        let glyph_height = glyph_height(glyph, glyph_dir);
 
         let target = clusters.iter_mut().find(|cluster| {
             let last_along = cluster
@@ -562,7 +739,7 @@ fn glyph_fits_line(
     if cluster.dir.0 * glyph_dir.0 + cluster.dir.1 * glyph_dir.1 <= 0.999 {
         return false;
     }
-    let glyph_height = glyph.bbox.height;
+    let glyph_height = glyph_height(glyph, glyph_dir);
     let new_height_ref = cluster.height_ref.max(glyph_height);
     let perp_tolerance = new_height_ref * 0.10;
     let perp_distance = (glyph_axis_coords(glyph, cluster.dir).1 - cluster.anchor_perp).abs();
@@ -711,6 +888,14 @@ pub(crate) fn glyph_perp_extent(glyph: &Glyph, dir: (f64, f64)) -> (f64, f64) {
         end = end.max(perp);
     }
     (start, end)
+}
+
+/// How high the glyph is across a line written along `dir`. Its bounding rect
+/// says that only for upright text: on a quarter turn the height of the rect
+/// is the advance.
+fn glyph_height(glyph: &Glyph, dir: (f64, f64)) -> f64 {
+    let (start, end) = glyph_perp_extent(glyph, dir);
+    end - start
 }
 
 #[cfg(test)]
@@ -1259,12 +1444,60 @@ mod tests {
                 "columns are too far apart",
             ),
             (
-                &[('a', 0.0), ('b', 3.0), (' ', 5.0), ('c', 9.0), ('d', 14.0)],
+                &[('a', 0.0), ('b', 3.0), (' ', 3.0), ('c', 3.0), ('d', 6.5)],
                 "ab cd",
-                "space glyphs leave no word to the gaps",
+                "space glyphs leave no word to a gap of ordinary width",
+            ),
+            (
+                &[('a', 0.0), ('b', 3.0), (' ', 3.0), ('c', 3.0), ('d', 14.0)],
+                "ab c d",
+                "a column starts beside words with space glyphs too",
+            ),
+            (
+                &[('T', 0.0), ('o', 1.0), ('t', 3.0), ('a', 1.0), ('l', 3.0)],
+                "Total",
+                "a kerned pair belongs to its spaced word",
+            ),
+            (
+                &[('a', 0.0), ('b', 0.0), ('c', 0.0), ('d', 2.4), ('e', 0.0)],
+                "abc de",
+                "a narrow space between words that are not spaced is a space",
             ),
         ] {
             assert_eq!(page_with_gaps(glyphs).text, expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn letter_spacing_reads_the_same_at_every_angle() {
+        // Glyphs of 9.5 x 12: 3 between the letters, 1 where they are kerned,
+        // 8 between the words.
+        for degrees in [0.0_f64, 30.0, 90.0, 135.0, 180.0, 270.0] {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let text_to_page = Matrix {
+                a: cos,
+                b: sin,
+                c: -sin,
+                d: cos,
+                e: 300.0,
+                f: 300.0,
+            };
+            let mut along = 0.0;
+            let glyphs = [
+                ('V', 1.0),
+                ('A', 3.0),
+                ('L', 3.0),
+                ('E', 8.0),
+                ('T', 1.0),
+                ('o', 0.0),
+            ]
+            .map(|(character, gap)| {
+                let glyph = make_transformed_glyph(character, along, text_to_page);
+                along += 9.5 + gap;
+                glyph
+            });
+            let page = page_of("", glyphs.to_vec());
+            assert_eq!(page.text, "VALE To", "{degrees} degrees");
         }
     }
 
