@@ -19,7 +19,8 @@ KNOWN_ENCODING_HOLE: set[str] = set()
 # these rather than xfailing, so the file still carries a hard assertion: if
 # one of them ever decodes, the fixture has stopped reproducing what it was
 # built to reproduce and must be restated, not quietly re-graded.
-DELIBERATELY_UNDECODABLE = {"cff-truncated-program.pdf"}
+# `tab-in-text.pdf` names a glyph that no list knows, inside a word.
+DELIBERATELY_UNDECODABLE = {"cff-truncated-program.pdf", "tab-in-text.pdf"}
 
 
 def test_gate_e_no_replacement_characters(devtool_bin, pdf_page):
@@ -29,7 +30,7 @@ def test_gate_e_no_replacement_characters(devtool_bin, pdf_page):
     if pdf.name in DELIBERATELY_UNDECODABLE:
         assert count > 0, (
             f"{pdf.name} page {page} decoded cleanly, but it exists to prove "
-            "that an unreadable font program degrades to U+FFFD"
+            "that a code with no readable source degrades to U+FFFD"
         )
         return
     if count and pdf.name in KNOWN_ENCODING_HOLE:

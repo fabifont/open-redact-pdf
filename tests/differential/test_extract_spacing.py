@@ -35,6 +35,18 @@ _TRUNCATED = (
     "a font and reads three of the six codes through it while ORP keeps all "
     "six and marks the four with no decodable source as U+FFFD"
 )
+_TRACKED = (
+    "poppler splits a letter-spaced word into its letters, at any spacing for "
+    "one glyph per show operator; ORP keeps the word"
+)
+_BREAK = (
+    "poppler joins the lines at every hyphen, also Jean-Pierre and 079-555; "
+    "ORP extracts the page as printed and joins only in search"
+)
+_NO_CHARACTER = (
+    "poppler drops a tab and a code without a character, so the words around "
+    "the tab run together; ORP keeps both"
+)
 
 # Gate pairs poppler cannot grade, keyed by fixture and then by gate so that
 # no gate is silenced anywhere without a measured out-of-band value behind
@@ -51,11 +63,15 @@ _TRUNCATED = (
 #   ultra-dense-layout    0.9722   1.0000 / 1.0000         1.0938   1.1250
 #   diagonal-text         4.0000   0.0000 / 0.0000         1.0000   0.2500
 #   cff-truncated-program 6.0000   0.0000 / 0.0000         2.0000   0.3333
+#   letter-spacing        1.4375   0.4286 / 0.3214         1.0000   0.6957
+#   zero-advance          2.8333   0.2000 / 0.1875         1.0000   0.3529
+#   line-end-hyphens      0.7525   0.5714 / 0.3077         1.0750   1.4286
+#   tab-in-text           0.8364   0.5000 / 0.2857         1.0455   1.2500
 #
-# Nine of those twenty-eight combinations are in band and are deliberately
-# not exempt: gate A on the three fixtures that are not type0-utf16-h,
-# diagonal-text or cff-truncated-program, gate C on the two dense layouts,
-# gate G on type0-utf16-h, and gate D on diagonal-text. A perfect gate C on
+# The combinations that are in band are deliberately not exempt: gate A on
+# the ocg and dense fixtures, gate C on the two dense layouts, gate G on
+# type0-utf16-h, and gate D on diagonal-text, letter-spacing and
+# zero-advance. A perfect gate C on
 # the dense layouts is the strongest regression signal the committed corpus
 # has for visual ordering.
 #
@@ -65,8 +81,8 @@ _TRUNCATED = (
 # therefore keeps its lower bound on those pages and relaxes only its
 # upper bound.
 #
-# diagonal-text is the one exception to that direction and needs saying
-# out loud: poppler does not drop the diagonal line, it shreds it into
+# diagonal-text goes the other way, as the letter-spaced pages do, and
+# needs saying out loud: poppler does not drop the diagonal line, it shreds it into
 # eight fragments (six two-character and two one-character), so gate G
 # lands at 0.2500, *below* its band, because ORP emits the two real
 # tokens and the oracle emits eight false ones. What keeps that from
@@ -85,11 +101,13 @@ _TRUNCATED = (
 # DELIBERATELY_UNDECODABLE in test_encoding.py, so nothing about this page
 # goes unchecked.
 #
-# All eight carry Rust integration coverage too: type0-utf16-h is pinned by
+# All of them carry Rust integration coverage too: type0-utf16-h is pinned by
 # an assert_eq! on the whole extracted string, diagonal-text by an
 # assert_eq! on the search match text, cff-truncated-program by an
-# assert_eq! on the whole extracted string, the other four by contains
-# assertions on the lines that matter.
+# assert_eq! on the whole extracted string, the ocg and dense fixtures by
+# contains assertions on the lines that matter, and letter-spacing,
+# line-end-hyphens and tab-in-text by what search finds and removes in
+# tests/integration/redact_search.rs.
 ORACLE_DIVERGENT = {
     "cff-truncated-program.pdf": {
         GATE_A: _TRUNCATED,
@@ -99,11 +117,25 @@ ORACLE_DIVERGENT = {
     },
     "diagonal-text.pdf": {GATE_A: _DIAGONAL, GATE_C: _DIAGONAL, GATE_G: _DIAGONAL},
     "slanted-lines.pdf": {GATE_A: _DIAGONAL, GATE_C: _DIAGONAL, GATE_G: _DIAGONAL},
+    "letter-spacing.pdf": {GATE_A: _TRACKED, GATE_C: _TRACKED, GATE_G: _TRACKED},
+    "line-end-hyphens.pdf": {
+        GATE_A: _BREAK,
+        GATE_C: _BREAK,
+        GATE_D: _BREAK,
+        GATE_G: _BREAK,
+    },
     "ocg-base-state-off.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "ocg-hidden-content.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "sub-pt-dense-layout.pdf": {GATE_D: _DENSE, GATE_G: _DENSE},
+    "tab-in-text.pdf": {
+        GATE_A: _NO_CHARACTER,
+        GATE_C: _NO_CHARACTER,
+        GATE_D: _NO_CHARACTER,
+        GATE_G: _NO_CHARACTER,
+    },
     "type0-utf16-h.pdf": {GATE_A: _SMP, GATE_C: _SMP, GATE_D: _SMP},
     "ultra-dense-layout.pdf": {GATE_D: _DENSE, GATE_G: _DENSE},
+    "zero-advance.pdf": {GATE_A: _TRACKED, GATE_C: _TRACKED, GATE_G: _TRACKED},
 }
 
 

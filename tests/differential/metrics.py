@@ -4,6 +4,7 @@ pdftotext reorders lines on dense pages, so every metric here is a bag or
 set statistic. Never diff sequences against the oracle.
 """
 
+import re
 import unicodedata
 
 # U+FFFD REPLACEMENT CHARACTER, written as an escape so that an encoding
@@ -12,21 +13,29 @@ REPLACEMENT_CHARACTER = "\ufffd"
 
 
 def normalize(text):
-    return unicodedata.normalize("NFKC", text)
+    """NFKC, with a dotless i under an accent read as the accented letter.
+
+    Fonts draw `í` as U+0131 and an accent. NFKC composes `i` + U+0301 and
+    leaves U+0131 + U+0301 as two characters, so the same letter would count
+    once for a reader that names it and twice for one that spells it.
+    """
+    text = unicodedata.normalize("NFKC", text)
+    return unicodedata.normalize("NFC", re.sub("\u0131(?=[\u0300-\u036f])", "i", text))
 
 
 def fold_query(text):
     """Fold text the way the engine's search index folds it.
 
-    Mirrors `normalize_search_text` in `crates/pdf_text/src/search.rs`: runs of
-    whitespace collapse to a single U+0020, every other character goes
-    through per-character lowercasing, and the result is stripped.
+    The part of `normalize_search_text` in `crates/pdf_text/src/search.rs`
+    that a query needs on its way in: runs of whitespace collapse to a
+    single U+0020, every other character goes through per-character
+    lowercasing, and the result is stripped.
 
-    Deliberately not `normalize`, which applies NFKC that the engine does
-    not: folding an oracle word with NFKC would paper over exactly the
-    ligature divergence gate F exists to surface. Deliberately not
-    `str.casefold` either, which maps U+00DF to "ss" while Rust's
-    `char::to_lowercase` leaves it alone.
+    Deliberately not `normalize`. The engine has to find ligatures, quotes
+    and accents by itself, and it applies no NFKC, so folding an oracle word
+    first would paper over exactly the misses gate F exists to surface.
+    Deliberately not `str.casefold` either, which maps U+00DF to "ss" while
+    Rust's `char::to_lowercase` leaves it alone.
     """
     folded = []
     previous_was_whitespace = False
