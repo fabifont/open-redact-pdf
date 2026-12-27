@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::crypto::{BytesKind, StandardSecurityHandler};
 use crate::document::build_document;
@@ -439,9 +439,9 @@ fn parse_xref_table(bytes: &[u8], start_offset: usize, budget: &Budget) -> PdfRe
     let mut freed_by_table = FreeNumbers::default();
     let mut visited = BTreeSet::new();
     // A stack of offsets, each with whether it was reached by /XRefStm.
-    let mut pending: Vec<(usize, bool)> = vec![(start_offset, false)];
+    let mut pending = VecDeque::from([(start_offset, false)]);
 
-    while let Some((offset, is_hybrid_stream)) = pending.pop() {
+    while let Some((offset, is_hybrid_stream)) = pending.pop_back() {
         if !visited.insert(offset) {
             continue;
         }
@@ -489,15 +489,15 @@ fn parse_xref_table(bytes: &[u8], start_offset: usize, budget: &Budget) -> PdfRe
             if is_hybrid_stream {
                 // The table's own /Prev is the chain of revisions; whatever
                 // else the stream points at comes after it.
-                pending.insert(0, (previous, false));
+                pending.push_front((previous, false));
             } else {
-                pending.push((previous, false));
+                pending.push_back((previous, false));
             }
         }
         // Pushed last to be read next: §7.5.8.4 looks into the stream before
         // the previous section.
         if let Some(stream) = link("XRefStm")? {
-            pending.push((stream, true));
+            pending.push_back((stream, true));
         }
 
         if newest.is_none() {
