@@ -31,7 +31,7 @@ pub enum PdfCredential<'a> {
 /// reader. Ghostscript stops below it, poppler at twice as much, so no
 /// document people can read is refused, and the numbers of the objects a
 /// redaction adds stay far from the end of `u32`.
-const MAX_OBJECT_NUMBER: u32 = 8_388_607;
+pub const MAX_OBJECT_NUMBER: u32 = 8_388_607;
 
 /// How deep arrays and dictionaries may nest, in an indirect object and in a
 /// content stream. Everything that walks a value recurses, on a stack that a

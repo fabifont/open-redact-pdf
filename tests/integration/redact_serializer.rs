@@ -5,7 +5,9 @@ mod common;
 
 use common::{assert_redacted, fixture, rect};
 use open_redact_pdf::{PdfDocument, RedactionMode, RedactionPlan, RedactionTarget};
-use pdf_objects::{ObjectRef, PdfDictionary, PdfObject, PdfValue, parse_pdf, serialize_pdf};
+use pdf_objects::{
+    ObjectRef, PdfDictionary, PdfObject, PdfValue, XrefForm, parse_pdf, serialize_pdf,
+};
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
@@ -743,6 +745,35 @@ fn an_object_number_no_reader_accepts_is_refused() {
             error.contains(&format!("object number {number} is above 8388607")),
             "{error}"
         );
+    }
+}
+
+/// A document with the highest number there is can be saved, in either form.
+/// It has no number left for the content stream of a redaction, and a file
+/// that no reader has to open is not written.
+#[test]
+fn a_document_without_free_numbers_is_saved_or_refused() {
+    let highest = ObjectRef::new(8_388_607, 0);
+    for name in ["simple-text.pdf", "xref-object-stream.pdf"] {
+        let mut file = parse_pdf(&fixture(name)).expect("parses").file;
+        file.insert_object(highest, PdfObject::Value(PdfValue::Bool(true)));
+        // The classic form adds no object of its own.
+        file.xref_form = XrefForm::Classic;
+        let mut original = serialize_pdf(&file);
+        file.xref_form = XrefForm::Stream;
+        let packed = serialize_pdf(&file);
+        assert_eq!(packed, original, "{name}: no numbers for object streams");
+        for _ in 0..2 {
+            let document = PdfDocument::open(&original).expect("opens");
+            original = document.save().expect("saves");
+            let again = parse_pdf(&original).expect("reads its own file").file;
+            assert_eq!(again.objects, file.objects, "{name}");
+        }
+
+        let mut document = PdfDocument::open(&original).expect("opens");
+        document.apply_redactions(secret()).expect("applies");
+        let error = document.save().expect_err("above the limit").to_string();
+        assert!(error.contains("no object numbers left"), "{error}");
     }
 }
 

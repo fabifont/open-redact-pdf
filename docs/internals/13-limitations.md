@@ -14,7 +14,7 @@ This page documents the current known limitations of the engine, organized by su
 - **Stream Length indirect references:** The parser resolves indirect `/Length` references against the xref table at parse time, so `<< /Length 5 0 R >>` streams whose resolved length points at a plain non-negative integer are framed exactly per the PDF spec. Lengths that point at compressed (ObjStm-backed) integers, or lengths whose resolved object is not a simple integer, still fall back to scanning forward for the `endstream` keyword.
 
 - **Numbers with an exponent, `inf` and `nan` are refused:** PDF has none of them (ISO 32000-1 §7.3.3) and viewers read them differently, so one anywhere in the document fails the open, also in an object no page uses. In page content `1e5` is the number 1 and an unknown operator `e5`, which fails that page.
-- **Size limits:** see §9 of `03-parsing-model.md`. Among them is the highest object number, 8,388,607. A document whose numbers end right below it can be saved with new objects above it, and the engine does not open that file again.
+- **Size limits:** see §9 of `03-parsing-model.md`. Among them is the highest object number, 8,388,607. A document whose numbers end right below it has none left for the objects a redaction adds, and saving it afterwards is `Unsupported`.
 
 ### Font System
 

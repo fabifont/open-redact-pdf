@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use crate::parser::MAX_OBJECT_NUMBER;
 use crate::stream::flate_encode;
 use crate::types::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfString, PdfValue, XrefForm};
 
@@ -39,9 +40,18 @@ fn xref_subsections(rows: &BTreeMap<u32, XrefRow>, size: u32) -> Vec<(u32, u32)>
 
 pub fn serialize_pdf(file: &PdfFile) -> Vec<u8> {
     match file.xref_form {
-        XrefForm::Classic => serialize_classic(file),
-        XrefForm::Stream => serialize_with_xref_stream(file),
+        XrefForm::Stream if has_numbers_for_streams(file) => serialize_with_xref_stream(file),
+        // The classic form adds no object, so it holds a document that has no
+        // number left for the streams of the other.
+        XrefForm::Classic | XrefForm::Stream => serialize_classic(file),
     }
+}
+
+/// Whether the object streams and the cross-reference stream can be numbered
+/// after the last object without passing the highest number a reader takes.
+fn has_numbers_for_streams(file: &PdfFile) -> bool {
+    let added = file.objects.len().div_ceil(OBJSTM_CHUNK_SIZE) + 1;
+    file.max_object_number as usize + added <= MAX_OBJECT_NUMBER as usize
 }
 
 fn serialize_classic(file: &PdfFile) -> Vec<u8> {
