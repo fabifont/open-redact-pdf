@@ -572,6 +572,39 @@ fn residue_in_another_part_of_the_document_is_a_warning() {
     assert!(warning.contains("titles of the outline") && !warning.contains("Nora"));
 }
 
+/// Found by the check: the pop-up went from the page and the file, and stayed
+/// in the engine's own list of annotations. The next apply wrote it back into
+/// `/Annots`, where it led nowhere.
+#[test]
+fn a_popup_nobody_owns_is_forgotten_by_the_engine_too() {
+    let extra = "/Annots [10 0 R 11 0 R 12 0 R]";
+    let note = |kind: &str, x: u32| {
+        format!(
+            "<< /Type /Annot /Subtype /{kind} /Rect [{x} 20 {} 40] >>",
+            x + 9
+        )
+    };
+    let objects = [
+        (10, note("Popup", 200)),
+        (11, note("Text", 220)),
+        (12, note("Text", 240)),
+    ];
+    let original = sheet("", extra, &objects);
+    let mut document = PdfDocument::open(&original).expect("opens");
+    for target in [over_nora(), rect(0, 219.0, 19.0, 12.0, 22.0)] {
+        document
+            .apply_redactions(RedactionPlan {
+                targets: vec![target],
+                ..Default::default()
+            })
+            .expect("applies");
+    }
+    let saved = parse_pdf(&document.save().expect("saves")).expect("opens");
+    let page = saved.file.get_dictionary(saved.pages[0].page_ref).unwrap();
+    let left = PdfValue::Reference(ObjectRef::new(12, 0));
+    assert_eq!(page.get("Annots"), Some(&PdfValue::Array(vec![left])));
+}
+
 /// What each target removed, as (glyphs, text, paths, images, annotations).
 fn removed_by_target(case: &Case) -> Vec<(usize, String, usize, usize, usize)> {
     let report = case.apply(|_, _| {}).expect("applies");

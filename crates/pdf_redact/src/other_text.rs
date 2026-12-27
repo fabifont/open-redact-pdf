@@ -135,7 +135,7 @@ pub(crate) fn strip_attachments(file: &mut PdfFile) -> PdfResult<()> {
 /// own the content are cleaned in [`clean_navigation`], once for all pages.
 pub(crate) fn clean_page(
     file: &mut PdfFile,
-    page: &PageInfo,
+    page: &mut PageInfo,
     original_operations: &[Operation],
     removals: &PageRemovals,
 ) -> PdfResult<()> {
@@ -153,6 +153,9 @@ pub(crate) fn clean_page(
     )?;
     drop_page_extras(file, page.page_ref, &["Thumb", "PieceInfo"], &mut detached);
     let annotations = clean_annotations(file, page, removals, &mut detached)?;
+    // Another apply goes by this list.
+    page.annotation_refs
+        .retain(|annotation| annotations.contains(annotation));
     let changes = PageChanges {
         page_ref: page.page_ref,
         page: changed,

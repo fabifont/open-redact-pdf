@@ -372,7 +372,12 @@ fn rewrite_document(
         let old_content_refs = std::mem::take(&mut pages[page_index].content_refs);
         displaced.content_removals.extend(old_content_refs);
         write_page_contents_without_removal(file, pages, page_index, content_bytes)?;
-        clean_page(file, &pages[page_index], &parsed.operations, &page_removals)?;
+        clean_page(
+            file,
+            &mut pages[page_index],
+            &parsed.operations,
+            &page_removals,
+        )?;
         removed.insert(page_index, page_removals);
         report.pages_touched += 1;
     }
