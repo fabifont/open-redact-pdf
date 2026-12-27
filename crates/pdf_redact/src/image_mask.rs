@@ -92,9 +92,8 @@ pub(crate) struct MaskedImage {
 }
 
 /// Mask the rectangular pixel region inside the image with the given
-/// fill colour. Convenience wrapper used only by unit tests; production
-/// callers (`apply_partial_masks_for_image`) always group multiple rects
-/// per image and use [`mask_image_region_multi`] directly.
+/// fill colour. Convenience wrapper used only by unit tests; the image
+/// step has several rectangles and uses [`mask_image_region_multi`].
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn mask_image_region(
@@ -103,30 +102,30 @@ pub(crate) fn mask_image_region(
     pixel_rect: ImagePixelRect,
     fill_color: Color,
 ) -> PdfResult<MaskedImage> {
-    mask_image_region_multi(stream, spec, std::slice::from_ref(&pixel_rect), fill_color)
+    mask_image_region_multi(stream, spec, &mut std::iter::once(pixel_rect), fill_color)
 }
 
 /// Mask multiple rectangular pixel regions inside the same image with
 /// the given fill colour. Decode + encode each happen exactly once
-/// regardless of how many rectangles are supplied — used when one page
-/// invokes the same Image XObject multiple times via `Do` with
-/// different partial-overlap targets, so every targeted pixel is
-/// covered by a single COW copy.
+/// regardless of how many rectangles there are. They are asked for only
+/// once the samples were found to be there: a slanted target gives one for
+/// each row, and the number of rows is whatever the file declares.
 pub(crate) fn mask_image_region_multi(
     stream: &PdfStream,
     spec: &ImageSpec,
-    pixel_rects: &[ImagePixelRect],
+    pixel_rects: &mut dyn Iterator<Item = ImagePixelRect>,
     fill_color: Color,
 ) -> PdfResult<MaskedImage> {
-    if pixel_rects.is_empty() {
+    let mut pixel_rects = pixel_rects.peekable();
+    if pixel_rects.peek().is_none() {
         return Err(PdfError::Corrupt(
             "mask_image_region_multi requires at least one pixel rect".to_string(),
         ));
     }
     check_mask_support(spec)?;
     match classify_mask_path(spec) {
-        Some(MaskPath::Packed) => mask_raw_or_flate(stream, spec, pixel_rects, fill_color),
-        Some(MaskPath::Jpeg) => mask_jpeg(stream, spec, pixel_rects, fill_color),
+        Some(MaskPath::Packed) => mask_raw_or_flate(stream, spec, &mut pixel_rects, fill_color),
+        Some(MaskPath::Jpeg) => mask_jpeg(stream, spec, &mut pixel_rects, fill_color),
         // Unreachable: check_mask_support rejects every chain that does
         // not classify. Kept as an error so a future gate change cannot
         // turn into a panic.
@@ -140,7 +139,7 @@ pub(crate) fn mask_image_region_multi(
 fn mask_raw_or_flate(
     stream: &PdfStream,
     spec: &ImageSpec,
-    pixel_rects: &[ImagePixelRect],
+    pixel_rects: &mut dyn Iterator<Item = ImagePixelRect>,
     fill_color: Color,
 ) -> PdfResult<MaskedImage> {
     let components = spec
@@ -174,7 +173,7 @@ fn mask_raw_or_flate(
             width,
             components,
             spec.bpc,
-            *pixel_rect,
+            pixel_rect,
             &samples,
         );
     }
@@ -238,7 +237,7 @@ fn write_back_palette(
 fn mask_jpeg(
     stream: &PdfStream,
     spec: &ImageSpec,
-    pixel_rects: &[ImagePixelRect],
+    pixel_rects: &mut dyn Iterator<Item = ImagePixelRect>,
     fill_color: Color,
 ) -> PdfResult<MaskedImage> {
     let declared_width = spec.width;
@@ -306,7 +305,7 @@ fn mask_jpeg(
         }
     };
     for pixel_rect in pixel_rects {
-        paint_mask_rect_packed(&mut pixels, width, components, 8, *pixel_rect, &samples);
+        paint_mask_rect_packed(&mut pixels, width, components, 8, pixel_rect, &samples);
     }
 
     let mut encoded: Vec<u8> = Vec::new();

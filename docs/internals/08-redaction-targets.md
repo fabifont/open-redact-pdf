@@ -76,7 +76,7 @@ Both ask `Quad::intersects_quad`: first the bounding boxes, which settles most p
 
 The group's union box plays no part. A path or an annotation in the gap between two quads of a group is not under the target.
 
-Image masking still clips each target quad to its bounding box before mapping it into image space, so a slanted target over an image masks the upright box around it.
+Image masking maps each target quad into image space by itself. One that is slanted against the pixel grid is masked row by row, so the pixels beside it stay.
 
 ### Which glyphs a target selects
 

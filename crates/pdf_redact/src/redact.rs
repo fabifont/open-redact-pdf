@@ -48,9 +48,9 @@ pub struct ApplyReport {
     #[serde(default)]
     pub image_draws_removed_unsupported: usize,
     pub annotations_removed: usize,
-    /// Count of Form XObject copies produced by copy-on-write redaction, each
-    /// of which carries the rewrite of a Form whose `BBox × Matrix × CTM`
-    /// intersected at least one redaction target.
+    /// Count of redacted copies of Form XObjects: one for each place on a
+    /// page where a target removed something from a Form. Forms inside a
+    /// Form are not counted on their own.
     #[serde(default)]
     pub form_xobjects_rewritten: usize,
     /// Number of overlay labels painted (per-target labels plus the plan
@@ -217,11 +217,10 @@ pub fn apply_redactions(
 
         let mut operations = parsed.operations.clone();
         let mut page_removals = PageRemovals::default();
-        let redacted_form_names = redact_page_forms(
+        redact_page_forms(
             file,
             pages,
             page_index,
-            &page,
             &mut operations,
             &targets,
             page_transform,
@@ -269,7 +268,6 @@ pub fn apply_redactions(
             &targets,
             page_transform,
             &xobjects,
-            &redacted_form_names,
             plan,
             &mut report,
             &mut displaced,
@@ -315,7 +313,7 @@ pub fn apply_redactions(
     }
 
     clean_navigation(file, plan.strip_navigation, &removed, &mut report.warnings)?;
-    displaced.sweep(file, &mut report.warnings)?;
+    displaced.sweep(file, pages, &mut report.warnings)?;
     verify_output(file, pages, plan)?;
 
     Ok(report)

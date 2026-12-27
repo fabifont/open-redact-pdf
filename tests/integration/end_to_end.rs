@@ -5005,29 +5005,43 @@ fn partial_image_two_invocations_mask_both_rects() {
     assert_eq!(report.image_draws_removed, 0);
 
     let saved = document.save().expect("save");
-    let (width, height, pixels) = decode_flate_image(&saved);
-    assert_eq!(width, 32);
-    assert_eq!(height, 32);
+    let parsed = parse_pdf(&saved).expect("saved PDF should reopen");
+    let page = &parsed.pages[0];
+    let names = parsed
+        .file
+        .resolve_dict(&page.resources["XObject"])
+        .expect("the page has XObjects");
+    let content = pdf_content::parse_page_contents(&parsed.file, page).expect("content");
+    let drawn: Vec<Vec<u8>> = content
+        .operations
+        .iter()
+        .filter(|operation| operation.operator == "Do")
+        .map(|operation| {
+            let name = operation.operands[0].as_name().expect("a name");
+            let Some(pdf_objects::PdfValue::Reference(image)) = names.get(name) else {
+                panic!("/{name} is not in the resources");
+            };
+            let image = pdf_objects::document::get_stream(&parsed.file, *image).expect("stream");
+            pdf_objects::decode_stream(image).expect("decode image")
+        })
+        .collect();
 
-    // Both rectangles must be black in the single COW masked copy.
+    // Each draw is black under its own target and nowhere else.
     // First-invocation top-right: x∈[16,32), y∈[0,16)
     // Second-invocation bottom-left: x∈[0,16), y∈[16,32)
-    for y in 0..32u32 {
-        for x in 0..32u32 {
-            let off = ((y * 32 + x) * 3) as usize;
-            let in_first = (16..32).contains(&x) && (0..16).contains(&y);
-            let in_second = (0..16).contains(&x) && (16..32).contains(&y);
-            if in_first || in_second {
-                assert_eq!(pixels[off], 0, "pixel ({x},{y}) R should be 0");
-                assert_eq!(pixels[off + 1], 0, "pixel ({x},{y}) G should be 0");
-                assert_eq!(pixels[off + 2], 0, "pixel ({x},{y}) B should be 0");
-            } else {
-                let expected_r = (x * 8) as u8;
-                let expected_g = (y * 8) as u8;
-                let expected_b = (x as u8) ^ (y as u8);
-                assert_eq!(pixels[off], expected_r, "pixel ({x},{y}) R drift");
-                assert_eq!(pixels[off + 1], expected_g);
-                assert_eq!(pixels[off + 2], expected_b);
+    let covered = [(16..32u32, 0..16u32), (0..16, 16..32)];
+    assert_eq!(drawn.len(), covered.len());
+    for (pixels, (columns, rows)) in drawn.iter().zip(covered) {
+        assert_eq!(pixels.len(), 32 * 32 * 3);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let off = ((y * 32 + x) * 3) as usize;
+                let expected = if columns.contains(&x) && rows.contains(&y) {
+                    [0; 3]
+                } else {
+                    [(x * 8) as u8, (y * 8) as u8, (x as u8) ^ (y as u8)]
+                };
+                assert_eq!(pixels[off..off + 3], expected, "pixel ({x},{y})");
             }
         }
     }

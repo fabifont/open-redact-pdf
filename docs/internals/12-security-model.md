@@ -9,7 +9,8 @@ A visible black rectangle is not a redaction unless the underlying content is re
 - Targeted text bytes are physically removed from or replaced in the content stream
 - In **Redact** mode: kern compensation preserves layout, and an overlay covers the resulting gap
 - In **Strip/Erase** modes: bytes are removed without overlay
-- Text and vector content inside a Form XObject that intersects a target is redacted through a per-page copy of that Form, so pages sharing the original are unaffected; nested Forms recurse up to `MAX_FORM_REDACTION_DEPTH = 8`, after which apply fails explicitly
+- Text and vector content inside a Form XObject that intersects a target is redacted through a copy for the one placement that was targeted, so other placements and pages are unaffected; nested Forms recurse up to `MAX_FORM_REDACTION_DEPTH = 16`, after which apply fails explicitly
+- What an apply took away is not left behind as an object: an original image with its soft mask, a rewritten Form, a replaced content stream, a removed annotation with its form field and value. One that a page still draws at a place that was not redacted stays, and the report says so
 - An overlay label, when the plan sets one, is stamped only after the targeted content is removed, clipped and oriented inside a concrete target quad, and its text is never derived from the removed content
 - Metadata and attachments can be stripped
 - Output is a single-revision PDF — no old content is accessible via a `Prev` chain
@@ -144,7 +145,7 @@ Writing encrypted PDFs is out of scope: the save path always emits a plaintext, 
 | Change | Consequence |
 |---|---|
 | Switching to an operator blacklist | Unknown operators pass through; potential data leak |
-| Rewriting a shared Form XObject in place instead of copying it per page | Every other page that invokes the same Form loses the content too |
+| Rewriting a shared Form XObject in place, or once for all its placements | Every other place that draws the same Form loses the content too, or keeps the targeted text |
 | Not recursing into a redacted Form's own Form invocations | Content nested one level deeper escapes redaction |
 | Not stripping `Prev` from saved files | Entire pre-redaction document accessible via `Prev` chain |
 | Not removing `FileAttachment` annotations | Attached files survive redaction intact |

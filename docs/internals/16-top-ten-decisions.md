@@ -70,7 +70,7 @@ ctm = matrix.multiply(ctm)
 
 ## 7. Object Removal Is Deferred Until All Pages Are Processed
 
-**What:** The pipeline collects all indirect object references to be removed (orphaned streams, superseded font descriptors, etc.) and performs the removal pass after all pages have been fully processed and rewritten.
+**What:** The per-page steps delete nothing. They name what they displaced (old content streams, originals of images and Forms, removed annotations), and one sweep after the last page drops what the document no longer reaches or draws.
 
 **Why:** PDF documents frequently share indirect objects across pages. A Form XObject used as a logo, a font shared by multiple pages, or a resource dictionary referenced from several pages are all examples of objects that appear on multiple pages. If removal were applied page-by-page during processing, an object removed after page 1 might still be needed by page 3. The deferred approach treats the full document as a unit.
 
