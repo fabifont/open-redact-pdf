@@ -18,52 +18,31 @@ use pdf_text::{InvocationPath, analyze_page_text};
 
 const MAX_DEPTH: usize = 16;
 
-/// A paint whose appearance comes from a content stream of its own.
-#[derive(Debug, Clone, Copy)]
-#[allow(dead_code)] // For the vector step.
-pub(crate) enum PaintSource<'a> {
-    /// A tiling pattern, by its name in `/Resources /Pattern`.
-    TilingPattern(&'a str),
-    /// The soft mask of a graphics state, by its name in
-    /// `/Resources /ExtGState`.
-    SoftMask(&'a str),
-}
-
-/// Whether the content stream behind `source` shows text, following nested
+/// Whether the cell of the tiling pattern `name` shows text, following nested
 /// Forms, patterns and soft masks. `Ok(true)` and any error both mean the
 /// caller must refuse; only `Ok(false)` allows it to cut or drop the paint.
 ///
-/// A shading pattern, a graphics state without a soft mask and a reference
-/// to nothing show no text. A name that `resources` does not define is an
-/// error, because some renderers find it in the resources of a caller.
-/// [`refuse_text_behind_paint`] knows the callers.
-#[allow(dead_code)] // For the vector step.
-pub(crate) fn paint_source_contains_text(
+/// A shading pattern and a reference to nothing show no text. A name that
+/// `resources` does not define is an error, because some renderers find it in
+/// the resources of a caller. [`refuse_text_behind_paint`] knows the callers.
+pub(crate) fn pattern_shows_text(
     file: &PdfFile,
     resources: &PdfDictionary,
-    source: PaintSource<'_>,
+    name: &str,
 ) -> PdfResult<bool> {
     let scopes = [resources];
-    let (what, category, name) = match source {
-        PaintSource::TilingPattern(name) => ("tiling pattern", "Pattern", name),
-        PaintSource::SoftMask(name) => ("soft mask of graphics state", "ExtGState", name),
-    };
-    let answer = (|| {
-        let Some(value) = entry(file, &scopes, category, name)? else {
-            return Err(PdfError::Unsupported("no such resource".to_string()));
-        };
-        let stream = match source {
-            PaintSource::TilingPattern(_) => stream_at(file, value),
-            PaintSource::SoftMask(_) => soft_mask_group(file, value),
-        };
-        match stream {
-            Some(stream) => shows_text(file, stream, &scopes, &mut BTreeSet::new(), 0),
+    let answer = match entry(file, &scopes, "Pattern", name) {
+        Ok(Some(value)) => match stream_at(file, value) {
+            Some(cell) => shows_text(file, cell, &scopes, &mut BTreeSet::new(), 0),
             None => Ok(false),
-        }
-    })();
+        },
+        Ok(None) => Err(PdfError::Unsupported("no such resource".to_string())),
+        Err(error) => Err(error),
+    };
     answer.map_err(|error| {
         PdfError::Unsupported(format!(
-            "{what} /{name} intersects a redaction target and cannot be checked for text: {error}"
+            "tiling pattern /{name} intersects a redaction target and cannot be checked for \
+             text: {error}"
         ))
     })
 }

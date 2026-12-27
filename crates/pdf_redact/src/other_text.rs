@@ -27,9 +27,7 @@ use pdf_text::analyze_page_text;
 use removed_text::RemovedText;
 use structure::{ChangedForm, clean_structure};
 
-pub(crate) use paint_source::refuse_text_behind_paint;
-#[allow(unused_imports)] // For the vector step.
-pub(crate) use paint_source::{PaintSource, paint_source_contains_text};
+pub(crate) use paint_source::{pattern_shows_text, refuse_text_behind_paint};
 pub(crate) use structure::PageChanges;
 
 /// The entries of a property list or a structure element that stand for its
@@ -684,11 +682,11 @@ fn drop_detached<'a>(file: &mut PdfFile, detached: impl IntoIterator<Item = &'a 
 
 #[cfg(test)]
 mod tests {
-    use super::{PaintSource, paint_source_contains_text};
+    use super::pattern_shows_text;
     use pdf_objects::{PdfDictionary, PdfError, PdfFile, XrefForm};
 
     #[test]
-    fn an_unanswerable_paint_source_is_refused_by_name() {
+    fn an_unanswerable_pattern_is_refused_by_name() {
         let file = PdfFile {
             version: "1.7".to_string(),
             objects: Default::default(),
@@ -696,14 +694,9 @@ mod tests {
             max_object_number: 0,
             xref_form: XrefForm::Classic,
         };
-        for (source, name) in [
-            (PaintSource::TilingPattern("P1"), "/P1"),
-            (PaintSource::SoftMask("GS1"), "/GS1"),
-        ] {
-            match paint_source_contains_text(&file, &PdfDictionary::new(), source) {
-                Err(PdfError::Unsupported(message)) => assert!(message.contains(name)),
-                other => panic!("expected a refusal, got {other:?}"),
-            }
+        match pattern_shows_text(&file, &PdfDictionary::new(), "P1") {
+            Err(PdfError::Unsupported(message)) => assert!(message.contains("/P1")),
+            other => panic!("expected a refusal, got {other:?}"),
         }
     }
 }

@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use crate::content::{matrix_from_operands, operand_number};
-use crate::other_text::{PaintSource, paint_source_contains_text};
+use crate::other_text::pattern_shows_text;
 use cut::{Blade, Pen, Segment, Stroke, bounds};
 use pdf_content::Operation;
 use pdf_graphics::{Matrix, Point, Quad, Rect, StateStack};
@@ -687,13 +687,7 @@ impl PaintJob<'_> {
                 .and_then(|pattern| self.file.resolve(pattern.get("PatternType")?).ok())
                 .and_then(PdfValue::as_number);
             // A shading has no content stream.
-            if kind != Some(2.0)
-                && paint_source_contains_text(
-                    self.file,
-                    resources,
-                    PaintSource::TilingPattern(name),
-                )?
-            {
+            if kind != Some(2.0) && pattern_shows_text(self.file, resources, name)? {
                 return Err(PdfError::Unsupported(format!(
                     "tiling pattern /{name} shows text under a redaction target"
                 )));
