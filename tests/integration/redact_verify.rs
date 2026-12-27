@@ -1528,6 +1528,6 @@ fn an_image_drawn_many_times_is_looked_at_once() {
         let case = Case::new(RedactionMode::Erase, vec![target]).on(original);
         let started = std::time::Instant::now();
         case.apply(|_, _| {}).expect("applies");
-        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 }
