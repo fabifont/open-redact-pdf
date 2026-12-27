@@ -166,11 +166,14 @@ type RedactionPlan = {
   removeIntersectingAnnotations?: boolean
   stripMetadata?: boolean
   stripAttachments?: boolean
+  stripNavigation?: boolean
   sanitizeHiddenOcgs?: boolean
   unsupportedImageFallback?: "error" | "remove"
   allowInvalidatingSignatures?: boolean
 }
 ```
+
+`stripNavigation: true` removes the outline, named destinations, page labels and the information about article threads. Links by name are rewritten to their destination, so they still work. Without it these stay, and when they quote removed text `warnings` says which of them do, never what they say.
 
 Setting `sanitizeHiddenOcgs: true` lets redaction run on documents whose catalog declares Optional Content Groups that are off in the default configuration. The engine strips `BDC /OC /<name> ... EMC` content referenced by any hidden OCG from every page before redaction, then clears the catalog's hidden-layer state on save.
 
