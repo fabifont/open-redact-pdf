@@ -674,11 +674,12 @@ impl Pen {
                 for part in &mut parts {
                     part.is_square = !has_end(part);
                 }
-                strokes.append(&mut parts);
+                strokes.extend(parts.into_iter().rev());
             } else {
                 strokes.push(stroke);
             }
         }
+        strokes.reverse();
         Some(strokes)
     }
 
