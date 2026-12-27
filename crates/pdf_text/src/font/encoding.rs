@@ -197,12 +197,24 @@ fn dingbat_byte_to_char(byte: u8) -> Option<char> {
     })
 }
 
+/// The longest name that ISO 32000-1, Annex C, table C.1 has room for.
+const MAX_GLYPH_NAME_LENGTH: usize = 127;
+
+/// Ligatures of real fonts have up to four letters, a few Arabic ones eight.
+const MAX_LIGATURE_PARTS: usize = 8;
+
 /// The text a glyph name stands for: the names of [`glyph_name_to_char`] and
 /// of the symbolic fonts, and the rules of the Adobe Glyph List for the
 /// rest: a suffix after a full stop is dropped, `_` joins the parts of a
 /// ligature, `uni` and `u` spell the code point. Small capitals and old-style
 /// figures read as the plain character.
+///
+/// Each code shown spells its name again, so a name of thousands of parts
+/// (`f_f_f…`) would turn a small file into gigabytes.
 fn glyph_name_to_text(name: &str, glyph_set: GlyphSet) -> Option<String> {
+    if name.len() > MAX_GLYPH_NAME_LENGTH || name.matches('_').count() >= MAX_LIGATURE_PARTS {
+        return None;
+    }
     if let Some(character) = glyph_name_to_char(name)
         .or_else(|| {
             let code = symbol_glyph_code(name)?;

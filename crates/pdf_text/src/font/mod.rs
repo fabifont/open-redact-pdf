@@ -670,6 +670,9 @@ mod tests {
         // A name can be as long as its file.
         let endless = "small".repeat(1_000_000);
         assert_eq!(read(GlyphSet::Latin, &endless), "\u{FFFD}");
+        // Each code shown spells its name, so a name has few parts.
+        assert_eq!(read(GlyphSet::Latin, &["f"; 8].join("_")), "ffffffff");
+        assert_eq!(read(GlyphSet::Latin, &["f"; 9].join("_")), "\u{FFFD}");
     }
 
     fn glyph_text(g: &DecodedGlyph) -> &str {
