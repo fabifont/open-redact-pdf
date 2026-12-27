@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 
 use crate::content::{matrix_from_operands, operand_number};
 use crate::other_text::pattern_shows_text;
+use crate::redact::TargetReport;
+use crate::target_report::credit;
 use cut::{Blade, Pen, Segment, Stroke, bounds};
 use pdf_content::Operation;
 use pdf_graphics::{Matrix, Point, Quad, Rect, StateStack};
@@ -34,7 +36,9 @@ const NARROWEST_BAND: f64 = 0.5;
 ///
 /// `scopes` are the resources a name is looked up in: those of the page and
 /// of each Form on the way here, the stream's own last. `state` is the one
-/// the stream starts with, for a Form that of its `Do`.
+/// the stream starts with, for a Form that of its `Do`. Each such path
+/// counts in `reports` for the targets that took something of it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn neutralize_vector_operations<'a>(
     file: &'a PdfFile,
     scopes: &[&'a PdfDictionary],
@@ -43,10 +47,11 @@ pub(crate) fn neutralize_vector_operations<'a>(
     page_transform: Matrix,
     state: PaintState<'a>,
     warnings: &mut Vec<String>,
+    reports: &mut [TargetReport],
 ) -> PdfResult<usize> {
-    let targets: Vec<Quad> = targets
+    let targets: Vec<(usize, Quad)> = targets
         .iter()
-        .flat_map(|target| target.quads.iter().copied())
+        .flat_map(|target| target.quads.iter().map(|quad| (target.plan_index, *quad)))
         .collect();
     let mut walk = PaintWalk::new(state);
     let textless = RefCell::default();
@@ -82,7 +87,10 @@ pub(crate) fn neutralize_vector_operations<'a>(
             textless: &textless,
         };
         if let Some(outcome) = job.redact(&path)? {
-            changed += usize::from(operation.operator != "n");
+            if operation.operator != "n" {
+                changed += 1;
+                credit(reports, outcome.met_by, |report| &mut report.paths_removed);
+            }
             reaches_outside += usize::from(outcome.reaches_outside);
             rewrites.push((path.operations, outcome.operations));
         }
@@ -482,7 +490,8 @@ struct PaintJob<'a> {
     state: &'a PaintState<'a>,
     operator: &'a str,
     page_transform: Matrix,
-    targets: &'a [Quad],
+    /// Each with the plan index of its target.
+    targets: &'a [(usize, Quad)],
     /// The patterns found to show no text. Many paths can use one, and its
     /// cell can be long.
     textless: &'a RefCell<BTreeSet<(*const PdfDictionary, String)>>,
@@ -543,12 +552,12 @@ impl PaintJob<'_> {
                 "path coordinates are out of range".to_string(),
             ));
         }
-        let near: Vec<Quad> = self
+        let (near_by, near): (Vec<usize>, Vec<Quad>) = self
             .targets
             .iter()
-            .filter(|target| target.bounding_rect().intersects(&area))
+            .filter(|(_, target)| target.bounding_rect().intersects(&area))
             .copied()
-            .collect();
+            .unzip();
         if near.is_empty() {
             return Ok(None);
         }
@@ -565,19 +574,26 @@ impl PaintJob<'_> {
 
         let outlines: Vec<Vec<Segment>> = subpaths.iter().map(Subpath::outline).collect();
         let mut in_fill = vec![all_gone; subpaths.len()];
-        let mut fill_met = all_gone;
+        let mut met_by: BTreeSet<usize> = BTreeSet::new();
+        if blades.tight.is_empty() {
+            met_by.extend(&near_by);
+        }
         if !strokes || fills || path.clip.is_some() {
-            for blade in &blades.tight {
+            for (blade, target) in blades.tight.iter().zip(&near_by) {
                 let mut turns = 0;
+                let mut met_here = false;
                 for (outline, met) in outlines.iter().zip(&mut in_fill) {
                     let (has_edge, around) = blade.probe(outline);
-                    fill_met |= has_edge;
+                    met_here |= has_edge;
                     *met |= has_edge;
                     turns += around;
                 }
-                fill_met |= turns != 0 && !(even_odd && turns % 2 == 0);
+                if met_here || (turns != 0 && !(even_odd && turns % 2 == 0)) {
+                    met_by.insert(*target);
+                }
             }
         }
+        let fill_met = all_gone || !met_by.is_empty();
         if self.operator == "n" && path.clip.is_none() {
             // It paints nothing, but its shape is in the file.
             return Ok(fill_met.then(Outcome::default));
@@ -608,8 +624,23 @@ impl PaintJob<'_> {
             return Ok(None);
         }
         self.refuse_text(fill_met, stroke_met)?;
+        if !fill_met && !in_clip.contains(&true) {
+            met_by.clear();
+        }
+        for (blade, target) in blades.tight.iter().zip(&near_by) {
+            let blade = std::slice::from_ref(blade);
+            let is_cut = |((subpath, line), met): ((&Subpath, &Vec<Segment>), &bool)| {
+                *met && pen.cut(line, subpath.closed, dashed, blade).is_some()
+            };
+            if !met_by.contains(target) && subpaths.iter().zip(&lines).zip(&in_stroke).any(is_cut) {
+                met_by.insert(*target);
+            }
+        }
 
-        let mut outcome = Outcome::default();
+        let mut outcome = Outcome {
+            met_by,
+            ..Outcome::default()
+        };
         let cut = |index: usize| {
             let subpath: &Subpath = &subpaths[index];
             if all_gone {
@@ -785,6 +816,8 @@ struct Outcome {
     operations: Vec<Operation>,
     /// Whether a shape went whole although a part of it was in the clear.
     reaches_outside: bool,
+    /// The plan indices of the targets that took something of the paint.
+    met_by: BTreeSet<usize>,
 }
 
 impl Outcome {
@@ -975,6 +1008,7 @@ mod tests {
                 Matrix::identity(),
                 state,
                 &mut Vec::new(),
+                &mut [],
             )
             .expect("no refusal")
         };

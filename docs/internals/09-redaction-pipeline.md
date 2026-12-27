@@ -333,6 +333,10 @@ This sweep is geometric and knows nothing about signatures: it reads `/Rect` and
 
 Leaving this sweep to handle signature widgets instead would not be enough: it knows nothing of the catalog's `/Perms` and `/DSS`, so claims of the signature would stay in the saved bytes.
 
+A target that removed nothing gets a warning after the loop: a box that took no text, paint, image or annotation is often a box in the wrong place.
+
+`ApplyReport::targets` says what each target removed. The text comes from the page as it was extracted, before the glyphs are handed to the steps (`target_report.rs`): a removed glyph belongs to every target that selects it alone, or, with `min_glyph_overlap`, to all that touch it when only together they cover enough. The steps for paths, images and annotations credit the targets that met each thing as they go.
+
 ## 9b. The check of the output
 
 `verify.rs`, called by `apply_redactions` after the sweep, with the document as it was and as it would be saved. Everything before this point can be wrong in a way that looks right: an operation index off by one, a Form rewritten for all its places, a `Q` that undoes the wrapper. Each check asks for the result and not for the steps.

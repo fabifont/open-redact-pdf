@@ -5,7 +5,7 @@ mod common;
 
 use common::{numbered_pdf, rect, stream_body};
 use open_redact_pdf::{
-    ApplyReport, PdfDocument, PdfError, RedactionMode, RedactionPlan, RedactionTarget,
+    ApplyReport, PdfDocument, PdfError, Point, RedactionMode, RedactionPlan, RedactionTarget,
 };
 use pdf_objects::{
     ObjectRef, PageInfo, PdfFile, PdfObject, PdfResult, PdfString, PdfValue, decode_stream,
@@ -570,4 +570,125 @@ fn residue_in_another_part_of_the_document_is_a_warning() {
         panic!("one warning, not {warnings:?}");
     };
     assert!(warning.contains("titles of the outline") && !warning.contains("Nora"));
+}
+
+/// What each target removed, as (glyphs, text, paths, images, annotations).
+fn removed_by_target(case: &Case) -> Vec<(usize, String, usize, usize, usize)> {
+    let report = case.apply(|_, _| {}).expect("applies");
+    let targets = report.targets.into_iter().enumerate();
+    targets
+        .map(|(index, target)| {
+            assert_eq!(target.plan_index, index);
+            (
+                target.glyphs_removed,
+                target.removed_text,
+                target.paths_removed,
+                target.images_removed,
+                target.annotations_removed,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_report_says_what_each_target_removed() {
+    let targets = vec![
+        over_nora(),
+        over_tarn(),
+        over_image(),
+        over_rule(),
+        over_nothing(),
+        // Both lines, so "Nora" goes with this one too.
+        rect(0, 18.0, 226.0, 80.0, 45.0),
+    ];
+    let expected = [
+        (4, "Nora", 0, 0, 0),
+        (4, "Tarn", 0, 0, 0),
+        (0, "", 0, 1, 0),
+        (0, "", 1, 0, 0),
+        (0, "", 0, 0, 0),
+        (19, "Nora Quill\nVale Road", 0, 0, 0),
+    ]
+    .map(|(glyphs, text, paths, images, notes)| (glyphs, text.to_string(), paths, images, notes));
+    for mode in MODES {
+        let case = Case::new(mode, targets.clone());
+        assert_eq!(removed_by_target(&case), expected);
+        let report = case.apply(|_, _| {}).expect("applies");
+        // Eight of them count for two targets.
+        assert_eq!(report.text_glyphs_removed, 23);
+        let empty = "page 0: target 4 removed nothing";
+        assert!(report.warnings.iter().any(|warning| warning == empty));
+        assert!(!report.warnings.iter().any(|w| w.contains("Nora")));
+    }
+}
+
+#[test]
+fn the_report_joins_what_a_target_removed_in_reading_order() {
+    // Drawn backwards, with a word that stays in the middle, and an
+    // invisible copy.
+    let content = "BT /F1 12 Tf 80 60 Td (Hill) Tj -60 0 Td (Nora) Tj 31 0 Td (Mae) Tj ET \
+                   BT /F1 12 Tf 3 Tr 20 40 Td (Sel) Tj 40 0 Td (va) Tj ET";
+    let corners = |x: f64, y: f64, width: f64| rect_corners(x, y, x + width, y + 12.0);
+    let quads = vec![
+        corners(79.0, 58.0, 30.0),
+        corners(19.0, 58.0, 28.0),
+        corners(19.0, 38.0, 70.0),
+    ];
+    let target = RedactionTarget::QuadGroup {
+        page_index: 0,
+        quads,
+        label: None,
+    };
+    let case = Case::new(RedactionMode::Erase, vec![target]).on(sheet(content, "", &[]));
+    let [(glyphs, text, ..)] = &removed_by_target(&case)[..] else {
+        panic!("one target");
+    };
+    assert_eq!((*glyphs, text.as_str()), (13, "Nora Hill\nSel va"));
+}
+
+fn rect_corners(left: f64, bottom: f64, right: f64, top: f64) -> [Point; 4] {
+    [(left, bottom), (right, bottom), (right, top), (left, top)].map(|(x, y)| Point { x, y })
+}
+
+#[test]
+fn the_report_counts_annotations_for_the_target_that_reaches_them() {
+    let note = "<< /Type /Annot /Subtype /Text /Rect [200 20 220 40] /Popup 11 0 R >>";
+    let popup = "<< /Type /Annot /Subtype /Popup /Rect [280 280 290 290] /Parent 10 0 R >>";
+    let objects = [(10, note.to_string()), (11, popup.to_string())];
+    let original = sheet("", "/Annots [10 0 R 11 0 R]", &objects);
+    let targets = vec![over_nora(), rect(0, 199.0, 19.0, 22.0, 22.0)];
+    let case = Case::new(RedactionMode::Erase, targets).on(original);
+    let counts: Vec<usize> = removed_by_target(&case).iter().map(|t| t.4).collect();
+    assert_eq!(counts, [0, 2]);
+}
+
+#[test]
+fn two_targets_that_only_together_cover_enough_of_a_letter_both_removed_it() {
+    // An "N" reaches from 1.44 below the baseline to 9.12 above it. Each box
+    // covers 1.4 of these 10.56 points, from outside.
+    let targets = vec![
+        rect(0, 20.5, 250.0, 7.0, 9.96),
+        rect(0, 20.5, 267.72, 7.0, 9.96),
+    ];
+    let mut case = Case::new(RedactionMode::Erase, targets);
+    case.plan.min_glyph_overlap = Some(0.2);
+    let expected = (1, "N".to_string(), 0, 0, 0);
+    assert_eq!(removed_by_target(&case), [expected.clone(), expected]);
+}
+
+/// The wire names, which the SDK and other callers go by.
+#[test]
+fn the_report_of_a_target_has_stable_names() {
+    let case = Case::new(RedactionMode::Erase, vec![over_nora()]);
+    let report = case.apply(|_, _| {}).expect("applies");
+    let json = serde_json::to_value(&report.targets).expect("serializes");
+    let expected = serde_json::json!([{
+        "plan_index": 0,
+        "glyphs_removed": 4,
+        "removed_text": "Nora",
+        "paths_removed": 0,
+        "images_removed": 0,
+        "annotations_removed": 0,
+    }]);
+    assert_eq!(json, expected);
 }

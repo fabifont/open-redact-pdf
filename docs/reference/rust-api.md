@@ -345,11 +345,37 @@ Important counters:
 - `overlay_labels_applied`: overlay labels painted, counting both per-target `label` values and the plan-level `overlay_text` fallback
 - `overlay_labels_clipped`: `Vec<OverlayLabelClip>`, one entry per target whose label did not fit inside its selected concrete quad even at the smallest allowed font size
 - `signatures_removed`: `Vec<RemovedSignature>`, one entry per signature structure destroyed under `allow_invalidating_signatures`. Empty on every other apply, including on a document whose only signature fields were never signed. Disjoint from `annotations_removed`
+- `targets`: `Vec<TargetReport>`, what each target removed, one entry for every target of the plan in its order
 - `warnings`
 
 The three `image_draws_*` counters cover page-level image work. If a target intersects an Image XObject inside a Form XObject, apply returns `PdfError::Unsupported` instead of retaining an unreported raster stream.
 
 Four warning kinds are worth reading rather than logging. An `Indexed` image whose palette was already full is masked with its nearest existing entry, so the covered pixels are gone but the block renders in a colour the plan did not ask for. A colour-key `/Mask` array is dropped from the masked copy, because a range covering the fill would turn the painted block itself invisible. An original that was redacted at one place and is still drawn at another stays in the file, with distinct wordings for an image, a Form, a nested Form, a content stream and an annotation, and a form field keeps its value while a widget that was not redacted shows it; the unredacted bytes are still in the output. And every unsupported-format removal under `UnsupportedImageFallback::Remove` names the image and the blocker.
+
+### `TargetReport`
+
+Re-exported from `pdf_redact`.
+
+```rust
+pub struct TargetReport {
+    pub plan_index: usize,
+    pub glyphs_removed: usize,
+    pub removed_text: String,
+    pub paths_removed: usize,
+    pub images_removed: usize,
+    pub annotations_removed: usize,
+}
+```
+
+A second opinion on every box: show the user `removed_text`, or compare it with the text another PDF library sees under the target before you save. The engine cannot notice by itself that a font states wrong widths or characters, and this can. A target that removed nothing also gets a warning.
+
+- `plan_index` is the position in the plan's `targets`, and the position in this list.
+- `glyphs_removed` counts codes, as `text_glyphs_removed` does.
+- `removed_text` is in reading order, with a space or a line break where the page has one or where text between was kept. Invisible text, such as the text layer of a scan, comes last. Text of an annotation or image is not in it. **It is the sensitive text itself.** Do not log it, store it or send it anywhere.
+- `paths_removed` counts painted paths that lost all or part of their paint to this target, `images_removed` the draws of images it removed or masked, inline images not among them because those refuse the apply.
+- `annotations_removed` counts the annotations it touches, and a pop-up or note that goes along with one of them. File attachments and annotations without a `/Rect` are removed whatever the targets are and count for none.
+
+What lies under two targets counts for both, so the sums can be larger than the totals of the report. In JSON the names are those of the fields, in snake case. The TypeScript SDK does not pass this list on yet.
 
 ### `OverlayLabelClip`
 

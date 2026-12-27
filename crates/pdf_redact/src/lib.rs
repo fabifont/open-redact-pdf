@@ -13,6 +13,7 @@ mod overlay_metrics;
 pub mod redact;
 mod removed;
 mod signatures;
+mod target_report;
 #[cfg(test)]
 mod test_targets;
 mod text_ops;

@@ -193,8 +193,10 @@ fn nothing_a_page_draws_reaches_the_mark() {
     // Other viewers can show these pages differently now, so the report says
     // so, once a page. It has nothing to say where nothing is painted.
     for report in [&on_the_word.report, &report] {
-        assert_eq!(report.warnings.len(), 6, "{:?}", report.warnings);
-        for (page, warning) in report.warnings.iter().enumerate() {
+        let warnings = report.warnings.iter();
+        let warnings: Vec<_> = warnings.filter(|w| w.contains("corrected")).collect();
+        assert_eq!(warnings.len(), 6, "{:?}", report.warnings);
+        for (page, warning) in warnings.into_iter().enumerate() {
             assert!(warning.starts_with(&format!("page {page}: ")), "{warning}");
         }
     }

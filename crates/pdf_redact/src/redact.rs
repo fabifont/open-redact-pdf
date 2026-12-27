@@ -15,6 +15,7 @@ use crate::other_text::{clean_navigation, clean_page, strip_attachments, strip_m
 use crate::overlay::{compose_page_content, validate_overlay_labels};
 use crate::removed::{PageRemovals, RemovedContent};
 use crate::signatures::{reject_signed_document, reject_signed_xfa_document, strip_signatures};
+use crate::target_report::report_text;
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
 use crate::vector::{PaintState, neutralize_vector_operations};
 use crate::verify::{Document, verify_output};
@@ -67,26 +68,35 @@ pub struct ApplyReport {
     /// sees them.
     #[serde(default)]
     pub signatures_removed: Vec<RemovedSignature>,
-    /// What each target removed, one entry per plan target. Not filled in
-    /// yet: always empty, which says nothing about what was removed. It is
-    /// left out of the serialized report while it is empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// What each target removed: one entry for every target of the plan, in
+    /// the order of the plan. What two targets cover counts for both, so the
+    /// sums can exceed the totals above.
+    #[serde(default)]
     pub targets: Vec<TargetReport>,
     pub warnings: Vec<String>,
 }
 
 /// What one target of the plan removed, so a caller can compare it with
-/// what its own viewer shows under the box.
+/// what its own viewer shows under the box. The engine cannot tell when a
+/// font lies about its widths, and then a target removes other text than
+/// the text a viewer draws there.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetReport {
     /// Position of the target in the plan's `targets` vector.
     pub plan_index: usize,
+    /// Codes of text, like `ApplyReport::text_glyphs_removed`.
     pub glyphs_removed: usize,
-    /// The removed text itself. This is the sensitive content the caller
-    /// asked to be rid of: it must not be logged or stored.
+    /// The removed text itself, in reading order. This is the sensitive
+    /// content the caller asked to be rid of: it must not be logged or
+    /// stored.
     pub removed_text: String,
+    /// Painted paths that lost all or part of their paint to this target.
     pub paths_removed: usize,
+    /// Images removed, and images masked, at the places they are drawn.
     pub images_removed: usize,
+    /// Annotations it touches, with those that went along: the pop-up of a
+    /// note, or the note of an open pop-up. Attachments and annotations
+    /// without a place go whatever the targets are and count for none.
     pub annotations_removed: usize,
 }
 
@@ -191,7 +201,15 @@ fn rewrite_document(
     // The cheap questions first: labels that cannot be encoded.
     validate_overlay_labels(plan)?;
 
-    let mut report = ApplyReport::default();
+    let mut report = ApplyReport {
+        targets: (0..plan.targets.len())
+            .map(|plan_index| TargetReport {
+                plan_index,
+                ..TargetReport::default()
+            })
+            .collect(),
+        ..ApplyReport::default()
+    };
     let page_targets = group_targets(plan);
 
     // Scanned once, before anything is decided, and reused by both the
@@ -260,6 +278,12 @@ fn rewrite_document(
             plan.min_glyph_overlap,
             &mut report.warnings,
         );
+        report_text(
+            &extracted,
+            &targets,
+            plan.min_glyph_overlap,
+            &mut report.targets,
+        );
         let (page_glyphs, form_glyph_groups) = partition_glyphs(extracted.glyphs);
 
         let mut operations = parsed.operations.clone();
@@ -293,6 +317,7 @@ fn rewrite_document(
             page_transform,
             PaintState::new(Matrix::identity()),
             &mut report.warnings,
+            &mut report.targets,
         )?;
         report.path_paints_removed += vector_removed;
 
@@ -316,7 +341,14 @@ fn rewrite_document(
         page = pages[page_index].clone();
 
         let annotation_removed = if plan.remove_intersecting_annotations {
-            remove_annotations(file, &page, &targets, page_transform, &mut displaced)?
+            remove_annotations(
+                file,
+                &page,
+                &targets,
+                page_transform,
+                &mut displaced,
+                &mut report.targets,
+            )?
         } else {
             0
         };
@@ -343,6 +375,22 @@ fn rewrite_document(
         clean_page(file, &pages[page_index], &parsed.operations, &page_removals)?;
         removed.insert(page_index, page_removals);
         report.pages_touched += 1;
+    }
+
+    for target in &report.targets {
+        let TargetReport {
+            glyphs_removed,
+            paths_removed,
+            images_removed,
+            annotations_removed,
+            ..
+        } = target;
+        if glyphs_removed + paths_removed + images_removed + annotations_removed == 0 {
+            report.warnings.push(format!(
+                "page {}: target {} removed nothing",
+                plan.targets[target.plan_index].page_index, target.plan_index
+            ));
+        }
     }
 
     clean_navigation(file, plan.strip_navigation, &removed, &mut report.warnings)?;

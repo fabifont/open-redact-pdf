@@ -647,6 +647,7 @@ dependencies = [
  "open-redact-pdf-text",
  "open-redact-pdf-writer",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

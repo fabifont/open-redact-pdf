@@ -371,7 +371,6 @@ impl FormPass<'_> {
             .get(self.path.as_slice())
             .map_or(&[][..], Vec::as_slice);
         let removals = collect_glyph_removals(glyphs, self.targets, self.plan.min_glyph_overlap);
-        let warnings = &mut self.report.warnings;
         rewrite_text_operations(&mut operations, &removals.removals, self.plan.mode)?;
         let paths_removed = neutralize_vector_operations(
             self.file,
@@ -380,7 +379,8 @@ impl FormPass<'_> {
             self.targets,
             self.page_transform,
             state,
-            warnings,
+            &mut self.report.warnings,
+            &mut self.report.targets,
         )?;
         // Refused rather than drawn as nothing: the samples would have to be
         // removed or masked as well, and only the page's own images are.

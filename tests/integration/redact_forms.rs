@@ -235,7 +235,7 @@ fn a_form_no_target_removes_anything_from_is_not_copied() {
         &[],
     );
     assert_eq!(report.form_xobjects_rewritten, 0);
-    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(report.warnings, ["page 0: target 0 removed nothing"]);
     assert!(has_object(&saved, 10));
 }
 

@@ -11,6 +11,7 @@ use crate::objects::{
     names_with, write_page_resources_inline,
 };
 use crate::redact::ApplyReport;
+use crate::target_report::credit;
 use pdf_content::{Operation, parse_page_contents};
 use pdf_graphics::{Color, Matrix, Point, Rect, StateStack};
 use pdf_objects::{
@@ -374,6 +375,8 @@ struct ImageUse {
     op_index: usize,
     name: String,
     object_ref: ObjectRef,
+    /// The plan indices of the targets that meet it.
+    met_by: Vec<usize>,
 }
 
 fn drop_operation(operations: &mut [Operation], index: usize) {
@@ -402,12 +405,14 @@ pub(crate) fn neutralize_image_operations(
                     name,
                     object_ref,
                     overlap,
+                    met_by,
                     ..
                 } => {
                     let image = ImageUse {
                         op_index,
                         name: name.to_string(),
                         object_ref,
+                        met_by,
                     };
                     match overlap {
                         ImageOverlap::Full => outcome.removed.push(image),
@@ -448,6 +453,7 @@ enum DoEvent<'a> {
         object_ref: ObjectRef,
         dict: &'a PdfDictionary,
         overlap: ImageOverlap,
+        met_by: Vec<usize>,
     },
     /// An inline image, which paints the unit square under the CTM just
     /// as an Image XObject does but keeps its samples inside the content
@@ -498,10 +504,12 @@ fn walk_image_invocations<'a>(
                         }
                         .to_quad()
                         .transform(total_transform);
-                        if !targets
+                        let met_by: Vec<usize> = targets
                             .iter()
-                            .any(|target| target.intersects_quad(&image_quad))
-                        {
+                            .filter(|target| target.intersects_quad(&image_quad))
+                            .map(|target| target.plan_index)
+                            .collect();
+                        if met_by.is_empty() {
                             // No overlap — leave the Do intact.
                             continue;
                         }
@@ -514,6 +522,7 @@ fn walk_image_invocations<'a>(
                             object_ref: *object_ref,
                             dict,
                             overlap: compute_image_pixel_rect(dict, total_transform, targets),
+                            met_by,
                         })?;
                     }
                     Some(XObjectKind::Unusable(error)) => return Err(error.clone()),
@@ -917,6 +926,15 @@ pub(crate) fn redact_page_images(
         xobjects,
         Matrix::identity(),
     )?;
+    let partly = outcome.partial_masks.iter().map(|(image, _)| image);
+    let removed = outcome.removed.iter().chain(&outcome.removed_unsupported);
+    for image in removed.chain(partly) {
+        credit(
+            &mut report.targets,
+            image.met_by.iter().copied(),
+            |report| &mut report.images_removed,
+        );
+    }
     report.image_draws_removed += outcome.removed.len();
     report.image_draws_removed_unsupported += outcome.removed_unsupported.len();
     if !outcome.removed.is_empty() {
@@ -1485,6 +1503,7 @@ mod tests {
                     op_index,
                     name,
                     object_ref: image,
+                    met_by: Vec::new(),
                 };
                 uses.add(place, parts);
             }

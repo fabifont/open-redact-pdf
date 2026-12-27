@@ -1,8 +1,10 @@
 //! Annotations that meet a redaction target, and the form fields they show.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::objects::{DictLocation, Displaced, catalog_ref, dict_at_mut};
+use crate::redact::TargetReport;
+use crate::target_report::credit;
 use pdf_graphics::{Matrix, Point, Rect};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
@@ -24,8 +26,11 @@ pub(crate) fn remove_annotations(
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
     displaced: &mut Displaced,
+    reports: &mut [TargetReport],
 ) -> PdfResult<usize> {
     let mut removed: BTreeSet<ObjectRef> = BTreeSet::new();
+    // The targets that touch each of them.
+    let mut touched: BTreeMap<ObjectRef, BTreeSet<usize>> = BTreeMap::new();
     // Either of the two can be the only one that names the other.
     let mut popups: BTreeSet<ObjectRef> = BTreeSet::new();
     let mut pairs: Vec<(ObjectRef, ObjectRef)> = Vec::new();
@@ -40,13 +45,19 @@ pub(crate) fn remove_annotations(
         let subtype = entry(file, dict, "Subtype")
             .and_then(PdfValue::as_name)
             .unwrap_or("");
-        let is_touched = |rect: &Rect| targets.iter().any(|target| target.intersects_rect(rect));
         let intersects = match entry(file, dict, "Rect") {
             Some(rect) => {
                 let rect = parse_rect(file, rect)?;
-                is_touched(&page_transform.transform_rect(rect))
-                    || upright_rect(file, dict, page, rect, page_transform)
-                        .is_some_and(|rect| is_touched(&rect))
+                let plain = page_transform.transform_rect(rect);
+                let upright = upright_rect(file, dict, page, rect, page_transform);
+                let by = targets.iter().filter(|target| {
+                    target.intersects_rect(&plain)
+                        || upright.is_some_and(|rect| target.intersects_rect(&rect))
+                });
+                let by: BTreeSet<usize> = by.map(|target| target.plan_index).collect();
+                let intersects = !by.is_empty();
+                touched.insert(*annotation_ref, by);
+                intersects
             }
             // Annotations without a Rect are conservatively treated as intersecting
             // unless they are known-harmless subtypes (Link navigation only).
@@ -72,12 +83,20 @@ pub(crate) fn remove_annotations(
     for (popup, note) in &pairs {
         if open_under_target.contains(popup) && page.annotation_refs.contains(note) {
             removed.insert(*note);
+            let by = touched.get(popup).cloned().unwrap_or_default();
+            touched.entry(*note).or_default().extend(by);
         }
     }
     for (popup, note) in pairs {
         if popups.contains(&popup) && removed.contains(&note) {
             removed.insert(popup);
+            let by = touched.get(&note).cloned().unwrap_or_default();
+            touched.entry(popup).or_default().extend(by);
         }
+    }
+    for annotation in &removed {
+        let by = touched.remove(annotation).unwrap_or_default();
+        credit(reports, by, |report| &mut report.annotations_removed);
     }
 
     if !removed.is_empty() {
