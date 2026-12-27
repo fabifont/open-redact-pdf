@@ -945,6 +945,16 @@ fn hostile_sizes_are_refused_in_bounded_memory() {
     }
     chain.extend_from_slice(format!("startxref\n{previous}\n%%EOF\n").as_bytes());
 
+    // A million free numbers in a kilobyte. A tree node for each takes 100 MB.
+    let packed = pdf_objects::stream::flate_encode(&vec![0; 1_000_000]).expect("compresses");
+    let mut free_rows = format!(
+        "%PDF-1.5\n8 0 obj\n<< /Type /XRef /Root 1 0 R /Size 1000000 /W [1 0 0] /Filter /FlateDecode /Length {} >>\nstream\n",
+        packed.len()
+    )
+    .into_bytes();
+    free_rows.extend_from_slice(&packed);
+    free_rows.extend_from_slice(b"\nendstream\nendobj\nstartxref\n9\n%%EOF\n");
+
     let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
     let object_stream = |entries: &str, data: &str| {
         let mut output = b"%PDF-1.5\n".to_vec();
@@ -981,6 +991,7 @@ fn hostile_sizes_are_refused_in_bounded_memory() {
         ("one offset", one_offset, "overlap"),
         ("streams in streams", inside, "overlap"),
         ("section chain", chain, "overlap"),
+        ("free rows", free_rows, "missing object: 1 0"),
         (
             "nested object",
             document(&[(7, 0, nested(100_000))]),

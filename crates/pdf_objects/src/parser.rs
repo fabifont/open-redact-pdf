@@ -424,6 +424,7 @@ const fn slot(object_number: u32) -> ObjectRef {
 /// object when its number is used again.
 fn parse_xref_table(bytes: &[u8], start_offset: usize, budget: &Budget) -> PdfResult<XrefTable> {
     let mut merged: BTreeMap<ObjectRef, XrefEntry> = BTreeMap::new();
+    let mut merged_free = FreeNumbers::default();
     let mut deleted = BTreeSet::new();
     let mut max_object_number = 0;
     // The trailer and the form of the very first section we visit (the one
@@ -431,8 +432,8 @@ fn parse_xref_table(bytes: &[u8], start_offset: usize, budget: &Budget) -> PdfRe
     // reached via /Prev or /XRefStm may use the opposite form, but the
     // writer mirrors the newest section's shape only.
     let mut newest: Option<(PdfDictionary, XrefForm)> = None;
-    // The slots freed by the last section that is not the /XRefStm of another.
-    let mut freed_by_table = BTreeSet::new();
+    // What the last section that is not the /XRefStm of another freed.
+    let mut freed_by_table = FreeNumbers::default();
     let mut visited = BTreeSet::new();
     // A stack of offsets, each with whether it was reached by /XRefStm.
     let mut pending: Vec<(usize, bool)> = vec![(start_offset, false)];
@@ -443,39 +444,34 @@ fn parse_xref_table(bytes: &[u8], start_offset: usize, budget: &Budget) -> PdfRe
         }
         let section = parse_xref_section_at(bytes, offset, budget)?;
 
-        if !is_hybrid_stream {
-            freed_by_table = BTreeSet::new();
-        }
         for (slot, entry) in section.entries {
-            let is_free = entry == XrefEntry::Free;
-            if !is_free {
-                if slot.object_number > MAX_OBJECT_NUMBER {
-                    return Err(PdfError::Unsupported(format!(
-                        "object number {} is above {MAX_OBJECT_NUMBER}",
-                        slot.object_number
-                    )));
-                }
-                max_object_number = max_object_number.max(slot.object_number);
+            if slot.object_number > MAX_OBJECT_NUMBER {
+                return Err(PdfError::Unsupported(format!(
+                    "object number {} is above {MAX_OBJECT_NUMBER}",
+                    slot.object_number
+                )));
             }
-            match merged.get(&slot) {
-                None => {
-                    if is_free && !is_hybrid_stream {
-                        freed_by_table.insert(slot);
-                    }
-                    merged.insert(slot, entry);
-                }
-                // The table of a hybrid-reference file hides the objects of
-                // its own /XRefStm from old readers by calling them free
-                // (§7.5.8.4). They are not deleted.
-                Some(XrefEntry::Free) if !is_free => {
-                    if is_hybrid_stream && freed_by_table.contains(&slot) {
-                        merged.insert(slot, entry);
-                    } else {
-                        deleted.insert(slot);
-                    }
-                }
-                Some(_) => {}
+            max_object_number = max_object_number.max(slot.object_number);
+            if merged.contains_key(&slot) {
+                continue;
             }
+            // The table of a hybrid-reference file hides the objects of its
+            // own /XRefStm from old readers by calling them free (§7.5.8.4).
+            // They are not deleted.
+            let is_hidden = is_hybrid_stream && freed_by_table.contains(slot.object_number);
+            if merged_free.contains(slot.object_number) && !is_hidden {
+                deleted.insert(slot);
+            } else {
+                merged.insert(slot, entry);
+            }
+        }
+        // What a newer section has in use stays in use: `merged` is asked first.
+        if is_hybrid_stream {
+            merged_free.add_all(&section.free);
+        } else {
+            freed_by_table = section.free;
+            freed_by_table.remove_all(&merged_free);
+            merged_free.add_all(&freed_by_table);
         }
 
         let link = |key: &str| {
@@ -512,8 +508,7 @@ fn parse_xref_table(bytes: &[u8], start_offset: usize, budget: &Budget) -> PdfRe
     for (slot, entry) in merged {
         let generation = match entry {
             XrefEntry::Uncompressed { generation, .. } => generation,
-            XrefEntry::Compressed { .. } => 0,
-            XrefEntry::Free => continue,
+            XrefEntry::Compressed { .. } | XrefEntry::Free => 0,
         };
         entries.insert(ObjectRef::new(slot.object_number, generation), entry);
     }
@@ -640,12 +635,64 @@ fn drop_linearization(
     }
 }
 
+/// A set of object numbers, one bit each, in words of 64 by number / 64. A
+/// table may list eight million free numbers in a few kilobytes, and a tree
+/// with a node for each takes half a minute and half a gigabyte in a browser.
+/// Only the words in use are held, so a section costs what it lists and not
+/// what its highest number is.
+#[derive(Default)]
+struct FreeNumbers(BTreeMap<u32, u64>);
+
+impl FreeNumbers {
+    fn contains(&self, number: u32) -> bool {
+        self.0
+            .get(&(number / 64))
+            .is_some_and(|word| (word >> (number % 64)) & 1 == 1)
+    }
+
+    /// Passes over a number no object in use may have: it hides nothing.
+    fn insert(&mut self, number: u32) {
+        if number <= MAX_OBJECT_NUMBER {
+            *self.0.entry(number / 64).or_default() |= 1 << (number % 64);
+        }
+    }
+
+    fn add_all(&mut self, other: &Self) {
+        for (index, more) in &other.0 {
+            *self.0.entry(*index).or_default() |= more;
+        }
+    }
+
+    fn remove_all(&mut self, other: &Self) {
+        for (index, word) in &mut self.0 {
+            *word &= !other.0.get(index).unwrap_or(&0);
+        }
+    }
+}
+
 struct XrefSection {
-    /// By [`slot`]. When a section lists a number twice, the first entry
-    /// counts, as it does in poppler, Ghostscript and qpdf.
+    /// The objects in use, by [`slot`].
     entries: BTreeMap<ObjectRef, XrefEntry>,
+    free: FreeNumbers,
     trailer: PdfDictionary,
     form: XrefForm,
+}
+
+/// Adds a row to a section. When the section lists a number twice, the first
+/// row counts, as it does in poppler, Ghostscript and qpdf.
+fn add_row(
+    entries: &mut BTreeMap<ObjectRef, XrefEntry>,
+    free: &mut FreeNumbers,
+    object_number: u32,
+    entry: XrefEntry,
+) {
+    if entry != XrefEntry::Free {
+        if !free.contains(object_number) {
+            entries.entry(slot(object_number)).or_insert(entry);
+        }
+    } else if !entries.contains_key(&slot(object_number)) {
+        free.insert(object_number);
+    }
 }
 
 fn parse_xref_section_at(bytes: &[u8], offset: usize, budget: &Budget) -> PdfResult<XrefSection> {
@@ -666,6 +713,7 @@ fn parse_classic_xref_section(
     let mut cursor = Cursor::new(bytes, offset, budget);
     cursor.expect_keyword("xref")?;
     let mut entries = BTreeMap::new();
+    let mut free = FreeNumbers::default();
     loop {
         cursor.skip_ws_and_comments();
         if cursor.peek_keyword("trailer") {
@@ -706,7 +754,7 @@ fn parse_classic_xref_section(
             } else {
                 XrefEntry::Free
             };
-            entries.entry(slot(object_number)).or_insert(entry);
+            add_row(&mut entries, &mut free, object_number, entry);
         }
     }
     cursor.expect_keyword("trailer")?;
@@ -717,6 +765,7 @@ fn parse_classic_xref_section(
     budget.read_file_bytes(cursor.position - offset)?;
     Ok(XrefSection {
         entries,
+        free,
         trailer,
         form: XrefForm::Classic,
     })
@@ -825,6 +874,7 @@ fn parse_xref_stream_section(
     )?;
 
     let mut entries = BTreeMap::new();
+    let mut free = FreeNumbers::default();
     let mut cursor = 0usize;
     for (first, count) in index {
         for i in 0..count {
@@ -839,8 +889,6 @@ fn parse_xref_stream_section(
             let out_of_range =
                 |_| PdfError::Corrupt("xref stream field is out of range".to_string());
             let entry = match field_type {
-                // Nothing in use may have such a number, so nothing is hidden.
-                0 if object_number > MAX_OBJECT_NUMBER => continue,
                 0 => XrefEntry::Free,
                 1 => XrefEntry::Uncompressed {
                     offset: usize::try_from(f2).map_err(out_of_range)?,
@@ -856,12 +904,13 @@ fn parse_xref_stream_section(
                     )));
                 }
             };
-            entries.entry(slot(object_number)).or_insert(entry);
+            add_row(&mut entries, &mut free, object_number, entry);
         }
     }
 
     Ok(XrefSection {
         entries,
+        free,
         trailer: stream.dict,
         form: XrefForm::Stream,
     })
