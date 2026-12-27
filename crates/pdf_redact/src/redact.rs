@@ -18,10 +18,11 @@ use crate::overlay::{compose_page_content, validate_overlay_labels};
 use crate::removed::{PageRemovals, RemovedContent};
 use crate::signatures::{reject_signed_document, reject_signed_xfa_document, strip_signatures};
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
-use crate::vector::neutralize_vector_operations;
+use crate::vector::{PaintState, neutralize_vector_operations};
 use crate::verify::verify_output;
 use crate::visible_area::warn_outside_visible_area;
 use pdf_content::parse_page_contents;
+use pdf_graphics::Matrix;
 use pdf_objects::signatures::{SignatureKind, scan_signatures};
 use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfResult};
 use pdf_targets::{NormalizedPageTarget, NormalizedRedactionPlan, UnsupportedImageFallback};
@@ -252,10 +253,11 @@ pub fn apply_redactions(
 
         let vector_removed = neutralize_vector_operations(
             file,
-            &page.resources,
+            &[&page.resources],
             &mut operations,
             &targets,
             page_transform,
+            PaintState::new(Matrix::identity()),
             &mut report.warnings,
         )?;
         report.path_paints_removed += vector_removed;

@@ -29,54 +29,15 @@ const FRAME_SHARE: f64 = 0.75;
 /// points on.
 const NARROWEST_BAND: f64 = 0.5;
 
-pub(crate) fn neutralize_vector_operations(
-    file: &PdfFile,
-    resources: &PdfDictionary,
-    operations: &mut Vec<Operation>,
-    targets: &[&NormalizedPageTarget],
-    page_transform: Matrix,
-    warnings: &mut Vec<String>,
-) -> PdfResult<usize> {
-    neutralize_vector_operations_with_ctm(
-        file,
-        resources,
-        operations,
-        targets,
-        page_transform,
-        Matrix::identity(),
-        warnings,
-    )
-}
-
-/// `resources` are those of the content stream `operations` came from.
+/// Cuts the targets out of the paths of one content stream, and returns how
+/// many painted paths lost all or part of their paint.
 ///
-/// The stream starts with the default line width, pen and colours.
-/// [`neutralize_vector_operations_in_state`] takes the ones a Form inherits
-/// from the place it is drawn at.
-pub(crate) fn neutralize_vector_operations_with_ctm(
-    file: &PdfFile,
-    resources: &PdfDictionary,
-    operations: &mut Vec<Operation>,
-    targets: &[&NormalizedPageTarget],
-    page_transform: Matrix,
-    base_ctm: Matrix,
-    warnings: &mut Vec<String>,
-) -> PdfResult<usize> {
-    neutralize_vector_operations_in_state(
-        file,
-        resources,
-        operations,
-        targets,
-        page_transform,
-        PaintState::new(base_ctm),
-        warnings,
-    )
-}
-
-/// Returns how many painted paths lost all or part of their paint.
-pub(crate) fn neutralize_vector_operations_in_state<'a>(
-    file: &PdfFile,
-    resources: &'a PdfDictionary,
+/// `scopes` are the resources a name is looked up in: those of the page and
+/// of each Form on the way here, the stream's own last. `state` is the one
+/// the stream starts with, for a Form that of its `Do`.
+pub(crate) fn neutralize_vector_operations<'a>(
+    file: &'a PdfFile,
+    scopes: &[&'a PdfDictionary],
     operations: &mut Vec<Operation>,
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
@@ -99,7 +60,7 @@ pub(crate) fn neutralize_vector_operations_in_state<'a>(
     // reader, but its shape is in the file.
     let end = operation("n", &[]);
     for (index, operation) in operations.iter().chain([&end]).enumerate() {
-        walk.step(file, resources, operation)?;
+        walk.step(file, scopes, operation)?;
         if !path.build(operation)? {
             continue;
         }
@@ -217,14 +178,20 @@ impl<'a> PaintWalk<'a> {
     pub(crate) fn step(
         &mut self,
         file: &PdfFile,
-        resources: &'a PdfDictionary,
+        scopes: &[&'a PdfDictionary],
         operation: &Operation,
     ) -> PdfResult<()> {
         let state = &mut self.state;
         let number = || operation.operands.first().and_then(PdfValue::as_number);
-        let pattern = || match operation.operands.last() {
-            Some(PdfValue::Name(name)) => Some((resources, name.clone())),
-            _ => None,
+        let named = |category: &str| {
+            let name = operation.operands.last()?.as_name()?;
+            // As in extraction, a name the stream does not define itself can
+            // be one of its callers'. One that nobody defines is left to
+            // whoever needs what is behind it.
+            let defines =
+                |scope: &&&PdfDictionary| named_resource(file, scope, category, name).is_some();
+            let scope = scopes.iter().rev().find(defines).or(scopes.last())?;
+            Some((*scope, name.to_string()))
         };
         match operation.operator.as_str() {
             "q" => self.saved.push(state.clone()),
@@ -241,10 +208,10 @@ impl<'a> PaintWalk<'a> {
             "d" => state.set_dash(operation.operands.first(), operation.operands.get(1)),
             "g" | "rg" | "k" | "cs" | "sc" => state.fill_pattern = None,
             "G" | "RG" | "K" | "CS" | "SC" => state.stroke_pattern = None,
-            "scn" => state.fill_pattern = pattern(),
-            "SCN" => state.stroke_pattern = pattern(),
+            "scn" => state.fill_pattern = named("Pattern"),
+            "SCN" => state.stroke_pattern = named("Pattern"),
             "gs" => {
-                let Some((_, name)) = pattern() else {
+                let Some((resources, name)) = named("ExtGState") else {
                     return Ok(());
                 };
                 let Some(entries) = named_resource(file, resources, "ExtGState", &name) else {
@@ -969,7 +936,7 @@ impl Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaintState, PaintWalk, neutralize_vector_operations_in_state};
+    use super::{PaintState, PaintWalk, neutralize_vector_operations};
     use crate::test_targets::target;
     use pdf_content::parse_content_stream;
     use pdf_graphics::{Matrix, Rect};
@@ -985,7 +952,7 @@ mod tests {
         let form = parse_content_stream(b"25 50 m 175 50 l S").expect("parses");
         let mut walk = PaintWalk::new(PaintState::new(Matrix::identity()));
         for operation in &caller.operations {
-            walk.step(&file, &resources, operation).expect("a state");
+            walk.step(&file, &[&resources], operation).expect("a state");
         }
         let area = Rect {
             x: 150.0,
@@ -996,9 +963,9 @@ mod tests {
         let place = target(vec![area.to_quad()]);
         let cut = |state: PaintState| {
             let mut operations = form.operations.clone();
-            neutralize_vector_operations_in_state(
+            neutralize_vector_operations(
                 &file,
-                &resources,
+                &[&resources],
                 &mut operations,
                 &[&place],
                 Matrix::identity(),

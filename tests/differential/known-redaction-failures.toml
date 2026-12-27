@@ -144,11 +144,6 @@ unread = { ink_left = 1 }
 cause = "RC13"
 tight = { lost = 7 }
 
-["vector-form-line-width.pdf"]
-cause = "RC8: forms.rs does not pass the graphics state at the Do on to the vector step"
-tight = { edge = 2 }
-loose = { edge = 2 }
-
 ["word-spacing-tw.pdf"]
 cause = "oracle: Ghostscript places the font that is not embedded elsewhere"
 tight = { ink_new = 1 }

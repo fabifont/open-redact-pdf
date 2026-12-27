@@ -67,7 +67,6 @@ This page documents the current known limitations of the engine, organized by su
   - Of a curved stroke slightly more than the target covers is lost, and of a thick curved line the parts beside the target too. A straight line that runs at an angle to the target is cut square to itself, so of a thick one the corners beside the target go as well.
   - Fill and stroke in one operator (`B`) are written as two once the path is cut. With transparency the overlap of the two then shows darker.
   - Paint made of a tiling pattern is refused over a target when the pattern shows text or cannot be checked; see the entry on patterns and soft masks below.
-  - Inside a Form, a line width, dash pattern or pattern colour that comes from the caller is not seen.
 - _(resolved)_ The `'` and `"` text operators hold the place of what they lose, like `Tj` and `TJ`. They are written out as `T*` and `TJ`, with `Tw` and `Tc` before them for `"`.
 - **The size of a gap stays readable:** `redact` and `erase` mode keep the line in place, so the total width of what went is in the file, as one number per run. The width of each letter can still be told when the page shows its letters with one operator each. `strip` mode keeps no width within an operator.
 - **A stray `Q` inside a Form in pdf.js:** pdf.js lets it restore what the page saved, unlike poppler and Ghostscript, and may draw text at another place than extraction reports. A target drawn over that place can miss the text.

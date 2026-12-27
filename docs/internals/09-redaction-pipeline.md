@@ -213,7 +213,7 @@ A matrix without an inverse draws the path as a line or a dot. If that meets a t
 
 `path_paints_removed` counts the painted paths that lost all or part of their paint.
 
-A Form starts with the graphics state at its `Do` (8.10.1). `neutralize_vector_operations_in_state` takes that state, and a caller gets it by running a `PaintWalk` over its own operations. `forms.rs` still passes only the matrix, so inside a Form the line width, dash pattern and pattern colours of the caller are not seen.
+A Form starts with the graphics state at its `Do` (8.10.1), so a line in it can have the width, the dash pattern and the pattern colour its caller set. `forms.rs` runs the same `PaintWalk` over the operations of the caller and hands the state on. Names of graphics states and patterns that the Form does not define are looked up in the resources of its callers, as extraction does for fonts.
 
 ## 6. Image neutralization
 

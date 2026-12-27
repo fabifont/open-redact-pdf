@@ -1109,7 +1109,6 @@ fn dashes_on_a_curve_stay_in_step_behind_a_cut() {
 }
 
 #[test]
-#[ignore = "forms.rs does not pass the graphics state at the Do on yet"]
 fn a_line_in_a_form_has_the_width_the_page_sets() {
     // Both lines reach from 10 points below their y to 10 above.
     let original = fixture("vector-form-line-width.pdf");
@@ -1118,4 +1117,39 @@ fn a_line_in_a_form_has_the_width_the_page_sets() {
         assert_eq!(report.path_paints_removed, 1);
         assert_draws(&saved, &format!("50 {line} m\n149.999 {line} l"));
     }
+}
+
+/// A Form can use a name that only the page defines, as poppler and
+/// Ghostscript let it. Its own resources do not hide that.
+#[test]
+fn a_form_finds_line_widths_and_patterns_in_the_resources_of_its_caller() {
+    let form = |content: &str| {
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 400 300] \
+             /Resources << /ExtGState << /Thin << /LW 1 >> >> >>",
+            content,
+        )
+    };
+    let resources = "/XObject << /Fm 5 0 R >> /ExtGState << /Wide << /LW 20 >> >> \
+                     /Pattern << /P1 6 0 R >>";
+    let target = || vec![rect(0, 150.0, 103.0, 50.0, 5.0)];
+
+    // 10 points to each side of y 100.
+    let wide = form("/Wide gs 50 100 m 350 100 l S");
+    let (report, saved) = apply(&page("/Fm Do", resources, &[wide]), target());
+    assert_eq!(report.path_paints_removed, 1);
+    assert_draws(&saved, "50 100 m\n149.999 100 l");
+    let thin = form("/Thin gs 50 100 m 350 100 l S");
+    let (report, _) = apply(&page("/Fm Do", resources, &[thin]), target());
+    assert_eq!(report.path_paints_removed, 0);
+
+    // Without text in its cell the pattern is no reason to refuse.
+    let tiled = form("/Pattern cs /P1 scn 50 50 200 100 re f");
+    let cell = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 \
+         /Resources << >>",
+        "0 0 5 5 re f",
+    );
+    let (report, _) = apply(&page("/Fm Do", resources, &[tiled, cell]), target());
+    assert_eq!(report.path_paints_removed, 1);
 }

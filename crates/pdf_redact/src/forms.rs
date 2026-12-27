@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound::{Included, Unbounded};
 
 use crate::content::{
-    ContentScope, ensure_supported_operators, matrix_from_operands, operand_name,
-    serialize_operations,
+    ContentScope, ensure_supported_operators, operand_name, serialize_operations,
 };
 use crate::images::neutralize_image_operations;
 use crate::objects::{
@@ -18,9 +17,9 @@ use crate::other_text::{clean_marked_content, refuse_text_behind_paint};
 use crate::redact::ApplyReport;
 use crate::removed::{FormRemovals, FormStep};
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
-use crate::vector::neutralize_vector_operations_with_ctm;
+use crate::vector::{PaintState, PaintWalk, neutralize_vector_operations};
 use pdf_content::Operation;
-use pdf_graphics::{Matrix, Rect, StateStack};
+use pdf_graphics::{Matrix, Rect};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue,
@@ -205,53 +204,55 @@ impl FormPass<'_> {
     ///
     /// The name is always new. The old one can still be in use: by another
     /// placement, or by a Form that has no such entry of its own.
-    fn redact_drawn_forms(
+    ///
+    /// `scopes` are the resources in reach, the outermost first, and `state`
+    /// is the one the stream starts with.
+    fn redact_drawn_forms<'s>(
         &mut self,
         operations: &mut [Operation],
-        resources: &PdfDictionary,
+        scopes: &[&'s PdfDictionary],
         xobjects: &BTreeMap<String, XObjectKind>,
-        base_ctm: Matrix,
+        state: PaintState<'s>,
     ) -> PdfResult<BTreeMap<String, ObjectRef>> {
         let mut copies = BTreeMap::new();
         let mut numbers: BTreeMap<String, usize> = BTreeMap::new();
-        let mut ctm = base_ctm;
-        let mut saved = StateStack::new();
+        let mut walk = PaintWalk::new(state);
         for (index, operation) in operations.iter_mut().enumerate() {
-            match operation.operator.as_str() {
-                "q" => saved.push(ctm),
-                "Q" => ctm = saved.pop().unwrap_or(ctm),
-                "cm" => ctm = matrix_from_operands(&operation.operands)?.multiply(ctm),
-                "Do" => {
-                    let name = operand_name(operation, 0)?;
-                    let Some(XObjectKind::Form {
-                        object_ref,
-                        bbox,
-                        matrix,
-                    }) = xobjects.get(name)
-                    else {
-                        continue;
-                    };
-                    self.path.push(index);
-                    let form_ctm = matrix.multiply(ctm);
-                    let copy = if self.meets_a_target(*bbox, form_ctm) {
-                        if self.path.len() == 1 {
-                            self.page_name = name.to_string();
-                        }
-                        self.redact_form(*object_ref, form_ctm, resources, xobjects)?
-                    } else {
-                        None
-                    };
-                    self.path.pop();
-                    if let Some(copy) = copy {
-                        let number = numbers.entry(name.to_string()).or_default();
-                        let name = unused_name(name, number, |name| {
-                            xobjects.contains_key(name) || copies.contains_key(name)
-                        });
-                        copies.insert(name.clone(), copy);
-                        operation.operands[0] = PdfValue::Name(name);
-                    }
+            walk.step(self.file, scopes, operation)?;
+            if operation.operator != "Do" {
+                continue;
+            }
+            let name = operand_name(operation, 0)?;
+            let Some(XObjectKind::Form {
+                object_ref,
+                bbox,
+                matrix,
+            }) = xobjects.get(name)
+            else {
+                continue;
+            };
+            self.path.push(index);
+            let form_ctm = matrix.multiply(walk.state.ctm);
+            let copy = if self.meets_a_target(*bbox, form_ctm) {
+                if self.path.len() == 1 {
+                    self.page_name = name.to_string();
                 }
-                _ => {}
+                // A Form starts with the state at its `Do` (ISO 32000-1
+                // 8.10.1).
+                let mut state = walk.state.clone();
+                state.ctm = form_ctm;
+                self.redact_form(*object_ref, state, scopes, xobjects)?
+            } else {
+                None
+            };
+            self.path.pop();
+            if let Some(copy) = copy {
+                let number = numbers.entry(name.to_string()).or_default();
+                let name = unused_name(name, number, |name| {
+                    xobjects.contains_key(name) || copies.contains_key(name)
+                });
+                copies.insert(name.clone(), copy);
+                operation.operands[0] = PdfValue::Name(name);
             }
         }
         Ok(copies)
@@ -315,13 +316,14 @@ impl FormPass<'_> {
     /// Writes the redacted copy of the Form for the placement `self.path`
     /// leads to, or returns `None` when the targets remove nothing from it.
     ///
-    /// `form_ctm` is the matrix its content starts with. `caller_resources`
-    /// and `caller_xobjects` are those of the stream that draws it.
+    /// `state` is the one its content starts with. `callers` are the
+    /// resources in reach where it is drawn, and `caller_xobjects` what they
+    /// name.
     fn redact_form(
         &mut self,
         form_ref: ObjectRef,
-        form_ctm: Matrix,
-        caller_resources: &PdfDictionary,
+        state: PaintState<'_>,
+        callers: &[&PdfDictionary],
         caller_xobjects: &BTreeMap<String, XObjectKind>,
     ) -> PdfResult<Option<ObjectRef>> {
         // A Form that draws itself draws nothing the second time, as in
@@ -349,7 +351,10 @@ impl FormPass<'_> {
         if let Some(own) = &own_resources {
             add_xobjects(self.file, own, &mut xobjects)?;
         }
-        let resources = own_resources.as_ref().unwrap_or(caller_resources);
+        let mut scopes = callers.to_vec();
+        scopes.extend(&own_resources);
+        let resources = scopes[scopes.len() - 1];
+        let form_ctm = state.ctm;
 
         let decoded = pdf_objects::decode_stream(&original)?;
         let parsed = pdf_content::parse_content_stream(&decoded)?;
@@ -357,7 +362,7 @@ impl FormPass<'_> {
         let mut operations = parsed.operations.clone();
 
         self.drawing.push(form_ref);
-        let copies = self.redact_drawn_forms(&mut operations, resources, &xobjects, form_ctm)?;
+        let copies = self.redact_drawn_forms(&mut operations, &scopes, &xobjects, state.clone())?;
         self.drawing.pop();
 
         let glyphs = self
@@ -379,13 +384,13 @@ impl FormPass<'_> {
             self.plan.mode,
             warnings,
         )?;
-        let paths_removed = neutralize_vector_operations_with_ctm(
+        let paths_removed = neutralize_vector_operations(
             self.file,
-            resources,
+            &scopes,
             &mut operations,
             self.targets,
             self.page_transform,
-            form_ctm,
+            state,
             warnings,
         )?;
         // Refused rather than drawn as nothing: the samples would have to be
@@ -557,7 +562,12 @@ pub(crate) fn redact_page_forms(
         page_name: String::new(),
         draws_itself: Vec::new(),
     }
-    .redact_drawn_forms(operations, &page.resources, xobjects, Matrix::identity())?;
+    .redact_drawn_forms(
+        operations,
+        &[&page.resources],
+        xobjects,
+        PaintState::new(Matrix::identity()),
+    )?;
     report.form_xobjects_rewritten += copies.len();
     if !copies.is_empty() {
         page.resources = with_xobjects(file, &page.resources, copies).into();
@@ -572,6 +582,7 @@ mod tests {
 
     use super::{FormPass, MAX_FORM_REDACTION_DEPTH, unused_name};
     use crate::redact::ApplyReport;
+    use crate::vector::PaintState;
     use pdf_graphics::{Color, Matrix};
     use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, XrefForm};
     use pdf_targets::{NormalizedRedactionPlan, RedactionMode, UnsupportedImageFallback};
@@ -618,8 +629,8 @@ mod tests {
         }
         .redact_form(
             ObjectRef::new(1, 0),
-            Matrix::identity(),
-            &PdfDictionary::new(),
+            PaintState::new(Matrix::identity()),
+            &[&PdfDictionary::new()],
             &BTreeMap::new(),
         )
         .expect_err("over-depth Form content must never pass through");
