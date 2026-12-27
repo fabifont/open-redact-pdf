@@ -17,11 +17,11 @@
 #   RC13  any contact with a glyph's box removes the glyph. Closed: that is
 #         the default rule, and `lost_max` in thresholds.toml holds its cost
 #   RC14  dictionary keys are written without escaping
-# "oracle:" and "design:" entries are meant to stay.
+# None of them has an entry left. "oracle:" and "design:" entries are meant to
+# stay.
 #
-# Measured with poppler 26.12, Ghostscript 10.08 and qpdf. The fixtures and
-# the local document at the end with the fixes of RC1 to RC5, RC8, RC11 and
-# RC14 in.
+# Measured with poppler 26.12, Ghostscript 10.08 and qpdf, the fixtures and
+# the local document at the end.
 
 ["accents-over-letters.pdf"]
 cause = "design: an accent and the letter under it overlap, so a target on the accent alone takes both"

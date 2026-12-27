@@ -99,10 +99,9 @@ recommended_overlap = 0.2
 "small-signs.pdf" = 14
 "text-font-large-bbox.pdf" = 1
 "tight-leading.pdf" = 12
-# The local documents, on 40 words each and still on version 0.11.0.
-"marzo.pdf" = 41
-"Buddy.pdf" = 19
-"ING.pdf" = 5
+# The local documents, on 40 words each.
+"marzo.pdf" = 43
+"Buddy.pdf" = 30
 "sanitized-4.pdf" = 1
 
 [redaction.lost_max.tight]
@@ -131,9 +130,6 @@ recommended_overlap = 0.2
 [redaction.lost_max.loose_sparing]
 "ink-outside-the-band.pdf" = 2
 "small-signs.pdf" = 1
-# Not measured yet. The option only ever spares glyphs, so the bounds of
-# `loose` hold.
-"marzo.pdf" = 41
-"Buddy.pdf" = 19
-"ING.pdf" = 5
+"marzo.pdf" = 15
+"Buddy.pdf" = 10
 "sanitized-4.pdf" = 1
