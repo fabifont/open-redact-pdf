@@ -892,10 +892,10 @@ mod tests {
 
     #[test]
     fn glyph_overlap_and_navigation_options_parse_and_default() {
-        let json = r#"{"targets": [], "minGlyphOverlap": 0.25, "stripNavigation": true}"#;
+        let json = r#"{"targets": [], "minGlyphOverlap": 0.15, "stripNavigation": true}"#;
         let plan: RedactionPlan = serde_json::from_str(json).unwrap();
         let normalized = normalize_plan(plan, &[]).unwrap();
-        assert_eq!(normalized.min_glyph_overlap, 0.25);
+        assert_eq!(normalized.min_glyph_overlap, 0.15);
         assert!(normalized.strip_navigation);
 
         let plan: RedactionPlan = serde_json::from_str(r#"{"targets": []}"#).unwrap();
