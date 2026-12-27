@@ -67,7 +67,11 @@ fn content_that_does_not_balance_keeps_its_place_and_gets_its_mark() {
             .collect();
         let redacted = assert_redacted(&original, plan(targets, mode), "Harbor", &["Dock", "Nine"]);
         assert_eq!(redacted.report.text_glyphs_removed, 9 * 6);
-        assert!(redacted.report.warnings.is_empty());
+        // Page 7 draws a Form with stray Qs, which pdf.js let act on the page.
+        let warned = usize::from(mode == RedactionMode::Redact);
+        let warnings = &redacted.report.warnings;
+        assert_eq!(warnings.len(), warned, "{warnings:?}");
+        assert!(warnings.iter().all(|text| text.starts_with("page 7: ")));
     }
 }
 
@@ -121,30 +125,80 @@ fn no_form_can_undo_the_state_around_the_page_content() {
         .expect("applies");
     assert_eq!(report.form_xobjects_rewritten, 0);
     let saved = document.save().expect("saves");
-    let parsed = pdf_objects::parse_pdf(&saved).expect("parses");
-    let mut forms = 0;
-    for object in parsed.file.objects.values() {
-        let pdf_objects::PdfObject::Stream(stream) = object else {
-            continue;
-        };
-        if stream.dict.get("Subtype").and_then(|value| value.as_name()) != Some("Form") {
-            continue;
-        }
-        let data = pdf_objects::decode_stream(stream).expect("decodes");
-        let content = pdf_content::parse_content_stream(&data).expect("parses");
-        let count = |operator| {
-            let is_it = |operation: &&Operation| operation.operator == operator;
-            content.operations.iter().filter(is_it).count()
-        };
-        assert!(count("Q") <= count("q"), "a Form has a stray Q");
-        forms += 1;
-    }
-    assert_eq!(forms, 2);
+    assert_eq!(balanced_streams(&saved, "BBox"), 2);
     let after = PdfDocument::open(&saved).expect("opens").page_glyphs(7);
     let quads = |glyphs: Vec<open_redact_pdf::GlyphInfo>| -> Vec<_> {
         glyphs.into_iter().map(|glyph| glyph.quad).collect()
     };
     assert_eq!(quads(before), quads(after.expect("extracts")));
+}
+
+/// How many streams have `key`, after checking that each closes what it opens
+/// and no more. A Form and a tiling pattern have a `/BBox`.
+fn balanced_streams(saved: &[u8], key: &str) -> usize {
+    let parsed = pdf_objects::parse_pdf(saved).expect("parses");
+    let mut found = 0;
+    for object in parsed.file.objects.values() {
+        let pdf_objects::PdfObject::Stream(stream) = object else {
+            continue;
+        };
+        if !stream.dict.contains_key(key) {
+            continue;
+        }
+        let data = pdf_objects::decode_stream(stream).expect("decodes");
+        let content = pdf_content::parse_content_stream(&data).expect("parses");
+        let count = |operators: &[&str]| {
+            let is_one = |operation: &&Operation| operators.contains(&&*operation.operator);
+            content.operations.iter().filter(is_one).count()
+        };
+        assert!(count(&["Q"]) <= count(&["q"]), "a stream has a stray Q");
+        assert_eq!(
+            count(&["BMC", "BDC"]),
+            count(&["EMC"]),
+            "a stream leaves marked content open"
+        );
+        found += 1;
+    }
+    found
+}
+
+/// A layer that a Form, a soft mask or a pattern leaves open would hide the
+/// mark, and a `Q` too many in a soft mask keeps pdf.js from drawing the page
+/// at all. Five pages have six such streams, two of them on page 1.
+#[test]
+fn nothing_a_page_draws_reaches_the_mark() {
+    let original = fixture("unbalanced-drawn-streams.pdf");
+    let targets = |x| (0..5).map(move |page| rect(page, x, 200.0, 60.0, 14.4));
+    let on_the_word = assert_redacted(
+        &original,
+        plan(targets(91.5).collect(), RedactionMode::Redact),
+        "Harbor",
+        &["Dock", "Nine"],
+    );
+    assert_eq!(balanced_streams(&on_the_word.saved, "BBox"), 6);
+
+    // Targets that touch nothing: the streams are as they were but for this.
+    let mut document = PdfDocument::open(&original).expect("opens");
+    let report = document
+        .apply_redactions(plan(targets(300.0).collect(), RedactionMode::Redact))
+        .expect("applies");
+    assert_eq!(report.text_glyphs_removed, 0);
+    let saved = document.save().expect("saves");
+    assert_eq!(balanced_streams(&saved, "BBox"), 6);
+
+    // Other viewers can show these pages differently now, so the report says
+    // so, once a page. It has nothing to say where nothing is painted.
+    for report in [&on_the_word.report, &report] {
+        assert_eq!(report.warnings.len(), 5, "{:?}", report.warnings);
+        for (page, warning) in report.warnings.iter().enumerate() {
+            assert!(warning.starts_with(&format!("page {page}: ")), "{warning}");
+        }
+    }
+    let mut document = PdfDocument::open(&original).expect("opens");
+    let erased = document
+        .apply_redactions(plan(targets(91.5).collect(), RedactionMode::Erase))
+        .expect("applies");
+    assert!(erased.warnings.is_empty(), "{:?}", erased.warnings);
 }
 
 /// The mark begins when nothing the page opened is open any more: no saved

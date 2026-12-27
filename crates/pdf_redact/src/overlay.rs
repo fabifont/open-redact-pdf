@@ -1,7 +1,7 @@
 //! The mark painted over a redacted target, and its label.
 
 use crate::content::{
-    balance_drawn_forms, format_number, serialize_operations, wrapped_page_content,
+    balance_drawn_streams, format_number, serialize_operations, wrapped_page_content,
 };
 use crate::redact::{ApplyReport, OverlayLabelClip};
 use pdf_content::Operation;
@@ -341,7 +341,14 @@ pub(crate) fn compose_page_content(
             pages[page_index].resources = new_resources;
             page = pages[page_index].clone();
         }
-        balance_drawn_forms(file, operations, &page.resources)?;
+        if balance_drawn_streams(file, operations, &page.resources)? {
+            report.warnings.push(format!(
+                "page {page_index}: a Form, soft mask or pattern it draws closed or opened more \
+                 than its own content, and was corrected so that the mark is painted on its \
+                 target; some viewers, pdf.js among them, can now show other parts of the page \
+                 differently, on every page that uses it"
+            ));
+        }
         let mut content_bytes = wrapped_page_content(operations);
         // The wrap restores the initial graphics state (identity
         // CTM, no clip), so the overlay can draw in mediabox space

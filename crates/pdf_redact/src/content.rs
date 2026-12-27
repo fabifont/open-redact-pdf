@@ -96,6 +96,10 @@ struct BalancedContent {
     bytes: Vec<u8>,
     /// Some `Q` had no `q` and was left out.
     dropped_restore: bool,
+    /// Some marked content was still open at the end.
+    closed_mark: bool,
+    /// Some of it belongs to a layer.
+    closed_layer: bool,
 }
 
 /// `operations` as a stream that neither closes what it did not open nor
@@ -109,7 +113,8 @@ struct BalancedContent {
 /// the mark, and each saved state.
 fn balanced_content(operations: &[Operation]) -> BalancedContent {
     let mut saves = 0usize;
-    let mut marks = 0usize;
+    // Whether each open marked content belongs to a layer.
+    let mut marks = Vec::new();
     let mut in_text = false;
     let mut in_path = false;
     let mut dropped_restore = false;
@@ -124,8 +129,13 @@ fn balanced_content(operations: &[Operation]) -> BalancedContent {
             "Q" => saves -= 1,
             "BT" => in_text = true,
             "ET" => in_text = false,
-            "BMC" | "BDC" => marks += 1,
-            "EMC" => marks = marks.saturating_sub(1),
+            "BMC" | "BDC" => {
+                let tag = operation.operands.first().and_then(PdfValue::as_name);
+                marks.push(tag == Some("OC"));
+            }
+            "EMC" => {
+                marks.pop();
+            }
             "m" | "l" | "c" | "v" | "y" | "h" | "re" => in_path = true,
             operator if PaintOperator::from_operator(operator).is_some() => in_path = false,
             _ => {}
@@ -138,82 +148,135 @@ fn balanced_content(operations: &[Operation]) -> BalancedContent {
     if in_text {
         bytes.extend_from_slice(b"ET\n");
     }
-    bytes.extend_from_slice(&b"EMC\n".repeat(marks));
+    bytes.extend_from_slice(&b"EMC\n".repeat(marks.len()));
     bytes.extend_from_slice(&b"Q\n".repeat(saves));
     BalancedContent {
         bytes,
         dropped_restore,
+        closed_mark: !marks.is_empty(),
+        closed_layer: marks.contains(&true),
     }
 }
 
-/// Takes each `Q` without a `q` out of the Forms that `operations` draw,
-/// nested ones included.
+/// How deep the streams a page draws may be nested. Extraction refuses
+/// nested Forms long before.
+const MAX_DRAWN_STREAM_DEPTH: usize = 32;
+
+/// Balances the streams that `operations` draw, nested ones included: Forms,
+/// the groups of soft masks, and tiling patterns. Returns whether a viewer
+/// can draw the page in another way than before because of it.
 ///
-/// Extraction, poppler and Ghostscript give every Form a save stack of its
-/// own, where such a `Q` does nothing. In pdf.js it restores what the page
-/// saved, so it would undo the `q` around the page content and put the mark,
-/// and all that follows the Form, in another place.
-pub(crate) fn balance_drawn_forms(
+/// Extraction and poppler give each of them a state of its own, so a fault
+/// in it stays there. Others let it reach the page. In pdf.js a `Q` without
+/// a `q` restores what the page saved, which undoes the `q` around the page
+/// content and puts the mark in another place, or stops the page from being
+/// drawn at all when it is in a soft mask. In pdf.js and Ghostscript marked
+/// content left open goes on after the stream, and a hidden layer hides the
+/// mark. An `EMC` in the page would come too late: pdf.js skips the end of a
+/// Form or group while a layer hides it, and with it the `Q` that belongs
+/// there.
+pub(crate) fn balance_drawn_streams(
     file: &mut PdfFile,
     operations: &[Operation],
     resources: &PdfDictionary,
-) -> PdfResult<()> {
+) -> PdfResult<bool> {
     let mut balanced = BTreeMap::new();
-    collect_unbalanced_forms(file, operations, &mut vec![resources], &mut balanced)?;
-    for (form_ref, bytes) in balanced {
-        let (Some(bytes), PdfObject::Stream(stream)) = (bytes, file.get_object_mut(form_ref)?)
+    collect_unbalanced_streams(file, operations, &mut vec![resources], &mut balanced, 0)?;
+    let mut may_look_different = false;
+    for (stream_ref, content) in balanced {
+        let (Some(content), PdfObject::Stream(stream)) =
+            (content, file.get_object_mut(stream_ref)?)
         else {
             continue;
         };
+        may_look_different |= content.dropped_restore || content.closed_layer;
         stream.dict.remove("Length");
         stream.dict.remove("DecodeParms");
-        set_flate_data(stream, bytes);
+        set_flate_data(stream, content.bytes);
+    }
+    Ok(may_look_different)
+}
+
+/// Fills `visited` with every stream drawn, and its new content where it
+/// needs one. `scopes` holds the resources in reach, the innermost last.
+fn collect_unbalanced_streams<'a>(
+    file: &'a PdfFile,
+    operations: &[Operation],
+    scopes: &mut Vec<&'a PdfDictionary>,
+    visited: &mut BTreeMap<ObjectRef, Option<BalancedContent>>,
+    depth: usize,
+) -> PdfResult<()> {
+    if depth > MAX_DRAWN_STREAM_DEPTH {
+        return Err(PdfError::Unsupported(format!(
+            "Forms, soft masks and patterns nested more than {MAX_DRAWN_STREAM_DEPTH} deep are \
+             not supported on redacted pages"
+        )));
+    }
+    for operation in operations {
+        let Some(stream_ref) = drawn_stream(file, operation, scopes) else {
+            continue;
+        };
+        if visited.contains_key(&stream_ref) {
+            continue;
+        }
+        visited.insert(stream_ref, None);
+        let Ok(PdfObject::Stream(stream)) = file.get_object(stream_ref) else {
+            continue;
+        };
+        // Extraction has read every Form the page draws and refused what it
+        // cannot read. Nothing has read a mask or a pattern: one that is
+        // broken is no reason to refuse the page.
+        let Ok(content) = decode_stream(stream).and_then(|data| parse_content_stream(&data)) else {
+            continue;
+        };
+        let own = stream.dict.get("Resources");
+        let own = own.and_then(|value| file.resolve_dict(value).ok());
+        scopes.extend(own);
+        collect_unbalanced_streams(file, &content.operations, scopes, visited, depth + 1)?;
+        if own.is_some() {
+            scopes.pop();
+        }
+        let content = balanced_content(&content.operations);
+        if content.dropped_restore || content.closed_mark {
+            visited.insert(stream_ref, Some(content));
+        }
     }
     Ok(())
 }
 
-/// Fills `visited` with every Form drawn, and its new content where it needs
-/// one. `scopes` holds the resources in reach, the innermost last.
-fn collect_unbalanced_forms<'a>(
-    file: &'a PdfFile,
-    operations: &[Operation],
-    scopes: &mut Vec<&'a PdfDictionary>,
-    visited: &mut BTreeMap<ObjectRef, Option<Vec<u8>>>,
-) -> PdfResult<()> {
-    for operation in operations.iter().filter(|entry| entry.operator == "Do") {
-        let name = operand_name(operation, 0)?;
-        let drawn = scopes.iter().rev().find_map(|resources| {
-            let xobjects = file.resolve_dict(resources.get("XObject")?).ok()?;
-            xobjects.get(name)
-        });
-        let Some(PdfValue::Reference(form_ref)) = drawn else {
-            continue;
-        };
-        if visited.contains_key(form_ref) {
-            continue;
-        }
-        visited.insert(*form_ref, None);
-        let Ok(PdfObject::Stream(stream)) = file.get_object(*form_ref) else {
-            continue;
-        };
-        let subtype = stream.dict.get("Subtype").map(|value| file.resolve(value));
-        if !matches!(subtype, Some(Ok(value)) if value.as_name() == Some("Form")) {
-            continue;
-        }
-        let content = parse_content_stream(&decode_stream(stream)?)?.operations;
-        let own = stream.dict.get("Resources");
-        let own = own.and_then(|value| file.resolve_dict(value).ok());
-        scopes.extend(own);
-        collect_unbalanced_forms(file, &content, scopes, visited)?;
-        if own.is_some() {
-            scopes.pop();
-        }
-        let content = balanced_content(&content);
-        if content.dropped_restore {
-            visited.insert(*form_ref, Some(content.bytes));
-        }
-    }
-    Ok(())
+/// The content stream that `operation` draws: a Form, the group of the soft
+/// mask it sets, or the tiling pattern it selects.
+fn drawn_stream(
+    file: &PdfFile,
+    operation: &Operation,
+    scopes: &[&PdfDictionary],
+) -> Option<ObjectRef> {
+    let category = match operation.operator.as_str() {
+        "Do" => "XObject",
+        "gs" => "ExtGState",
+        "scn" | "SCN" => "Pattern",
+        _ => return None,
+    };
+    let name = operation.operands.last()?.as_name()?;
+    let named = scopes.iter().rev().find_map(|resources| {
+        let entries = file.resolve_dict(resources.get(category)?).ok()?;
+        entries.get(name)
+    })?;
+    let drawn = if category == "ExtGState" {
+        let mask = file.resolve_dict(named).ok()?.get("SMask")?;
+        file.resolve_dict(mask).ok()?.get("G")?
+    } else {
+        named
+    };
+    let PdfValue::Reference(stream_ref) = drawn else {
+        return None;
+    };
+    let Ok(PdfObject::Stream(stream)) = file.get_object(*stream_ref) else {
+        return None;
+    };
+    let subtype = stream.dict.get("Subtype");
+    let subtype = subtype.and_then(|value| file.resolve(value).ok()?.as_name());
+    (category != "XObject" || subtype == Some("Form")).then_some(*stream_ref)
 }
 
 /// Makes `bytes` the data of `stream`, compressed so that the saved file

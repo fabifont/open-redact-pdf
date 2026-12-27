@@ -232,9 +232,11 @@ The wrap only holds if the content cannot reach it, so `wrapped_page_content` ba
 
 - A `Q` without a `q` is left out. Renderers ignore it (it is not legal, §8.4.2), but inside the wrap it would restore the state the page began with, and the text after it would lose its font and matrix.
 - At the end of the content it closes what is still open: a path without a paint operator (`n`), a text object (`ET`), marked content (`EMC`, because its layer could hide the mark) and each saved state (`Q`).
-- `balance_drawn_forms` takes the stray `Q`s out of the Forms the page draws, in place and also where no target touches them. Extraction, poppler and Ghostscript give a Form its own save stack, so nothing changes there. pdf.js lets such a `Q` restore what the *page* saved, which would undo the wrap. The saved page then looks in pdf.js as it does in the others, which can differ from how pdf.js drew the original.
+- `balance_drawn_streams` does the same to what the page draws: Forms, the groups of soft masks, and tiling patterns, nested ones included. It changes them in place, also where no target touches them. Extraction and poppler give each of them a state of its own, so nothing changes there, but other viewers let a fault in one reach the page. pdf.js lets a stray `Q` restore what the *page* saved, which would undo the wrap, and in a soft mask it then fails to draw the page. In pdf.js and Ghostscript marked content left open goes on after the stream, so a hidden layer would hide the mark. An `EMC` before the mark is not enough for that: pdf.js skips the end of a Form or group while a layer hides it, and the save that belongs to it is never undone.
 
-In `Erase` and `Strip` mode nothing is painted after the content. It is neither wrapped nor balanced, and Forms stay as they are.
+The saved page then looks in every viewer as it does in poppler and as extraction reads it. pdf.js or Ghostscript may have drawn the original differently, for example without the text after a Form that left a hidden layer open. `ApplyReport.warnings` therefore names the page when a stray `Q` was taken out of such a stream or a layer (`/OC`) closed in it. A stream shared with a page that has no target changes there too. More than 32 of these streams nested in each other are refused.
+
+In `Erase` and `Strip` mode nothing is painted after the content. It is neither wrapped nor balanced, and what the page draws stays as it is.
 
 Steps:
 

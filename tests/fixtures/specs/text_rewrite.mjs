@@ -29,7 +29,7 @@ const helvetica = {
   },
 };
 
-function form(id, data, BBox = [0, 0, 400, 300]) {
+function form(id, data, BBox = [0, 0, 400, 300], more = {}) {
   return {
     id,
     stream: {
@@ -38,6 +38,7 @@ function form(id, data, BBox = [0, 0, 400, 300]) {
         Subtype: "/Form",
         BBox,
         Resources: { Font: { F1: ref(3) } },
+        ...more,
       },
       data,
     },
@@ -45,12 +46,16 @@ function form(id, data, BBox = [0, 0, 400, 300]) {
 }
 
 export default function ({ writeFixture }) {
-  // One page per content stream. Object 3 is the font, /F1, and `xobjects`
-  // maps a page index to the Forms that page names.
-  const pages = (name, contents, { xobjects = {}, objects = [] } = {}) =>
+  // One page per content stream. Object 3 is the font, /F1. `xobjects` maps a
+  // page index to the Forms that page names, `resources` to anything else.
+  const pages = (
+    name,
+    contents,
+    { xobjects = {}, resources = {}, catalog = {}, objects = [] } = {},
+  ) =>
     writeFixture(name, {
       objects: [
-        { id: 1, value: { Type: "/Catalog", Pages: ref(2) } },
+        { id: 1, value: { Type: "/Catalog", Pages: ref(2), ...catalog } },
         {
           id: 2,
           value: {
@@ -72,6 +77,7 @@ export default function ({ writeFixture }) {
               Resources: {
                 Font: { F1: ref(3) },
                 ...(xobjects[index] && { XObject: xobjects[index] }),
+                ...resources[index],
               },
             },
           },
@@ -112,6 +118,68 @@ export default function ({ writeFixture }) {
       objects: [
         form(10, `Q\nBT\n/F1 20 Tf\n${line}ET\nQ\n`, [0, 150, 400, 300]),
         form(11, `BT\n/F1 20 Tf\n${line}ET\nq\n0 0 60 60 re\nW n\n5 0 0 5 0 0 cm\n`),
+      ],
+    },
+  );
+
+  // What a page draws can be unbalanced too, and pdf.js and Ghostscript let
+  // it reach the page: a layer that is not closed hides the mark, and a Q
+  // too many undoes a state of the page. The layer, /Layer, is off: its
+  // membership shows it only while object 20 is off, and that one is on.
+  // The text is where it is above, and nothing follows the fault.
+  const layer = { Properties: { Layer: ref(21) } };
+  const group = { Group: { S: "/Transparency", CS: "/DeviceGray" } };
+  const word = `0.5 0 0 0.5 0 0 cm\nBT\n/F1 40 Tf\n80 400 Td\n(Dock Harbor Nine) Tj\nET\n`;
+  const opens = "/OC /Layer BDC\n0 0 9 9 re\nf\n";
+  const mask = (G) => ({ ExtGState: { Mask: { SMask: { S: "/Luminosity", G } } } });
+  const square = "620 40 40 40 re\nf\n";
+  pages(
+    "unbalanced-drawn-streams.pdf",
+    [
+      // 0: a Form that leaves the layer open.
+      `${word}/Hides Do\n`,
+      // 1: a transparency group that does, inside another Form.
+      `${word}/Outer Do\n`,
+      // 2: the group of a soft mask that does.
+      `${word}/Mask gs\n${square}`,
+      // 3: a tiling pattern that does.
+      `${word}/Pattern cs\n/Tile scn\n${square}`,
+      // 4: the group of a soft mask with two Q too many.
+      `${word}q\n/Mask gs\n${square}Q\n`,
+    ],
+    {
+      catalog: { OCProperties: { OCGs: [ref(20)], D: {} } },
+      xobjects: { 0: { Hides: ref(10) }, 1: { Outer: ref(11) } },
+      resources: {
+        2: mask(ref(13)),
+        3: { Pattern: { Tile: ref(14) } },
+        4: mask(ref(15)),
+      },
+      objects: [
+        form(10, opens, [0, 0, 9, 9], { Resources: layer }),
+        form(11, "/Inner Do\n", [0, 0, 9, 9], {
+          Resources: { XObject: { Inner: ref(12) } },
+        }),
+        form(12, opens, [0, 0, 9, 9], { Resources: layer, ...group }),
+        form(13, opens, [0, 0, 9, 9], { Resources: layer, ...group }),
+        {
+          id: 14,
+          stream: {
+            dict: {
+              PatternType: 1,
+              PaintType: 1,
+              TilingType: 1,
+              BBox: [0, 0, 9, 9],
+              XStep: 9,
+              YStep: 9,
+              Resources: layer,
+            },
+            data: opens,
+          },
+        },
+        form(15, "Q\n1 g\n0 0 800 600 re\nf\nQ\n", [0, 0, 800, 600], group),
+        { id: 20, value: { Type: "/OCG", Name: "(Layer)" } },
+        { id: 21, value: { Type: "/OCMD", OCGs: ref(20), P: "/AllOff" } },
       ],
     },
   );
