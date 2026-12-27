@@ -152,3 +152,7 @@ cause = "design: text of size 0 has no box, so what search returns is no target;
 tight = { refused = 1 }
 loose = { text_gs = 1 }
 search = { refused = 1, search_off = 1 }
+
+["Buddy.pdf"]
+cause = "design: figures on a page without a target are described with a word that is redacted elsewhere, and the report warns"
+every = { bytes = 1 }
