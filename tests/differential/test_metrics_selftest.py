@@ -43,6 +43,11 @@ def test_normalize_applies_nfkc():
     assert metrics.normalize("ﬁne") == "fine"
 
 
+def test_normalize_reads_a_dotless_i_under_an_accent_as_the_letter():
+    assert metrics.normalize("Mar\u0131\u0301a") == "Mar\u00eda"
+    assert metrics.normalize("\u0131") == "\u0131"
+
+
 def test_fold_query_collapses_whitespace_and_lowercases():
     assert metrics.fold_query("  Ciao\n\tMONDO  ") == "ciao mondo"
 

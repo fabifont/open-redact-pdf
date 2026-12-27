@@ -107,9 +107,22 @@ Two things the option is not:
 - **It is defined over `char::is_alphanumeric`, not over the regex crate's `\b`.** The two disagree on `_`, which `\b` counts as a word character and `is_alphanumeric` does not, so `_secret_` *is* bounded under `word_boundary` and is *not* under `\b`. Pick one; combining them on underscored text will disagree.
 - **It is meaningful only for space-separated scripts.** The boundary test asks for a non-alphanumeric neighbour, and CJK ideographs are alphanumeric, so a query inside a run of unspaced CJK text is glued on both sides and yields zero matches. The supported `UniGB-UCS2-H`, `UniKS-UCS2-H`, `UniJIS-UTF16-H`, and `UniCNS-UTF16-H` CMaps make that reachable on real documents. Leave the option off for those scripts.
 
+### What a literal search matches
+
+A literal query is matched by what a reader sees:
+
+- Upper and lower case are equal, and any run of spaces and line breaks is one space.
+- A ligature is its letters: `office` finds a page that draws `ﬃ`. A glyph can only be removed whole, so a match on part of a ligature covers all of it.
+- An accented letter is the same whether the page draws one character or a letter and an accent. Accents count: `Muller` does not find `Müller`.
+- Straight and typographic quotes are equal, and so are hyphens, dashes and the minus sign.
+- Letter-spaced words are words. Where a gap can be letter spacing or a space, both match, and a literal query decides on each gap by itself.
+- A hyphen at the end of a line matches as part of the text and as a mark of the line break.
+
+Search cannot promise to find every place a name is shown: a scan, outlined or invisible text, a font with a wrong character map or another spelling is missed. Look at the page after a search-driven redaction.
+
 ### Regex search constraints
 
-`search_regex` takes Rust `regex` crate syntax, not JavaScript's, and runs it against a **case-preserving** index: the page's own text with line breaks and whitespace runs collapsed to single spaces and hyphenation joins applied, with nothing folded. `[A-Z]` therefore matches the capitals the page draws, and `(?i)` is how case-insensitive matching is asked for. This is the one place the two searches differ: a literal query still matches case-insensitively.
+`search_regex` takes Rust `regex` crate syntax, not JavaScript's, and runs it against the page's own text in its own case, with line breaks and whitespace runs collapsed to single spaces and hyphenation joins applied. It also runs over the same text in plain spelling (ligatures as letters, accented letters as one character, every quote as `'` or `"`, every dash as `-`, an ellipsis as three stops), and a match in either counts. The pattern itself is not rewritten, so write it in plain spelling: one that spells `’` finds only that. `[A-Z]` therefore matches the capitals the page draws, and `(?i)` is how case-insensitive matching is asked for. This is the one place the two searches differ: a literal query still matches case-insensitively.
 
 What the haystack cannot contain:
 

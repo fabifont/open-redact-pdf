@@ -298,6 +298,21 @@ type SignatureKind =
 - `"placeholder"`: a signing-in-progress reservation. The value is present but covers nothing, so nothing is protected. This is an affirmative shape and never a fallthrough for "not signed": it requires a signature blob that is absent or all-zero, so a real one is never labelled a placeholder.
 - `"unsigned"`: a signature field carrying no value.
 
+### What `searchText` matches
+
+A literal query is matched by what a reader sees:
+
+- Upper and lower case are equal, and any run of spaces and line breaks is one space.
+- A ligature is its letters: `office` finds a page that draws `ﬃ`. A glyph can only be removed whole, so a match on part of a ligature covers all of it.
+- An accented letter is the same whether the page draws one character or a letter and an accent. Accents count: `Muller` does not find `Müller`.
+- Straight and typographic quotes are equal, and so are hyphens, dashes and the minus sign.
+- Letter-spaced words are words. Where a gap can be letter spacing or a space, both match, and a literal query decides on each gap by itself.
+- A hyphen at the end of a line matches as part of the text and as a mark of the line break.
+
+Search cannot promise to find every place a name is shown: a scan, outlined or invisible text, a font with a wrong character map or another spelling is missed. Look at the page after a search-driven redaction.
+
+`searchRegex` keeps the page's case and runs over the page both as it is and in plain spelling (letters for ligatures, `'` and `"` for quotes, `-` for dashes, `...` for an ellipsis). Write patterns in plain spelling.
+
 ### `SearchOptions`
 
 Accepted by `searchText` and `searchRegex`. Every field is optional; an omitted object means the defaults.
@@ -327,7 +342,7 @@ type TextMatch = {
 }
 ```
 
-One quad per run of matched glyphs on a visual line, tight in that line's own writing direction, so a match on a rotated or diagonal line is a rotated quad and not an axis-aligned box around it. The four points are always a parallelogram walked with the first edge along the writing direction, which is what lets them be passed straight to a `quadGroup` target and stamped with a label in the line's orientation. Quads are ordered top-to-bottom, then along the baseline.
+One quad per run of matched glyphs on a visual line, tight in that line's own writing direction, so a match on a rotated or diagonal line is a rotated quad and not an axis-aligned box around it. On slanted text the quad leans with the letters. The four points are always a parallelogram walked with the first edge along the writing direction, which is what lets them be passed straight to a `quadGroup` target and stamped with a label in the line's orientation. Quads are ordered top-to-bottom, then along the baseline.
 
 `text` is the page's own characters in the page's own case, but not a raw slice of `PageText.text`: the marks the joining pass skipped are absent, whitespace runs are collapsed to a single space, and the result is trimmed. A caller reads back `Overflow` and `Cantabile Andante` where the page prints `Over-` / `flow` and `Cantabile -` / `Andante`. The field never carries a newline, so it renders inline safely. Both search functions populate it the same way, so a regex match's `text` is likewise collapsed and can be shorter than the span its quads cover.
 

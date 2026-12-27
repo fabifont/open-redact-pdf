@@ -22,6 +22,10 @@
 # the local document at the end with the fixes of RC1 to RC5, RC8, RC11 and
 # RC14 in.
 
+["accents-over-letters.pdf"]
+cause = "design: an accent and the letter under it overlap, so a target on the accent alone takes both"
+unread = { lost = 1 }
+
 ["cff-truncated-program.pdf"]
 cause = "oracle: the font program is cut short on purpose and poppler reads other letters"
 search = { search_none = 1 }
@@ -42,10 +46,6 @@ tight = { lost = 9 }
 loose = { lost = 9 }
 search = { ink_left = 5, lost = 2, search_off = 8, text = 1 }
 
-["encoding-differences.pdf"]
-cause = "RC12"
-search = { search_none = 1 }
-
 ["hyphen-join.pdf"]
 cause = "design: search joins a word across a soft hyphen that poppler prints"
 search = { search_none = 1 }
@@ -65,6 +65,17 @@ pair = { lost = 2 }
 search = { lost = 2 }
 every = { lost = 1 }
 
+["letter-spacing-rotate-270.pdf"]
+cause = "oracle: poppler reads the L and E of a spaced VALE as one word when the A before them is gone; unread is the accent, as in accents-over-letters"
+tight = { lost = 2 }
+loose = { lost = 2 }
+search = { lost = 2 }
+unread = { lost = 1 }
+
+["letter-spacing-rotate-90.pdf"]
+cause = "design: an accent and the letter under it overlap, so a target on the accent alone takes both"
+unread = { lost = 1 }
+
 ["navigation-text.pdf"]
 cause = "design: without stripNavigation links keep the name of their destination, and the apply warns; search asks for it"
 tight = { bytes = 1 }
@@ -77,6 +88,11 @@ tight = { graphics = 4 }
 loose = { graphics = 4 }
 pair = { graphics = 2 }
 search = { graphics = 4 }
+
+["slanted-font-matrix.pdf"]
+cause = "oracle: poppler gives leaning letters an upright box over their feet, which overlaps the neighbours when it is loose and ends elsewhere than the leaning box of search"
+loose = { lost = 4 }
+search = { search_off = 6 }
 
 ["slanted-lines.pdf"]
 cause = "oracle: poppler cuts 45-degree text into upright boxes that overlap their neighbours"

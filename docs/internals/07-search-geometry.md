@@ -18,7 +18,7 @@ Groups visible glyphs into lines with a greedy pass expressed in each line's own
 2. Pre-sort all glyphs by perpendicular coordinate descending, then by along-baseline start ascending, both measured in that glyph's own direction. Deriving both keys from a single glyph keeps the comparator a total order even on a page that mixes writing directions. For horizontal text the keys are exactly `center_y` and `bbox.x`, so nothing about upright documents changed.
 3. Walk the sorted list. For each glyph, scan existing lines in order. A glyph joins a line if all three conditions hold:
    - **Same writing axis.** The dot product of the two unit direction vectors exceeds `0.999`, which admits directions within about 2.6 degrees of each other. A glyph rotated away from the line, or running backwards along the same axis, starts a line of its own.
-   - **Perpendicular anchor check.** `|glyph_perp − line.anchor_perp| + 1e-6 < height_ref × 0.10`, where `anchor_perp` is the perpendicular coordinate of the first glyph placed on the line (fixed; never updated) and `height_ref` is the maximum `bbox.height` seen on the line so far, or the candidate glyph's height, whichever is larger. The anchor is fixed so the membership window cannot drift as glyphs accumulate.
+   - **Perpendicular anchor check.** `|glyph_perp − line.anchor_perp| + 1e-6 < height_ref × 0.10`, where `anchor_perp` is the perpendicular coordinate of the first glyph placed on the line (fixed; never updated) and `height_ref` is the maximum glyph height across the line seen on the line so far, or the candidate glyph's height, whichever is larger. The anchor is fixed so the membership window cannot drift as glyphs accumulate.
    - **Restart guard.** The glyph's along-baseline start is at most `1pt` behind the last-placed glyph's. This prevents a left-margin glyph from a lower row from joining a higher row once it passes the earlier row's watermark. It applies *only* to a glyph that is measurably off the line's anchor, more than `SAME_ROW_PERP_EPSILON = 1e-6` away. The guard reads the feeder order as if it were the along-baseline order, and that only holds between glyphs the feeder could actually order: on an off-axis line the projections mix x and y and every glyph agrees with the anchor to within floating-point residue, so the feeder order there is residue, not position. Applying the guard to those glyphs shredded angled lines into one cluster per glyph.
 4. If no existing line accepts the glyph, a new line opens with that glyph as its anchor and its direction.
 
@@ -31,41 +31,77 @@ After grouping:
 1. Sort each line's glyphs by along-baseline start ascending, measured in the line's own direction.
 2. Pick one common frame for the whole page with `dominant_line_direction`: bucket the line directions with the same `0.999` tolerance and take the bucket carrying the most glyphs *in total*. Weighing by total glyphs rather than by the longest single line matters because a rotated watermark or a vertical margin stamp is routinely longer than any one body line while being a small fraction of the page; letting it pick the frame ranks every body line by its centre x instead of its y, so the page reads in order of line width. A page with no glyphs, and any page written entirely upright, yields the page's own axes.
 3. Sort lines by their average perpendicular coordinate *in that frame*, descending. Measuring in one frame is what makes lines on different axes comparable at all: a line's own perpendicular coordinate is a y for upright text and a signed x for a quarter-turn run.
-4. Walk consecutive glyphs within each line. If the gap between the previous glyph's along-baseline end and this glyph's along-baseline start exceeds `min(prev_height, curr_height).max(1.0) × WORD_GAP_HEIGHT_RATIO`, insert a synthetic space character. `WORD_GAP_HEIGHT_RATIO` is `0.12`, measured against poppler on a real-document corpus: the usable plateau runs from 0.08 to 0.18, with words joining above 0.20.
+4. Walk consecutive glyphs within each line. If the gap between the place where the pen was left (the glyph's end plus its `trailing_gap`, so `Tc` and `Tw` are not a gap) and the next glyph's start exceeds `min(prev_height, curr_height).max(1.0) × WORD_GAP_HEIGHT_RATIO`, insert a synthetic space character. `WORD_GAP_HEIGHT_RATIO` is `0.12`, measured against poppler on a real-document corpus: the usable plateau runs from 0.08 to 0.18, with words joining above 0.20. Letter spacing is the exception, see below.
 5. Insert a newline character between consecutive lines.
+
+### Letter spacing (`word_gaps`)
+
+A producer can space letters by moving the pen itself, as Chromium does for CSS `letter-spacing`. Then nearly every gap is wider than the threshold and `Nora` would read `N o r a`. `spaced_runs` finds the runs of neighbouring gaps that can be such text, and `word_gaps` judges each run by its own measures. All are in glyph heights (0.8 em), and the height is taken across the line, so a quarter turn reads like upright text.
+
+- **Kerned pairs stay in the run.** `VA` or `To` in text spaced by 0.1 em can be as close as in ordinary text. A gap under the threshold belongs to the run when kerning (at most 0.2) can have made it of the gap beside it.
+- **The regular gap** is the one a third of the way up the sorted gaps of the run. A gap up to 0.2 wider is letter spacing. So is one whose distance of starts or of centres is regular, because a form with one box for each character has equal pitches and not equal gaps. A word starts where the pen moved further. If the run draws space glyphs between its words, it has to move 0.4 further.
+- **Ordinary words with narrow spaces** are no letter-spaced text: when more gaps are far under the wide ones than there are wide ones, the run is not tracked.
+- Gaps wider than one glyph height, and the signs of a formula, still show a space.
+
+Character spacing (`Tc`) is not a gap, with one exception. Ghostscript writes a word space as the `Tc` of a string of two glyphs and takes it back before the next one. So character spacing wider than 0.2 is a space when at most one of the pairs next to it shows a similar gap. The space glyph in `AVA TAR`, whose room `Tc` and `Tw` take back, is kept in the text and marked as doubtful.
+
+`1 2 3` set as three words has the same geometry as `123` letter-spaced, so the answer can be wrong either way. `maybe_space` marks every gap for which that is so, among them every gap of up to 0.2 em, and search tries both readings of each, see §3. Extraction has to choose, and shows letter spacing as nothing.
+
+### Accents (`attach_accents`)
+
+TeX draws `é` as an acute accent, a move back and an `e`; other producers draw a combining mark after the letter. A spacing or combining accent whose centre lies over a letter at most two glyphs away in drawing order is taken off the line, so that one raised over a capital does not make a line of its own, and comes out as the combining mark right after its letter: `e` + U+0301. A dotless `ı` under an accent reads as `i`. The accent keeps its own glyph, so a match over the letter covers both.
 
 ### Output
 
-`build_visual_display` returns a pair:
+`build_visual_display` returns, besides the line arrays:
 
 - `display_chars: Vec<char>` — the visually ordered character sequence including synthetic spaces and newlines.
 - `display_to_glyph: Vec<Option<usize>>` — parallel index array mapping each display position to the originating glyph index (or `None` for synthetic characters).
+- `maybe_space: Vec<bool>` — parallel flags for the gaps that can be letter spacing or a space: on a space, synthetic or drawn, that may be none, and on another character that may have a space after it.
 
-Both are stored on `ExtractedPageText`, along with `text` (the same characters as a `String`) and the item byte ranges resolved from them.
+All are stored on `ExtractedPageText`, along with `text` (the same characters as a `String`) and the item byte ranges resolved from them.
 
 ## 3. Search normalization (`build_search_index`)
 
 The normalized index folds the page's stored `display_chars` into the form queries are matched against. The display artefacts themselves are not rebuilt here:
 
 1. Build the join mask (below) and skip every character it marks.
-2. Collapse all runs of whitespace (spaces and newlines) to a single space character. A skipped character leaves the "previous was whitespace" state exactly as it found it, which is what makes the elision rule work without a rule of its own.
-3. Lowercase every character using `char::to_lowercase()`, which handles multi-character Unicode foldings (the German "ß" lowercases to "ss"), **but only when `fold_case` is set**.
-4. Build `normalized_to_display`: a mapping from byte positions in the normalized text to character positions in the display string.
+2. Collapse all runs of whitespace (spaces and newlines) to a single space character. A skipped character leaves the whitespace state exactly as it found it, which is what makes the elision rule work without a rule of its own.
+3. Write each character in plain spelling (`PlainText`, below).
+4. Lowercase it using `char::to_lowercase()`, which handles multi-character foldings (`İ` lowercases to two characters), **but only when `fold_case` is set**.
+5. Build `normalized_to_display`: for each byte of the normalized text, the half-open range of display characters it came from. It is a range because an accented letter comes from two of them.
 
-### Two indexes, one builder
+### Plain spelling
 
-`build_search_index(page, fold_case)` produces two different indexes from the same page, and `fold_case` is the *only* difference between them. The join mask, the whitespace collapsing, the one-entry-per-UTF-8-byte alignment of `normalized_to_display`, and the display arrays behind all of it are identical either way.
+A query is typed on a keyboard and a page is set by a typesetter. The page and a literal query go through the same steps, so what is equal to a reader is equal in the index:
 
-| Index | Built by | Used by | Why |
-|---|---|---|---|
-| Lowercased | `fold_case = true` | `search_page_text_with_options` | Literal search promises case-insensitive matching, so both sides fold. |
-| Case-preserving | `fold_case = false` | `search_page_regex` | A pattern spells its own case. On a folded haystack `[A-Z]` could never match anything, which is a silent wrong answer rather than an error, and `(?i)` would be meaningless. |
+- A ligature is its letters (`ﬁ`, `ﬂ`, `ﬀ`, `ﬃ`, `ﬄ`, `ﬅ`, `ﬆ`, `ĳ`), and `…` is three stops. All letters of a ligature map to its one glyph, so a match on `lower` in `ﬂower` takes the whole ligature: a glyph can only go whole.
+- A letter and its combining mark are the composed letter, from a table of Latin-1, Latin Extended-A and Vietnamese (`COMPOSED`). A pair outside the table stays two characters, on both sides.
+- Curly quotes, primes, the acute and the grave are `'` or `"`. Hyphens, dashes and the minus sign are `-`. The micro sign is the Greek mu, the increment sign the Greek delta.
+- Soft hyphens, joiners and direction marks are nothing.
 
-The two do not share offsets and never may. Case folding can change a character's byte length (`İ` folds to two chars), so an offset carried from one index into the other lands in the wrong place. Each search resolves its own offsets through its own `normalized_to_display` before anything leaves the function.
+Accents are not folded: `Muller` does not find `Müller`. This is not NFKC, whose tables would not fit the bundle budget.
+
+### Readings
+
+Some things the page leaves open, and a match missed is text left on the page. So a search builds an index for each `Reading` that gives another text, at most three for a literal query and seven for a pattern, and reports the union of what it finds:
+
+| Question | Readings |
+|---|---|
+| Is a gap marked `maybe_space` a space? | A literal query decides on each gap by itself (`Gaps::Either`). A pattern runs over three texts: every gap a space, none, and each as extraction shows it |
+| What does a code without a character stand for? | nothing, or a space. Only one that stands alone or takes no room; several in a row are text the font does not let us read, and no match crosses them |
+| Does a hyphen at a line end belong to the text (`Jean-` / `Pierre`) or to the break (`Over-` / `flow`)? | both |
+| Is the page in plain spelling? | yes, and as it is, so that a regex that spells `’` or `ﬁ` finds it |
+
+`merge_spans` drops a span that lies inside another one. The match keeps the page's own characters whichever reading found it.
+
+A literal index is lowercased and a regex index is not. A pattern spells its own case: on a folded haystack `[A-Z]` could never match anything, which is a silent wrong answer rather than an error, and `(?i)` would be meaningless.
+
+The indexes do not share offsets and never may. Folding changes a character's byte length, so an offset carried from one into another lands in the wrong place. Each search resolves its own offsets through its own `normalized_to_display` before anything leaves the function.
 
 ### The join mask (`build_join_mask`)
 
-Before any character is emitted, one pass over `display_chars` marks the positions that are line-break artefacts rather than text, so the index can read a word a line break split. Three rules, all decided up front, which is what keeps the emit loop's byte-alignment logic untouched. Only U+002D HYPHEN-MINUS counts as a dash; U+2010 and the wider typographic dashes wait for a fixture showing a producer breaking a line on one, because reading a real punctuation dash as a break mark would join two words the page keeps apart.
+Before any character is emitted, one pass over `display_chars` marks the positions that are line-break artefacts rather than text, so the index can read a word a line break split. Three rules, all decided up front, which is what keeps the emit loop's byte-alignment logic untouched. Only U+002D HYPHEN-MINUS and U+2010 HYPHEN are break marks here, because reading a wider punctuation dash as one would join two words the page keeps apart.
 
 - **Rule A, soft hyphen.** U+00AD is always skipped, wherever it sits, because a producer emits it where a word *may* break and it is never part of the word. A line break immediately after it is skipped with it: a soft hyphen at a line end is exactly the case where the break really did split a word.
 - **Rule B, word-internal hyphen (a join).** A `-` between an alphabetic character and a line break whose next line starts alphabetic is a hyphenation mark. The dash *and* the break are both skipped and no space is emitted, so `Over-` / `flow` reads as `overflow`. Both neighbours are tested with `char::is_alphabetic`, which is Unicode-wide rather than ASCII: a producer that hyphenates at all hyphenates in whatever script it set.
@@ -75,13 +111,9 @@ The two dash rules guard their neighbours differently on purpose. Rule B demands
 
 Skipped characters are absent from the normalized text and from a match's own `text`, but they are still inside the display range a match spans, so their glyphs still carry the match's geometry. That is what keeps a hyphenated match's dash inside the painted region: the recovery walks the *contiguous* display span, not the surviving characters.
 
-### The false-negative class rule C creates
+### When the dash belongs to the text
 
-An elided dash is not in the haystack, so a query carrying it cannot match. Three consequences, all measured, all deliberate:
-
-- A query spelling the dash returns **zero** matches: searching `Cantabile - Andante` against a page that broke the line there finds nothing, because the index holds `cantabile andante`. Search for the text without the dash.
-- A row whose entire visible content is a spaced line-end dash disappears from the index. Its glyph is still on the page and still extractable through `PageText::text`, which keeps every mark the page prints; only the search index drops it.
-- Poppler behaves identically on both. The divergence is against a naive reading of the page, not against the oracle, which is why the differential harness does not flag it.
+The page does not say which hyphen a break added and which the word has anyway. So another reading keeps every dash at a line end, and removes only the break when a letter or digit stands on both sides: `Jean-` / `Pierre` is found by `Jean-Pierre` and by `Jeanpierre`, `079-` / `555` by `079-555`, and `Cantabile -` / `Andante` by `Cantabile - Andante` too. A match of this reading counts only when it contains such a dash. Otherwise half of a hyphenated word would pass as a whole word under `word_boundary`.
 
 Extraction is unaffected by all three rules. `PageText::text` is built from `display_chars` and keeps every mark the page prints; the join mask lives in the search index alone.
 
@@ -95,13 +127,13 @@ Any multi-byte UTF-8 character in the normalized text (e.g. an accented "é" fro
 
 ## 5. Match finding
 
-Both searches produce a byte range of their own normalized text and then hand it to the same recovery function, `match_from_normalized_range`. That function is the only place offsets turn back into geometry, which is what keeps the two paths from drifting.
+Both searches go through the readings of the page, produce byte ranges of each index's normalized text and hand them to the same recovery function, `PageSearchIndex::span`. That function is the only place offsets turn back into display positions, which is what keeps the two paths from drifting. The spans of all readings are merged and then become matches in `matches_from_spans`.
 
 ### Literal search (`search_page_text_with_options`)
 
-1. Normalize the query the same way the index was normalized (whitespace collapse, `to_lowercase`), over the **lowercased** index.
-2. Call `str::find()` on the normalized text to get a byte-offset range `[start, end)`.
-3. If `word_boundary` is set, test the occurrence's edges and reject it if it is glued to a surrounding word.
+1. Normalize the query the same way the index was normalized (whitespace collapse, plain spelling, `to_lowercase`), over the **lowercased** index.
+2. Find it in the normalized text (`PageSearchIndex::find`) as a byte-offset range `[start, end)`. Where a gap is doubtful the index has no space and remembers the place, and a space of the query matches there. Without such a place this is `str::find()`.
+3. If `word_boundary` is set, test the occurrence's edges and reject it if it is glued to a surrounding word. A doubtful gap that is shown as a space ends a word. One taken for letter spacing does so only for a match without letter spacing in it: `2` is a word of `1 2 3`, and `VAL` is none of a letter-spaced `VALE`.
 4. Hand the accepted range to the shared recovery.
 
 A rejected occurrence resumes the scan one character past its *start*, not past its end. A query that overlaps itself can have an accepted occurrence beginning inside a rejected one, and skipping the whole rejected span would drop that match silently. Accepted matches stay non-overlapping either way, because a rejected occurrence emits nothing.
@@ -115,13 +147,13 @@ A rejected occurrence resumes the scan one character past its *start*, not past 
 
 The analysis over-approximates toward *accepting*: a pattern that fails to parse returns "acceptable" and leaves the already-run compile step to report the real error, and anything else that slips through can only find nothing. That is the safe direction, because refusing a pattern that works is worse than a documented no-match: a caller can recover from a wrong answer they were told about, not from a tool that will not run their query.
 
-### Shared recovery (`match_from_normalized_range`)
+### Shared recovery (`PageSearchIndex::span`)
 
 1. Map `start` and `end` through `normalized_to_display` to get display character positions.
 2. Walk the **contiguous** display span between them, so a character the join mask skipped but that sits strictly inside the span still contributes its glyph. This is what keeps a hyphenated match's dash inside the painted region.
 3. Map display positions through `display_to_glyph` to get glyph indices, skipping `None` entries for synthetic characters.
 4. Pass the page and those indices to `coalesce_match_quads` (see section 6 for the direction-aware grouping this uses).
-5. Return `None` when the span carries no drawable glyph at all, so a run of glyph-less display characters is dropped rather than reported as a match with no geometry.
+5. Drop the span when it carries no drawable glyph at all, so a run of glyph-less display characters is dropped rather than reported as a match with no geometry.
 
 ### The match's own `text`
 
@@ -146,7 +178,10 @@ The old rule also required `vertical_overlap ≥ min_height * 0.45` to decide tw
 
 ### Building the quad
 
-Each run's extents are collected in the line's frame (`along = x·dx + y·dy`, `perp = -x·dy + y·dx`) and mapped back to page space with `(along·dx − perp·dy, along·dy + perp·dx)`, walked so the first edge runs along the writing direction. Two properties follow:
+Each run's extents are collected in the line's frame (`along = x·dx + y·dy`, `perp = -x·dy + y·dx`) and mapped back to page space with `(along·dx − perp·dy, along·dy + perp·dx)`, walked so the first edge runs along the writing direction.
+A slanted font matrix (`1 0 0.4 1`) leans each glyph over the foot of the next one. `LineBox` therefore measures the extent along the baseline on the glyph's own foot, keeps its `lean` (the way along the baseline per unit of height), and puts the lean back into the corners. The quad of a slanted word is the parallelogram of its glyphs. A glyph that leans another way starts a new run. The upright box around a slanted word, which was returned before, also touched the letters on both sides of it.
+
+Two properties follow:
 
 - **The result is always a positively-wound parallelogram**, because the cross product of its first two edges is `(along_end − along_start) · (perp_end − perp_start) > 0`. A consumer that needs a parallelogram, such as label placement in `pdf_redact`, can never be handed a degenerate one.
 - **Horizontal, normally-spaced text is bit-identical.** For `dir = (1, 0)` the projection is the identity and the merge threshold reduces term for term to the axis-aligned one: the run's perpendicular span is the merged rect's height, and the along-baseline gap is `right.x - left.max_x()`. A full-corpus sweep, every fixture × every 1-, 2-, and 3-word substring of its extracted text, 309 queries, found 279 byte-identical. Of the 30 that changed, 9 are `rotated-text.pdf`, `diagonal-text.pdf`, and `angled-text.pdf`. The other 21 are on `dense-layout.pdf`, `sub-pt-dense-layout.pdf`, and `ultra-dense-layout.pdf`, which are upright: they changed not because of the frame but because run grouping moved from a 1.5 pt bucket on `rect.y` to visual-line membership, so a match spanning rows 1 or 2 pt apart now returns one quad per row instead of one box over all of them. No match count and no match text changed anywhere.
@@ -179,11 +214,13 @@ Quads are returned as they are. The coalescer deliberately applies no padding: a
 | Clustering along each glyph's own baseline | The axis-aligned bounding rect of a rotated glyph carries no information about the line it belongs to. The quad's first edge is the advance direction, and it is correct at every angle. |
 | One common frame for cross-line ordering | Perpendicular coordinates measured in different frames are not comparable numbers, so a vertical stamp would splice itself into the reading flow at a position decided by an unrelated axis. |
 | Byte-indexed `normalized_to_display` | Rust's `str::find()` returns byte offsets, not char indices. Byte indexing makes the mapping direct and correct for all UTF-8 input. |
-| Two indexes from one builder, differing only in case folding | Literal search promises folding; a regex spells its own case. On a folded haystack `[A-Z]` matches nothing, silently, which on a redaction query means leaving the targeted text on the page. Sharing every other step is what keeps the two from disagreeing about what the page says. |
+| A union of readings instead of one best guess | A wrong guess about a gap, a hyphen or a missing character is a silent miss, and a miss is text left on the page. An additional match is visible to the user and can be dropped. |
+| One builder for the folded and the unfolded index | Literal search promises folding; a regex spells its own case. On a folded haystack `[A-Z]` matches nothing, silently, which on a redaction query means leaving the targeted text on the page. Sharing every other step is what keeps the two from disagreeing about what the page says. |
 | Skip mask computed before emission, not during | The emit loop maintains the byte-alignment invariant `normalized_to_display` rests on. Deciding joins inline would entangle the two, and the elision rule needs to leave the whitespace state untouched, which is only expressible as a pre-pass. |
 | Elision (rule C) rather than joining for a spaced line-end dash | A dash with a space in front of it separates two words; joining them invents one. Only the dash is dropped, and the break collapses into the space already emitted. Poppler reads it the same way. |
 | Refusing only patterns with no newline-free match | Page text has no newlines, so a pattern that can only match through one silently finds nothing, which on a redaction query is a sentence left on the page. But refusing everything that *can* match a newline would refuse `\s`, `(?s).` and `\D`, which all work here. The narrow test is decided from the compiled HIR, so every spelling is caught and nothing else is. |
 | `word_boundary` over `char::is_alphanumeric`, not over `\b` | The engine's own definition, applied identically to literal and regex matches, so the option means one thing across the API. It diverges from the regex crate's `\b` on `_`, which is documented on every surface exposing both. |
+| A hand-made folding table, not NFKC | The tables of the standard are larger than the whole budget left for search. What is folded is what a keyboard cannot type or a typesetter chooses. |
 | Synthetic spaces for gaps | PDF glyph sequences contain no explicit inter-word spaces; gaps must be inferred from geometry. |
 | Quad coalescing | Per-character highlight boxes produce hundreds of tiny rectangles for a single match and look incorrect in viewers. Coalesced quads produce clean word or line highlights. |
 | Coalescing in the line's own frame, from line membership | The axis-aligned bounding rect of a rotated glyph describes neither the line nor the run. Reusing the grouping that produced the reading order, rather than re-deriving one from the quads, is also what keeps the highlight and the matched text from drifting apart. |
@@ -197,7 +234,8 @@ Quads are returned as they are. The coalescer deliberately applies no padding: a
 - **Applying the restart guard to same-row glyphs:** Every line at a non-axis angle is rejected glyph by glyph from its own cluster, for the same silent loss of searchability.
 - **Rebuilding the display arrays inside the search index:** Extraction and search can then disagree about what the page says, which is exactly the class of bug the single assembly pass removes.
 - **Folding case in the regex index:** `[A-Z]` and every uppercase literal stop matching, with no error, and `(?i)` becomes meaningless. A redaction query written against the page's real capitals then leaves the text on the page.
-- **Carrying an offset between the two indexes:** Case folding can change a character's byte length, so a folded offset used against the unfolded index lands mid-character and the recovered geometry belongs to different glyphs.
+- **Reporting the first reading that matches instead of the union:** A name that the page breaks once as `Jean-` / `Pierre` and prints once in one piece is found only once.
+- **Carrying an offset between indexes:** Case folding can change a character's byte length, so a folded offset used against the unfolded index lands mid-character and the recovered geometry belongs to different glyphs.
 - **Recovering only the surviving characters instead of the contiguous display span:** A hyphenated match stops covering its own dash, so the painted fill leaves the break mark visible.
 - **Making rule C a join instead of an elision:** `Cantabile -` / `Andante` becomes the single token `cantabileandante`, which no query finds, and the two real words disappear from the index.
 - **Widening rule B to accept non-alphabetic neighbours:** `2024-` / `2025` joins into `20242025`, so a range on the page stops being findable as either of its endpoints.
