@@ -125,6 +125,8 @@ recommended_overlap = 0.2
 # What stays is mostly signs: an underscore goes with any contact.
 [redaction.lost_max.tight_sparing]
 "ink-outside-the-band.pdf" = 1
+# Rows 1 pt apart: the box is a strip that lies in several of them.
+"ultra-dense-layout.pdf" = 3
 
 [redaction.lost_max.loose_sparing]
 "ink-outside-the-band.pdf" = 2

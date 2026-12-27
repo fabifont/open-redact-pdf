@@ -96,7 +96,7 @@ Above 0, contact is not enough for a **letter, digit or space** when every targe
 
 The limit is 0.2 because of superscripts and subscripts. Fonts have small raised and lowered letters and digits, and their character map often calls them by the plain character. In 1,469 font files with 1.25 million outlines of letters and digits, a target from the next row that covers the ink covers at least 0.219 of the box, apart from three misnamed signs (below). With 0.25, 223 superscripts could stay; with 0.5, a superscript number could stay in the file under a painted mark.
 
-**One case is outside this promise: a font whose character map calls a sign a letter.** The rule goes by the character, so such a sign is treated as the letter it is called. A box drawn tightly around it removes it all the same. A box that comes from the next row can hide it completely and leave it in the file:
+**One case is outside this promise: a font whose character map calls a sign a letter.** The rule goes by the character, so such a sign is treated as the letter it is called. A box drawn tightly around it still removes it, unless the font draws the sign wholly outside the box of that letter; then only a higher target does, also without the option (the underscore of Symbol is one). A box that comes from the next row can hide the sign completely and leave it in the file:
 
 | sign, called a letter | box | stays with |
 |---|---|---|
@@ -104,7 +104,7 @@ The limit is 0.2 because of superscripts and subscripts. Fonts have small raised
 | cedilla, ogonek | from the row below | 0.2 |
 | accents that stand alone | from the row above | about 0.1 and more |
 
-These are signs of the twelve standard text fonts, called "a" or "A". The underscore is the one to think of, in a user name or an e-mail address. The three outlines above are accents that a symbol font calls "ŕ". Where character maps cannot be trusted, leave the option out.
+These are signs of the twelve standard text fonts, called "a" or "A". The underscore is the one to think of, in a user name or an e-mail address. The three outlines above are accents that a symbol font calls "ŕ". Where character maps cannot be trusted, leave the option out and draw targets as high as the row.
 
 What it saves was measured on words of 52 test files from many generators (LaTeX, browsers, office programs and others), each boxed on its own. The numbers are words whose box also took other letters, and how many letters:
 

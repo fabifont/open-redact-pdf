@@ -66,6 +66,10 @@ loose = { graphics = 2 }
 pair = { graphics = 1 }
 search = { graphics = 2 }
 
+["renamed-glyphs.pdf"]
+cause = "design: an underscore that the character map calls \"a\" is tested with the box of an \"a\", and Ghostscript's stand-in for Helvetica draws it wholly below that"
+tight = { ink_left = 1, text = 1, text_gs = 1 }
+
 ["signed-approval.pdf"]
 cause = "design: the signature the plan consents to lose has a visible frame"
 tight = { graphics = 4 }
@@ -108,10 +112,6 @@ every = { ink_left = 2, ink_new = 2 }
 cause = "oracle: poppler drops one letter and Ghostscript places the font that is not embedded elsewhere"
 tight = { ink_left = 1 }
 unread = { ink_left = 1 }
-
-["ultra-dense-layout.pdf"]
-cause = "design: rows 1 pt apart print over each other, and the box is only the strip of the top row that no other row covers"
-tight_sparing = { ink_left = 1, moved = 1, text = 1, text_gs = 1 }
 
 ["unmatched-q.pdf"]
 cause = "RC4: in redact mode the q ... Q around the page content does not balance it"
