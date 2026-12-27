@@ -1,5 +1,5 @@
-use pdf_objects::{PdfFile, serialize_pdf};
+use pdf_objects::{PdfFile, PdfResult, serialize_pdf};
 
-pub fn save_document(file: &PdfFile) -> Vec<u8> {
-    serialize_pdf(file)
+pub fn save_document(file: &PdfFile) -> PdfResult<Vec<u8>> {
+    Ok(serialize_pdf(file))
 }
