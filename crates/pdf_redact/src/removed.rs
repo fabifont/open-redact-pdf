@@ -38,7 +38,7 @@ pub(crate) struct FormRemovals {
     /// The Form as the document had it. Still in the file until the sweep,
     /// so its original operations can be parsed again. If the page also
     /// draws it where no target is, redact mode has balanced it in place:
-    /// each `Q` without a `q` is gone, so `stream.removals` may no longer
+    /// each `Q` or `EMC` with nothing to end is gone, so `stream.removals` may no longer
     /// index it.
     pub(crate) original_ref: ObjectRef,
     /// The redacted copy that replaced it.
