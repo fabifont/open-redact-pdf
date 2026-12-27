@@ -146,10 +146,17 @@ export default function ({ writeFixture }) {
       `${word}/Pattern cs\n/Tile scn\n${square}`,
       // 4: the group of a soft mask with two Q too many.
       `${word}q\n/Mask gs\n${square}Q\n`,
+      // 5: a group that ends the layer of the Form around it, and opens it
+      // again so that the number of ends is right.
+      `${word}/Layered Do\n`,
     ],
     {
       catalog: { OCProperties: { OCGs: [ref(20)], D: {} } },
-      xobjects: { 0: { Hides: ref(10) }, 1: { Outer: ref(11) } },
+      xobjects: {
+        0: { Hides: ref(10) },
+        1: { Outer: ref(11) },
+        5: { Layered: ref(16) },
+      },
       resources: {
         2: mask(ref(13)),
         3: { Pattern: { Tile: ref(14) } },
@@ -178,6 +185,10 @@ export default function ({ writeFixture }) {
           },
         },
         form(15, "Q\n1 g\n0 0 800 600 re\nf\nQ\n", [0, 0, 800, 600], group),
+        form(16, "/OC /Layer BDC\n/Ends Do\nEMC\n", [0, 0, 9, 9], {
+          Resources: { ...layer, XObject: { Ends: ref(17) } },
+        }),
+        form(17, `EMC\n${opens}`, [0, 0, 9, 9], { Resources: layer, ...group }),
         { id: 20, value: { Type: "/OCG", Name: "(Layer)" } },
         { id: 21, value: { Type: "/OCMD", OCGs: ref(20), P: "/AllOff" } },
       ],

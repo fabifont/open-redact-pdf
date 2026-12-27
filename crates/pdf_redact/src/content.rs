@@ -94,8 +94,8 @@ pub(crate) fn wrapped_page_content(operations: &[Operation]) -> Vec<u8> {
 
 struct BalancedContent {
     bytes: Vec<u8>,
-    /// Some `Q` had no `q` and was left out.
-    dropped_restore: bool,
+    /// Some `Q` or `EMC` had nothing to end and was left out.
+    dropped_end: bool,
     /// Some marked content was still open at the end.
     closed_mark: bool,
     /// Some of it belongs to a layer.
@@ -107,7 +107,9 @@ struct BalancedContent {
 ///
 /// A `Q` without a `q` is left out. It is not legal (ISO 32000-1 8.4.2) and
 /// renderers ignore it, but in a `q ... Q` of ours it would restore the
-/// state the page began with. What the content leaves open is closed at its
+/// state the page began with. An `EMC` that ends nothing is left out too. In
+/// what a page draws it could end marked content of the page or of a Form
+/// around it. What the content leaves open is closed at its
 /// end, where it can no longer change how the page is drawn: a path the mark
 /// would fill along, a text object, marked content whose layer could hide
 /// the mark, and each saved state.
@@ -117,13 +119,13 @@ fn balanced_content(operations: &[Operation]) -> BalancedContent {
     let mut marks = Vec::new();
     let mut in_text = false;
     let mut in_path = false;
-    let mut dropped_restore = false;
+    let mut dropped_end = false;
     let mut bytes = Vec::new();
     for operation in operations {
         match operation.operator.as_str() {
             "q" => saves += 1,
             "Q" if saves == 0 => {
-                dropped_restore = true;
+                dropped_end = true;
                 continue;
             }
             "Q" => saves -= 1,
@@ -134,7 +136,10 @@ fn balanced_content(operations: &[Operation]) -> BalancedContent {
                 marks.push(tag == Some("OC"));
             }
             "EMC" => {
-                marks.pop();
+                if marks.pop().is_none() {
+                    dropped_end = true;
+                    continue;
+                }
             }
             "m" | "l" | "c" | "v" | "y" | "h" | "re" => in_path = true,
             operator if PaintOperator::from_operator(operator).is_some() => in_path = false,
@@ -152,7 +157,7 @@ fn balanced_content(operations: &[Operation]) -> BalancedContent {
     bytes.extend_from_slice(&b"Q\n".repeat(saves));
     BalancedContent {
         bytes,
-        dropped_restore,
+        dropped_end,
         closed_mark: !marks.is_empty(),
         closed_layer: marks.contains(&true),
     }
@@ -174,7 +179,8 @@ const MAX_DRAWN_STREAM_DEPTH: usize = 32;
 /// content left open goes on after the stream, and a hidden layer hides the
 /// mark. An `EMC` in the page would come too late: pdf.js skips the end of a
 /// Form or group while a layer hides it, and with it the `Q` that belongs
-/// there.
+/// there. For the same reason an `EMC` too many must not end a layer of the
+/// caller halfway through a group.
 pub(crate) fn balance_drawn_streams(
     file: &mut PdfFile,
     operations: &[Operation],
@@ -189,7 +195,7 @@ pub(crate) fn balance_drawn_streams(
         else {
             continue;
         };
-        may_look_different |= content.dropped_restore || content.closed_layer;
+        may_look_different |= content.dropped_end || content.closed_layer;
         stream.dict.remove("Length");
         stream.dict.remove("DecodeParms");
         set_flate_data(stream, content.bytes);
@@ -237,7 +243,7 @@ fn collect_unbalanced_streams<'a>(
             scopes.pop();
         }
         let content = balanced_content(&content.operations);
-        if content.dropped_restore || content.closed_mark {
+        if content.dropped_end || content.closed_mark {
             visited.insert(stream_ref, Some(content));
         }
     }

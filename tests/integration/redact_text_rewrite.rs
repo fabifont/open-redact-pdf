@@ -147,35 +147,39 @@ fn balanced_streams(saved: &[u8], key: &str) -> usize {
         }
         let data = pdf_objects::decode_stream(stream).expect("decodes");
         let content = pdf_content::parse_content_stream(&data).expect("parses");
-        let count = |operators: &[&str]| {
-            let is_one = |operation: &&Operation| operators.contains(&&*operation.operator);
-            content.operations.iter().filter(is_one).count()
-        };
-        assert!(count(&["Q"]) <= count(&["q"]), "a stream has a stray Q");
-        assert_eq!(
-            count(&["BMC", "BDC"]),
-            count(&["EMC"]),
-            "a stream leaves marked content open"
-        );
+        let (mut saves, mut marks) = (0i32, 0i32);
+        for operation in &content.operations {
+            match operation.operator.as_str() {
+                "q" => saves += 1,
+                "Q" => saves -= 1,
+                "BMC" | "BDC" => marks += 1,
+                "EMC" => marks -= 1,
+                _ => {}
+            }
+            assert!(saves >= 0, "a stream has a stray Q");
+            assert!(marks >= 0, "a stream has a stray EMC");
+        }
+        assert_eq!(marks, 0, "a stream leaves marked content open");
         found += 1;
     }
     found
 }
 
 /// A layer that a Form, a soft mask or a pattern leaves open would hide the
-/// mark, and a `Q` too many in a soft mask keeps pdf.js from drawing the page
-/// at all. Five pages have six such streams, two of them on page 1.
+/// mark. A `Q` too many in a soft mask, or an `EMC` too many in a group that a
+/// layer hides, keeps pdf.js from drawing the saved page at all. The six pages
+/// draw eight streams, two each on pages 1 and 5.
 #[test]
 fn nothing_a_page_draws_reaches_the_mark() {
     let original = fixture("unbalanced-drawn-streams.pdf");
-    let targets = |x| (0..5).map(move |page| rect(page, x, 200.0, 60.0, 14.4));
+    let targets = |x| (0..6).map(move |page| rect(page, x, 200.0, 60.0, 14.4));
     let on_the_word = assert_redacted(
         &original,
         plan(targets(91.5).collect(), RedactionMode::Redact),
         "Harbor",
         &["Dock", "Nine"],
     );
-    assert_eq!(balanced_streams(&on_the_word.saved, "BBox"), 6);
+    assert_eq!(balanced_streams(&on_the_word.saved, "BBox"), 8);
 
     // Targets that touch nothing: the streams are as they were but for this.
     let mut document = PdfDocument::open(&original).expect("opens");
@@ -184,12 +188,12 @@ fn nothing_a_page_draws_reaches_the_mark() {
         .expect("applies");
     assert_eq!(report.text_glyphs_removed, 0);
     let saved = document.save().expect("saves");
-    assert_eq!(balanced_streams(&saved, "BBox"), 6);
+    assert_eq!(balanced_streams(&saved, "BBox"), 8);
 
     // Other viewers can show these pages differently now, so the report says
     // so, once a page. It has nothing to say where nothing is painted.
     for report in [&on_the_word.report, &report] {
-        assert_eq!(report.warnings.len(), 5, "{:?}", report.warnings);
+        assert_eq!(report.warnings.len(), 6, "{:?}", report.warnings);
         for (page, warning) in report.warnings.iter().enumerate() {
             assert!(warning.starts_with(&format!("page {page}: ")), "{warning}");
         }
