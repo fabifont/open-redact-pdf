@@ -9,7 +9,7 @@ use crate::content::{
 };
 use crate::images::neutralize_image_operations_with_ctm;
 use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, write_page_resources_inline};
-use crate::other_text::clean_marked_content;
+use crate::other_text::{clean_marked_content, refuse_text_behind_paint};
 use crate::redact::ApplyReport;
 use crate::removed::{FormRemovals, FormStep};
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
@@ -640,6 +640,8 @@ pub(crate) fn redact_page_forms(
     displaced: &mut Displaced,
     removed_in_forms: &mut FormStep,
 ) -> PdfResult<BTreeSet<String>> {
+    // Here because nothing on the page is changed yet.
+    refuse_text_behind_paint(file, page, operations, targets, plan.min_glyph_overlap)?;
     removed_in_forms.last_object_before = file.max_object_number;
 
     // Identify Forms invoked on this page whose bounding quad overlaps a

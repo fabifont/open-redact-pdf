@@ -1,7 +1,6 @@
 //! Vector paint that meets a redaction target.
 
 use crate::content::{matrix_from_operands, operand_number};
-use crate::other_text::refuse_text_behind_paint;
 use pdf_content::{Operation, PaintOperator, PathSegment};
 use pdf_graphics::{Matrix, Point, Rect, StateStack};
 use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
@@ -27,25 +26,18 @@ pub(crate) fn neutralize_vector_operations(
 }
 
 /// `resources` are those of the content stream `operations` came from.
-/// `warnings` is here for what the step does not report yet.
+/// They, `file` and `warnings` are here for the graphics-state, pattern
+/// and soft-mask lookups the step does not make yet.
 #[allow(clippy::ptr_arg)] // A step may replace one operation by several.
 pub(crate) fn neutralize_vector_operations_with_ctm(
-    file: &PdfFile,
-    resources: &PdfDictionary,
+    _file: &PdfFile,
+    _resources: &PdfDictionary,
     operations: &mut Vec<Operation>,
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
     base_ctm: Matrix,
     _warnings: &mut Vec<String>,
 ) -> PdfResult<usize> {
-    refuse_text_behind_paint(
-        file,
-        resources,
-        operations,
-        targets,
-        page_transform,
-        base_ctm,
-    )?;
     let mut removed = 0usize;
     // The bounds are in page space, which `/UserUnit` scales.
     let page_scale = page_transform.a.hypot(page_transform.b);

@@ -501,3 +501,246 @@ fn text_in_a_soft_mask_under_a_target_is_refused_by_name() {
     let on_the_line = plan(vec![over_name(0, 100.0)]);
     assert_redacted(&original, on_the_line, "Otto", &["Pay"]);
 }
+
+// --- built here: shapes a producer rarely writes ------------------------
+
+/// A page of 400 x 300 with Helvetica as /F1 and "Pay" at y = 240, and what
+/// a test adds: object 1 is the catalog, 3 the page, 4 its content, 5 the
+/// font, and the test's own start at 10.
+#[derive(Default)]
+struct Sheet<'a> {
+    catalog: &'a str,
+    page: &'a str,
+    resources: &'a str,
+    content: &'a str,
+    objects: Vec<(u32, String)>,
+    /// The trailer's `/Size`, when it is to be wrong; "" leaves it out.
+    size: Option<&'a str>,
+}
+
+const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 400 300]";
+const FONT: &str = "/Resources << /Font << /F1 5 0 R >> >>";
+
+fn stream(entries: &str, data: &str) -> String {
+    let length = data.len();
+    format!("<< {entries} /Length {length} >>\nstream\n{data}\nendstream")
+}
+
+/// "Nora" where [`over_name`] looks for it.
+fn nora(y: u32) -> String {
+    format!("BT /F1 20 Tf 80.02 {y} Td (Nora) Tj ET ")
+}
+
+impl Sheet<'_> {
+    fn build(&self) -> Vec<u8> {
+        let content = format!("BT /F1 20 Tf 40 240 Td (Pay) Tj ET {}", self.content);
+        let mut objects = vec![
+            (
+                1,
+                format!("<< /Type /Catalog /Pages 2 0 R {} >>", self.catalog),
+            ),
+            (2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_string()),
+            (
+                3,
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+                     /Resources << /Font << /F1 5 0 R >> {} >> {} >>",
+                    self.resources, self.page
+                ),
+            ),
+            (4, stream("", &content)),
+            (
+                5,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+                 /Encoding /WinAnsiEncoding >>"
+                    .to_string(),
+            ),
+        ];
+        objects.extend(self.objects.iter().cloned());
+        let mut bytes = "%PDF-1.7\n".to_string();
+        let mut table = "xref\n0 1\n0000000000 65535 f \n".to_string();
+        for (number, object) in &objects {
+            table += &format!("{number} 1\n{:010} 00000 n \n", bytes.len());
+            bytes += &format!("{number} 0 obj\n{object}\nendobj\n");
+        }
+        let largest = objects.iter().map(|(number, _)| number).max().unwrap();
+        let right = format!("/Size {}", largest + 1);
+        let size = self.size.unwrap_or(&right);
+        let start = bytes.len();
+        bytes += &format!("{table}trailer\n<< /Root 1 0 R {size} >>\nstartxref\n{start}\n%%EOF\n");
+        bytes.into_bytes()
+    }
+}
+
+// Soft masks.
+
+const MASK: &str = "/ExtGState << /G0 << /SMask << /S /Luminosity /G 10 0 R >> >> >>";
+
+fn mask_with(content: &str) -> (u32, String) {
+    let entries = format!("{FORM} {FONT} /Group << /S /Transparency /CS /DeviceGray >>");
+    (10, stream(&entries, content))
+}
+
+fn assert_mask_refused(sheet: &Sheet<'_>, y: f64) {
+    let error = refusal(&sheet.build(), plan(vec![over_name(0, y)]));
+    assert!(error.contains("soft mask of graphics state /G0"), "{error}");
+    assert!(!error.contains("Nora"));
+}
+
+/// A Form without a name of its own uses that of its caller, as poppler and
+/// Ghostscript do (ISO 32000-1 7.8.3).
+#[test]
+fn a_mask_a_form_finds_in_the_resources_of_its_callers_is_refused() {
+    let paint = "/G0 gs 0 g 0 150 400 100 re f";
+    let outer = |own: &str| format!("{FORM} /Resources << /XObject << /X2 12 0 R >> {own} >>");
+    let (page, names) = ("/X1 Do", format!("/XObject << /X1 11 0 R >> {MASK}"));
+    let forms = [
+        vec![(11, stream(FORM, paint))],
+        vec![(11, stream(&format!("{FORM} /Resources << >>"), paint))],
+        // The name is the page's, past a Form that has other resources.
+        vec![
+            (11, stream(&outer(""), "/X2 Do")),
+            (12, stream(FORM, paint)),
+        ],
+    ];
+    for mut objects in forms {
+        objects.push(mask_with(&format!("1 g {}", nora(200))));
+        let sheet = Sheet {
+            resources: &names,
+            content: page,
+            objects,
+            ..Sheet::default()
+        };
+        assert_mask_refused(&sheet, 200.0);
+    }
+    // The outer Form has it.
+    let sheet = Sheet {
+        resources: "/XObject << /X1 11 0 R >>",
+        content: page,
+        objects: vec![
+            mask_with(&nora(200)),
+            (11, stream(&outer(MASK), "/X2 Do")),
+            (12, stream(FORM, paint)),
+        ],
+        ..Sheet::default()
+    };
+    assert_mask_refused(&sheet, 200.0);
+}
+
+/// Poppler extracts the text of a mask wherever it is, so the target need
+/// not meet the Form that sets it.
+#[test]
+fn a_mask_with_text_outside_the_form_that_sets_it_is_refused() {
+    let small = format!("/Type /XObject /Subtype /Form /BBox [0 0 60 60] /Resources << {MASK} >>");
+    let sheet = Sheet {
+        resources: "/XObject << /X1 11 0 R >>",
+        content: "/X1 Do",
+        objects: vec![
+            mask_with(&nora(200)),
+            (11, stream(&small, "/G0 gs 0 g 0 0 60 60 re f")),
+        ],
+        ..Sheet::default()
+    };
+    assert_mask_refused(&sheet, 200.0);
+    let beside = plan(vec![rect(0, 300.0, 100.0, 20.0, 10.0)]);
+    apply(&sheet.build(), beside);
+}
+
+#[test]
+fn a_mask_inside_a_mask_is_judged_by_where_its_own_text_is() {
+    let entries = format!(
+        "{FORM} /Resources << /Font << /F1 5 0 R >> {} >>",
+        MASK.replace("10", "11")
+    );
+    let sheet = Sheet {
+        resources: MASK,
+        content: "/G0 gs 0 g 0 0 400 200 re f",
+        objects: vec![
+            (
+                10,
+                stream(&entries, "/G0 gs BT /F1 20 Tf 40 100 Td (Otto) Tj ET"),
+            ),
+            (11, stream(&format!("{FORM} {FONT}"), &nora(200))),
+        ],
+        ..Sheet::default()
+    };
+    assert_mask_refused(&sheet, 200.0);
+    apply(
+        &sheet.build(),
+        plan(vec![rect(0, 300.0, 200.0, 20.0, 10.0)]),
+    );
+}
+
+// Patterns.
+
+fn pattern(content: &str) -> (u32, String) {
+    let entries = format!(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 60 20] \
+         /XStep 60 /YStep 20 {FONT}"
+    );
+    (10, stream(&entries, content))
+}
+
+fn painted(content: &str, cell: &str) -> Vec<u8> {
+    let mut objects = vec![pattern(cell)];
+    objects.push((
+        11,
+        stream(
+            "/Type /XObject /Subtype /Image /ImageMask true /Width 8 /Height 8 \
+             /BitsPerComponent 1",
+            "00000000",
+        ),
+    ));
+    let sheet = Sheet {
+        resources: "/Pattern << /P1 10 0 R >> /XObject << /Im1 11 0 R >> \
+                    /ExtGState << /Wide << /LW 60 >> >>",
+        content,
+        objects,
+        ..Sheet::default()
+    };
+    sheet.build()
+}
+
+const NAMED_CELL: &str = "BT /F1 12 Tf 5 5 Td (Nora) Tj ET";
+
+/// Everything that is painted with the pattern reaches y = 150 to 160.
+#[test]
+fn text_in_a_pattern_is_refused_for_every_way_to_paint_with_it() {
+    let contents = [
+        // 60 wide around y = 175 is y = 145 to 205.
+        "/Pattern CS /P1 SCN 60 w 40 175 m 160 175 l S",
+        "/Pattern CS /P1 SCN /Wide gs 40 175 m 160 175 l S",
+        "/Pattern CS /P1 SCN q 1 0 0 30 0 0 cm 2 w 40 5.8333 m 160 5.8333 l S Q",
+        // The capitals of 80 pt text are 57 high.
+        "/Pattern cs /P1 scn BT /F1 80 Tf 40 140 Td (III) Tj ET",
+        "/Pattern CS /P1 SCN BT 1 Tr /F1 80 Tf 40 140 Td (III) Tj ET",
+        "/Pattern cs /P1 scn q 120 0 0 60 40 140 cm /Im1 Do Q",
+    ];
+    let inside = || RedactionPlan {
+        unsupported_image_fallback: Some(pdf_targets::UnsupportedImageFallback::Remove),
+        ..plan(vec![rect(0, 60.0, 150.0, 20.0, 10.0)])
+    };
+    for content in contents {
+        let error = refusal(&painted(content, NAMED_CELL), inside());
+        assert!(error.contains("tiling pattern /P1"), "{content}: {error}");
+        assert!(!error.contains("Nora"));
+        // Without text in the cell, or with the target elsewhere, it applies.
+        apply(&painted(content, "0 0 30 10 re f"), inside());
+        let beside = plan(vec![rect(0, 300.0, 50.0, 20.0, 10.0)]);
+        apply(&painted(content, NAMED_CELL), beside);
+    }
+    // Text that paints nothing uses no colour.
+    let invisible = "/Pattern cs /P1 scn BT 3 Tr /F1 80 Tf 40 140 Td (III) Tj ET";
+    apply(&painted(invisible, NAMED_CELL), inside());
+}
+
+/// A cell is read once, however many paths are filled with it. Reading this
+/// one for each fill took over a minute in a release build.
+#[test]
+fn a_pattern_is_read_once_for_all_its_fills() {
+    let content = format!("/Pattern cs /P1 scn {}", "40 140 120 60 re f ".repeat(3000));
+    let original = painted(&content, &"0 0 5 5 re f ".repeat(20_000));
+    let start = std::time::Instant::now();
+    apply(&original, plan(vec![rect(0, 60.0, 150.0, 20.0, 10.0)]));
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
