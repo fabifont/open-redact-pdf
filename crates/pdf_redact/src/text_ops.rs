@@ -91,12 +91,13 @@ pub(crate) fn rewrite_text_operations(
     _warnings: &mut Vec<String>,
 ) -> PdfResult<usize> {
     let mut removed = 0usize;
-    // From the end, because an operation can become several.
-    for (&operation_index, refs) in removals.iter().rev() {
-        let Some(operation) = operations.get(operation_index) else {
-            continue;
-        };
+    // Into a new list, because an operation can become several.
+    let before = std::mem::take(operations);
+    operations.reserve(before.len());
+    for (index, mut operation) in before.into_iter().enumerate() {
+        let refs = removals.get(&index).map_or(&[][..], Vec::as_slice);
         let Some(first) = refs.first() else {
+            operations.push(operation);
             continue;
         };
         let mut codes = BTreeMap::<Option<usize>, RemovedCodes>::new();
@@ -116,11 +117,8 @@ pub(crate) fn rewrite_text_operations(
             .sum::<usize>();
 
         if mode == RedactionMode::Strip {
-            strip_codes(
-                &mut operations[operation_index],
-                first.operand_index,
-                &codes,
-            );
+            strip_codes(&mut operation, first.operand_index, &codes);
+            operations.push(operation);
             continue;
         }
         if refs.iter().any(|entry| !entry.advance_units.is_finite()) {
@@ -131,8 +129,7 @@ pub(crate) fn rewrite_text_operations(
             ));
         }
         let shown = operation.operands.get(first.operand_index);
-        let replacement = replacement_operations(operation, shown, &codes);
-        operations.splice(operation_index..=operation_index, replacement);
+        operations.extend(replacement_operations(&operation, shown, &codes));
     }
     Ok(removed)
 }
@@ -247,4 +244,53 @@ pub(crate) fn count_removed_glyphs(removals: &GlyphRemovalMap) -> usize {
                 .len()
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GlyphByteRef, GlyphRemovalMap, rewrite_text_operations};
+    use pdf_content::parse_content_stream;
+    use pdf_targets::RedactionMode;
+    use std::time::{Duration, Instant};
+
+    /// `'` becomes two operations and `"` four. Done one at a time in the
+    /// middle of the list, these take minutes.
+    #[test]
+    fn many_operations_that_become_several_are_rewritten_in_one_pass() {
+        let lines = 100_000;
+        let content = "(ab) ' 1 2 (ab) \" (kept) Tj ".repeat(lines);
+        let mut operations = parse_content_stream(content.as_bytes())
+            .expect("parses")
+            .operations;
+        let removal = |operand_index| GlyphByteRef {
+            operand_index,
+            element_index: None,
+            byte_start: 0,
+            byte_end: 1,
+            advance_units: 500.0,
+        };
+        let removals: GlyphRemovalMap = (0..lines)
+            .flat_map(|line| {
+                [
+                    (3 * line, vec![removal(0)]),
+                    (3 * line + 1, vec![removal(2)]),
+                ]
+            })
+            .collect();
+        let started = Instant::now();
+        let removed = rewrite_text_operations(
+            &mut operations,
+            &removals,
+            RedactionMode::Erase,
+            &mut vec![],
+        )
+        .expect("rewrites");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(removed, 2 * lines);
+        assert_eq!(operations.len(), 7 * lines);
+        for line in operations.chunks(7) {
+            let operators: Vec<_> = line.iter().map(|entry| entry.operator.as_str()).collect();
+            assert_eq!(operators, ["T*", "TJ", "Tw", "Tc", "T*", "TJ", "Tj"]);
+        }
+    }
 }
