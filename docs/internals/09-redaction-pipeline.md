@@ -112,7 +112,7 @@ Scans path construction and painting operators. If the accumulated path's boundi
 For each `Do` operator referencing an Image XObject, transforms the unit square `[0,0,1,1]` by the current CTM to find the image's page-space footprint. The pass distinguishes three cases:
 
 1. **No overlap** — leave the `Do` intact.
-2. **Full cover** — the union of intersecting target AABBs (mapped back to image-unit-square space) contains the entire `[0,1] × [0,1]`. The `Do` is replaced with `n` and the XObject is marked for deferred removal (current behaviour, unchanged).
+2. **Full cover** — the target quads, each mapped into the image's unit square and taken together, leave nothing of `[0,1] × [0,1]` out. The `Do` is replaced with `n` and the image is named as displaced for the final sweep.
 3. **Partial overlap** — the targeted region maps to a strict sub-rectangle of the image. The pass records a `PendingImageMask` with the original `ObjectRef`, the image-space pixel rectangle, and the redaction's `fill_color`.
 
 A fourth case sits outside that split: an inline image (`BI`/`ID`/`EI`). Its samples live in the content stream rather than in an XObject, so neither partial masking nor invocation-level removal can reach them. One that does not intersect a target is re-emitted verbatim; one that does refuses the apply under both fallback policies.
