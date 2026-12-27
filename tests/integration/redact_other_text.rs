@@ -874,6 +874,74 @@ fn a_mark_of_a_form_that_the_tree_gives_to_the_page_leads_to_its_element() {
     }
 }
 
+/// A hidden layer is taken out before any target is looked at, on pages
+/// without a target as well.
+#[test]
+fn the_text_of_a_hidden_layer_leaves_its_marks_and_elements() {
+    let content = format!(
+        "/P /MC1 BDC /OC /MC0 BDC /Span << /MCID 0 >> BDC {} EMC EMC EMC",
+        nora(200)
+    );
+    let sheet = Sheet {
+        catalog: "/StructTreeRoot 20 0 R \
+                  /OCProperties << /OCGs [30 0 R] /D << /OFF [30 0 R] >> >>",
+        page: "/StructParents 0",
+        resources: "/Properties << /MC0 30 0 R /MC1 << /MCID 1 /Alt (Nora) >> >>",
+        content: &content,
+        objects: vec![
+            tree_root("/ParentTree << /Nums [0 [21 0 R 22 0 R]] >>"),
+            element("/K 0 /Pg 3 0 R"),
+            (
+                22,
+                "<< /S /P /P 20 0 R /K 1 /Pg 3 0 R /Alt (Nora) >>".to_string(),
+            ),
+            (30, "<< /Type /OCG /Name (Layer) >>".to_string()),
+        ],
+        ..Sheet::default()
+    };
+    let elsewhere = vec![rect(0, 40.0, 240.0, 34.0, 14.0)];
+    for targets in [vec![], elsewhere] {
+        let sanitizing = RedactionPlan {
+            sanitize_hidden_ocgs: Some(true),
+            ..plan(targets)
+        };
+        without_nora(&sheet, sanitizing);
+    }
+}
+
+/// The marks of one content stream say nothing about the names the page's
+/// other streams use.
+#[test]
+fn a_hidden_layer_leaves_the_named_lists_of_other_streams() {
+    let mut parsed = parse_pdf(
+        &Sheet {
+            catalog: "/OCProperties << /OCGs [30 0 R] /D << /OFF [30 0 R] >> >>",
+            resources: "/Properties << /MC0 30 0 R /P1 << /MCID 7 /ActualText (Otto) >> >>",
+            content: "/OC /MC0 BDC 0 0 5 5 re f EMC",
+            objects: vec![
+                (30, "<< /Type /OCG /Name (Layer) >>".to_string()),
+                (31, stream("", "/Span /P1 BDC 0 0 5 5 re f EMC")),
+            ],
+            ..Sheet::default()
+        }
+        .build(),
+    )
+    .unwrap();
+    let streams = [4, 31].map(|number| PdfValue::Reference(ObjectRef::new(number, 0)));
+    let page_ref = parsed.pages[0].page_ref;
+    if let Ok(PdfObject::Value(PdfValue::Dictionary(page))) = parsed.file.get_object_mut(page_ref) {
+        page.insert("Contents".into(), PdfValue::Array(streams.into()));
+    }
+    let sanitizing = RedactionPlan {
+        sanitize_hidden_ocgs: Some(true),
+        ..plan(vec![])
+    };
+    let (_, saved) = apply(&pdf_objects::serialize_pdf(&parsed.file), sanitizing);
+    let parsed = parse_pdf(&saved).unwrap();
+    let lists = parsed.pages[0].resources["Properties"].as_dictionary();
+    assert!(lists.unwrap().contains_key("P1"));
+}
+
 // Marked content.
 
 /// The page gets resources of its own; what it inherited stays for others.

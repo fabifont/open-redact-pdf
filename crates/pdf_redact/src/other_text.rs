@@ -7,7 +7,7 @@ mod paint_source;
 mod removed_text;
 mod structure;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::content::serialize_operations;
 use crate::objects::{
@@ -23,6 +23,7 @@ use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfStream, PdfValue,
     decode_stream, document::get_stream, flate_encode,
 };
+use pdf_text::analyze_page_text;
 use removed_text::RemovedText;
 use structure::{ChangedForm, clean_structure};
 
@@ -190,6 +191,110 @@ fn drop_page_extras(
 ) {
     if let Some(page) = dict_at_mut(file, DictLocation::Object(page_ref)) {
         detach(page, keys, detached);
+    }
+}
+
+/// What the hidden layers taken out of the pages leave behind, see
+/// [`crate::ocg::sanitize_hidden_optional_content`]. That happens before any
+/// target is looked at, so [`clean_page`] does not see the difference.
+#[derive(Default)]
+pub(crate) struct StrippedLayers {
+    /// The `/MCID`s of the marks each content stream lost something from.
+    /// Two pages can share a stream, which is stripped only once.
+    mcids: BTreeMap<ObjectRef, BTreeSet<usize>>,
+    pages: Vec<PageChanges>,
+    text: RemovedText,
+    detached: Vec<PdfValue>,
+}
+
+impl StrippedLayers {
+    /// Notes what `page` shows in its hidden layers, before they go.
+    /// `is_hidden` answers for an operation of the whole page.
+    pub(crate) fn note_text(
+        &mut self,
+        file: &PdfFile,
+        page: &PageInfo,
+        is_hidden: &dyn Fn(&[Operation]) -> Vec<bool>,
+    ) {
+        // The page need not have a target, so one that cannot be read is no
+        // reason to refuse the apply.
+        let Ok(content) = parse_page_contents(file, page) else {
+            return;
+        };
+        let hidden = is_hidden(&content.operations);
+        let Ok(text) = analyze_page_text(file, 0, page) else {
+            return;
+        };
+        self.text.add(text.glyphs.iter().filter(|glyph| {
+            let drawn_by = glyph.invocation.first().unwrap_or(&glyph.operation_index);
+            hidden.get(*drawn_by).copied().unwrap_or(false)
+        }));
+    }
+
+    /// Cleans the marks of one content stream of `page`, whose `dropped`
+    /// operations are about to go.
+    pub(crate) fn clean_stream(
+        &mut self,
+        file: &PdfFile,
+        page: &PageInfo,
+        content_ref: ObjectRef,
+        operations: &mut [Operation],
+        dropped: &[bool],
+    ) {
+        let mcids = marks::clean_dropped(
+            file,
+            operations,
+            dropped,
+            &page.resources,
+            &self.text,
+            &mut self.detached,
+        );
+        self.mcids.entry(content_ref).or_default().extend(mcids);
+    }
+
+    /// Called when the streams of `page` are written.
+    pub(crate) fn finish_page(&mut self, file: &mut PdfFile, page: &mut PageInfo) -> PdfResult<()> {
+        let streams = page.content_refs.iter();
+        let mcids: Vec<_> = streams
+            .filter_map(|content_ref| self.mcids.get(content_ref))
+            .collect();
+        if mcids.is_empty() {
+            return Ok(());
+        }
+        let page_changes = PageChanges {
+            page_ref: page.page_ref,
+            page: ChangedStream {
+                changed: true,
+                mcids: mcids.into_iter().flatten().copied().collect(),
+                ..ChangedStream::default()
+            },
+            forms: Vec::new(),
+            annotations: None,
+            detached: Vec::new(),
+        };
+        self.pages.push(page_changes);
+        let left = parse_page_contents(file, page)?.operations;
+        let detached = &mut self.detached;
+        let dropped = marks::drop_unused_lists(file, &left, &mut page.resources, detached);
+        if !dropped.is_empty() {
+            let mut stale = BTreeSet::new();
+            write_page_resources_inline(file, page.page_ref, page.resources.clone(), &mut stale)?;
+            self.detached
+                .extend(stale.into_iter().map(PdfValue::Reference));
+        }
+        // An authoring program keeps its layers there.
+        drop_page_extras(file, page.page_ref, &["PieceInfo"], &mut self.detached);
+        Ok(())
+    }
+
+    /// Cleans the structure elements that own the content that went.
+    pub(crate) fn finish(mut self, file: &mut PdfFile, warnings: &mut Vec<String>) {
+        if self.pages.is_empty() {
+            return;
+        }
+        let pages: Vec<_> = self.pages.iter().collect();
+        clean_structure(file, &pages, &self.text, &mut self.detached, warnings);
+        drop_detached(file, &self.detached);
     }
 }
 

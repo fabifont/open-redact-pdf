@@ -78,6 +78,46 @@ pub(super) fn clean_stream(
     (result, edited)
 }
 
+/// The marked content of `operations` with a dropped operation in it, before
+/// they are dropped: returns the `/MCID`s, and takes the replacement text out
+/// of the property lists. `dropped` has one entry for each operation. The
+/// stream can be one of several of a page, so named lists stay.
+pub(super) fn clean_dropped(
+    file: &PdfFile,
+    operations: &mut [Operation],
+    dropped: &[bool],
+    resources: &PdfDictionary,
+    removed_text: &RemovedText,
+    detached: &mut Vec<PdfValue>,
+) -> BTreeSet<usize> {
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    let mut found = Vec::new();
+    for (index, operation) in operations.iter().enumerate() {
+        match operation.operator.as_str() {
+            "BMC" | "BDC" => open.push((index, dropped[index])),
+            "EMC" => close(&mut open, &mut found),
+            _ if dropped[index] => {
+                if let Some((_, inner)) = open.last_mut() {
+                    *inner = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    while !open.is_empty() {
+        close(&mut open, &mut found);
+    }
+    let lists = named_lists(file, resources);
+    let mcids = found.iter().filter_map(|index| {
+        let list = property_list(file, &lists, &operations[*index])?;
+        as_mcid(file.resolve(list.get("MCID")?).ok()?)
+    });
+    let mcids = mcids.collect();
+    let found = found.into_iter().collect();
+    silence_marks(file, operations, found, resources, removed_text, detached);
+    mcids
+}
+
 fn named_lists(file: &PdfFile, resources: &PdfDictionary) -> PdfDictionary {
     let lists = resources.get("Properties");
     let lists = lists.and_then(|value| file.resolve_dict(value).ok());

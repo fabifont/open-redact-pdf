@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use crate::content::serialize_operations;
+use crate::other_text::StrippedLayers;
 use pdf_content::{Operation, parse_content_stream};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
@@ -88,14 +89,25 @@ pub(crate) fn sanitize_hidden_optional_content(
         return Ok(());
     }
 
+    let mut layers = StrippedLayers::default();
     for page in pages.iter_mut() {
         let hidden_names = collect_hidden_ocg_names_for_page(file, &page.resources, &hidden_refs)?;
         if hidden_names.is_empty() {
             continue;
         }
+        layers.note_text(file, page, &|operations| {
+            hidden_ocg_operations(operations, &hidden_names)
+        });
         for content_ref in page.content_refs.clone() {
-            rewrite_content_stream_stripping_hidden_ocgs(file, content_ref, &hidden_names)?;
+            rewrite_content_stream_stripping_hidden_ocgs(
+                file,
+                page,
+                content_ref,
+                &hidden_names,
+                &mut layers,
+            )?;
         }
+        layers.finish_page(file, page)?;
         if page.resources.contains_key("XObject") {
             // Nested Form XObjects may themselves contain BDC /OC blocks.
             // Surface a warning so callers know the current implementation
@@ -108,6 +120,7 @@ pub(crate) fn sanitize_hidden_optional_content(
         }
     }
 
+    layers.finish(file, warnings);
     clear_hidden_optional_content_config(file)?;
     Ok(())
 }
@@ -204,8 +217,10 @@ fn collect_hidden_ocg_names_for_page(
 
 fn rewrite_content_stream_stripping_hidden_ocgs(
     file: &mut PdfFile,
+    page: &PageInfo,
     content_ref: ObjectRef,
     hidden_names: &BTreeSet<String>,
+    layers: &mut StrippedLayers,
 ) -> PdfResult<()> {
     let stream = match file.objects.get(&content_ref) {
         Some(PdfObject::Stream(stream)) => stream.clone(),
@@ -213,10 +228,17 @@ fn rewrite_content_stream_stripping_hidden_ocgs(
     };
     let decoded = decode_stream(&stream)?;
     let parsed = parse_content_stream(&decoded)?;
-    let (filtered, stripped) = strip_hidden_ocg_operations(parsed.operations, hidden_names);
-    if stripped == 0 {
+    let mut operations = parsed.operations;
+    let hidden = hidden_ocg_operations(&operations, hidden_names);
+    if !hidden.contains(&true) {
         return Ok(());
     }
+    layers.clean_stream(file, page, content_ref, &mut operations, &hidden);
+    let kept = operations.into_iter().zip(&hidden);
+    let filtered: Vec<Operation> = kept
+        .filter(|(_, hidden)| !**hidden)
+        .map(|(operation, _)| operation)
+        .collect();
     let new_bytes = serialize_operations(&filtered);
     let mut new_dict = stream.dict.clone();
     // The sanitized bytes replace the original encoded payload; drop
@@ -238,64 +260,34 @@ fn rewrite_content_stream_stripping_hidden_ocgs(
     Ok(())
 }
 
-/// Walk `operations` and drop every marked-content section whose
-/// opening `BDC` carries a tag of `OC` and a name operand that appears
-/// in `hidden_names`. Nested marked-content sections inside a
-/// suppressed block are also stripped; unrelated marked-content
-/// sections (Span, Artifact, etc.) are preserved verbatim. Returns the
-/// surviving operations plus a count of removed operations (nonzero
-/// iff anything was stripped).
-fn strip_hidden_ocg_operations(
-    operations: Vec<Operation>,
-    hidden_names: &BTreeSet<String>,
-) -> (Vec<Operation>, usize) {
-    // `suppress_stack[i]` is true when the marked-content section at
-    // depth `i` (1-based) should be dropped. Track nesting so that a
-    // `BDC /OC /hidden` inside a `BMC /Span` still terminates at the
-    // correct `EMC`.
-    let mut suppress_stack: Vec<bool> = Vec::new();
-    let mut output = Vec::with_capacity(operations.len());
-    let mut stripped = 0usize;
-
-    for op in operations {
-        let currently_suppressed = suppress_stack.iter().any(|flag| *flag);
-        match op.operator.as_str() {
-            "BMC" => {
-                suppress_stack.push(false);
-                if !currently_suppressed {
-                    output.push(op);
-                } else {
-                    stripped += 1;
-                }
+/// Which `operations` belong to a marked-content section whose opening
+/// `BDC` carries a tag of `OC` and a name operand that appears in
+/// `hidden_names`, the opening and closing operators included. Sections
+/// nested inside a hidden one are hidden too; unrelated ones (Span,
+/// Artifact, etc.) are not.
+fn hidden_ocg_operations(operations: &[Operation], hidden_names: &BTreeSet<String>) -> Vec<bool> {
+    // For each open section whether it is the hidden one. Tracks nesting so
+    // that a `BDC /OC /hidden` inside a `BMC /Span` still ends at its own
+    // `EMC`.
+    let mut open: Vec<bool> = Vec::new();
+    let mut inside = false;
+    let mut hidden = Vec::with_capacity(operations.len());
+    for operation in operations {
+        let was_inside = inside;
+        match operation.operator.as_str() {
+            "BMC" | "BDC" => {
+                let opens = !inside
+                    && operation.operator == "BDC"
+                    && is_hidden_oc_bdc(operation, hidden_names);
+                open.push(opens);
+                inside |= opens;
             }
-            "BDC" => {
-                let opens_hidden = !currently_suppressed && is_hidden_oc_bdc(&op, hidden_names);
-                suppress_stack.push(opens_hidden);
-                if currently_suppressed || opens_hidden {
-                    stripped += 1;
-                } else {
-                    output.push(op);
-                }
-            }
-            "EMC" => {
-                let was_suppressed = suppress_stack.pop().unwrap_or(false);
-                if currently_suppressed || was_suppressed {
-                    stripped += 1;
-                } else {
-                    output.push(op);
-                }
-            }
-            _ => {
-                if currently_suppressed {
-                    stripped += 1;
-                } else {
-                    output.push(op);
-                }
-            }
+            "EMC" => inside &= !open.pop().unwrap_or(false),
+            _ => {}
         }
+        hidden.push(was_inside || inside);
     }
-
-    (output, stripped)
+    hidden
 }
 
 fn is_hidden_oc_bdc(op: &Operation, hidden_names: &BTreeSet<String>) -> bool {
