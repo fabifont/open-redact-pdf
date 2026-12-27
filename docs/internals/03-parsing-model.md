@@ -308,7 +308,7 @@ The engine runs in a browser tab on files from anyone, and a panic or a failed a
 | Bytes a stream decodes to | 256 MiB (`MAX_DECOMPRESSED_SIZE`) |
 | Object streams and cross-reference streams | 256 MiB decoded, all together; the members of one object stream are read at most four times its length |
 | `/N` and `/First` of an object stream | nothing is reserved for `/N`; the header has to hold the pairs |
-| Rows of cross-reference streams (`/Size`, `/Index`) | the stream has to hold them, and 33,554,428 over all sections; a free number above `MAX_OBJECT_NUMBER` is not stored |
+| Rows of cross-reference streams (`/Size`, `/Index`) | the stream has to hold them, and `MAX_VALUES` over all sections; a free number above `MAX_OBJECT_NUMBER` is not stored |
 | `/W` of a cross-reference stream | three widths of 0 to 8 bytes |
 | Offsets, generations, counts | converted with a check; a negative or an overlong one is `Corrupt`, never cut to size |
 | Stream `/Length` | used only when it ends inside the file and before `endstream` |

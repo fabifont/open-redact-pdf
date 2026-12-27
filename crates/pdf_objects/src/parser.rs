@@ -56,7 +56,8 @@ struct Budget {
     file_bytes: Cell<usize>,
     /// Bytes that cross-reference and object streams decode to, together.
     decoded_bytes: Cell<usize>,
-    /// Rows of cross-reference streams, over all sections.
+    /// Rows of cross-reference streams, over all sections. Rows for free
+    /// numbers compress to nothing; those in use cost a value each anyway.
     xref_rows: Cell<usize>,
     /// Values, the elements of arrays and dictionaries included.
     values: Cell<usize>,
@@ -67,7 +68,7 @@ impl Budget {
         Self {
             file_bytes: Cell::new(length.saturating_mul(4)),
             decoded_bytes: Cell::new(MAX_DECOMPRESSED_SIZE as usize),
-            xref_rows: Cell::new(4 * MAX_OBJECT_NUMBER as usize),
+            xref_rows: Cell::new(MAX_VALUES),
             values: Cell::new(MAX_VALUES),
         }
     }
