@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use pdf_graphics::{PageBox, Rect};
 
 use crate::error::{PdfError, PdfResult};
-use crate::parser::MAX_VALUES;
+use crate::parser::{MAX_DOCUMENT_COST, dictionary_cost};
 use crate::types::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfValue, SharedDictionary};
 
 #[derive(Debug, Clone)]
@@ -29,7 +29,13 @@ pub struct ParsedDocument {
     pub pages: Vec<PageInfo>,
 }
 
-pub fn build_document(mut file: PdfFile) -> PdfResult<ParsedDocument> {
+pub fn build_document(file: PdfFile) -> PdfResult<ParsedDocument> {
+    build_document_within(file, MAX_DOCUMENT_COST)
+}
+
+/// `left` is what the pages may take for their copies, in the units of
+/// [`MAX_DOCUMENT_COST`].
+pub(crate) fn build_document_within(mut file: PdfFile, left: usize) -> PdfResult<ParsedDocument> {
     // Encrypted PDFs are decrypted in-place earlier in the pipeline
     // (parser::decrypt_document_if_encrypted removes the /Encrypt entry from
     // the trailer on success). A trailer that still contains /Encrypt by the
@@ -66,7 +72,7 @@ pub fn build_document(mut file: PdfFile) -> PdfResult<ParsedDocument> {
     let mut pages = Vec::new();
     let mut visited = std::collections::BTreeSet::new();
     let mut copies = Copies {
-        left: MAX_VALUES,
+        left,
         resources: BTreeMap::new(),
     };
     collect_pages(
@@ -119,24 +125,12 @@ impl Copies {
         if let Some(copy) = self.resources.get(&std::ptr::from_ref(dictionary)) {
             return Ok(copy.clone());
         }
-        self.take(count_values(dictionary))?;
+        self.take(dictionary_cost(dictionary))?;
         let copy = SharedDictionary::from(dictionary.clone());
         self.resources
             .insert(std::ptr::from_ref(dictionary), copy.clone());
         Ok(copy)
     }
-}
-
-/// Keys and values, as the parser counts them.
-fn count_values(dictionary: &PdfDictionary) -> usize {
-    fn count(value: &PdfValue) -> usize {
-        1 + match value {
-            PdfValue::Dictionary(dictionary) => count_values(dictionary),
-            PdfValue::Array(items) => items.iter().map(count).sum(),
-            _ => 0,
-        }
-    }
-    dictionary.values().map(|value| 1 + count(value)).sum()
 }
 
 /// The page attributes a `/Pages` node hands down (ISO 32000-1 7.7.3.4),
@@ -434,9 +428,10 @@ mod tests {
                 .as_bytes(),
         );
         let document = parse_pdf(&bytes).expect("parses");
-        // Two keys, two values and two elements, and the three streams of the
-        // second page.
-        let cost = 6 + 3;
+        // The first key with a node of the tree and its value, the second key
+        // with an array, its buffer and two numbers, and the three streams of
+        // the second page.
+        let cost = (20 + 1 + 1) + (1 + 1 + 1 + 2) + 3;
         for (left, accepted) in [(cost, true), (cost - 1, false)] {
             let result = collect_pages(
                 &document.file,

@@ -306,17 +306,23 @@ The engine runs in a browser tab on files from anyone, and a panic or a failed a
 |---|---|
 | Entries for one offset, objects inside each other, `/Length` references, the chain of `/Prev` and `/XRefStm` | all sections and objects together are read at most four times the length of the file |
 | Bytes a stream decodes to | 256 MiB (`MAX_DECOMPRESSED_SIZE`) |
-| Object streams and cross-reference streams | 256 MiB decoded, all together; the members of one object stream are read at most four times its length |
+| Object streams and cross-reference streams | 256 MiB decoded, all together, what each filter of a chain makes counted by itself; the members of one object stream are read at most four times its length |
 | `/N` and `/First` of an object stream | nothing is reserved for `/N`; the header has to hold the pairs |
-| Rows of cross-reference streams (`/Size`, `/Index`) | the stream has to hold them, and `MAX_VALUES` over all sections; free numbers take one bit each, and one above `MAX_OBJECT_NUMBER` none |
+| Rows of cross-reference streams (`/Size`, `/Index`) | the stream has to hold them, and 16,777,216 over all sections; free numbers take one bit each, and one above `MAX_OBJECT_NUMBER` none |
 | `/W` of a cross-reference stream | three widths of 0 to 8 bytes |
 | Offsets, generations, counts | converted with a check; a negative or an overlong one is `Corrupt`, never cut to size |
 | Stream `/Length` | used only when it ends inside the file and before `endstream` |
-| Elements of arrays, keys and values of dictionaries | `MAX_VALUES`, 16,777,216 in one document, and as many in the copies its pages get |
+| Elements of arrays, keys and values of dictionaries | `MAX_DOCUMENT_COST`: 1.6 GB of memory, 0.8 GB in wasm, for the document and the copies its pages get |
 | Nesting of arrays and dictionaries | `MAX_NESTING_DEPTH`, 256; decryption, serialization and `Drop` recurse as deep |
 | `/Columns`, `/Colors` of a predictor | the product saturates, and the data must be whole rows |
 | Filters of one stream | 16 |
-| Operands and operators of a page | `MAX_VALUES`, and 256 MiB of decoded content, also where `/Contents` names one stream many times |
+| Operands and operators of a page | `MAX_CONTENT_COST`: 1 GB of memory, 0.5 GB in wasm; a byte of a string counts as a glyph, 640 bytes |
+| `q` without `Q` in one content stream | 65,536 deep |
+| `/Contents` | 256 MiB, what each filter makes counted by itself; a stream named many times is decoded once |
 | `/W` of a CID font | 1,048,576 widths set, repeated ones included |
 
 An ordinary document stays far below all of these: its objects do not overlap, so it is read about once.
+
+**Values are paid for by the memory they take, not by their number.** The nine bytes `<</A 0>>` take 700 in memory, because a node of a `BTreeMap` has room for eleven entries whatever it holds, while a number in an array takes 32. Counted alike, five million of the former passed as 16 million values and took four gigabytes, out of a file of 65 kB. The unit is 32 bytes, half of that in wasm (`value_cost`, `entry_cost`): a number costs 1, a name or a string 2, a dictionary entry 1 with its key and 20 more for every sixth, an operator 3. An ordinary dictionary comes to about 30, so a document may have one and a half million of them. The largest documents and pages that are accepted, both at once, made the wasm build take 2.9 GB of the 4 GB there are.
+
+What a content stream draws again and again is not in this table: Forms that draw Forms multiply their glyphs, see `13-limitations.md`.

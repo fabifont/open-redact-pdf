@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::crypto::{BytesKind, StandardSecurityHandler};
-use crate::document::build_document;
+use crate::document::build_document_within;
 use crate::error::{PdfError, PdfResult};
 use crate::pubsec::{PubSecCredential, open_pubsec};
 use crate::serializer::decode_name;
@@ -38,11 +38,61 @@ pub const MAX_OBJECT_NUMBER: u32 = 8_388_607;
 /// browser limits to one megabyte. Real documents nest a handful of levels.
 pub const MAX_NESTING_DEPTH: usize = 256;
 
-/// How many values one document, and how many tokens the content of one page,
-/// may hold. The key of a dictionary entry counts like a value. Decoding
-/// bounds bytes, but a two-byte `0 ` takes 32 in memory. This is half a
-/// gigabyte of numbers, about what a browser tab can serve.
-pub const MAX_VALUES: usize = 1 << 24;
+/// What the values of one document may cost in memory, with the copies its
+/// pages get, in units of 32 bytes: the size of a [`PdfValue`]. Decoding
+/// bounds bytes, but the nine of `<</A 0>>` take 700. This is 1.6 gigabytes,
+/// and half of that in wasm, where a pointer takes four bytes; a tab has four
+/// gigabytes for the document, the content of a page and the saved file. An
+/// ordinary dictionary costs about 30 units, so it is also the size of a
+/// document with one and a half million of them.
+///
+/// [`value_cost`] and [`entry_cost`] say what costs how much. The bytes of
+/// long strings are not counted: they are in the file, or paid for as decoded
+/// bytes.
+pub const MAX_DOCUMENT_COST: usize = 3 << 24;
+
+/// The same for the operands and operators of one page. A redaction holds two
+/// copies of them. Lines of a drawing cost six units each, so this is a page
+/// with five million lines.
+pub const MAX_CONTENT_COST: usize = 1 << 25;
+
+/// The value itself and, for a name, a string and an array that is not empty,
+/// the buffer it points at. What an array or a dictionary holds is not in it.
+pub fn value_cost(value: &PdfValue) -> usize {
+    match value {
+        PdfValue::Name(_) | PdfValue::String(_) => 2,
+        PdfValue::Array(items) if !items.is_empty() => 2,
+        _ => 1,
+    }
+}
+
+/// The key of a dictionary entry and its share of the tree, when the
+/// dictionary has `held` entries already. A node of a `BTreeMap` has room for
+/// eleven, 632 bytes also for the first. Keys that come in order leave the
+/// nodes behind them half full.
+pub const fn entry_cost(held: usize) -> usize {
+    if held % 6 == 0 { 21 } else { 1 }
+}
+
+/// What a dictionary costs again when it is copied, with all it holds.
+pub(crate) fn dictionary_cost(dictionary: &PdfDictionary) -> usize {
+    fn whole(value: &PdfValue) -> usize {
+        value_cost(value)
+            + match value {
+                PdfValue::Dictionary(dictionary) => dictionary_cost(dictionary),
+                PdfValue::Array(items) => items.iter().map(whole).sum(),
+                _ => 0,
+            }
+    }
+    dictionary
+        .values()
+        .enumerate()
+        .map(|(held, value)| entry_cost(held) + whole(value))
+        .sum()
+}
+
+/// How many rows the cross-reference streams of one document may have.
+const MAX_XREF_ROWS: usize = 1 << 24;
 
 /// What one document may cost to read, whatever the numbers in it say.
 ///
@@ -59,7 +109,7 @@ struct Budget {
     /// Rows of cross-reference streams, over all sections. Rows for free
     /// numbers compress to nothing; those in use cost a value each anyway.
     xref_rows: Cell<usize>,
-    /// Values, the elements of arrays and dictionaries included.
+    /// The memory of the values, out of [`MAX_DOCUMENT_COST`].
     values: Cell<usize>,
 }
 
@@ -68,8 +118,8 @@ impl Budget {
         Self {
             file_bytes: Cell::new(length.saturating_mul(4)),
             decoded_bytes: Cell::new(MAX_DECOMPRESSED_SIZE as usize),
-            xref_rows: Cell::new(MAX_VALUES),
-            values: Cell::new(MAX_VALUES),
+            xref_rows: Cell::new(MAX_XREF_ROWS),
+            values: Cell::new(MAX_DOCUMENT_COST),
         }
     }
 
@@ -213,7 +263,7 @@ pub fn parse_pdf_with_credential(
         max_object_number,
         xref_form,
     };
-    build_document(file)
+    build_document_within(file, budget.values.get())
 }
 
 fn decrypt_document_if_encrypted(
@@ -1316,10 +1366,13 @@ impl<'a> Cursor<'a> {
         Ok(String::from_utf8_lossy(&self.bytes[start..self.position]).to_string())
     }
 
+    fn pay(&self, cost: usize) -> PdfResult<()> {
+        Budget::spend(&self.budget.values, cost, "it holds too many values")
+    }
+
     fn parse_value(&mut self) -> PdfResult<PdfValue> {
-        Budget::spend(&self.budget.values, 1, "it holds too many values")?;
         self.skip_ws_and_comments();
-        match self.current() {
+        let value = match self.current() {
             Some(b'/') => self.parse_name(),
             Some(b'(') => self.parse_literal_string(),
             Some(b'[') => self.nested(Self::parse_array),
@@ -1341,7 +1394,9 @@ impl<'a> Cursor<'a> {
             }
             Some(_) => self.parse_number_or_reference(),
             None => Err(PdfError::Parse("unexpected end of file".to_string())),
-        }
+        }?;
+        self.pay(value_cost(&value))?;
+        Ok(value)
     }
 
     fn nested(&mut self, parse: fn(&mut Self) -> PdfResult<PdfValue>) -> PdfResult<PdfValue> {
@@ -1457,20 +1512,22 @@ impl<'a> Cursor<'a> {
             }
             self.position += 1;
         }
-        let raw = String::from_utf8_lossy(&self.bytes[start..self.position])
+        let raw = String::from_utf8_lossy(&self.bytes[start..self.position]);
+        self.position += 1;
+        // Read off the text as it is: a list of its digits would take four
+        // times the memory of a string that may be 256 MiB long.
+        let mut digits = raw
             .chars()
             .filter(|character| !character.is_whitespace())
-            .collect::<String>();
-        self.position += 1;
-        let mut chars = raw.chars().collect::<Vec<_>>();
-        if chars.len() % 2 != 0 {
-            chars.push('0');
-        }
-        let mut bytes = Vec::with_capacity(chars.len() / 2);
-        for pair in chars.chunks(2) {
-            let value = u8::from_str_radix(&pair.iter().collect::<String>(), 16)
-                .map_err(|_| PdfError::Parse("invalid hex string".to_string()))?;
-            bytes.push(value);
+            .map(|character| {
+                character
+                    .to_digit(16)
+                    .ok_or_else(|| PdfError::Parse("invalid hex string".to_string()))
+            });
+        let mut bytes = Vec::new();
+        while let Some(high) = digits.next() {
+            let low = digits.next().unwrap_or(Ok(0))?;
+            bytes.push((high? << 4 | low) as u8);
         }
         Ok(PdfValue::String(PdfString(bytes)))
     }
@@ -1489,6 +1546,8 @@ impl<'a> Cursor<'a> {
                 None => return Err(PdfError::Parse("unterminated array".to_string())),
             }
         }
+        // The smallest buffer of a growing `Vec` has room for four.
+        values.shrink_to_fit();
         Ok(PdfValue::Array(values))
     }
 
@@ -1501,7 +1560,7 @@ impl<'a> Cursor<'a> {
                 self.position += 2;
                 break;
             }
-            Budget::spend(&self.budget.values, 1, "it holds too many values")?;
+            self.pay(entry_cost(dictionary.len()))?;
             let key = match self.parse_name()? {
                 PdfValue::Name(name) => name,
                 _ => unreachable!(),
@@ -1594,9 +1653,17 @@ mod tests {
 
     #[test]
     fn every_value_and_key_is_paid_for() {
-        // The array, two numbers, the dictionary, its key and its value.
-        let text = b"[ 1 2 << /A 3 >> ]";
-        for (allowed, accepted) in [(6, true), (5, false)] {
+        // The array and its buffer, a number, a name and its buffer, the
+        // dictionary, a node of its tree with the first key, the first value,
+        // and the second key and value. An empty array and an empty dictionary
+        // hold nothing.
+        let text = b"[ 1 /N << /A 3 /B [] >> << >> ]";
+        let cost = 2 + 1 + 2 + 1 + (20 + 1) + 1 + 2 + 1;
+        let budget = Budget::for_file(text.len());
+        let value = Cursor::new(text, 0, &budget).parse_value().unwrap();
+        let copy = BTreeMap::from([("K".to_string(), value)]);
+        assert_eq!(super::dictionary_cost(&copy), 21 + cost);
+        for (allowed, accepted) in [(cost, true), (cost - 1, false)] {
             let budget = Budget::for_file(text.len());
             budget.values.set(allowed);
             let read = Cursor::new(text, 0, &budget).parse_value();

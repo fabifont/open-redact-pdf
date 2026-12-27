@@ -1191,6 +1191,75 @@ fn assemble_packed(contents: &str, resources: &str, objects: &[(u32, Vec<u8>)]) 
     output
 }
 
+/// `<</A 0>>` is nine bytes, compresses to almost none and takes 700 in
+/// memory, twenty times as much as the number in it. Five million of them,
+/// in 65 kB, took more than the four gigabytes a browser tab has. Only the
+/// hard stop of the allocator bounds these: up to the limit they do cost.
+#[test]
+fn small_dictionaries_are_paid_for_by_their_size() {
+    let many = "<</A 0>>".repeat(5_500_000);
+    let member = packed(
+        "/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+        format!("8 0 [{many}]").as_bytes(),
+    );
+    let text = (4, line("Secret Alpha").into_bytes());
+    let resources = "<< /Font << /F1 5 0 R >> >>";
+    for (name, original, message) in [
+        (
+            "object",
+            assemble_packed("4 0 R", resources, &[text, (7, member)]),
+            "holds too many values",
+        ),
+        (
+            "content",
+            assemble_packed(
+                "4 0 R",
+                resources,
+                &[(
+                    4,
+                    packed("/Filter /FlateDecode", format!("[{many}]").as_bytes()),
+                )],
+            ),
+            "holds too many operands",
+        ),
+    ] {
+        let error = open_and_save(&original, usize::MAX)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: accepted"));
+        assert!(error.contains(message), "{name}: {error}");
+    }
+}
+
+/// A `q` is two bytes and the state it saves 300, and a letter is one byte and
+/// its glyph 300. Neither is in the operators and operands themselves.
+#[test]
+fn what_an_operator_makes_the_engine_keep_is_limited() {
+    let page_of = |content: String| {
+        assemble(&[
+            catalog(),
+            pages(),
+            (3, 0, page("4 0 R", "5 0 R")),
+            (4, 0, stream(&content)),
+            (5, 0, font()),
+        ])
+    };
+    let text = "BT /F1 24 Tf 72 600 Td (Secret Alpha) Tj ET";
+    let saved = |depth: usize| page_of(format!("{}{text}", "q ".repeat(depth)));
+    let error = open_and_save(&saved(65_537), usize::MAX).expect_err("one too deep");
+    assert!(error.contains("more than 65536 deep"), "{error}");
+    assert_redacted(&saved(65_536), secret(), "Secret", &["Alpha"]);
+    // As many as one likes when each is restored.
+    let balanced = page_of(format!("{}{text}", "q Q ".repeat(65_537)));
+    assert_redacted(&balanced, secret(), "Secret", &["Alpha"]);
+
+    let shown = page_of(format!(
+        "BT /F1 24 Tf 72 600 Td ({}) Tj ET",
+        "A".repeat(1_700_000)
+    ));
+    let error = open_and_save(&shown, usize::MAX).expect_err("too much text");
+    assert!(error.contains("too many operands"), "{error}");
+}
+
 /// `/Contents` names a stream of four megabytes of spaces a thousand times,
 /// and an `/ASCIIHexDecode` makes nothing of them. No limit on the length of
 /// the content ends that, so it is decoded once.

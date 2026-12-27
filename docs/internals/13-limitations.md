@@ -15,6 +15,7 @@ This page documents the current known limitations of the engine, organized by su
 
 - **Numbers with an exponent, `inf` and `nan` are refused:** PDF has none of them (ISO 32000-1 §7.3.3) and viewers read them differently, so one anywhere in the document fails the open, also in an object no page uses. In page content `1e5` is the number 1 and an unknown operator `e5`, which fails that page.
 - **Size limits:** see §9 of `03-parsing-model.md`. Among them is the highest object number, 8,388,607. A document whose numbers end right below it has none left for the objects a redaction adds, and saving it afterwards is `Unsupported`.
+- **Forms drawn many times:** the limits hold for each content stream by itself. Forms are decoded and laid out at every `Do`, up to 16 deep, and nothing limits the total: a file of a few kilobytes in which each Form draws the next one eight times, or in which a page draws one large Form a million times, takes all the memory or time there is.
 
 ### Font System
 

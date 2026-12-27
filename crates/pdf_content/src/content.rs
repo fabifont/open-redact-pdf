@@ -6,7 +6,7 @@ use pdf_graphics::{Matrix, Point, Rect};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfError, PdfFile, PdfResult, PdfString, PdfValue, decode_name,
     document::get_stream,
-    parser::{MAX_NESTING_DEPTH, MAX_VALUES},
+    parser::{MAX_CONTENT_COST, MAX_NESTING_DEPTH, entry_cost, value_cost},
     stream::{MAX_DECOMPRESSED_SIZE, decode_stream_counted},
 };
 use serde::{Deserialize, Serialize};
@@ -155,10 +155,22 @@ pub fn parse_page_contents(file: &PdfFile, page: &PageInfo) -> PdfResult<ParsedP
     })
 }
 
+/// How many graphics states a content stream may have saved at once. Everything
+/// that walks the content keeps them, and one takes a hundred times the memory
+/// of its `q`.
+const MAX_SAVED_STATES: usize = 1 << 16;
+
+/// What each byte of a string costs on top, in the units of
+/// [`MAX_CONTENT_COST`]. A string is there to be shown, and the glyph of a
+/// one-byte code takes some 300 bytes, in a list that doubles as it grows.
+/// This is a page with a million and a half characters.
+const STRING_BYTE_COST: usize = 20;
+
 pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
     let mut parser = ContentParser::new(bytes);
     let mut operations = Vec::new();
     let mut operands = Vec::new();
+    let mut saved_states = 0usize;
     while !parser.eof() {
         parser.skip_ws_and_comments();
         if parser.eof() {
@@ -174,6 +186,21 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
         // of `BI` onwards.
         let operator_start = parser.position;
         let operator = parser.parse_operator()?;
+        // The operation in its list, the name of the operator and the buffer
+        // of the operands.
+        parser.pay(3 + usize::from(!operands.is_empty()))?;
+        // A buffer that has grown has room for at least four operands.
+        operands.shrink_to_fit();
+        match operator.as_str() {
+            "q" => saved_states += 1,
+            "Q" => saved_states = saved_states.saturating_sub(1),
+            _ => {}
+        }
+        if saved_states > MAX_SAVED_STATES {
+            return Err(PdfError::Unsupported(format!(
+                "page content saves the graphics state more than {MAX_SAVED_STATES} deep"
+            )));
+        }
         if operator == "BI" {
             // An inline image carries its samples inside the content
             // stream, and those bytes are not a PDF value: they are
@@ -211,8 +238,8 @@ struct ContentParser<'a> {
     position: usize,
     /// How many arrays and dictionaries are open.
     depth: usize,
-    /// How many operands and operators may still come.
-    tokens_left: usize,
+    /// What the operands and operators to come may cost.
+    cost_left: usize,
 }
 
 impl<'a> ContentParser<'a> {
@@ -221,7 +248,7 @@ impl<'a> ContentParser<'a> {
             bytes,
             position: 0,
             depth: 0,
-            tokens_left: MAX_VALUES,
+            cost_left: MAX_CONTENT_COST,
         }
     }
 
@@ -264,13 +291,26 @@ impl<'a> ContentParser<'a> {
         value
     }
 
-    fn try_parse_operand(&mut self) -> PdfResult<Option<PdfValue>> {
-        self.tokens_left = self.tokens_left.checked_sub(1).ok_or_else(|| {
-            PdfError::Unsupported(format!(
-                "page content holds more than {MAX_VALUES} operands and operators"
-            ))
+    fn pay(&mut self, cost: usize) -> PdfResult<()> {
+        self.cost_left = self.cost_left.checked_sub(cost).ok_or_else(|| {
+            PdfError::Unsupported("page content holds too many operands and operators".to_string())
         })?;
+        Ok(())
+    }
+
+    fn try_parse_operand(&mut self) -> PdfResult<Option<PdfValue>> {
         self.skip_ws_and_comments();
+        let value = self.parse_operand()?;
+        if let Some(value) = &value {
+            self.pay(value_cost(value))?;
+            if let PdfValue::String(string) = value {
+                self.pay(string.0.len().saturating_mul(STRING_BYTE_COST))?;
+            }
+        }
+        Ok(value)
+    }
+
+    fn parse_operand(&mut self) -> PdfResult<Option<PdfValue>> {
         match self.current() {
             Some(b'/') => self.parse_name().map(Some),
             Some(b'(') => self.parse_literal_string().map(Some),
@@ -411,20 +451,22 @@ impl<'a> ContentParser<'a> {
             }
             self.position += 1;
         }
-        let raw = String::from_utf8_lossy(&self.bytes[start..self.position])
+        let raw = String::from_utf8_lossy(&self.bytes[start..self.position]);
+        self.position += 1;
+        // Read off the text as it is: a list of its digits would take four
+        // times the memory of a string that may be 256 MiB long.
+        let mut digits = raw
             .chars()
             .filter(|character| !character.is_whitespace())
-            .collect::<String>();
-        self.position += 1;
-        let mut chars = raw.chars().collect::<Vec<_>>();
-        if chars.len() % 2 != 0 {
-            chars.push('0');
-        }
+            .map(|character| {
+                character
+                    .to_digit(16)
+                    .ok_or_else(|| PdfError::Parse("invalid hex string".to_string()))
+            });
         let mut bytes = Vec::new();
-        for pair in chars.chunks(2) {
-            let value = u8::from_str_radix(&pair.iter().collect::<String>(), 16)
-                .map_err(|_| PdfError::Parse("invalid hex string".to_string()))?;
-            bytes.push(value);
+        while let Some(high) = digits.next() {
+            let low = digits.next().unwrap_or(Ok(0))?;
+            bytes.push((high? << 4 | low) as u8);
         }
         Ok(PdfValue::String(PdfString(bytes)))
     }
@@ -446,6 +488,7 @@ impl<'a> ContentParser<'a> {
                 None => return Err(PdfError::Parse("unterminated array".to_string())),
             }
         }
+        values.shrink_to_fit();
         Ok(PdfValue::Array(values))
     }
 
@@ -494,6 +537,7 @@ impl<'a> ContentParser<'a> {
                     "unterminated dictionary in content stream".to_string(),
                 ));
             }
+            self.pay(entry_cost(dictionary.len()))?;
             let key = match self.parse_name()? {
                 PdfValue::Name(name) => name,
                 _ => unreachable!(),
