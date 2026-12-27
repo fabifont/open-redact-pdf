@@ -808,17 +808,16 @@ impl CoveredPart {
 
     /// Adds to `key` what tells this part from others that cover different
     /// pixels.
-    fn add_to_key(&self, key: &mut Vec<u64>) {
+    fn add_to_key(&self, key: &mut String) {
         if self.is_along_the_grid {
-            key.push(0);
-            for rect in self.pixel_rects() {
-                key.extend([rect.x, rect.y, rect.w, rect.h].map(u64::from));
+            for ImagePixelRect { x, y, w, h } in self.pixel_rects() {
+                *key += &format!("{x} {y} {w} {h};");
             }
         } else {
-            key.push(self.outline.len() as u64);
             for point in &self.outline {
-                key.extend([point.x.to_bits(), point.y.to_bits()]);
+                *key += &format!("{:x},{:x} ", point.x.to_bits(), point.y.to_bits());
             }
+            key.push(';');
         }
     }
 }
@@ -946,7 +945,7 @@ pub(crate) fn redact_page_images(
             .or_insert_with(|| MaskedImageUses::new(file, image.object_ref))
             .add(image, parts);
     }
-    let mut copies: BTreeMap<usize, ObjectRef> = BTreeMap::new();
+    let mut copies: Vec<(Vec<ImageUse>, ObjectRef)> = Vec::new();
     for (original_ref, image) in images {
         let uses = || image.copies.iter().flat_map(|copy| &copy.uses);
         let names = names_of(uses());
@@ -971,12 +970,14 @@ pub(crate) fn redact_page_images(
             Ok(masked) => {
                 report.image_draws_masked += uses().count();
                 for (copy, copy_ref) in image.copies.iter().zip(masked) {
-                    copies.extend(copy.uses.iter().map(|image| (image.op_index, copy_ref)));
+                    copies.push((copy.uses.clone(), copy_ref));
                 }
                 // Each copy has the same to say.
-                notes.sort();
-                notes.dedup();
-                report.warnings.extend(notes);
+                for note in notes {
+                    if !report.warnings.contains(&note) {
+                        report.warnings.push(note);
+                    }
+                }
                 if image.is_shared_by_different_parts {
                     report.warnings.push(format!(
                         "page {page_index}: image(s) {names} are covered in part at too many \
@@ -1035,7 +1036,7 @@ fn names_of<'a>(uses: impl IntoIterator<Item = &'a ImageUse>) -> String {
 struct MaskedImageUses {
     copies: Vec<MaskedCopy>,
     /// The copy each set of covered pixels has.
-    by_part: BTreeMap<Vec<u64>, usize>,
+    by_part: BTreeMap<String, usize>,
     max_copies: usize,
     is_shared_by_different_parts: bool,
 }
@@ -1065,7 +1066,7 @@ impl MaskedImageUses {
     /// Past the limit the last copy takes everything that is covered at the
     /// places left: too much is masked there then, never too little.
     fn add(&mut self, image: ImageUse, parts: Vec<CoveredPart>) {
-        let mut key = Vec::new();
+        let mut key = String::new();
         for part in &parts {
             part.add_to_key(&mut key);
         }
@@ -1113,8 +1114,7 @@ fn declared_pixels(file: &PdfFile, image: ObjectRef) -> u64 {
     masks.map(pixels).fold(pixels(dict), u64::saturating_add)
 }
 
-/// Makes each `Do` operation in `copies` draw the masked copy it is given
-/// there.
+/// Makes the `Do` operations draw the masked copies they are listed with.
 ///
 /// A name keeps its place for one copy when what else the page draws has no
 /// use for the original. Otherwise the copy gets a new name and that one
@@ -1125,15 +1125,14 @@ fn draw_copies(
     page: &mut PageInfo,
     operations: &mut [Operation],
     xobjects: &BTreeMap<String, XObjectKind>,
-    copies: &BTreeMap<usize, ObjectRef>,
+    copies: &[(Vec<ImageUse>, ObjectRef)],
 ) -> PdfResult<()> {
     let names = names_with(file, &page.resources, &XObjectNames::new());
-    let others = operations
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !copies.contains_key(index))
-        .map(|(_, operation)| operation);
-    let drawn_besides = drawn_objects(file, others, names.clone());
+    let mut others = operations.to_vec();
+    for image in copies.iter().flat_map(|(uses, _)| uses) {
+        drop_operation(&mut others, image.op_index);
+    }
+    let drawn_besides = drawn_objects(file, &others, names.clone());
     let is_free = |name: &str| match (&drawn_besides, names.get(name)) {
         (Some(drawn), Some(original)) => !drawn.contains(original),
         _ => false,
@@ -1141,27 +1140,29 @@ fn draw_copies(
     let mut rebound: BTreeSet<String> = BTreeSet::new();
     let taken = crate::forms::xobject_entries(file, &page.resources)?;
     let mut entries: BTreeMap<String, ObjectRef> = BTreeMap::new();
-    let mut new_names: BTreeMap<(String, ObjectRef), String> = BTreeMap::new();
     let mut numbers: BTreeMap<String, usize> = BTreeMap::new();
-    for (index, copy_ref) in copies {
-        let name = operand_name(&operations[*index], 0)?.to_string();
-        let new_name = new_names
-            .entry((name.clone(), *copy_ref))
-            .or_insert_with(|| {
-                let new_name = if is_free(&name) && rebound.insert(name.clone()) {
-                    name
+    for (uses, copy_ref) in copies {
+        // What this copy is called for each name the image had.
+        let mut known: BTreeMap<String, usize> = BTreeMap::new();
+        let mut new_names: Vec<String> = Vec::new();
+        for image in uses {
+            let index = *known.entry(image.name.clone()).or_insert(new_names.len());
+            if index == new_names.len() {
+                let new_name = if is_free(&image.name) && rebound.insert(image.name.clone()) {
+                    image.name.clone()
                 } else {
-                    let number = numbers.entry(name.clone()).or_default();
-                    unused_name(&name, number, |name| {
+                    let number = numbers.entry(image.name.clone()).or_default();
+                    unused_name(&image.name, number, |name| {
                         xobjects.contains_key(name)
                             || taken.is_some_and(|taken| taken.contains_key(name))
                             || entries.contains_key(name)
                     })
                 };
                 entries.insert(new_name.clone(), *copy_ref);
-                new_name
-            });
-        operations[*index].operands[0] = PdfValue::Name(new_name.clone());
+                new_names.push(new_name);
+            }
+            operations[image.op_index].operands[0] = PdfValue::Name(new_names[index].clone());
+        }
     }
     page.resources = with_xobjects(file, &page.resources, entries);
     write_page_resources_inline(file, page.page_ref, page.resources.clone())

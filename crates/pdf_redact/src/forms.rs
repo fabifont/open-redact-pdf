@@ -12,7 +12,7 @@ use crate::content::{
 use crate::images::neutralize_image_operations;
 use crate::objects::{
     Displaced, DisplacedKind, DisplacedOriginal, XObjectNames, drawn_objects, drop_retellings,
-    write_page_resources_inline,
+    names_as_text, write_page_resources_inline,
 };
 use crate::other_text::clean_marked_content;
 use crate::redact::ApplyReport;
@@ -195,7 +195,7 @@ struct FormPass<'a> {
     /// The page's name for the outermost of them.
     page_name: String,
     /// The answers [`FormPass::draws_itself`] gave.
-    draws_itself: BTreeMap<(ObjectRef, XObjectNames), bool>,
+    draws_itself: Vec<(ObjectRef, String, bool)>,
 }
 
 impl FormPass<'_> {
@@ -292,18 +292,24 @@ impl FormPass<'_> {
         operations: &[Operation],
         xobjects: &BTreeMap<String, XObjectKind>,
     ) -> bool {
-        let names: XObjectNames = xobjects
-            .iter()
-            .filter_map(|(name, kind)| Some((name.clone(), kind.object_ref()?)))
-            .collect();
-        let file = &*self.file;
-        *self
+        let mut names = XObjectNames::new();
+        for (name, kind) in xobjects {
+            if let Some(object_ref) = kind.object_ref() {
+                names.insert(name.clone(), object_ref);
+            }
+        }
+        let text = names_as_text(&names);
+        let known = self
             .draws_itself
-            .entry((form_ref, names))
-            .or_insert_with_key(|(form_ref, names)| {
-                drawn_objects(file, operations, names.clone())
-                    .is_none_or(|drawn| drawn.contains(form_ref))
-            })
+            .iter()
+            .find(|(form, names, _)| *form == form_ref && *names == text);
+        if let Some((.., answer)) = known {
+            return *answer;
+        }
+        let answer = drawn_objects(self.file, operations, names)
+            .is_none_or(|drawn| drawn.contains(&form_ref));
+        self.draws_itself.push((form_ref, text, answer));
+        answer
     }
 
     /// Writes the redacted copy of the Form for the placement `self.path`
@@ -545,7 +551,7 @@ pub(crate) fn redact_page_forms(
         path: Vec::new(),
         drawing: Vec::new(),
         page_name: String::new(),
-        draws_itself: BTreeMap::new(),
+        draws_itself: Vec::new(),
     }
     .redact_drawn_forms(operations, &page.resources, xobjects, Matrix::identity())?;
     report.form_xobjects_rewritten += copies.len();
@@ -604,7 +610,7 @@ mod tests {
             path: vec![0; MAX_FORM_REDACTION_DEPTH + 1],
             drawing: Vec::new(),
             page_name: String::new(),
-            draws_itself: BTreeMap::new(),
+            draws_itself: Vec::new(),
         }
         .redact_form(
             ObjectRef::new(1, 0),

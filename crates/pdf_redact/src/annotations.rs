@@ -1,6 +1,6 @@
 //! Annotations that meet a redaction target, and the form fields they show.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::objects::{DictLocation, Displaced, catalog_ref, dict_at_mut};
 use pdf_graphics::{Matrix, Point, Rect};
@@ -28,7 +28,7 @@ pub(crate) fn remove_annotations(
     let mut removed: BTreeSet<ObjectRef> = BTreeSet::new();
     // Either of the two can be the only one that names the other.
     let mut popups: BTreeSet<ObjectRef> = BTreeSet::new();
-    let mut pairs: BTreeSet<(ObjectRef, ObjectRef)> = BTreeSet::new();
+    let mut pairs: Vec<(ObjectRef, ObjectRef)> = Vec::new();
     let mut open_under_target: BTreeSet<ObjectRef> = BTreeSet::new();
     for annotation_ref in &page.annotation_refs {
         let dict = match file.get_dictionary(*annotation_ref) {
@@ -59,14 +59,14 @@ pub(crate) fn remove_annotations(
         if subtype == "Popup" {
             popups.insert(*annotation_ref);
             if let Some(PdfValue::Reference(note)) = dict.get("Parent") {
-                pairs.insert((*annotation_ref, *note));
+                pairs.push((*annotation_ref, *note));
             }
             let is_open = entry(file, dict, "Open").and_then(PdfValue::as_bool);
             if intersects && is_open == Some(true) {
                 open_under_target.insert(*annotation_ref);
             }
         } else if let Some(PdfValue::Reference(popup)) = dict.get("Popup") {
-            pairs.insert((*popup, *annotation_ref));
+            pairs.push((*popup, *annotation_ref));
         }
     }
     for (popup, note) in &pairs {
@@ -135,9 +135,13 @@ pub(crate) fn fields_without_widgets(
             continue;
         };
         let is_field = dict.contains_key("T");
-        let mut parents = listed.get(&child).cloned().unwrap_or_default();
+        let mut parents: Vec<ObjectRef> = listed
+            .iter()
+            .filter(|(kid, _)| *kid == child)
+            .map(|(_, field)| *field)
+            .collect();
         if let Some(PdfValue::Reference(parent)) = dict.get("Parent") {
-            parents.insert(*parent);
+            parents.push(*parent);
         }
         for parent in parents {
             if dead.contains(&parent) {
@@ -172,11 +176,11 @@ fn kids<'a>(file: &'a PdfFile, field: &'a PdfDictionary) -> impl Iterator<Item =
     })
 }
 
-/// The fields of the form that name each object as a kid. The way down is
+/// Each kid of a field of the form, with that field. The way down is
 /// the one a viewer starts from (ISO 32000-1 12.7.2); a widget whose
 /// `/Parent` is missing or wrong is found by it alone.
-fn fields_by_kid(file: &PdfFile) -> BTreeMap<ObjectRef, BTreeSet<ObjectRef>> {
-    let mut fields: BTreeMap<ObjectRef, BTreeSet<ObjectRef>> = BTreeMap::new();
+fn fields_by_kid(file: &PdfFile) -> Vec<(ObjectRef, ObjectRef)> {
+    let mut fields = Vec::new();
     let form = catalog_ref(file)
         .and_then(|catalog| file.get_dictionary(catalog))
         .ok()
@@ -199,7 +203,7 @@ fn fields_by_kid(file: &PdfFile) -> BTreeMap<ObjectRef, BTreeSet<ObjectRef>> {
             continue;
         };
         for kid in kids(file, dict) {
-            fields.entry(kid).or_default().insert(field);
+            fields.push((kid, field));
             queue.push(kid);
         }
     }

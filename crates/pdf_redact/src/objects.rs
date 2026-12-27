@@ -171,8 +171,8 @@ struct DrawnObjects<'a> {
     /// Forms walked so far, with the names in force where they are drawn:
     /// those decide what a name means that the Form does not define itself.
     walked: BTreeSet<(ObjectRef, usize)>,
-    /// Every set of names met, with its number.
-    scopes: BTreeMap<Rc<XObjectNames>, usize>,
+    /// Every set of names met, as its text, with its number.
+    scopes: BTreeMap<String, usize>,
     /// How many names `scopes` holds.
     names_held: usize,
     /// Whether some content was not followed, so that `drawn` can lack
@@ -270,17 +270,16 @@ impl<'a> DrawnObjects<'a> {
     }
 
     fn scope(&mut self, names: XObjectNames) -> Scope {
-        if let Some((names, number)) = self.scopes.get_key_value(&names) {
-            return Scope {
-                names: Rc::clone(names),
-                number: *number,
-            };
+        let text = names_as_text(&names);
+        let next = self.scopes.len();
+        let number = *self.scopes.entry(text).or_insert(next);
+        if number == next {
+            self.names_held += names.len() + 1;
         }
-        let names = Rc::new(names);
-        let number = self.scopes.len();
-        self.names_held += names.len() + 1;
-        self.scopes.insert(Rc::clone(&names), number);
-        Scope { names, number }
+        Scope {
+            names: Rc::new(names),
+            number,
+        }
     }
 
     /// Follows the `Do` operators of one content stream, `depth` Forms deep.
@@ -356,6 +355,20 @@ impl<'a> DrawnObjects<'a> {
             }
         }
     }
+}
+
+/// A text that only equal sets of names have in common.
+pub(crate) fn names_as_text(names: &XObjectNames) -> String {
+    let mut text = String::new();
+    for (name, object) in names {
+        text += &format!(
+            "{}:{name}{} {} ",
+            name.len(),
+            object.object_number,
+            object.generation
+        );
+    }
+    text
 }
 
 /// The names in force in a stream that has `resources` and is drawn where
