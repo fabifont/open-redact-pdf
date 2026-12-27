@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::display::{glyph_along_extent, glyph_perp_extent};
-use crate::text::{ExtractedPageText, SearchOptions, TextMatch};
+use crate::text::{ExtractedPageText, Glyph, SearchOptions, TextMatch};
 use pdf_graphics::{Point, Quad};
 use pdf_objects::{PdfError, PdfResult};
 use regex::RegexBuilder;
@@ -422,73 +422,110 @@ fn match_from_normalized_range(
 /// enough that a tab-sized column gap is not painted over.
 const MATCH_GAP_HEIGHT_RATIO: f64 = 0.8;
 
-/// The matched glyphs of one line, accumulated in that line's own frame:
-/// the extent along the baseline and the extent perpendicular to it.
+/// A glyph's box in the frame of its line: its extent along the baseline,
+/// its extent perpendicular to it, and how far it leans.
+///
+/// A slanted font matrix (`1 0 0.3 1`) leans the glyph over the foot of the
+/// next one. `lean` is the way along the baseline per unit of height, and
+/// `along` is measured at the height of the baseline frame's origin, so that
+/// neighbours share an edge as they do upright. For an upright glyph `lean`
+/// is zero and `along` is simply its extent.
+#[derive(Debug, Clone, Copy)]
+struct LineBox {
+    along: (f64, f64),
+    perp: (f64, f64),
+    lean: f64,
+}
+
+impl LineBox {
+    fn new(glyph: &Glyph, dir: (f64, f64)) -> Self {
+        let [foot, _, _, head] = glyph.quad.points;
+        let along_of = |point: Point| point.x * dir.0 + point.y * dir.1;
+        let perp_of = |point: Point| -point.x * dir.1 + point.y * dir.0;
+        let rise = perp_of(head) - perp_of(foot);
+        let lean = (along_of(head) - along_of(foot)) / rise;
+        // A box without a height has no slant, and rounding residue of a
+        // rotated line is none.
+        let lean = if lean.is_finite() && lean.abs() > 1e-6 {
+            lean
+        } else {
+            0.0
+        };
+        let along = glyph_along_extent(glyph, dir);
+        let shift = lean * perp_of(foot);
+        Self {
+            along: (along.0 - shift, along.1 - shift),
+            perp: glyph_perp_extent(glyph, dir),
+            lean,
+        }
+    }
+
+    fn height(&self) -> f64 {
+        self.perp.1 - self.perp.0
+    }
+
+    /// The four corners in page space, walked so the first edge runs along
+    /// the writing direction. `(along, perp)` maps to
+    /// `(along * dx - perp * dy, along * dy + perp * dx)`, the inverse of the
+    /// projection that produced the extents. The result is always a
+    /// positively-wound parallelogram, because the cross product of its first
+    /// two edges is its length times its height, so a consumer that needs a
+    /// parallelogram, such as label placement, can never be handed a
+    /// degenerate one. For `dir = (1.0, 0.0)` and no lean it reduces to
+    /// [`Rect::to_quad`] on the bounding rect.
+    fn to_quad(self, dir: (f64, f64)) -> Quad {
+        let corner = |along: f64, perp: f64| {
+            let along = along + self.lean * perp;
+            Point {
+                x: along * dir.0 - perp * dir.1,
+                y: along * dir.1 + perp * dir.0,
+            }
+        };
+        Quad {
+            points: [
+                corner(self.along.0, self.perp.0),
+                corner(self.along.1, self.perp.0),
+                corner(self.along.1, self.perp.1),
+                corner(self.along.0, self.perp.1),
+            ],
+        }
+    }
+}
+
+/// The matched glyphs of one line, accumulated in that line's own frame.
 struct MatchRun {
-    along_start: f64,
-    along_end: f64,
-    perp_start: f64,
-    perp_end: f64,
-    /// Furthest pen position the run reached: past `along_end` by the last
-    /// glyph's `trailing_gap`. Decides whether the next glyph continues the
-    /// run, and is not part of the quad.
+    area: LineBox,
+    /// Furthest pen position the run reached: past the end of `area` by the
+    /// last glyph's `trailing_gap`. Decides whether the next glyph continues
+    /// the run, and is not part of the quad.
     pen_end: f64,
 }
 
 impl MatchRun {
-    fn new(along: (f64, f64), perp: (f64, f64), trailing_gap: f64) -> Self {
+    fn new(glyph: LineBox, trailing_gap: f64) -> Self {
         Self {
-            along_start: along.0,
-            along_end: along.1,
-            perp_start: perp.0,
-            perp_end: perp.1,
-            pen_end: along.1 + trailing_gap,
+            area: glyph,
+            pen_end: glyph.along.1 + trailing_gap,
         }
     }
 
-    fn extend(&mut self, along: (f64, f64), perp: (f64, f64), trailing_gap: f64) {
-        self.along_start = self.along_start.min(along.0);
-        self.along_end = self.along_end.max(along.1);
-        self.perp_start = self.perp_start.min(perp.0);
-        self.perp_end = self.perp_end.max(perp.1);
-        self.pen_end = self.pen_end.max(along.1 + trailing_gap);
+    fn extend(&mut self, glyph: LineBox, trailing_gap: f64) {
+        let LineBox { along, perp, .. } = &mut self.area;
+        *along = (along.0.min(glyph.along.0), along.1.max(glyph.along.1));
+        *perp = (perp.0.min(glyph.perp.0), perp.1.max(glyph.perp.1));
+        self.pen_end = self.pen_end.max(glyph.along.1 + trailing_gap);
     }
 
-    /// Whether a glyph starting at `along.0` continues this run or begins
-    /// a new one. Both heights are the line-perpendicular extent, never
-    /// the axis-aligned bbox height, so the threshold means the same
-    /// thing on a rotated line as on an upright one; for an upright line
-    /// the two are the same number.
-    fn continues(&self, along: (f64, f64), perp: (f64, f64)) -> bool {
-        let height = (self.perp_end - self.perp_start)
-            .min(perp.1 - perp.0)
-            .max(1.0);
-        along.0 - self.pen_end <= height * MATCH_GAP_HEIGHT_RATIO
-    }
-
-    /// The run's four corners, back in page space, walked so the first
-    /// edge runs along the writing direction. `(along, perp)` maps to
-    /// `(along * dx - perp * dy, along * dy + perp * dx)`, the inverse of
-    /// the projection that produced the extents. The result is always a
-    /// positively-wound parallelogram, because the cross product of its
-    /// first two edges is `(along_end - along_start) * (perp_end -
-    /// perp_start)`, so a consumer that needs a parallelogram, such as
-    /// label placement, can never be handed a degenerate one. For
-    /// `dir = (1.0, 0.0)` it reduces to [`Rect::to_quad`] on the run's
-    /// bounding rect.
-    fn to_quad(&self, dir: (f64, f64)) -> Quad {
-        let corner = |along: f64, perp: f64| Point {
-            x: along * dir.0 - perp * dir.1,
-            y: along * dir.1 + perp * dir.0,
-        };
-        Quad {
-            points: [
-                corner(self.along_start, self.perp_start),
-                corner(self.along_end, self.perp_start),
-                corner(self.along_end, self.perp_end),
-                corner(self.along_start, self.perp_end),
-            ],
-        }
+    /// Whether a glyph continues this run or begins a new one: it has to
+    /// follow closely, and to lean the same way, or one shape could not hold
+    /// both. Both heights are the line-perpendicular extent, never the
+    /// axis-aligned bbox height, so the threshold means the same thing on a
+    /// rotated line as on an upright one; for an upright line the two are the
+    /// same number.
+    fn continues(&self, glyph: LineBox) -> bool {
+        let height = self.area.height().min(glyph.height()).max(1.0);
+        glyph.along.0 - self.pen_end <= height * MATCH_GAP_HEIGHT_RATIO
+            && (glyph.lean - self.area.lean).abs() <= 0.01
     }
 }
 
@@ -548,21 +585,20 @@ fn coalesce_match_quads(page: &ExtractedPageText, glyph_indices: &[usize]) -> Ve
         let mut run: Option<MatchRun> = None;
         for glyph_index in members {
             let glyph = &page.glyphs[glyph_index];
-            let along = glyph_along_extent(glyph, dir);
-            let perp = glyph_perp_extent(glyph, dir);
+            let area = LineBox::new(glyph, dir);
             match run.as_mut() {
-                Some(current) if current.continues(along, perp) => {
-                    current.extend(along, perp, glyph.trailing_gap)
+                Some(current) if current.continues(area) => {
+                    current.extend(area, glyph.trailing_gap)
                 }
                 Some(current) => {
-                    quads.push(current.to_quad(dir));
-                    run = Some(MatchRun::new(along, perp, glyph.trailing_gap));
+                    quads.push(current.area.to_quad(dir));
+                    run = Some(MatchRun::new(area, glyph.trailing_gap));
                 }
-                None => run = Some(MatchRun::new(along, perp, glyph.trailing_gap)),
+                None => run = Some(MatchRun::new(area, glyph.trailing_gap)),
             }
         }
         if let Some(current) = run {
-            quads.push(current.to_quad(dir));
+            quads.push(current.area.to_quad(dir));
         }
     }
 
@@ -800,8 +836,11 @@ mod tests {
     use super::{
         build_search_index, search_page_regex, search_page_text, search_page_text_with_options,
     };
-    use crate::test_glyphs::{make_glyph, make_rotated_glyph, page_of, page_of_lines};
+    use crate::test_glyphs::{
+        make_glyph, make_rotated_glyph, make_transformed_glyph, page_of, page_of_lines,
+    };
     use crate::text::{ExtractedPageText, Glyph, SearchOptions, TextMatch};
+    use pdf_graphics::Matrix;
     use pdf_objects::PdfError;
 
     #[test]
@@ -1499,6 +1538,43 @@ mod tests {
         // square its own bounding box would suggest for a longer run.
         let bounds = matches[0].quads[0].bounding_rect();
         assert_eq!((bounds.width, bounds.height), (12.0, 28.5));
+    }
+
+    #[test]
+    fn a_slanted_run_ends_where_its_first_and_last_glyph_end() {
+        // Slant to the right and to the left, upright and turned: the quad
+        // has the outer corners of the outer glyphs, whatever the matrix.
+        for (degrees, slant) in [(0.0, 0.4), (0.0, -0.3), (30.0, 0.25), (-90.0, -0.5)] {
+            let radians: f64 = f64::to_radians(degrees);
+            let (cos, sin) = (radians.cos(), radians.sin());
+            let matrix = Matrix {
+                a: cos,
+                b: sin,
+                c: slant * cos - sin,
+                d: slant * sin + cos,
+                e: 200.0,
+                f: 300.0,
+            };
+            let glyphs = "xABCy"
+                .chars()
+                .enumerate()
+                .map(|(index, character)| {
+                    make_transformed_glyph(character, index as f64 * 9.5, matrix)
+                })
+                .collect::<Vec<_>>();
+            let page = page_of("", glyphs);
+            assert_eq!(page.text, "xABCy", "{degrees} {slant}");
+            let found = search_page_text(&page, "abc");
+            assert_eq!(found[0].quads.len(), 1, "{degrees} {slant}");
+            let [first, last] = [1, 3].map(|index: usize| page.glyphs[index].quad.points);
+            let expected = [first[0], last[1], last[2], first[3]];
+            for (got, want) in found[0].quads[0].points.iter().zip(expected) {
+                assert!(
+                    (got.x - want.x).abs() < 1e-9 && (got.y - want.y).abs() < 1e-9,
+                    "{degrees} {slant}: {got:?} is not {want:?}"
+                );
+            }
+        }
     }
 
     #[test]

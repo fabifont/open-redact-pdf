@@ -43,7 +43,7 @@ Manual rectangle authoring is a UI convenience layer. The engine still receives 
 
 ## Search-driven redaction
 
-Search works in visual glyph order and returns quad groups. These can be passed directly into `apply_redactions`.
+Search works in visual glyph order and returns quad groups. These can be passed directly into `apply_redactions`. A quad has the shape of the glyphs it was built from, also on rotated and slanted text, so it removes the match and not its neighbours.
 
 ## Redaction modes
 

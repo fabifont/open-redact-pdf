@@ -86,6 +86,11 @@ loose = { graphics = 4 }
 pair = { graphics = 2 }
 search = { graphics = 4 }
 
+["slanted-font-matrix.pdf"]
+cause = "oracle: poppler gives leaning letters an upright box over their feet, which overlaps the neighbours when it is loose and ends elsewhere than the leaning box of search"
+loose = { lost = 4 }
+search = { search_off = 6 }
+
 ["slanted-lines.pdf"]
 cause = "oracle: poppler cuts 45-degree text into upright boxes that overlap their neighbours"
 tight = { lost = 55 }

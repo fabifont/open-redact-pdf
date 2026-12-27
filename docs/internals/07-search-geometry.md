@@ -146,7 +146,11 @@ The old rule also required `vertical_overlap ≥ min_height * 0.45` to decide tw
 
 ### Building the quad
 
-Each run's extents are collected in the line's frame (`along = x·dx + y·dy`, `perp = -x·dy + y·dx`) and mapped back to page space with `(along·dx − perp·dy, along·dy + perp·dx)`, walked so the first edge runs along the writing direction. Two properties follow:
+Each run's extents are collected in the line's frame (`along = x·dx + y·dy`, `perp = -x·dy + y·dx`) and mapped back to page space with `(along·dx − perp·dy, along·dy + perp·dx)`, walked so the first edge runs along the writing direction.
+
+A slanted font matrix (`1 0 0.4 1`) leans each glyph over the foot of the next one. `LineBox` therefore measures the extent along the baseline on the glyph's own foot, keeps its `lean` (the way along the baseline per unit of height), and puts the lean back into the corners. The quad of a slanted word is the parallelogram of its glyphs. A glyph that leans another way starts a new run. The upright box around a slanted word, which was returned before, also touched the letters on both sides of it.
+
+Two properties follow:
 
 - **The result is always a positively-wound parallelogram**, because the cross product of its first two edges is `(along_end − along_start) · (perp_end − perp_start) > 0`. A consumer that needs a parallelogram, such as label placement in `pdf_redact`, can never be handed a degenerate one.
 - **Horizontal, normally-spaced text is bit-identical.** For `dir = (1, 0)` the projection is the identity and the merge threshold reduces term for term to the axis-aligned one: the run's perpendicular span is the merged rect's height, and the along-baseline gap is `right.x - left.max_x()`. A full-corpus sweep, every fixture × every 1-, 2-, and 3-word substring of its extracted text, 309 queries, found 279 byte-identical. Of the 30 that changed, 9 are `rotated-text.pdf`, `diagonal-text.pdf`, and `angled-text.pdf`. The other 21 are on `dense-layout.pdf`, `sub-pt-dense-layout.pdf`, and `ultra-dense-layout.pdf`, which are upright: they changed not because of the frame but because run grouping moved from a 1.5 pt bucket on `rect.y` to visual-line membership, so a match spanning rows 1 or 2 pt apart now returns one quad per row instead of one box over all of them. No match count and no match text changed anywhere.

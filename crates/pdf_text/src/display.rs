@@ -443,17 +443,15 @@ fn glyph_axis_coords(glyph: &Glyph, dir: (f64, f64)) -> (f64, f64) {
     )
 }
 
-/// The glyph's extent along `dir`, as (start, end). For `dir = (1.0, 0.0)`
-/// this returns exactly (bbox.x, bbox.max_x()).
+/// The glyph's extent along `dir`, as (start, end), measured on the edge
+/// that runs in the writing direction. The box of a slanted glyph leans over
+/// its neighbour, and that is not where the pen was. For `dir = (1.0, 0.0)`
+/// and an upright glyph this returns exactly (bbox.x, bbox.max_x()).
 pub(crate) fn glyph_along_extent(glyph: &Glyph, dir: (f64, f64)) -> (f64, f64) {
-    let mut start = f64::INFINITY;
-    let mut end = f64::NEG_INFINITY;
-    for point in glyph.quad.points {
-        let along = point.x * dir.0 + point.y * dir.1;
-        start = start.min(along);
-        end = end.max(along);
-    }
-    (start, end)
+    let [first, second, _, _] = glyph.quad.points;
+    let first = first.x * dir.0 + first.y * dir.1;
+    let second = second.x * dir.0 + second.y * dir.1;
+    (first.min(second), first.max(second))
 }
 
 /// The glyph's extent perpendicular to `dir`, as (start, end), signed the
