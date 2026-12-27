@@ -13,7 +13,7 @@ use crate::objects::{
     Displaced, DisplacedKind, DisplacedOriginal, XObjectNames, drawn_objects, drop_retellings,
     names_as_text, write_page_resources_inline,
 };
-use crate::other_text::{clean_marked_content, refuse_text_behind_paint};
+use crate::other_text::refuse_text_behind_paint;
 use crate::redact::ApplyReport;
 use crate::removed::{FormRemovals, FormStep};
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
@@ -372,19 +372,7 @@ impl FormPass<'_> {
             .map_or(&[][..], Vec::as_slice);
         let removals = collect_glyph_removals(glyphs, self.targets, self.plan.min_glyph_overlap);
         let warnings = &mut self.report.warnings;
-        clean_marked_content(
-            self.file,
-            resources,
-            &mut operations,
-            &removals.removals,
-            warnings,
-        )?;
-        rewrite_text_operations(
-            &mut operations,
-            &removals.removals,
-            self.plan.mode,
-            warnings,
-        )?;
+        rewrite_text_operations(&mut operations, &removals.removals, self.plan.mode)?;
         let paths_removed = neutralize_vector_operations(
             self.file,
             &scopes,

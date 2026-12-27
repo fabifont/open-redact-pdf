@@ -18,7 +18,6 @@ pub(crate) type RemovedContent = BTreeMap<usize, PageRemovals>;
 
 /// What was removed from one page and from the Forms it draws.
 #[derive(Default)]
-#[allow(dead_code)] // The steps that receive it do nothing yet.
 pub(crate) struct PageRemovals {
     pub(crate) page: StreamRemovals,
     /// One entry per rewritten copy of a Form, nested ones included.
@@ -54,7 +53,6 @@ impl DerefMut for FormStep {
 
 /// What was removed from one content stream.
 #[derive(Default)]
-#[allow(dead_code)] // The steps that receive it do nothing yet.
 pub(crate) struct StreamRemovals {
     /// The removed glyphs in the order the stream draws them.
     pub(crate) glyphs: Vec<Glyph>,
@@ -63,7 +61,6 @@ pub(crate) struct StreamRemovals {
     pub(crate) removals: GlyphRemovalMap,
 }
 
-#[allow(dead_code)] // The steps that receive it do nothing yet.
 pub(crate) struct FormRemovals {
     /// The Form as the document had it. Still in the file until the sweep,
     /// so its original operations can be parsed again. If the page also

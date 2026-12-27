@@ -93,7 +93,6 @@ pub(crate) fn rewrite_text_operations(
     operations: &mut Vec<Operation>,
     removals: &GlyphRemovalMap,
     mode: RedactionMode,
-    _warnings: &mut Vec<String>,
 ) -> PdfResult<usize> {
     let mut removed = 0usize;
     // Into a new list, because an operation can become several.
@@ -283,13 +282,8 @@ mod tests {
             })
             .collect();
         let started = Instant::now();
-        let removed = rewrite_text_operations(
-            &mut operations,
-            &removals,
-            RedactionMode::Erase,
-            &mut vec![],
-        )
-        .expect("rewrites");
+        let removed = rewrite_text_operations(&mut operations, &removals, RedactionMode::Erase)
+            .expect("rewrites");
         assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!(removed, 2 * lines);
         assert_eq!(operations.len(), 7 * lines);

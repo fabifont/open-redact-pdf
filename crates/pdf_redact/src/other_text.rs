@@ -15,7 +15,6 @@ use crate::objects::{
     remove_ref_from_array, write_page_resources_inline,
 };
 use crate::removed::{PageRemovals, RemovedContent};
-use crate::text_ops::GlyphRemovalMap;
 use marks::{ChangedStream, clean_stream, is_same_draw};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::Rect;
@@ -121,20 +120,6 @@ pub(crate) fn strip_attachments(file: &mut PdfFile) -> PdfResult<()> {
     Ok(())
 }
 
-/// Called for the page and for each rewritten Form, before
-/// `rewrite_text_operations`. Marked content is cleaned at the end of the
-/// page instead, in [`clean_page`]: only then is it known what the other
-/// steps took out, and what is left inside the Forms it draws.
-pub(crate) fn clean_marked_content(
-    _file: &PdfFile,
-    _resources: &PdfDictionary,
-    _operations: &mut [Operation],
-    _removals: &GlyphRemovalMap,
-    _warnings: &mut Vec<String>,
-) -> PdfResult<()> {
-    Ok(())
-}
-
 /// Removes from a touched page what repeats the content the apply took out:
 ///
 /// - the replacement text of marked content that changed, on the page and in
@@ -152,7 +137,6 @@ pub(crate) fn clean_page(
     page: &PageInfo,
     original_operations: &[Operation],
     removals: &PageRemovals,
-    _warnings: &mut Vec<String>,
 ) -> PdfResult<()> {
     let mut detached = Vec::new();
     let removed_text = RemovedText::of([removals]);
