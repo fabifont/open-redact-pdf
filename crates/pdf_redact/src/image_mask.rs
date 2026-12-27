@@ -331,6 +331,19 @@ fn mask_jpeg(
     })
 }
 
+/// The samples of a JPEG, a byte each, and how many a pixel has.
+pub(crate) fn jpeg_samples(stream: &PdfStream) -> PdfResult<(Vec<u8>, u8)> {
+    let mut decoder = JpegDecoder::new(stream.data.as_slice());
+    let samples = decoder.decode();
+    let samples = samples.map_err(|error| PdfError::Corrupt(format!("JPEG: {error}")))?;
+    let components = match decoder.info().map(|info| info.pixel_format) {
+        Some(PixelFormat::L8) => 1,
+        Some(PixelFormat::RGB24) => 3,
+        _ => 4,
+    };
+    Ok((samples, components))
+}
+
 fn color_type_for_encoder(decoder_type: JpegColorType) -> jpeg_encoder::ColorType {
     match decoder_type {
         JpegColorType::Luma => jpeg_encoder::ColorType::Luma,
@@ -344,7 +357,7 @@ fn color_type_for_encoder(decoder_type: JpegColorType) -> jpeg_encoder::ColorTyp
 /// Padded row stride in bytes for packed sample data. Each row starts on
 /// a byte boundary, so a row that does not fill its last byte keeps
 /// padding bits nobody may write.
-fn packed_row_stride(width: u32, components: u8, bpc: u8) -> usize {
+pub(crate) fn packed_row_stride(width: u32, components: u8, bpc: u8) -> usize {
     // Computed in u64 so a hostile /Width cannot wrap the product on a
     // 32-bit target (wasm32). A saturated stride fails the later length
     // check instead of silently addressing the wrong bytes.

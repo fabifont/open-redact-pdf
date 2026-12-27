@@ -22,6 +22,15 @@ pub(crate) struct ScopedFont {
     pub(crate) extent: FontExtent,
 }
 
+impl ScopedFont {
+    pub(crate) fn load(file: &PdfFile, dict: &PdfDictionary) -> PdfResult<Self> {
+        Ok(Self {
+            font: load_single_font(file, dict)?,
+            extent: font_extent(file, dict).unwrap_or_default(),
+        })
+    }
+}
+
 /// What the font descriptor says about the height of the glyphs, in em from
 /// the baseline, lowest first.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -176,12 +185,7 @@ impl<'a> ResourceScopes<'a> {
             Ok(dict) => self
                 .fonts
                 .entry(std::ptr::from_ref(dict))
-                .or_insert_with(|| {
-                    Rc::new(load_single_font(file, dict).map(|font| ScopedFont {
-                        font,
-                        extent: font_extent(file, dict).unwrap_or_default(),
-                    }))
-                })
+                .or_insert_with(|| Rc::new(ScopedFont::load(file, dict)))
                 .clone(),
             Err(PdfError::MissingObject(_)) => Rc::new(Err(PdfError::Unsupported(format!(
                 "the font that resource /{name} selects is not in the file"

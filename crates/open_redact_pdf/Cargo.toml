@@ -29,6 +29,7 @@ flate2.workspace = true
 jpeg-decoder.workspace = true
 jpeg-encoder.workspace = true
 pdf_objects = { package = "open-redact-pdf-objects", path = "../pdf_objects", version = "0.11.0" }
+pdf_redact = { package = "open-redact-pdf-redact", path = "../pdf_redact", version = "0.11.0", features = ["fault-injection"] }
 
 [[test]]
 name = "integration_end_to_end"

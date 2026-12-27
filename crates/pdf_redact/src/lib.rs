@@ -20,6 +20,8 @@ mod vector;
 mod verify;
 mod visible_area;
 
+#[cfg(feature = "fault-injection")]
+pub use redact::apply_with_fault;
 pub use redact::{
     ApplyReport, OverlayLabelClip, PageRedactionPlan, RemovedSignature, TargetReport,
     apply_redactions,

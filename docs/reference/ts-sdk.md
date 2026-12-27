@@ -86,7 +86,7 @@ Zero-width matches are dropped, so `a*` returns nothing rather than one empty ma
 
 Applies redactions to the document of the opened handle. When it throws, the document is what it was before the call. While it runs, the document is in memory twice. The per-page text cache is cleared before the call returns so later `extractText` / `searchText` calls reflect the rewritten content streams.
 
-A document carrying a signature that still protects bytes throws. Set `allowInvalidatingSignatures: true` on the plan to redact it anyway, destroying the signatures; what was destroyed comes back in `signaturesRemoved`. `getSignatures` answers which of the two a document needs.
+A document carrying a signature that still protects bytes throws. So does an apply whose result does not pass the engine's own check; the message begins with `verification failed`, names the check and the page, and never quotes the document. Set `allowInvalidatingSignatures: true` on the plan to redact it anyway, destroying the signatures; what was destroyed comes back in `signaturesRemoved`. `getSignatures` answers which of the two a document needs.
 
 ### `savePdf(handle: PdfHandle): Uint8Array`
 

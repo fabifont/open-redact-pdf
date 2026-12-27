@@ -17,7 +17,7 @@ use crate::removed::{PageRemovals, RemovedContent};
 use crate::signatures::{reject_signed_document, reject_signed_xfa_document, strip_signatures};
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
 use crate::vector::{PaintState, neutralize_vector_operations};
-use crate::verify::verify_output;
+use crate::verify::{Document, verify_output};
 use crate::visible_area::warn_outside_visible_area;
 use pdf_content::parse_page_contents;
 use pdf_graphics::Matrix;
@@ -133,14 +133,49 @@ pub struct PageRedactionPlan {
 /// The work is done on a copy that takes the document's place at the end, so
 /// after an error both are exactly what they were. The copy costs as much
 /// memory as the document takes, for as long as the apply runs.
+///
+/// The result is checked before it is handed over. If it is wrong the error
+/// is [`PdfError::VerificationFailed`].
 pub fn apply_redactions(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
     plan: &NormalizedRedactionPlan,
 ) -> PdfResult<ApplyReport> {
+    apply_and_check(file, pages, plan, plan, |_, _| {})
+}
+
+/// [`apply_redactions`] with a fault between the rewrite and the check of it.
+/// The document is rewritten for `rewritten_for`, `fault` changes the result,
+/// and that is checked against `plan`. Only for tests that a check notices
+/// what it is there for: one that has never failed proves nothing.
+#[cfg(feature = "fault-injection")]
+pub fn apply_with_fault(
+    file: &mut PdfFile,
+    pages: &mut [PageInfo],
+    plan: &NormalizedRedactionPlan,
+    rewritten_for: &NormalizedRedactionPlan,
+    fault: impl FnOnce(&mut PdfFile, &mut [PageInfo]),
+) -> PdfResult<ApplyReport> {
+    apply_and_check(file, pages, plan, rewritten_for, fault)
+}
+
+fn apply_and_check(
+    file: &mut PdfFile,
+    pages: &mut [PageInfo],
+    plan: &NormalizedRedactionPlan,
+    rewritten_for: &NormalizedRedactionPlan,
+    fault: impl FnOnce(&mut PdfFile, &mut [PageInfo]),
+) -> PdfResult<ApplyReport> {
     let mut new_file = file.clone();
     let mut new_pages = pages.to_vec();
-    let report = rewrite_document(&mut new_file, &mut new_pages, plan)?;
+    let (mut report, removed) = rewrite_document(&mut new_file, &mut new_pages, rewritten_for)?;
+    fault(&mut new_file, &mut new_pages);
+    let before = Document { file, pages };
+    let after = Document {
+        file: &new_file,
+        pages: &new_pages,
+    };
+    verify_output(before, after, plan, &removed, &mut report)?;
     *file = new_file;
     for (page, new_page) in pages.iter_mut().zip(new_pages) {
         *page = new_page;
@@ -152,7 +187,7 @@ fn rewrite_document(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
     plan: &NormalizedRedactionPlan,
-) -> PdfResult<ApplyReport> {
+) -> PdfResult<(ApplyReport, RemovedContent)> {
     // The cheap questions first: labels that cannot be encoded.
     validate_overlay_labels(plan)?;
 
@@ -312,12 +347,12 @@ fn rewrite_document(
 
     clean_navigation(file, plan.strip_navigation, &removed, &mut report.warnings)?;
     displaced.sweep(file, pages, &mut report.warnings)?;
-    verify_output(file, pages, plan)?;
-
-    Ok(report)
+    Ok((report, removed))
 }
 
-fn group_targets(plan: &NormalizedRedactionPlan) -> BTreeMap<usize, Vec<&NormalizedPageTarget>> {
+pub(crate) fn group_targets(
+    plan: &NormalizedRedactionPlan,
+) -> BTreeMap<usize, Vec<&NormalizedPageTarget>> {
     let mut pages = BTreeMap::new();
     for target in &plan.targets {
         pages

@@ -468,7 +468,7 @@ const UNKNOWN_BAND: (f64, f64) = (-0.3, 1.0);
 /// It is told by the character, because one band for the whole font would
 /// have to hold the tallest accent and the lowest tail, and a target would
 /// then remove letters of the rows above and below that it does not touch.
-fn ink_band(text: &str, font: &ScopedFont) -> (f64, f64) {
+pub(crate) fn ink_band(text: &str, font: &ScopedFont) -> (f64, f64) {
     let mut band = LAYOUT_BAND;
     let mut cover = |(bottom, top): (f64, f64)| {
         band = (band.0.min(bottom), band.1.max(top));
@@ -580,32 +580,37 @@ impl Glyph {
     /// the box higher than the character needs, as fonts of large
     /// delimiters do.
     pub fn ink_fills_selection(&self) -> bool {
-        // Without the signs and combining marks between the letters.
-        let is_letter_or_space = matches!(
-            self.text,
-            ' ' | '\u{A0}'
-                | '0'..='9'
-                | 'A'..='Z'
-                | 'a'..='z'
-                | '\u{C0}'..='\u{D6}'
-                | '\u{D8}'..='\u{F6}'
-                | '\u{F8}'..='\u{24F}'
-                | '\u{386}'
-                | '\u{388}'..='\u{3F5}'
-                | '\u{3F7}'..='\u{481}'
-                | '\u{48A}'..='\u{52F}'
-                | '\u{1E00}'..='\u{1EFF}'
-                | '\u{FB00}'..='\u{FB06}'
-        );
         let height = |quad: &Quad| {
             let [bottom, _, _, top] = quad.points;
             (top.x - bottom.x).hypot(top.y - bottom.y)
         };
         let em = height(&self.quad) / (LAYOUT_BAND.1 - LAYOUT_BAND.0);
-        let tallest = character_band(self.text)
-            .map_or(TALLEST_LETTER_BAND, |(bottom, top)| top - bottom + 0.001);
-        self.has_text && is_letter_or_space && height(&self.selection) <= tallest * em
+        self.has_text && ink_fills(self.text, height(&self.selection) / em)
     }
+}
+
+/// The rule of [`Glyph::ink_fills_selection`], for a box `height` em high.
+pub(crate) fn ink_fills(character: char, height: f64) -> bool {
+    // Without the signs and combining marks between the letters.
+    let is_letter_or_space = matches!(
+        character,
+        ' ' | '\u{A0}'
+            | '0'..='9'
+            | 'A'..='Z'
+            | 'a'..='z'
+            | '\u{C0}'..='\u{D6}'
+            | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{24F}'
+            | '\u{386}'
+            | '\u{388}'..='\u{3F5}'
+            | '\u{3F7}'..='\u{481}'
+            | '\u{48A}'..='\u{52F}'
+            | '\u{1E00}'..='\u{1EFF}'
+            | '\u{FB00}'..='\u{FB06}'
+    );
+    let tallest =
+        character_band(character).map_or(TALLEST_LETTER_BAND, |(bottom, top)| top - bottom + 0.001);
+    is_letter_or_space && height <= tallest
 }
 
 /// Width, in em, of the layout box of a glyph whose advance width is zero
@@ -621,6 +626,18 @@ const MIN_INK_WIDTH_UNITS: f64 = 100.0;
 /// How far such a glyph's selection box reaches to each side of its
 /// origin, in em.
 const UNKNOWN_INK_REACH: f64 = 0.5;
+
+/// From where to where the selection box of a glyph reaches along the line,
+/// in em from its origin.
+pub(crate) fn selection_extent(width_units: f64) -> (f64, f64) {
+    let width = width_units / 1000.0;
+    if width_units >= MIN_INK_WIDTH_UNITS {
+        (0.0, width)
+    } else {
+        let reach = width.abs().max(UNKNOWN_INK_REACH);
+        (-reach, reach)
+    }
+}
 
 /// The least extent of a selection box in page space, in points. A font
 /// size or a scale of zero draws nothing, but the text is still there to be
@@ -669,17 +686,11 @@ fn place_glyph(
     } else {
         (-HAIRLINE_WIDTH, 0.0)
     };
-    let selection_extent = if width_units >= MIN_INK_WIDTH_UNITS {
-        (0.0, width)
-    } else {
-        let reach = width.abs().max(UNKNOWN_INK_REACH);
-        (-reach, reach)
-    };
 
     let gap = (advance - layout_extent.1 * em_width) * if em_width < 0.0 { -1.0 } else { 1.0 };
     GlyphBoxes {
         quad: page_quad(layout_extent, LAYOUT_BAND),
-        selection: with_min_extent(page_quad(selection_extent, ink_band)),
+        selection: with_min_extent(page_quad(selection_extent(width_units), ink_band)),
         trailing_gap: gap.max(0.0) * text_to_page.a.hypot(text_to_page.b),
     }
 }

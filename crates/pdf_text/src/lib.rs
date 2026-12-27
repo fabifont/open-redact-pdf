@@ -1,4 +1,5 @@
 mod cff_encoding;
+mod codes;
 mod display;
 mod font;
 mod form;
@@ -8,6 +9,7 @@ mod search;
 mod test_glyphs;
 pub mod text;
 
+pub use codes::{CodeTable, ShownCode};
 pub use font::std14::helvetica_winansi_width;
 pub use form::{form_matrix, form_resources};
 pub use text::{

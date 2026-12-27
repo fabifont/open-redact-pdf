@@ -10,6 +10,10 @@ version.workspace = true
 [lib]
 name = "pdf_redact"
 
+[features]
+# `apply_with_fault`, for the tests of the engine's check of its own output.
+fault-injection = []
+
 [dependencies]
 jpeg-decoder.workspace = true
 jpeg-encoder.workspace = true

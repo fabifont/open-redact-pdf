@@ -125,7 +125,7 @@ pub(crate) fn sanitize_hidden_optional_content(
     Ok(())
 }
 
-fn collect_hidden_ocg_refs(file: &PdfFile) -> PdfResult<BTreeSet<ObjectRef>> {
+pub(crate) fn collect_hidden_ocg_refs(file: &PdfFile) -> PdfResult<BTreeSet<ObjectRef>> {
     let Some(PdfValue::Reference(root_ref)) = file.trailer.get("Root") else {
         return Ok(BTreeSet::new());
     };

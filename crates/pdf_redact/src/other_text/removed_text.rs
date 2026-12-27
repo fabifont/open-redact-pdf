@@ -118,7 +118,7 @@ fn distance(a: Point, b: Point) -> f64 {
 }
 
 /// Lower case, with the Latin ligatures spelled out.
-fn fold(character: char, out: &mut String) {
+pub(crate) fn fold(character: char, out: &mut String) {
     match character {
         '\u{FB00}' => out.push_str("ff"),
         '\u{FB01}' => out.push_str("fi"),
@@ -132,7 +132,7 @@ fn fold(character: char, out: &mut String) {
 /// A text string (ISO 32000-1 7.9.2.2). PDFDocEncoding is read as Latin-1,
 /// which differs in punctuation only. A string that is UTF-8 without saying
 /// so is read as what it is.
-fn text_string(PdfString(bytes): &PdfString) -> String {
+pub(crate) fn text_string(PdfString(bytes): &PdfString) -> String {
     if let [0xFE, 0xFF, units @ ..] = bytes.as_slice() {
         let units: Vec<u16> = units
             .chunks_exact(2)

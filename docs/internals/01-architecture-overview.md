@@ -201,6 +201,7 @@ All errors are variants of `PdfError`. The variants are designed so that callers
 | `PdfError::Unsupported` | The file uses a valid PDF feature that this engine does not implement. The file is not corrupt; the engine simply does not support this feature yet. |
 | `PdfError::InvalidPageIndex` | The caller requested a page index that does not exist in the document. |
 | `PdfError::MissingObject` | An indirect reference within the document tree could not be resolved. This usually indicates a corrupt file, but is distinct from `Corrupt` because it surfaces at object-resolution time rather than parse time. |
+| `PdfError::VerificationFailed` | The engine checked what an apply made and found it wrong. It names the check and the page. The document is unchanged; the fault is the engine's, or the file has a shape it does not get right. |
 | `PdfError::UnsupportedOption` | The caller passed an option or configuration value that the engine does not implement. The input is valid; the option is simply not supported. |
 
 Errors propagate as `Result<T, PdfError>` throughout the Rust API. At the WASM boundary, `PdfError` is mapped to a JavaScript `Error` with a structured message; see **11-wasm-boundary.md** for the mapping details.

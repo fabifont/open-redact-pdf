@@ -397,6 +397,7 @@ Typical categories in the MVP:
 - parse or corruption errors
 - unsupported PDF features
 - unsupported options
+- a failed verification: `VerificationFailed { check, page_index, reason }`. The engine checks the result of every apply and found it wrong. `check` is one of `ledger`, `stillness`, `emptiness`, `mark`, `references` and `residue` ([what they ask](../internals/09-redaction-pipeline.md#9b-the-check-of-the-output)), `page_index` is `None` when it is not about one page, and `reason` is a fixed sentence that never has content of the document in it. The document is unchanged. For `residue` the caller can help: the removed text is also in a comment or form field of the page, and a target over it completes the plan
 - invalid password — the supplied password does not authenticate as the user or owner password on an encrypted document
 
 ## Example

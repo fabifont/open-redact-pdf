@@ -333,6 +333,29 @@ This sweep is geometric and knows nothing about signatures: it reads `/Rect` and
 
 Leaving this sweep to handle signature widgets instead would not be enough: it knows nothing of the catalog's `/Perms` and `/DSS`, so claims of the signature would stay in the saved bytes.
 
+## 9b. The check of the output
+
+`verify.rs`, called by `apply_redactions` after the sweep, with the document as it was and as it would be saved. Everything before this point can be wrong in a way that looks right: an operation index off by one, a Form rewritten for all its places, a `Q` that undoes the wrapper. Each check asks for the result and not for the steps.
+
+| Check | Question | Fails the apply |
+|---|---|---|
+| `ledger` | Does each content stream, at each place it is drawn, show the codes it showed before without exactly the removed ones? Was each removed code touched by a target? | yes |
+| `stillness` | Is each code that stays within 0.05 pt of its place, with its direction and size? In strip mode the place is the one it moves to when the gaps close. | yes |
+| `emptiness` | Does a code (by `targets_select_glyph`, with the plan's `min_glyph_overlap`), an edge of a filled path, a line with its width, or an image that stays reach into a target? An image may when it is a copy of this apply whose samples, and those of its masks, are all the same there. | yes |
+| `mark` | In redact mode, is every quad filled on its target in the plan's colour, unclipped and outside marked content, is nothing painted after it but the labels, and does no `Q` lack its `q`? | yes |
+| `references` | Does a reference lead to an object that was there before and is not now? | yes |
+| `residue` | Is a removed run of text, four letters or digits at least, still in `/ActualText`, `/Alt` or `/E`, in the `/Contents` of an annotation, the `/V` of a field or an outline title? | on a page with a target, unless the page still shows that text itself; a warning elsewhere |
+
+**What it shares.** The object parser, the content tokenizer, the code tables of the fonts (`pdf_text::CodeTable`) and `targets_select_glyph`. The state walker (`verify/walk.rs`) is its own: matrices, `q` and `Q`, the text state and both ways viewers treat the pen after a `Q` inside a text object. Extraction, the vector step and the image step each have another one. It reads `/Contents` and `/Resources` from the page object and not from the `PageInfo` the steps keep. So a fault has to be made twice to stay hidden. A wrong advance width is the exception: the font says it on both sides, see [limitations](13-limitations.md).
+
+**How it compares.** The first walk goes over the original and leaves out what `RemovedContent` lists. It answers the glyph half of `emptiness` on the way and keeps 40 bytes for each code that stays. The second walk goes over the output and compares code by code. With `sanitize_hidden_ocgs` the first walk also leaves out the hidden layers, on every page that names one, so a layer that was cut in the wrong place is found too.
+
+**What it says.** `PdfError::VerificationFailed { check, page_index, reason }`. The reason is a `&'static str`, so no text of the document can get into it.
+
+**How it is tested.** `apply_with_fault`, behind the feature `fault-injection`, rewrites the document for another plan or lets a test change the result before the check. `tests/integration/redact_verify.rs` breaks the output for each check on purpose and expects the refusal.
+
+A failure is a fault of the engine, or a file it does not get right. The document is unchanged (§1).
+
 ## 10. Why it was coded this way
 
 | Decision | Reason |

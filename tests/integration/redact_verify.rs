@@ -4,7 +4,15 @@
 mod common;
 
 use common::{numbered_pdf, rect, stream_body};
-use open_redact_pdf::{PdfDocument, RedactionPlan, RedactionTarget};
+use open_redact_pdf::{
+    ApplyReport, PdfDocument, PdfError, RedactionMode, RedactionPlan, RedactionTarget,
+};
+use pdf_objects::{
+    ObjectRef, PageInfo, PdfFile, PdfObject, PdfResult, PdfString, PdfValue, decode_stream,
+    parse_pdf, serialize_pdf,
+};
+use pdf_redact::apply_with_fault;
+use pdf_targets::normalize_plan;
 
 /// Two pages that say "Nora Quill" at (20, 100). `second` is drawn after it
 /// on the second one.
@@ -70,4 +78,496 @@ fn a_refused_apply_leaves_the_document_as_it_was() {
         .expect("the first page alone applies");
     assert_eq!(report.text_glyphs_removed, 10);
     assert_ne!(document.save().expect("saves"), before);
+}
+
+const FORM: u32 = 8;
+const IMAGE: u32 = 9;
+
+/// One page with the check's whole field of view on it: "Nora Quill" and
+/// "Vale Road" on two lines, "Tarn" in a Form drawn at two places, a rule, a
+/// gray image with a ramp, and what else `extra` puts in the page dictionary
+/// and `objects` in the file.
+fn sheet(content: &str, extra: &str, objects: &[(u32, String)]) -> Vec<u8> {
+    let content = format!(
+        "BT /F1 12 Tf 20 260 Td (Nora Quill) Tj 0 -30 Td (Vale Road) Tj ET \
+         q 1 0 0 1 20 180 cm /Fm Do Q q 1 0 0 1 20 140 cm /Fm Do Q \
+         20 100 100 2 re f q 80 0 0 40 200 200 cm /Im Do Q {content}"
+    );
+    let page = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R {extra} \
+         /Resources << /Font << /F1 5 0 R >> /XObject << /Fm {FORM} 0 R /Im {IMAGE} 0 R >> >> >>"
+    );
+    let ramp: String = (0..32).map(|value| format!("{:02x}", value * 8)).collect();
+    let mut all = vec![
+        (
+            1,
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 20 0 R >>".into(),
+        ),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+        (3, page),
+        (4, stream_body("", &content)),
+        (
+            5,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        ),
+        (
+            FORM,
+            stream_body(
+                "/Type /XObject /Subtype /Form /BBox [0 -5 60 20]",
+                "BT /F1 12 Tf (Tarn) Tj ET",
+            ),
+        ),
+        (
+            IMAGE,
+            stream_body(
+                "/Type /XObject /Subtype /Image /Width 8 /Height 4 /BitsPerComponent 8 \
+                 /ColorSpace /DeviceGray /Filter /ASCIIHexDecode",
+                &format!("{ramp}>"),
+            ),
+        ),
+    ];
+    all.extend_from_slice(objects);
+    numbered_pdf(&all)
+}
+
+/// Over "Nora" of "Nora Quill", 26 pt wide in 12 pt Helvetica.
+fn over_nora() -> RedactionTarget {
+    rect(0, 19.0, 257.0, 27.0, 14.0)
+}
+
+/// Over the first placement of the Form.
+fn over_tarn() -> RedactionTarget {
+    rect(0, 18.0, 177.0, 30.0, 14.0)
+}
+
+/// Over the left half of the image, a column and a half beyond its middle.
+fn over_image() -> RedactionTarget {
+    rect(0, 195.0, 195.0, 50.0, 50.0)
+}
+
+fn over_rule() -> RedactionTarget {
+    rect(0, 50.0, 95.0, 20.0, 10.0)
+}
+
+/// A place with nothing on it.
+fn over_nothing() -> RedactionTarget {
+    rect(0, 150.0, 20.0, 20.0, 20.0)
+}
+
+struct Case {
+    original: Vec<u8>,
+    plan: RedactionPlan,
+    /// What the document is rewritten for, when that is something else.
+    rewritten_for: Option<RedactionPlan>,
+}
+
+impl Case {
+    fn new(mode: RedactionMode, targets: Vec<RedactionTarget>) -> Self {
+        Self {
+            original: sheet("", "", &[]),
+            plan: RedactionPlan {
+                targets,
+                mode: Some(mode),
+                ..Default::default()
+            },
+            rewritten_for: None,
+        }
+    }
+
+    fn on(self, original: Vec<u8>) -> Self {
+        Self { original, ..self }
+    }
+
+    /// Rewrites the document for another target than the one it is checked
+    /// for: the engine aims at the wrong place and says so with confidence.
+    fn missing(self, target: RedactionTarget) -> Self {
+        let rewritten_for = Some(RedactionPlan {
+            targets: vec![target],
+            ..self.plan.clone()
+        });
+        Self {
+            rewritten_for,
+            ..self
+        }
+    }
+
+    fn apply(&self, fault: impl FnOnce(&mut PdfFile, &mut [PageInfo])) -> PdfResult<ApplyReport> {
+        let mut document = parse_pdf(&self.original).expect("opens");
+        let sizes: Vec<_> = document.pages.iter().map(|p| p.page_box.size()).collect();
+        let normalized = |plan: &RedactionPlan| normalize_plan(plan.clone(), &sizes).unwrap();
+        let plan = normalized(&self.plan);
+        let rewritten_for = self.rewritten_for.as_ref().map_or(plan.clone(), normalized);
+        let before = serialize_pdf(&document.file);
+        let outcome = apply_with_fault(
+            &mut document.file,
+            &mut document.pages,
+            &plan,
+            &rewritten_for,
+            fault,
+        );
+        if outcome.is_err() {
+            let after = serialize_pdf(&document.file);
+            assert_eq!(before, after, "a refused apply changed the document");
+        }
+        outcome
+    }
+
+    /// Applies without a fault, which has to pass, and then with it, which
+    /// must not. Returns what the refusal says.
+    fn refused(
+        &self,
+        check: &str,
+        fault: impl FnOnce(&mut PdfFile, &mut [PageInfo]),
+    ) -> &'static str {
+        if self.rewritten_for.is_none() {
+            self.apply(|_, _| {}).expect("passes without the fault");
+        }
+        let error = self.apply(fault).expect_err("the fault must be noticed");
+        let message = error.to_string();
+        for content in ["Nora", "Quill", "Tarn", "Vale"] {
+            assert!(!message.contains(content), "{message}");
+        }
+        match error {
+            PdfError::VerificationFailed {
+                check: found,
+                reason,
+                ..
+            } => {
+                assert_eq!(found, check, "{message}");
+                reason
+            }
+            other => panic!("not a failed verification: {other}"),
+        }
+    }
+}
+
+/// Changes the content of a stream object, decoded, which has to hold `from`.
+fn edit(file: &mut PdfFile, stream: ObjectRef, from: &str, to: &str) {
+    let Ok(PdfObject::Stream(stream)) = file.get_object_mut(stream) else {
+        panic!("not a stream");
+    };
+    let content = String::from_utf8(decode_stream(stream).expect("decodes")).expect("ASCII");
+    assert!(content.contains(from), "{from:?} is not in {content}");
+    stream.data = content.replacen(from, to, 1).into_bytes();
+    stream.dict.remove("Filter");
+}
+
+fn edit_page(from: &str, to: &str) -> impl FnOnce(&mut PdfFile, &mut [PageInfo]) {
+    let (from, to) = (from.to_string(), to.to_string());
+    move |file, pages| edit(file, pages[0].content_refs[0], &from, &to)
+}
+
+/// The XObject the page calls `name` now.
+fn xobject(page: &PageInfo, name: &str) -> ObjectRef {
+    let xobjects = page
+        .resources
+        .get("XObject")
+        .and_then(|x| x.as_dictionary());
+    match xobjects.and_then(|xobjects| xobjects.get(name)) {
+        Some(PdfValue::Reference(object_ref)) => *object_ref,
+        other => panic!("{name} is {other:?}"),
+    }
+}
+
+const MODES: [RedactionMode; 3] = [
+    RedactionMode::Redact,
+    RedactionMode::Erase,
+    RedactionMode::Strip,
+];
+
+#[test]
+fn a_correct_apply_passes_every_check() {
+    let targets = || {
+        vec![
+            over_nora(),
+            over_tarn(),
+            over_image(),
+            over_rule(),
+            over_nothing(),
+        ]
+    };
+    for mode in MODES {
+        let mut case = Case::new(mode, targets());
+        if mode == RedactionMode::Redact {
+            case.plan.overlay_text = Some("(gone)".to_string());
+        }
+        let report = case.apply(|_, _| {}).expect("applies");
+        assert_eq!(report.text_glyphs_removed, 8);
+        assert_eq!(report.image_draws_masked, 1);
+        assert_eq!(report.path_paints_removed, 1);
+    }
+}
+
+#[test]
+fn ledger_a_letter_too_many_is_gone() {
+    for mode in MODES {
+        let case = Case::new(mode, vec![over_nora()]);
+        case.refused("ledger", edit_page("Quill", "Quil"));
+        // The last one on the page.
+        case.refused("ledger", edit_page("(Vale Road) Tj", "(Vale Roa) Tj"));
+    }
+}
+
+#[test]
+fn ledger_a_removed_letter_is_back() {
+    for mode in MODES {
+        let case = Case::new(mode, vec![over_nora()]);
+        case.refused("ledger", edit_page("( Quill)", "(a Quill)"));
+        case.refused(
+            "ledger",
+            edit_page("(Vale Road) Tj", "(Vale Road) Tj (a) Tj"),
+        );
+    }
+}
+
+#[test]
+fn ledger_the_copy_of_a_form_is_drawn_at_the_other_place_as_well() {
+    let case = Case::new(RedactionMode::Erase, vec![over_tarn()]);
+    case.refused("ledger", edit_page("/Fm Do", "/Fm-1 Do"));
+    // And the original at the place the copy was made for.
+    case.refused("ledger", edit_page("/Fm-1 Do", "/Fm Do"));
+}
+
+#[test]
+fn ledger_the_page_can_no_longer_be_read() {
+    let case = Case::new(RedactionMode::Erase, vec![over_nora()]);
+    let reason = case.refused("ledger", edit_page("/F1 12 Tf", ""));
+    assert_eq!(reason, "the page can no longer be read");
+}
+
+#[test]
+fn ledger_text_went_that_no_target_touches() {
+    let case = Case::new(RedactionMode::Erase, vec![over_nothing()]).missing(over_nora());
+    let reason = case.refused("ledger", |_, _| {});
+    assert_eq!(reason, "text was removed that no target touches");
+}
+
+#[test]
+fn stillness_the_rest_of_the_line_moved() {
+    let case = Case::new(RedactionMode::Erase, vec![over_nora()]);
+    // "Nora" advances 2167 units, and 0.05 pt at 12 pt are 4.2 of them.
+    case.refused("stillness", edit_page("[-2167", "[-2162"));
+    case.apply(edit_page("[-2167", "[-2165"))
+        .expect("within the tolerance");
+    // In strip mode it is the line that closes up that has to be right.
+    let case = Case::new(RedactionMode::Strip, vec![over_nora()]);
+    case.refused("stillness", edit_page("( Quill)", "-20 Tz 20 Tz ( Quill)"));
+}
+
+#[test]
+fn stillness_a_line_turned_on_the_spot() {
+    let case = Case::new(RedactionMode::Erase, vec![over_nora()]);
+    // Its first letter stays where it was.
+    let fault = edit_page("0 -30 Td", "0.9 0.1 -0.1 0.9 20 230 Tm");
+    case.refused("stillness", fault);
+}
+
+#[test]
+fn stillness_text_in_a_form_moved() {
+    let case = Case::new(RedactionMode::Erase, vec![over_nora()]);
+    case.refused(
+        "stillness",
+        edit_page("1 0 0 1 20 140 cm", "1 0 0 1 20 141 cm"),
+    );
+}
+
+#[test]
+fn emptiness_text_a_path_or_an_image_was_missed() {
+    for (target, reason) in [
+        (over_nora(), "text under a target was left"),
+        (over_tarn(), "text under a target was left"),
+        (over_rule(), "a drawn path under a target was left"),
+        (over_image(), "an image under a target was left"),
+    ] {
+        for mode in MODES {
+            let case = Case::new(mode, vec![target.clone()]).missing(over_nothing());
+            assert_eq!(case.refused("emptiness", |_, _| {}), reason);
+        }
+    }
+}
+
+#[test]
+fn emptiness_a_line_is_as_wide_as_its_pen() {
+    // The path itself runs 6 pt below the target.
+    let line = sheet("q 20 w 20 60 m 120 60 l S Q", "", &[]);
+    let target = rect(0, 50.0, 66.0, 10.0, 20.0);
+    let case = Case::new(RedactionMode::Erase, vec![target]).on(line);
+    case.apply(|_, _| {}).expect("the engine cuts it");
+    let missed = case.missing(over_nothing());
+    missed.refused("emptiness", |_, _| {});
+}
+
+#[test]
+fn emptiness_the_samples_of_an_image_are_back() {
+    let case = Case::new(RedactionMode::Erase, vec![over_image()]);
+    let reason = case.refused("emptiness", |file, pages| {
+        let copy = xobject(&pages[0], "Im");
+        assert_ne!(copy.object_number, IMAGE);
+        let Ok(PdfObject::Stream(copy)) = file.get_object_mut(copy) else {
+            panic!("not a stream");
+        };
+        copy.data = (0..32).map(|value| value * 8).collect();
+        copy.dict.remove("Filter");
+    });
+    assert_eq!(reason, "an image is not masked under a target");
+}
+
+#[test]
+fn mark_missing_moved_or_not_the_last_thing_painted() {
+    let case = Case::new(RedactionMode::Redact, vec![over_nora(), over_nothing()]);
+    for (from, to) in [
+        // The second fill is gone, or all of it is beside the targets.
+        ("150 20 m\n170 20 l\n170 40 l\n150 40 l\nh\nf\n", ""),
+        ("1 -0 -0 1 0 0 cm", "1 -0 -0 1 0 60 cm"),
+        ("0 0 0 rg", "1 1 1 rg"),
+        ("0 0 0 rg", "0 0 0 rg /Clear gs"),
+        ("0 0 0 rg", "0 0 0 rg 0 0 1 1 re W n"),
+        ("0 0 0 rg", "0 0 0 rg /OC /Hidden BDC"),
+    ] {
+        case.refused("mark", |file, pages| {
+            let content = pages[0].content_refs[0];
+            // Numbers are written as they come out, so look them up.
+            let from = from.replace("0 0 0 rg", "0.000 0.000 0.000 rg");
+            edit(file, content, &from, to);
+        });
+    }
+    let painted_over = |paint: &'static str| {
+        move |file: &mut PdfFile, pages: &mut [PageInfo]| {
+            let content = pages[0].content_refs[0];
+            let Ok(PdfObject::Stream(stream)) = file.get_object_mut(content) else {
+                panic!("not a stream");
+            };
+            let mut data = decode_stream(stream).expect("decodes");
+            data.extend_from_slice(paint.as_bytes());
+            stream.data = data;
+            stream.dict.remove("Filter");
+        }
+    };
+    case.refused("mark", painted_over("1 g 200 20 50 50 re f\n"));
+    case.refused("mark", painted_over("q 9 0 0 9 200 20 cm /Im Do Q\n"));
+}
+
+#[test]
+fn mark_a_stray_restore_undoes_the_wrapper() {
+    // What the page itself leaves behind reaches the mark: T8 and T9 of the
+    // investigation.
+    let case = Case::new(RedactionMode::Redact, vec![over_nothing()]);
+    let case = case.on(sheet("q 2 0 0 2 0 0 cm", "", &[]));
+    let fault = |file: &mut PdfFile, pages: &mut [PageInfo]| {
+        // The `q` in front of everything goes.
+        edit(file, pages[0].content_refs[0], "q\n", "");
+    };
+    case.refused("mark", fault);
+}
+
+#[test]
+fn mark_a_label_says_something_else() {
+    let mut case = Case::new(RedactionMode::Redact, vec![over_nothing()]);
+    case.plan.overlay_text = Some("gone".to_string());
+    case.refused("mark", edit_page("(gone) Tj", ""));
+    case.refused("ledger", edit_page("(gone) Tj", "(done) Tj"));
+}
+
+#[test]
+fn references_an_object_in_use_was_deleted() {
+    let case = Case::new(RedactionMode::Erase, vec![over_rule()]);
+    // The image is not looked into where no target is, but it must be there.
+    case.refused("references", |file, _| {
+        file.objects.remove(&ObjectRef::new(IMAGE, 0));
+    });
+}
+
+#[test]
+fn residue_replacement_text_of_a_mark_is_back() {
+    let content = "/Span << /ActualText (Nora) >> BDC BT /F1 12 Tf 20 60 Td (N.) Tj ET EMC";
+    let case = Case::new(RedactionMode::Erase, vec![over_nora()]);
+    // What describes other content is no copy of the removed word as long as
+    // it says something else.
+    let other = sheet(&content.replace("Nora", "Norah"), "", &[]);
+    let case = case.on(other);
+    case.refused("residue", edit_page("(Norah)", "(Nora)"));
+}
+
+/// The refusals of the residue check that need no fault: another place on
+/// the page says the removed word, and the plan does not reach it.
+#[test]
+fn residue_an_annotation_or_a_field_beside_the_target() {
+    let annotation = |entries: &str| {
+        let extra = "/Annots [10 0 R]";
+        let objects = [
+            (
+                10,
+                format!("<< /Type /Annot /Rect [200 20 220 40] /P 3 0 R {entries} >>"),
+            ),
+            (11, "<< /T (name) /V (Nora) /Kids [10 0 R] >>".to_string()),
+        ];
+        let case = Case::new(RedactionMode::Erase, vec![over_nora()]);
+        case.on(sheet("", extra, &objects))
+    };
+    let expect = |entries: &str, reason: &str| {
+        let case = annotation(entries);
+        let error = case.apply(|_, _| {}).expect_err("refused").to_string();
+        assert!(error.contains(reason), "{error}");
+        assert!(error.contains("residue") && !error.contains("Nora"));
+        // A target over it makes the plan complete.
+        let mut whole = annotation(entries);
+        whole.plan.targets.push(rect(0, 199.0, 19.0, 22.0, 22.0));
+        whole.apply(|_, _| {}).expect("applies");
+    };
+    expect(
+        "/Subtype /Text /Contents (Ask  NORA.)",
+        "comment of an annotation",
+    );
+    expect("/Subtype /Widget /Parent 11 0 R", "value of a form field");
+    annotation("/Subtype /Text /Contents (Ask Norah)")
+        .apply(|_, _| {})
+        .expect("another word");
+}
+
+#[test]
+fn residue_what_the_page_still_shows_is_no_secret() {
+    let again = "BT /F1 12 Tf 20 60 Td (Nora) Tj ET";
+    let extra = "/Annots [10 0 R]";
+    let note = "<< /Type /Annot /Subtype /Text /Rect [200 20 220 40] /Contents (Nora) >>";
+    let case = Case::new(RedactionMode::Erase, vec![over_nora()]);
+    let case = case.on(sheet(again, extra, &[(10, note.to_string())]));
+    case.apply(|_, _| {})
+        .expect("the second one was not targeted");
+}
+
+#[test]
+fn residue_in_another_part_of_the_document_is_a_warning() {
+    let outline = |title: &str| {
+        let objects = [
+            (20, "<< /First 21 0 R /Last 21 0 R /Count 1 >>".to_string()),
+            (
+                21,
+                format!("<< /Title ({title}) /Parent 20 0 R /Dest [3 0 R /Fit] >>"),
+            ),
+        ];
+        let case = Case::new(RedactionMode::Erase, vec![over_nora()]);
+        case.on(sheet("", "", &objects))
+    };
+    // A name in a title is reported once, and never quoted.
+    let warnings = outline("Letter to Nora").apply(|_, _| {}).unwrap().warnings;
+    let [warning] = warnings.as_slice() else {
+        panic!("one warning, not {warnings:?}");
+    };
+    assert!(warning.contains("outline titles") && !warning.contains("Nora"));
+    // The check has its own eyes for it.
+    let warnings = outline("Letter")
+        .apply(|file, _| {
+            let title = file.get_object_mut(ObjectRef::new(21, 0));
+            let Ok(PdfObject::Value(PdfValue::Dictionary(item))) = title else {
+                panic!("no outline item");
+            };
+            let title = PdfValue::String(PdfString(b"To Nora".to_vec()));
+            item.insert("Title".to_string(), title);
+        })
+        .expect("a warning only")
+        .warnings;
+    let [warning] = warnings.as_slice() else {
+        panic!("one warning, not {warnings:?}");
+    };
+    assert!(warning.contains("titles of the outline") && !warning.contains("Nora"));
 }
