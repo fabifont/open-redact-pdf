@@ -6,7 +6,7 @@ use crate::document::build_document;
 use crate::error::{PdfError, PdfResult};
 use crate::pubsec::{PubSecCredential, open_pubsec};
 use crate::serializer::decode_name;
-use crate::stream::{MAX_DECOMPRESSED_SIZE, decode_stream};
+use crate::stream::{MAX_DECOMPRESSED_SIZE, decode_stream_counted};
 use crate::types::{
     ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfStream, PdfString, PdfValue, XrefEntry,
     XrefForm,
@@ -97,13 +97,14 @@ impl Budget {
     }
 
     fn decode(&self, stream: &PdfStream) -> PdfResult<Vec<u8>> {
-        let decoded = decode_stream(stream)?;
-        Self::spend(
-            &self.decoded_bytes,
-            decoded.len(),
-            "its object streams and cross-reference streams decode to more than 256 MiB",
-        )?;
-        Ok(decoded)
+        // What a filter in the middle of a chain makes is paid for as well.
+        decode_stream_counted(stream, |length| {
+            Self::spend(
+                &self.decoded_bytes,
+                length,
+                "its object streams and cross-reference streams decode to more than 256 MiB",
+            )
+        })
     }
 }
 

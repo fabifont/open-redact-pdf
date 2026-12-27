@@ -25,6 +25,16 @@ pub fn flate_encode(data: &[u8]) -> PdfResult<Vec<u8>> {
 const MAX_FILTERS: usize = 16;
 
 pub fn decode_stream(stream: &PdfStream) -> PdfResult<Vec<u8>> {
+    decode_stream_counted(stream, |_| Ok(()))
+}
+
+/// Decodes a stream and tells `spend` the length of what each of its filters
+/// makes. The last result says little about the work: 250 MB of spaces from a
+/// first filter are nothing after an `/ASCIIHexDecode`.
+pub fn decode_stream_counted(
+    stream: &PdfStream,
+    spend: impl Fn(usize) -> PdfResult<()>,
+) -> PdfResult<Vec<u8>> {
     let filter_names = normalize_filter_list(stream.dict.get("Filter"))?;
     if filter_names.len() > MAX_FILTERS {
         return Err(PdfError::Unsupported(format!(
@@ -61,6 +71,10 @@ pub fn decode_stream(stream: &PdfStream) -> PdfResult<Vec<u8>> {
             }
             _ => apply_filter(filter_name, &decoded)?,
         };
+        spend(decoded.len())?;
+    }
+    if filter_names.is_empty() {
+        spend(decoded.len())?;
     }
     apply_predictor(&decoded, decode_parms)
 }
@@ -698,6 +712,27 @@ mod tests {
 
     fn make_stream(dict: PdfDictionary, data: Vec<u8>) -> PdfStream {
         PdfStream { dict, data }
+    }
+
+    /// 40 spaces after the first filter and nothing after the second.
+    #[test]
+    fn every_filter_of_a_chain_is_counted() {
+        let dict = std::collections::BTreeMap::from([(
+            "Filter".to_string(),
+            PdfValue::Array(vec![
+                PdfValue::Name("FlateDecode".to_string()),
+                PdfValue::Name("ASCIIHexDecode".to_string()),
+            ]),
+        )]);
+        let data = super::flate_encode(&[b' '; 40]).unwrap();
+        let stream = PdfStream { dict, data };
+        let lengths = std::cell::RefCell::new(Vec::new());
+        let decoded = super::decode_stream_counted(&stream, |length| {
+            lengths.borrow_mut().push(length);
+            Ok(())
+        });
+        assert_eq!(decoded.unwrap(), Vec::<u8>::new());
+        assert_eq!(lengths.into_inner(), [40, 0]);
     }
 
     #[test]

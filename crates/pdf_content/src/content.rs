@@ -1,9 +1,13 @@
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::ops::Range;
+
 use pdf_graphics::{Matrix, Point, Rect};
 use pdf_objects::{
-    PageInfo, PdfError, PdfFile, PdfResult, PdfString, PdfValue, decode_name, decode_stream,
+    ObjectRef, PageInfo, PdfError, PdfFile, PdfResult, PdfString, PdfValue, decode_name,
     document::get_stream,
     parser::{MAX_NESTING_DEPTH, MAX_VALUES},
-    stream::MAX_DECOMPRESSED_SIZE,
+    stream::{MAX_DECOMPRESSED_SIZE, decode_stream_counted},
 };
 use serde::{Deserialize, Serialize};
 
@@ -114,19 +118,34 @@ impl Default for GraphicsState {
 }
 
 pub fn parse_page_contents(file: &PdfFile, page: &PageInfo) -> PdfResult<ParsedPageContent> {
+    let limit = MAX_DECOMPRESSED_SIZE as usize;
+    let too_large =
+        || PdfError::Unsupported("page content decodes to more than 256 MiB".to_string());
     let mut bytes = Vec::new();
+    // `/Contents` may name one stream as often as it likes. It is decoded the
+    // first time, and `decoded` says where in `bytes` the result is.
+    let mut decoded: BTreeMap<ObjectRef, Range<usize>> = BTreeMap::new();
+    let left = Cell::new(limit);
     for content_ref in &page.content_refs {
-        let stream = get_stream(file, *content_ref)?;
-        let decoded = decode_stream(stream)?;
-        bytes.extend_from_slice(&decoded);
-        if !decoded.ends_with(b"\n") {
+        let start = bytes.len();
+        if let Some(range) = decoded.get(content_ref) {
+            if bytes.len() + range.len() > limit {
+                return Err(too_large());
+            }
+            bytes.extend_from_within(range.clone());
+        } else {
+            let part = decode_stream_counted(get_stream(file, *content_ref)?, |length| {
+                left.set(left.get().checked_sub(length).ok_or_else(too_large)?);
+                Ok(())
+            })?;
+            bytes.extend_from_slice(&part);
+            decoded.insert(*content_ref, start..bytes.len());
+        }
+        if bytes[start..].last() != Some(&b'\n') {
             bytes.push(b'\n');
         }
-        // `/Contents` may name one stream as often as it likes.
-        if bytes.len() as u64 > MAX_DECOMPRESSED_SIZE {
-            return Err(PdfError::Unsupported(
-                "page content decodes to more than 256 MiB".to_string(),
-            ));
+        if bytes.len() > limit {
+            return Err(too_large());
         }
     }
     let stream = parse_content_stream(&bytes)?;

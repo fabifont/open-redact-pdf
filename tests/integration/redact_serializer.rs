@@ -1140,6 +1140,89 @@ fn hostile_sizes_are_refused_in_bounded_memory() {
     assert!(contains(&saved, nested(256).as_bytes()));
 }
 
+/// A stream of `data`, compressed. The result is not text, so not a `String`.
+fn packed(entries: &str, data: &[u8]) -> Vec<u8> {
+    let data = pdf_objects::flate_encode(data).expect("compresses");
+    let mut output = format!("<< {entries} /Length {} >>\nstream\n", data.len()).into_bytes();
+    output.extend_from_slice(&data);
+    output.extend_from_slice(b"\nendstream");
+    output
+}
+
+/// One page whose content is object 4 and whose resources are `resources`,
+/// with bodies that need not be text. Object 8 is the member of the object
+/// stream 7 when there is one.
+fn assemble_packed(contents: &str, resources: &str, objects: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let page = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {contents} /Resources {resources} >>"
+    );
+    let mut bodies = vec![
+        (1, catalog().2.into_bytes()),
+        (2, pages().2.into_bytes()),
+        (3, page.into_bytes()),
+        (5, font().into_bytes()),
+    ];
+    bodies.extend_from_slice(objects);
+    let mut output = b"%PDF-1.5\n".to_vec();
+    let mut rows = Vec::new();
+    let mut index = String::new();
+    for (number, body) in bodies {
+        index.push_str(&format!("{number} 1 "));
+        rows.push(1);
+        rows.extend_from_slice(&(output.len() as u32).to_be_bytes());
+        rows.push(0);
+        output.extend_from_slice(format!("{number} 0 obj\n").as_bytes());
+        output.extend_from_slice(&body);
+        output.extend_from_slice(b"\nendobj\n");
+        if number == 7 {
+            index.push_str("8 1 ");
+            rows.extend_from_slice(&[2, 0, 0, 0, 7, 0]);
+        }
+    }
+    let start = output.len();
+    output.extend_from_slice(b"9 0 obj\n");
+    output.extend_from_slice(&packed(
+        &format!(
+            "/Type /XRef /Size 10 /Index [{index}] /W [1 4 1] /Root 1 0 R /Filter /FlateDecode"
+        ),
+        &rows,
+    ));
+    output.extend_from_slice(format!("\nendobj\nstartxref\n{start}\n%%EOF\n").as_bytes());
+    output
+}
+
+/// `/Contents` names a stream of four megabytes of spaces a thousand times,
+/// and an `/ASCIIHexDecode` makes nothing of them. No limit on the length of
+/// the content ends that, so it is decoded once.
+#[test]
+fn a_content_stream_named_again_is_decoded_once() {
+    let mut spaces = vec![b' '; 4_000_000];
+    spaces.push(b'>');
+    let nothing = packed("/Filter [/FlateDecode /ASCIIHexDecode]", &spaces);
+    let original = assemble_packed(
+        &format!("[{} 4 0 R]", "6 0 R ".repeat(1_000)),
+        "<< /Font << /F1 5 0 R >> >>",
+        &[(4, line("Secret Alpha").into_bytes()), (6, nothing)],
+    );
+    open_and_save(&original, 60_000_000).expect("one page of text");
+    assert_redacted(&original, secret(), "Secret", &["Alpha"]);
+
+    // It still counts as often as it is named: the word is drawn, the origin
+    // moves down by 100 pt, and the word is drawn again.
+    let twice = assemble_packed(
+        "[4 0 R 6 0 R 4 0 R]",
+        "<< /Font << /F1 5 0 R >> >>",
+        &[
+            (4, line("Secret").into_bytes()),
+            (6, stream("1 0 0 1 0 -100 cm").into_bytes()),
+        ],
+    );
+    let page = PdfDocument::open(&twice).unwrap().extract_text(0).unwrap();
+    let bottoms: Vec<f64> = page.items.iter().map(|item| item.bbox.y.round()).collect();
+    assert_eq!(bottoms.len(), 2, "{bottoms:?}");
+    assert_eq!(bottoms[0] - bottoms[1], 100.0, "{bottoms:?}");
+}
+
 /// Generators give all pages one dictionary with every image of the document.
 /// A copy for each of 3,000 pages is nine million references.
 #[test]
