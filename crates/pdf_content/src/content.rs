@@ -1,7 +1,13 @@
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::ops::Range;
+
 use pdf_graphics::{Matrix, Point, Rect};
 use pdf_objects::{
-    PageInfo, PdfError, PdfFile, PdfResult, PdfString, PdfValue, decode_name, decode_stream,
+    ObjectRef, PageInfo, PdfError, PdfFile, PdfResult, PdfString, PdfValue, decode_name,
     document::get_stream,
+    parser::{ELEMENT_COST, MAX_CONTENT_COST, MAX_NESTING_DEPTH, entry_cost, value_cost},
+    stream::{MAX_DECOMPRESSED_SIZE, decode_stream_counted},
 };
 use serde::{Deserialize, Serialize};
 
@@ -112,13 +118,34 @@ impl Default for GraphicsState {
 }
 
 pub fn parse_page_contents(file: &PdfFile, page: &PageInfo) -> PdfResult<ParsedPageContent> {
+    let limit = MAX_DECOMPRESSED_SIZE as usize;
+    let too_large =
+        || PdfError::Unsupported("page content decodes to more than 256 MiB".to_string());
     let mut bytes = Vec::new();
+    // `/Contents` may name one stream as often as it likes. It is decoded the
+    // first time, and `decoded` says where in `bytes` the result is.
+    let mut decoded: BTreeMap<ObjectRef, Range<usize>> = BTreeMap::new();
+    let left = Cell::new(limit);
     for content_ref in &page.content_refs {
-        let stream = get_stream(file, *content_ref)?;
-        let decoded = decode_stream(stream)?;
-        bytes.extend_from_slice(&decoded);
-        if !decoded.ends_with(b"\n") {
+        let start = bytes.len();
+        if let Some(range) = decoded.get(content_ref) {
+            if bytes.len() + range.len() > limit {
+                return Err(too_large());
+            }
+            bytes.extend_from_within(range.clone());
+        } else {
+            let part = decode_stream_counted(get_stream(file, *content_ref)?, |length| {
+                left.set(left.get().checked_sub(length).ok_or_else(too_large)?);
+                Ok(())
+            })?;
+            bytes.extend_from_slice(&part);
+            decoded.insert(*content_ref, start..bytes.len());
+        }
+        if bytes[start..].last() != Some(&b'\n') {
             bytes.push(b'\n');
+        }
+        if bytes.len() > limit {
+            return Err(too_large());
         }
     }
     let stream = parse_content_stream(&bytes)?;
@@ -128,10 +155,22 @@ pub fn parse_page_contents(file: &PdfFile, page: &PageInfo) -> PdfResult<ParsedP
     })
 }
 
+/// How many graphics states a content stream may have saved at once. Everything
+/// that walks the content keeps them, and one takes a hundred times the memory
+/// of its `q`.
+const MAX_SAVED_STATES: usize = 1 << 16;
+
+/// What each byte of a string costs on top, in the units of
+/// [`MAX_CONTENT_COST`]. A string is there to be shown, and the glyph of a
+/// one-byte code takes some 300 bytes, in a list that doubles as it grows.
+/// This is a page with a million and a half characters.
+const STRING_BYTE_COST: usize = 20;
+
 pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
     let mut parser = ContentParser::new(bytes);
     let mut operations = Vec::new();
     let mut operands = Vec::new();
+    let mut saved_states = 0usize;
     while !parser.eof() {
         parser.skip_ws_and_comments();
         if parser.eof() {
@@ -147,6 +186,21 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
         // of `BI` onwards.
         let operator_start = parser.position;
         let operator = parser.parse_operator()?;
+        // The operation in its list, the name of the operator and the buffer
+        // of the operands.
+        parser.pay(3 + usize::from(!operands.is_empty()))?;
+        // A buffer that has grown has room for at least four operands.
+        operands.shrink_to_fit();
+        match operator.as_str() {
+            "q" => saved_states += 1,
+            "Q" => saved_states = saved_states.saturating_sub(1),
+            _ => {}
+        }
+        if saved_states > MAX_SAVED_STATES {
+            return Err(PdfError::Unsupported(format!(
+                "page content saves the graphics state more than {MAX_SAVED_STATES} deep"
+            )));
+        }
         if operator == "BI" {
             // An inline image carries its samples inside the content
             // stream, and those bytes are not a PDF value: they are
@@ -182,11 +236,20 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
 struct ContentParser<'a> {
     bytes: &'a [u8],
     position: usize,
+    /// How many arrays and dictionaries are open.
+    depth: usize,
+    /// What the operands and operators to come may cost.
+    cost_left: usize,
 }
 
 impl<'a> ContentParser<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
+        Self {
+            bytes,
+            position: 0,
+            depth: 0,
+            cost_left: MAX_CONTENT_COST,
+        }
     }
 
     fn eof(&self) -> bool {
@@ -214,14 +277,46 @@ impl<'a> ContentParser<'a> {
         }
     }
 
+    /// Parses an array or a dictionary. Everything that walks a value
+    /// recurses, so the depth is limited as it is in the object parser.
+    fn nested(&mut self, parse: fn(&mut Self) -> PdfResult<PdfValue>) -> PdfResult<PdfValue> {
+        if self.depth == MAX_NESTING_DEPTH {
+            return Err(PdfError::Unsupported(format!(
+                "content operands are nested more than {MAX_NESTING_DEPTH} deep"
+            )));
+        }
+        self.depth += 1;
+        let value = parse(self);
+        self.depth -= 1;
+        value
+    }
+
+    fn pay(&mut self, cost: usize) -> PdfResult<()> {
+        self.cost_left = self.cost_left.checked_sub(cost).ok_or_else(|| {
+            PdfError::Unsupported("page content holds too many operands and operators".to_string())
+        })?;
+        Ok(())
+    }
+
     fn try_parse_operand(&mut self) -> PdfResult<Option<PdfValue>> {
         self.skip_ws_and_comments();
+        let value = self.parse_operand()?;
+        if let Some(value) = &value {
+            self.pay(value_cost(value))?;
+            if let PdfValue::String(string) = value {
+                self.pay(string.0.len().saturating_mul(STRING_BYTE_COST))?;
+            }
+        }
+        Ok(value)
+    }
+
+    fn parse_operand(&mut self) -> PdfResult<Option<PdfValue>> {
         match self.current() {
             Some(b'/') => self.parse_name().map(Some),
             Some(b'(') => self.parse_literal_string().map(Some),
-            Some(b'[') => self.parse_array().map(Some),
+            Some(b'[') => self.nested(Self::parse_array).map(Some),
             Some(b'<') if self.bytes.get(self.position + 1) == Some(&b'<') => {
-                self.parse_dictionary().map(Some)
+                self.nested(Self::parse_dictionary).map(Some)
             }
             Some(b'<') => self.parse_hex_string().map(Some),
             Some(b't') if self.peek_keyword("true") => {
@@ -356,20 +451,22 @@ impl<'a> ContentParser<'a> {
             }
             self.position += 1;
         }
-        let raw = String::from_utf8_lossy(&self.bytes[start..self.position])
+        let raw = String::from_utf8_lossy(&self.bytes[start..self.position]);
+        self.position += 1;
+        // Read off the text as it is: a list of its digits would take four
+        // times the memory of a string that may be 256 MiB long.
+        let mut digits = raw
             .chars()
             .filter(|character| !character.is_whitespace())
-            .collect::<String>();
-        self.position += 1;
-        let mut chars = raw.chars().collect::<Vec<_>>();
-        if chars.len() % 2 != 0 {
-            chars.push('0');
-        }
+            .map(|character| {
+                character
+                    .to_digit(16)
+                    .ok_or_else(|| PdfError::Parse("invalid hex string".to_string()))
+            });
         let mut bytes = Vec::new();
-        for pair in chars.chunks(2) {
-            let value = u8::from_str_radix(&pair.iter().collect::<String>(), 16)
-                .map_err(|_| PdfError::Parse("invalid hex string".to_string()))?;
-            bytes.push(value);
+        while let Some(high) = digits.next() {
+            let low = digits.next().unwrap_or(Ok(0))?;
+            bytes.push((high? << 4 | low) as u8);
         }
         Ok(PdfValue::String(PdfString(bytes)))
     }
@@ -384,13 +481,18 @@ impl<'a> ContentParser<'a> {
                     self.position += 1;
                     break;
                 }
-                Some(_) => values.push(
-                    self.try_parse_operand()?
-                        .ok_or_else(|| PdfError::Parse("unsupported array value".to_string()))?,
-                ),
+                Some(_) => {
+                    self.pay(ELEMENT_COST)?;
+                    values.push(
+                        self.try_parse_operand()?.ok_or_else(|| {
+                            PdfError::Parse("unsupported array value".to_string())
+                        })?,
+                    );
+                }
                 None => return Err(PdfError::Parse("unterminated array".to_string())),
             }
         }
+        values.shrink_to_fit();
         Ok(PdfValue::Array(values))
     }
 
@@ -409,8 +511,14 @@ impl<'a> ContentParser<'a> {
         if token.contains('.') {
             token
                 .parse::<f64>()
+                .ok()
+                // Digits enough to overflow would be written as `inf`.
+                .filter(|number| number.is_finite())
                 .map(PdfValue::Number)
-                .map_err(|_| PdfError::Parse(format!("invalid content number: {token}")))
+                .ok_or_else(|| {
+                    let shown: String = token.chars().take(40).collect();
+                    PdfError::Parse(format!("invalid content number: {shown}"))
+                })
         } else {
             token
                 .parse::<i64>()
@@ -433,6 +541,7 @@ impl<'a> ContentParser<'a> {
                     "unterminated dictionary in content stream".to_string(),
                 ));
             }
+            self.pay(entry_cost(dictionary.len()))?;
             let key = match self.parse_name()? {
                 PdfValue::Name(name) => name,
                 _ => unreachable!(),

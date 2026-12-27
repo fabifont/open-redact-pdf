@@ -41,6 +41,8 @@ This is the most structurally complex stage. It resolves the entire cross-refere
 
 An entry with `W[0] == 0` defaults to type 1.
 
+**Object numbers.** An object in use may be numbered up to 8,388,607 (`MAX_OBJECT_NUMBER`), the limit of ISO 32000-1 Annex C. A higher one is `Unsupported`: poppler stops at 16,777,215 and Ghostscript 10.08 at 3,355,442, so hardly anybody could read the document, and the numbers of the objects a redaction adds stay clear of the end of `u32`.
+
 **Cycle detection.** A `BTreeSet<usize>` of visited byte offsets is maintained across the chain walk. Offsets already visited are skipped, so a malformed file with a self-referential `Prev` simply terminates the walk instead of looping forever.
 
 **Order.** Newest section first: the section at `startxref`, then its `/XRefStm` if it has one, then its `/Prev`, and so on (ISO 32000-1 §7.5.8.4). A `/Prev` inside an `/XRefStm` stream is read after the whole chain.
@@ -72,9 +74,11 @@ For each requested index the parser slices to `First + relative_offset`, parses 
 
 Compressed objects always have generation 0. The materialized object is keyed by the `ObjectRef` that the xref stream declared. Afterwards every `/Type /ObjStm` stream is dropped, including one whose members were all replaced or deleted by a later revision: it still holds their old content. `max_object_number` covers the numbers of deleted objects too, so `PdfFile::allocate_object_ref` never gives one of them to a new object.
 
+**The linearization dictionary goes too.** The saved file is a full rewrite and not linearized, so `drop_linearization` removes the parameter dictionary (`/Linearized`, ISO 32000-1 Annex F) and the hint streams it names by offset in `/H`. An object that has a `/Type` is left alone, and so is a stream without the `/S` a hint stream must have.
+
 ### Stage 6: `build_document`
 
-Validates the object table and page tree structure, then builds the final `ParsedDocument`. Details in section 5 below.
+Validates the object table and page tree structure, then builds the final `ParsedDocument`. Every page gets its own lists of contents and annotations. The resources are copied out of the file once for all the pages that share them (`SharedDictionary`), and a page that is redacted gets a copy of its own at the first change. Generators often give every page one dictionary with all the images of the document, and a copy for each page would grow with the square of the page count. What is copied is paid for from the budget of section 9. Details in section 5 below.
 
 ---
 
@@ -86,6 +90,8 @@ All low-level parsing is done through a `Cursor` struct:
 struct Cursor<'a> {
     bytes: &'a [u8],
     position: usize,
+    depth: usize,
+    budget: &'a Budget,
 }
 ```
 
@@ -143,6 +149,8 @@ PDF's indirect reference syntax (`N G R`) is ambiguous at the point of reading t
 4. Skip whitespace; check for `R`.
 5. If all three succeed → return `PdfValue::Reference(N, G)`.
 6. Otherwise → restore the saved position and return `PdfValue::Integer(N)` (or `PdfValue::Number` if a decimal point was present).
+
+A number has digits, a sign and a point (§7.3.3). `parse_number` refuses the spellings Rust would also accept, `1e3`, `inf` and `nan`, and a number too long for an `f64`. Renderers disagree about them: for `1e2` in a matrix Ghostscript takes 100, poppler and pdf.js 1 followed by a stray `e2`.
 
 The rollback is cheap (one integer assignment) and avoids the need for a lookahead buffer or a separate tokenization pass.
 
@@ -287,3 +295,34 @@ No `Prev` or `XRefStm` key in the trailer, so the chain walk stops. The merged x
 | Materialize object streams before uncompressed objects | ObjStm lookup fails — the enclosing stream object is not yet in the table |
 | Allow a compressed member to be another `/Type /ObjStm` | Silent corruption — nested object streams are forbidden by the spec and not unpacked here |
 | Assume `W[0]` is always present | Xref streams that omit `W[0]` (default type 1) look like free entries and lose their data |
+
+---
+
+## 9. What the numbers in a file may cost
+
+The engine runs in a browser tab on files from anyone, and a panic or a failed allocation there ends the tab. No number in the file reserves memory by itself. A file can still make the parser do much more than it holds by having one part of it read many times, so all of the following are paid for from one `Budget` per document (`parser.rs`). Running out is `Unsupported("the document is too large to read: ...")`.
+
+| Controlled by the file | Bound |
+|---|---|
+| Entries for one offset, objects inside each other, `/Length` references, the chain of `/Prev` and `/XRefStm` | all sections and objects together are read at most four times the length of the file |
+| Bytes a stream decodes to | 256 MiB (`MAX_DECOMPRESSED_SIZE`) |
+| Object streams and cross-reference streams | 256 MiB decoded, all together, what each filter of a chain makes counted by itself; the members of one object stream are read at most four times its length |
+| `/N` and `/First` of an object stream | nothing is reserved for `/N`; the header has to hold the pairs |
+| Rows of cross-reference streams (`/Size`, `/Index`) | the stream has to hold them, and 16,777,216 over all sections; free numbers take one bit each, and one above `MAX_OBJECT_NUMBER` none |
+| `/W` of a cross-reference stream | three widths of 0 to 8 bytes |
+| Offsets, generations, counts | converted with a check; a negative or an overlong one is `Corrupt`, never cut to size |
+| Stream `/Length` | used only when it ends inside the file and before `endstream` |
+| Elements of arrays, keys and values of dictionaries | `MAX_DOCUMENT_COST`: 1.6 GB of memory, 0.8 GB in wasm, for the document and the copies its pages get |
+| Nesting of arrays and dictionaries | `MAX_NESTING_DEPTH`, 256; decryption, serialization and `Drop` recurse as deep |
+| `/Columns`, `/Colors` of a predictor | the product saturates, and the data must be whole rows |
+| Filters of one stream | 16 |
+| Operands and operators of a page | `MAX_CONTENT_COST`: 1 GB of memory, 0.5 GB in wasm; a byte of a string counts as a glyph, 640 bytes |
+| `q` without `Q` in one content stream | 65,536 deep |
+| `/Contents` | 256 MiB, what each filter makes counted by itself; a stream named many times is decoded once |
+| `/W` of a CID font | 1,048,576 widths set, repeated ones included |
+
+An ordinary document stays far below all of these: its objects do not overlap, so it is read about once.
+
+**Values are paid for by the memory they take, not by their number.** The nine bytes `<</A 0>>` take 700 in memory, because a node of a `BTreeMap` has room for eleven entries whatever it holds, while a number in an array takes 32. Counted alike, five million of the former passed as 16 million values and took four gigabytes, out of a file of 65 kB. The unit is 32 bytes, half of that in wasm (`value_cost`, `ELEMENT_COST`, `entry_cost`): a number costs 1, a name or a string 2, each element of an array 1 more, a dictionary entry 1 with its key and 20 more for every sixth, an operator 3. An ordinary dictionary comes to about 30, so a document may have one and a half million of them. The largest documents and pages that are accepted, both at once, made the wasm build take 2.7 GB of the 4 GB there are.
+
+What a content stream draws again and again is not in this table: Forms that draw Forms multiply their glyphs, see `13-limitations.md`.

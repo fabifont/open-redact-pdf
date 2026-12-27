@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use crate::parser::MAX_OBJECT_NUMBER;
 use crate::stream::flate_encode;
 use crate::types::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfString, PdfValue, XrefForm};
 
@@ -11,11 +12,46 @@ use crate::types::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfString, PdfV
 /// per-object memory budgets.
 const OBJSTM_CHUNK_SIZE: usize = 100;
 
+/// How many rows for numbers without an object a cross-reference table may
+/// hold before it is split into subsections. ISO 32000-1 §7.5.4 wants one
+/// subsection from 0 on in a file without updates, so gaps are filled as a
+/// rule. Past this many rows (2 MB) the size of the table would follow the
+/// highest number in the file, which the file chooses, and no longer its
+/// objects. Renderers take subsections, as every updated file has them. The
+/// limit is not lower because of qpdf 12, which passes over an object whose
+/// number is above a third of the file size.
+const MAX_FREE_ROWS: usize = 100_000;
+
+/// The subsections of a table with these rows, as first number and count, in
+/// a file of `/Size` `size`.
+fn xref_subsections(rows: &BTreeMap<u32, XrefRow>, size: u32) -> Vec<(u32, u32)> {
+    if (size as usize).saturating_sub(rows.len()) <= MAX_FREE_ROWS {
+        return vec![(0, size)];
+    }
+    let mut subsections: Vec<(u32, u32)> = Vec::new();
+    for number in rows.keys() {
+        match subsections.last_mut() {
+            Some((first, count)) if *first + *count == *number => *count += 1,
+            _ => subsections.push((*number, 1)),
+        }
+    }
+    subsections
+}
+
 pub fn serialize_pdf(file: &PdfFile) -> Vec<u8> {
     match file.xref_form {
-        XrefForm::Classic => serialize_classic(file),
-        XrefForm::Stream => serialize_with_xref_stream(file),
+        XrefForm::Stream if has_numbers_for_streams(file) => serialize_with_xref_stream(file),
+        // The classic form adds no object, so it holds a document that has no
+        // number left for the streams of the other.
+        XrefForm::Classic | XrefForm::Stream => serialize_classic(file),
     }
+}
+
+/// Whether the object streams and the cross-reference stream can be numbered
+/// after the last object without passing the highest number a reader takes.
+fn has_numbers_for_streams(file: &PdfFile) -> bool {
+    let added = file.objects.len().div_ceil(OBJSTM_CHUNK_SIZE) + 1;
+    file.max_object_number as usize + added <= MAX_OBJECT_NUMBER as usize
 }
 
 fn serialize_classic(file: &PdfFile) -> Vec<u8> {
@@ -24,48 +60,29 @@ fn serialize_classic(file: &PdfFile) -> Vec<u8> {
         format!("%PDF-{}\n%\u{00FF}\u{00FF}\u{00FF}\u{00FF}\n", file.version).as_bytes(),
     );
 
-    let mut offsets = BTreeMap::new();
+    let mut rows = BTreeMap::new();
     for (object_ref, object) in &file.objects {
-        let offset = output.len();
-        offsets.insert(object_ref.object_number, (offset, object_ref.generation));
-        output.extend_from_slice(
-            format!(
-                "{} {} obj\n",
-                object_ref.object_number, object_ref.generation
-            )
-            .as_bytes(),
-        );
-        match object {
-            PdfObject::Value(value) => {
-                output.extend_from_slice(serialize_value(value).as_bytes());
-                output.extend_from_slice(b"\nendobj\n");
-            }
-            PdfObject::Stream(stream) => {
-                let mut dict = stream.dict.clone();
-                dict.insert(
-                    "Length".to_string(),
-                    PdfValue::Integer(stream.data.len() as i64),
-                );
-                output.extend_from_slice(serialize_dictionary(&dict).as_bytes());
-                output.extend_from_slice(b"\nstream\n");
-                output.extend_from_slice(&stream.data);
-                if !stream.data.ends_with(b"\n") {
-                    output.push(b'\n');
-                }
-                output.extend_from_slice(b"endstream\nendobj\n");
-            }
-        }
+        let row = XrefRow::Direct {
+            offset: output.len(),
+            generation: object_ref.generation,
+        };
+        rows.insert(object_ref.object_number, row);
+        write_indirect_object(&mut output, *object_ref, object);
     }
+    // 0 heads the list of free objects (§7.5.4).
+    rows.insert(0, XrefRow::Free);
 
     let startxref = output.len();
     let size = file.max_object_number + 1;
-    output.extend_from_slice(format!("xref\n0 {}\n", size).as_bytes());
-    output.extend_from_slice(b"0000000000 65535 f \n");
-    for object_number in 1..=file.max_object_number {
-        if let Some((offset, generation)) = offsets.get(&object_number).copied() {
-            output.extend_from_slice(format!("{offset:010} {generation:05} n \n").as_bytes());
-        } else {
-            output.extend_from_slice(b"0000000000 65535 f \n");
+    output.extend_from_slice(b"xref\n");
+    for (first, count) in xref_subsections(&rows, size) {
+        output.extend_from_slice(format!("{first} {count}\n").as_bytes());
+        for object_number in first..first + count {
+            if let Some(XrefRow::Direct { offset, generation }) = rows.get(&object_number) {
+                output.extend_from_slice(format!("{offset:010} {generation:05} n \n").as_bytes());
+            } else {
+                output.extend_from_slice(b"0000000000 65535 f \n");
+            }
         }
     }
 
@@ -199,52 +216,39 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
         format!("%PDF-{}\n%\u{00FF}\u{00FF}\u{00FF}\u{00FF}\n", file.version).as_bytes(),
     );
 
-    let mut direct_offsets: BTreeMap<u32, usize> = BTreeMap::new();
+    // 5. Collect the xref rows on the way, one for each object there is.
+    let mut rows = BTreeMap::new();
+    let mut max_offset = 0;
     for (object_ref, object) in &direct {
-        let offset = output.len();
-        direct_offsets.insert(object_ref.object_number, offset);
+        max_offset = output.len();
+        let row = XrefRow::Direct {
+            offset: max_offset,
+            generation: object_ref.generation,
+        };
+        rows.insert(object_ref.object_number, row);
         write_indirect_object(&mut output, *object_ref, object);
     }
-
-    let mut objstm_offsets: BTreeMap<u32, usize> = BTreeMap::new();
     for pack in &packed_streams {
-        let offset = output.len();
-        objstm_offsets.insert(pack.container_objnum, offset);
+        max_offset = output.len();
+        let row = XrefRow::Direct {
+            offset: max_offset,
+            generation: 0,
+        };
+        rows.insert(pack.container_objnum, row);
         write_objstm_container(&mut output, pack);
-    }
-
-    // 5. Build xref rows for every object number 0..xref_size.
-    let mut rows: Vec<XrefRow> = vec![XrefRow::Free; xref_size as usize];
-    for (object_ref, _) in &direct {
-        if let Some(offset) = direct_offsets.get(&object_ref.object_number).copied() {
-            rows[object_ref.object_number as usize] = XrefRow::Direct {
-                offset,
-                generation: object_ref.generation,
-            };
-        }
-    }
-    for pack in &packed_streams {
         for (member_ref, index) in &pack.members {
-            rows[member_ref.object_number as usize] = XrefRow::InObjStm {
+            let row = XrefRow::InObjStm {
                 stream_objnum: pack.container_objnum,
                 index: *index,
             };
-        }
-        if let Some(offset) = objstm_offsets.get(&pack.container_objnum).copied() {
-            rows[pack.container_objnum as usize] = XrefRow::Direct {
-                offset,
-                generation: 0,
-            };
+            rows.insert(member_ref.object_number, row);
         }
     }
+    rows.insert(0, XrefRow::Free);
+    // The xref stream is not in its own table: `startxref` leads to it.
+    rows.insert(xref_stream_objnum, XrefRow::Free);
 
     // 6. Pick widths and serialize entry table.
-    let max_offset = direct_offsets
-        .values()
-        .chain(objstm_offsets.values())
-        .copied()
-        .max()
-        .unwrap_or(0);
     let max_member_index = packed_streams
         .iter()
         .flat_map(|p| p.members.iter().map(|(_, i)| *i))
@@ -259,7 +263,8 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
         max_offset.max(max_container as usize),
         max_member_index.max(u32::from(max_generation)),
     );
-    let xref_data = build_xref_stream_data(&rows, widths);
+    let subsections = xref_subsections(&rows, xref_size);
+    let xref_data = build_xref_stream_data(&rows, &subsections, widths);
 
     // 7. Build the xref-stream dict (carry trailer keys minus ones we
     //    rewrite ourselves).
@@ -279,6 +284,15 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
     }
     xref_dict.insert("Type".to_string(), PdfValue::Name("XRef".to_string()));
     xref_dict.insert("Size".to_string(), PdfValue::Integer(xref_size as i64));
+    if subsections != [(0, xref_size)] {
+        // Left out where it says what a reader assumes without it (§7.5.8.2).
+        let index = subsections
+            .iter()
+            .flat_map(|(first, count)| [*first, *count])
+            .map(|number| PdfValue::Integer(i64::from(number)))
+            .collect();
+        xref_dict.insert("Index".to_string(), PdfValue::Array(index));
+    }
     xref_dict.insert(
         "W".to_string(),
         PdfValue::Array(
@@ -420,10 +434,17 @@ fn bytes_to_fit(value: u64) -> u8 {
     bits.div_ceil(8) as u8
 }
 
-fn build_xref_stream_data(rows: &[XrefRow], widths: [u8; 3]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(rows.len() * (widths[0] + widths[1] + widths[2]) as usize);
-    for row in rows {
-        match row {
+fn build_xref_stream_data(
+    rows: &BTreeMap<u32, XrefRow>,
+    subsections: &[(u32, u32)],
+    widths: [u8; 3],
+) -> Vec<u8> {
+    let mut output = Vec::new();
+    let numbers = subsections
+        .iter()
+        .flat_map(|(first, count)| *first..*first + *count);
+    for number in numbers {
+        match rows.get(&number).unwrap_or(&XrefRow::Free) {
             XrefRow::Free => {
                 push_be(&mut output, 0, widths[0]);
                 push_be(&mut output, 0, widths[1]);
@@ -482,7 +503,15 @@ pub fn serialize_value(value: &PdfValue) -> String {
 /// cut to 0.000488 moves the far side of a page by a third of a point.
 /// Nothing on a page is as small as 1e-15, so the digits end there; PDF has
 /// no exponent notation (ISO 32000-1 §7.3.3).
+///
+/// Nor does it have an infinity or a "not a number". The parsers refuse both,
+/// so only arithmetic can make one, and it is written as `null`: the file
+/// stays a PDF file, and the entry counts as missing (§7.3.7) instead of
+/// taking a value nobody chose.
 fn serialize_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "null".to_string();
+    }
     if value.fract() == 0.0 {
         return format!("{value:.0}");
     }
@@ -928,19 +957,17 @@ mod tests {
 
     #[test]
     fn build_xref_stream_data_serialises_widths_big_endian() {
-        let rows = vec![
-            XrefRow::Free,
-            XrefRow::Direct {
-                offset: 0x1234,
-                generation: 0,
-            },
-            XrefRow::InObjStm {
-                stream_objnum: 5,
-                index: 3,
-            },
-        ];
+        let direct = XrefRow::Direct {
+            offset: 0x1234,
+            generation: 0,
+        };
+        let packed = XrefRow::InObjStm {
+            stream_objnum: 5,
+            index: 3,
+        };
+        let rows = BTreeMap::from([(1, direct), (2, packed)]);
         let widths = [1u8, 2u8, 1u8];
-        let data = build_xref_stream_data(&rows, widths);
+        let data = build_xref_stream_data(&rows, &[(0, 3)], widths);
         // Each row is 1+2+1 = 4 bytes.
         assert_eq!(data.len(), 12);
         // Free row.
@@ -968,6 +995,36 @@ mod tests {
         ] {
             assert_eq!(serialize_number(value), text);
         }
+    }
+
+    #[test]
+    fn a_number_that_is_not_finite_is_written_as_null() {
+        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(serialize_value(&PdfValue::Number(value)), "null");
+        }
+    }
+
+    #[test]
+    fn subsections_cover_the_rows_there_are_once_the_gaps_are_large() {
+        let rows = |numbers: &[u32]| -> BTreeMap<u32, XrefRow> {
+            numbers
+                .iter()
+                .map(|number| (*number, XrefRow::Free))
+                .collect()
+        };
+        // 100,000 free rows, and one more.
+        assert_eq!(
+            xref_subsections(&rows(&[0, 1, 100_002]), 100_003),
+            [(0, 100_003)]
+        );
+        assert_eq!(
+            xref_subsections(&rows(&[0, 1, 5, 6, 7, 100_005]), 100_007),
+            [(0, 2), (5, 3), (100_005, 1)]
+        );
+        assert_eq!(
+            xref_subsections(&rows(&[0, u32::MAX - 1]), u32::MAX),
+            [(0, 1), (u32::MAX - 1, 1)]
+        );
     }
 
     #[test]
@@ -1016,7 +1073,9 @@ mod tests {
     /// One document over the shapes the writer treats differently: object
     /// numbers with gaps, generations, streams, both cross-reference forms.
     fn any_file() -> impl Strategy<Value = PdfFile> {
-        let object_number = prop_oneof![30 => 3..40u32, 1 => 60_000..70_000u32];
+        // The high numbers leave more free ones than one subsection may hold.
+        let object_number =
+            prop_oneof![30 => 3..40u32, 1 => 60_000..70_000u32, 1 => 8_000_000..8_300_000u32];
         let generation = prop_oneof![4 => Just(0u16), 1 => any::<u16>()];
         let stream = (
             proptest::collection::vec(any::<u8>(), 0..200),

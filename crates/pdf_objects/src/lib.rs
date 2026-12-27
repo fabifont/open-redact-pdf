@@ -23,6 +23,6 @@ pub use signatures::{
 };
 pub use stream::{decode_stream, flate_encode};
 pub use types::{
-    ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfStream, PdfString, PdfValue, XrefEntry,
-    XrefForm,
+    ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfStream, PdfString, PdfValue, SharedDictionary,
+    XrefEntry, XrefForm,
 };

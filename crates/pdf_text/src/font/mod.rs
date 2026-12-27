@@ -298,16 +298,9 @@ fn load_composite_font(
     // the reader cannot turn into a width array is an error, not silently
     // uniform default widths, and a reference that does not resolve is
     // exactly such an entry.
-    //
-    // Its ELEMENTS are deliberately left unresolved, unlike `/Widths` and
-    // `/Differences`. Every element position in `parse_cid_widths` rejects
-    // anything it cannot read with an explicit `Corrupt`, so an indirect
-    // element there fails the page loudly. There is no path by which it
-    // yields a plausible-but-wrong width, which is the only reason those
-    // two needed element resolution.
     let widths = descendant_dict
         .get("W")
-        .map(|value| parse_cid_widths(file.resolve(value)?))
+        .map(|value| parse_cid_widths(file, file.resolve(value)?))
         .transpose()?
         .unwrap_or_default();
     reject_unsupported_widths(&encoding, &widths)?;
@@ -322,44 +315,68 @@ fn load_composite_font(
     })
 }
 
-fn parse_cid_widths(value: &PdfValue) -> PdfResult<BTreeMap<u16, f64>> {
+/// How many widths the ranges and arrays of one `/W` may set. A complete `/W`
+/// sets 65,536; `0 65535 500` repeated sets as many again with every twelve
+/// bytes.
+const MAX_CID_WIDTHS: usize = 16 * 65_536;
+
+/// Reads `/W` (ISO 32000-1 9.7.4.3): `c [w1 w2 ...]` and `first last w`. Each
+/// element may be an indirect reference (7.3.10), the inner array and its
+/// elements too. An element that cannot be read is an error, never a default
+/// width.
+///
+/// A CID is at most 65535 (Annex C). What `/W` says of others concerns no
+/// glyph and is passed over.
+fn parse_cid_widths(file: &PdfFile, value: &PdfValue) -> PdfResult<BTreeMap<u16, f64>> {
+    let corrupt = |message: &str| PdfError::Corrupt(message.to_string());
     let array = value
         .as_array()
-        .ok_or_else(|| PdfError::Corrupt("CID font W entry must be an array".to_string()))?;
+        .ok_or_else(|| corrupt("CID font W entry must be an array"))?;
+    let element = |index: usize| {
+        array
+            .get(index)
+            .map(|value| file.resolve(value))
+            .transpose()
+    };
+
     let mut widths = BTreeMap::new();
+    let mut left = MAX_CID_WIDTHS;
+    let mut set = |cid: i64, width: f64| {
+        left = left.checked_sub(1).ok_or_else(|| {
+            PdfError::Unsupported(format!(
+                "a /W array that sets more than {MAX_CID_WIDTHS} widths is not supported"
+            ))
+        })?;
+        if let Ok(cid) = u16::try_from(cid) {
+            widths.insert(cid, width);
+        }
+        Ok::<(), PdfError>(())
+    };
+
     let mut index = 0usize;
-    while index < array.len() {
-        let start_cid = array[index]
+    while let Some(first) = element(index)? {
+        let first = first
             .as_integer()
-            .ok_or_else(|| PdfError::Corrupt("CID width entry is invalid".to_string()))?
-            as u16;
-        let next = array
-            .get(index + 1)
-            .ok_or_else(|| PdfError::Corrupt("CID width entry is truncated".to_string()))?;
+            .ok_or_else(|| corrupt("CID width entry is invalid"))?;
+        let next = element(index + 1)?.ok_or_else(|| corrupt("CID width entry is truncated"))?;
         if let Some(width_array) = next.as_array() {
-            for (offset, width) in width_array.iter().enumerate() {
-                let cid = start_cid
-                    .checked_add(offset as u16)
-                    .ok_or_else(|| PdfError::Corrupt("CID width index overflow".to_string()))?;
-                widths.insert(
-                    cid,
-                    width.as_number().ok_or_else(|| {
-                        PdfError::Corrupt("CID width array contains a non-number".to_string())
-                    })?,
-                );
+            for (offset, width) in (0..).zip(width_array) {
+                let width = file
+                    .resolve(width)?
+                    .as_number()
+                    .ok_or_else(|| corrupt("CID width array contains a non-number"))?;
+                set(first.saturating_add(offset), width)?;
             }
             index += 2;
         } else {
-            let end_cid = next
+            let last = next
                 .as_integer()
-                .ok_or_else(|| PdfError::Corrupt("CID width range is invalid".to_string()))?
-                as u16;
-            let width = array
-                .get(index + 2)
+                .ok_or_else(|| corrupt("CID width range is invalid"))?;
+            let width = element(index + 2)?
                 .and_then(PdfValue::as_number)
-                .ok_or_else(|| PdfError::Corrupt("CID width range is truncated".to_string()))?;
-            for cid in start_cid..=end_cid {
-                widths.insert(cid, width);
+                .ok_or_else(|| corrupt("CID width range is truncated"))?;
+            for cid in first.max(0)..=last.min(i64::from(u16::MAX)) {
+                set(cid, width)?;
             }
             index += 3;
         }

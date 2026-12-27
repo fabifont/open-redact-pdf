@@ -457,7 +457,7 @@ impl PdfDocument {
     /// does refuse, because it has a plan to opt into and a report to
     /// speak through.
     pub fn save(&self) -> PdfResult<Vec<u8>> {
-        Ok(save_document(&self.parsed.file))
+        save_document(&self.parsed.file)
     }
 
     fn normalize_plan(

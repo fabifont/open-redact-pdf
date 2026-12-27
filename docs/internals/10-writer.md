@@ -19,7 +19,7 @@ Both write every object of `file.objects`. The parser guarantees that the map ho
 
 1. Write header.
 2. Walk `file.objects` in `BTreeMap` order (deterministic by object number) and emit each indirect object. For streams: update `/Length` to `data.len()`, ensure a newline before `endstream`.
-3. Build a classic xref table with one row per object number from 0 to `max_object_number`, with the generation the object is written under. Missing slots emit a free entry (`0000000000 65535 f \n`).
+3. Build a classic xref table with one row per object number from 0 to `max_object_number`, with the generation the object is written under. Missing slots emit a free entry (`0000000000 65535 f \n`). ISO 32000-1 §7.5.4 wants this single subsection in a file without updates. When it would take more than 100,000 free entries (`MAX_FREE_ROWS`, 2 MB), `xref_subsections` splits the table into one subsection for each run of numbers in use, so the output grows with the objects and not with the highest number, which the input chooses. Renderers know subsections from every updated file. qpdf 12 passes over an object whose number is above a third of the file size, in such a file as in the input it came from.
 4. Write trailer dictionary; **always strip `/Prev` and `/XRefStm`** so readers cannot follow the chain to pre-redaction revisions.
 5. Write `startxref <offset>\n%%EOF\n`.
 
@@ -28,7 +28,7 @@ Both write every object of `file.objects`. The parser guarantees that the map ho
 1. **Partition.** Split `file.objects` into "compressible" (`PdfObject::Value` with generation 0 that is not signature-shaped, see §5) and "direct" (everything else: streams, generation > 0, signature dictionaries). The Encrypt dict and the original ObjStm containers are already gone: the parser drops both at parse time so their bytes never reach the writer.
 2. **Pack into ObjStms.** Group compressible objects into chunks of up to 100 members. For each chunk, build an ObjStm body: a header `objnum_1 offset_1 objnum_2 offset_2 …` followed by the serialized values back-to-back, Flate-compressed. Allocate fresh container object numbers from `file.max_object_number + 1`.
 3. **Emit objects.** Write the header, then every direct object, then every freshly-built ObjStm container. Capture each emitted object's byte offset.
-4. **Build xref rows.** One row per object number `0..xref_size`:
+4. **Build xref rows.** One row per object number `0..xref_size`, or with more than 100,000 free ones, only for the numbers in use, listed in `/Index` (§7.5.8.2):
    - Object 0: type 0 (free).
    - Each direct object: type 1 (offset, generation).
    - Each compressed member: type 2 (objstm_container_objnum, member_index).
@@ -58,7 +58,7 @@ The guard is unconditional and independent of redaction policy: it does not make
 
 ## 6. Value serialization (shared)
 
-- **Numbers**: zero fractional part → no decimal point; otherwise 6 decimal places, plus one for each zero that follows the point (at most 15 in all), with trailing zeros trimmed. A small scale such as 1/2048 therefore keeps six significant digits; cut to `0.000488` it would move untouched text.
+- **Numbers**: zero fractional part → no decimal point; otherwise 6 decimal places, plus one for each zero that follows the point (at most 15 in all), with trailing zeros trimmed. A small scale such as 1/2048 therefore keeps six significant digits; cut to `0.000488` it would move untouched text. PDF has no infinity and no "not a number"; the parsers refuse both, and one that arithmetic made is written as `null`.
 - **Names**: `#XX` hex escapes for every byte outside `!`..`~`, for delimiter characters, and for `#` itself (ISO 32000-1 §7.3.5). One function, `serialize_name`, writes names used as values and as dictionary keys. Bytes that are not UTF-8 come back as they were read (see `decode_name` in `03-parsing-model.md`), so a resource key still matches a content stream that the engine did not rewrite.
 - **Strings**: escape `(`, `)`, `\`; named escapes for control characters; octal for non-printable bytes.
 - **Dictionaries**: keys written in BTree order (alphabetical).
@@ -81,10 +81,11 @@ None of this is fixable inside a full-save writer. Preserving a signature needs 
 
 ## 8. Parse-time cleanup of dangling objects
 
-To support both the leak-prevention property and the writer's mirror-input-shape goal, the parser drops two classes of objects after their content has been consumed:
+To support both the leak-prevention property and the writer's mirror-input-shape goal, the parser drops three classes of objects after their content has been consumed:
 
 - **Encrypt dictionary** — `decrypt_document_if_encrypted` removes it from `file.objects` immediately after the trailer's `/Encrypt` reference is stripped. Without this, the decrypted password verifiers (`/O`, `/U`, `/OE`, `/UE`, `/Perms`) would survive as a dangling unreferenced object in the saved file.
 - **ObjStm containers** — `materialize_object_streams` removes each ObjStm container after copying its members into the top-level objects map. Without this, the writer would re-emit the original Flate-compressed bytes — which mirror the pre-redaction state of every member dictionary.
+- **Linearization** — the parameter dictionary and its hint streams describe the byte layout of the input. `drop_linearization` removes them, because the output has another layout and is not linearized.
 
 ## 9. What the writer emits for stream data
 
@@ -116,5 +117,6 @@ Still a one-function passthrough (`save_document` → `serialize_pdf`). It exist
 | Not dropping the Encrypt dict on parse | Decrypted password verifiers leak into saved bytes |
 | Not dropping ObjStm containers on parse | Pre-redaction state of structural dictionaries leaks via the original compressed bytes |
 | Mismatching `W` widths in xref stream | Readers misalign rows and decode wrong offsets |
+| A row for every number up to the highest | An object numbered 8,388,607 makes a 168 MB file out of one kilobyte |
 | Forgetting to compress ObjStm bodies | Saved file is bigger than input; some readers reject uncompressed ObjStm |
 | Packing a signature dictionary into an ObjStm | Structurally illegal per ISO 32000-1 §7.5.7: a `/ByteRange` cannot bracket bytes that only exist compressed inside a container |

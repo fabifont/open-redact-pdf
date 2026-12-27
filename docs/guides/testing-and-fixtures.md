@@ -31,6 +31,9 @@ Used for:
 The corpus under `tests/fixtures/` exercises every supported path of the engine. Current fixtures:
 
 - **escaped-names.pdf**: resource names, structure-tree keys and name values that need a `#xx` escape, among them two font names that differ only in a byte that is not UTF-8
+- **sparse-object-numbers.pdf**: five objects, one of them numbered 3,000,000
+- **linearized.pdf**: a linearization dictionary and a hint stream, which must not be saved
+- **type0-indirect-widths.pdf**: a composite font whose `/W` consists of references
 - **simple-text.pdf** — baseline Type1 Helvetica with `WinAnsiEncoding`
 - **multi-page.pdf** — multi-page traversal
 - **rotated-text.pdf** — text turned a quarter by its text matrix (`Tm`), on an unrotated page

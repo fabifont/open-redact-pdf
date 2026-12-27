@@ -966,7 +966,7 @@ mod tests {
     fn page_with_box(page_number: u32, annotations: &[u32], media_box: Rect) -> PageInfo {
         PageInfo {
             page_ref: ObjectRef::new(page_number, 0),
-            resources: PdfDictionary::new(),
+            resources: Default::default(),
             page_box: PageBox {
                 media_box,
                 crop_box: media_box,

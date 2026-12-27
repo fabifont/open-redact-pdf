@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::crypto::{BytesKind, StandardSecurityHandler};
-use crate::document::build_document;
+use crate::document::build_document_within;
 use crate::error::{PdfError, PdfResult};
 use crate::pubsec::{PubSecCredential, open_pubsec};
 use crate::serializer::decode_name;
-use crate::stream::decode_stream;
+use crate::stream::{MAX_DECOMPRESSED_SIZE, decode_stream_counted};
 use crate::types::{
     ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfStream, PdfString, PdfValue, XrefEntry,
     XrefForm,
@@ -23,6 +24,148 @@ pub enum PdfCredential<'a> {
         cert_der: &'a [u8],
         private_key_der: &'a [u8],
     },
+}
+
+/// The highest number an object in use may have: the largest number of
+/// indirect objects ISO 32000-1 Annex C (Table C.1) gives for a conforming
+/// reader. Ghostscript stops below it, poppler at twice as much, so no
+/// document people can read is refused, and the numbers of the objects a
+/// redaction adds stay far from the end of `u32`.
+pub const MAX_OBJECT_NUMBER: u32 = 8_388_607;
+
+/// How deep arrays and dictionaries may nest, in an indirect object and in a
+/// content stream. Everything that walks a value recurses, on a stack that a
+/// browser limits to one megabyte. Real documents nest a handful of levels.
+pub const MAX_NESTING_DEPTH: usize = 256;
+
+/// What the values of one document may cost in memory, with the copies its
+/// pages get, in units of 32 bytes: the size of a [`PdfValue`]. Decoding
+/// bounds bytes, but the nine of `<</A 0>>` take 700. This is 1.6 gigabytes,
+/// and half of that in wasm, where a pointer takes four bytes; a tab has four
+/// gigabytes for the document, the content of a page and the saved file. An
+/// ordinary dictionary costs about 30 units, so it is also the size of a
+/// document with one and a half million of them.
+///
+/// [`value_cost`], [`ELEMENT_COST`] and [`entry_cost`] say what costs how much. The bytes of
+/// long strings are not counted: they are in the file, or paid for as decoded
+/// bytes.
+pub const MAX_DOCUMENT_COST: usize = 3 << 24;
+
+/// The same for the operands and operators of one page. A redaction holds two
+/// copies of them. Lines of a drawing cost six units each, so this is a page
+/// with five million lines.
+pub const MAX_CONTENT_COST: usize = 1 << 25;
+
+/// What an element of an array costs on top of its value: the list it is in
+/// doubles as it grows, and the old one is there until the new one is filled.
+/// Without this one array could ask for two gigabytes at once.
+pub const ELEMENT_COST: usize = 1;
+
+/// The value itself and, for a name and a string, the buffer it points at.
+/// What an array or a dictionary holds is not in it.
+pub fn value_cost(value: &PdfValue) -> usize {
+    match value {
+        PdfValue::Name(_) | PdfValue::String(_) => 2,
+        _ => 1,
+    }
+}
+
+/// The key of a dictionary entry and its share of the tree, when the
+/// dictionary has `held` entries already. A node of a `BTreeMap` has room for
+/// eleven, 632 bytes also for the first. Keys that come in order leave the
+/// nodes behind them half full.
+pub const fn entry_cost(held: usize) -> usize {
+    if held % 6 == 0 { 21 } else { 1 }
+}
+
+/// What a dictionary costs again when it is copied, with all it holds.
+pub(crate) fn dictionary_cost(dictionary: &PdfDictionary) -> usize {
+    fn whole(value: &PdfValue) -> usize {
+        value_cost(value)
+            + match value {
+                PdfValue::Dictionary(dictionary) => dictionary_cost(dictionary),
+                PdfValue::Array(items) => items.iter().map(|item| ELEMENT_COST + whole(item)).sum(),
+                _ => 0,
+            }
+    }
+    dictionary
+        .values()
+        .enumerate()
+        .map(|(held, value)| entry_cost(held) + whole(value))
+        .sum()
+}
+
+/// How many rows the cross-reference streams of one document may have.
+const MAX_XREF_ROWS: usize = 1 << 24;
+
+/// What one document may cost to read, whatever the numbers in it say.
+///
+/// A file cannot make the parser allocate more than it holds, except where
+/// one part of it is read more than once: many cross-reference entries for
+/// one offset, objects inside each other, sections that point back at a large
+/// one, compressed tables of nothing. Each of these is paid for from here.
+struct Budget {
+    /// Bytes of the file read as sections and objects. The objects of a
+    /// document do not overlap, so an honest one is read about once.
+    file_bytes: Cell<usize>,
+    /// Bytes that cross-reference and object streams decode to, together.
+    decoded_bytes: Cell<usize>,
+    /// Rows of cross-reference streams, over all sections. Rows for free
+    /// numbers compress to nothing; those in use cost a value each anyway.
+    xref_rows: Cell<usize>,
+    /// The memory of the values, out of [`MAX_DOCUMENT_COST`].
+    values: Cell<usize>,
+}
+
+impl Budget {
+    fn for_file(length: usize) -> Self {
+        Self {
+            file_bytes: Cell::new(length.saturating_mul(4)),
+            decoded_bytes: Cell::new(MAX_DECOMPRESSED_SIZE as usize),
+            xref_rows: Cell::new(MAX_XREF_ROWS),
+            values: Cell::new(MAX_DOCUMENT_COST),
+        }
+    }
+
+    fn spend(left: &Cell<usize>, amount: usize, what: &str) -> PdfResult<()> {
+        match left.get().checked_sub(amount) {
+            Some(rest) => {
+                left.set(rest);
+                Ok(())
+            }
+            None => {
+                left.set(0);
+                Err(PdfError::Unsupported(format!(
+                    "the document is too large to read: {what}"
+                )))
+            }
+        }
+    }
+
+    fn read_file_bytes(&self, amount: usize) -> PdfResult<()> {
+        Self::spend(
+            &self.file_bytes,
+            amount,
+            "its objects or cross-reference sections overlap",
+        )
+    }
+
+    fn decode(&self, stream: &PdfStream) -> PdfResult<Vec<u8>> {
+        // What a filter in the middle of a chain makes is paid for as well.
+        decode_stream_counted(stream, |length| {
+            Self::spend(
+                &self.decoded_bytes,
+                length,
+                "its object streams and cross-reference streams decode to more than 256 MiB",
+            )
+        })
+    }
+}
+
+/// An integer of the file as a size, an offset or a number of its own type.
+/// `as` would fold a negative or an overlong one into a valid value.
+fn narrow<T: TryFrom<i64>>(value: i64, what: &str) -> PdfResult<T> {
+    T::try_from(value).map_err(|_| PdfError::Corrupt(format!("{what} {value} is out of range")))
 }
 
 /// Parses an unencrypted PDF, or an encrypted PDF whose user password is
@@ -74,14 +217,15 @@ pub fn parse_pdf_with_credential(
     credential: PdfCredential,
 ) -> PdfResult<crate::document::ParsedDocument> {
     let version = parse_header(bytes)?;
-    let startxref = find_startxref(bytes)?;
+    let budget = Budget::for_file(bytes.len());
+    let startxref = find_startxref(bytes, &budget)?;
     let XrefTable {
         entries: xref,
         mut trailer,
         form: xref_form,
         max_object_number,
         deleted,
-    } = parse_xref_table(bytes, startxref)?;
+    } = parse_xref_table(bytes, startxref, &budget)?;
 
     let mut objects = BTreeMap::new();
     let mut compressed: Vec<(ObjectRef, u32, u32)> = Vec::new();
@@ -93,7 +237,7 @@ pub fn parse_pdf_with_credential(
                 if object_ref.object_number == 0 {
                     continue;
                 }
-                let object = parse_indirect_object(bytes, *offset, Some(&xref))?;
+                let object = parse_indirect_object(bytes, *offset, Some(&xref), &budget)?;
                 objects.insert(*object_ref, object);
             }
             XrefEntry::Compressed {
@@ -112,7 +256,8 @@ pub fn parse_pdf_with_credential(
     // body would still be ciphertext and we'd parse garbage.
     decrypt_document_if_encrypted(&mut objects, &mut trailer, credential)?;
 
-    materialize_object_streams(&mut objects, &compressed)?;
+    materialize_object_streams(&mut objects, &compressed, &budget)?;
+    drop_linearization(&mut objects, &xref);
     drop_references_to_deleted(&mut objects, &mut trailer, &deleted);
 
     let file = PdfFile {
@@ -122,7 +267,7 @@ pub fn parse_pdf_with_credential(
         max_object_number,
         xref_form,
     };
-    build_document(file)
+    build_document_within(file, budget.values.get())
 }
 
 fn decrypt_document_if_encrypted(
@@ -208,15 +353,18 @@ fn decrypt_document_if_encrypted(
             .expect("ref obtained from map keys must still be present");
         match object {
             PdfObject::Stream(stream) => {
-                // Cross-reference streams are never encrypted; metadata
-                // streams are exempt when the document sets
-                // /EncryptMetadata false (Tr. ISO 32000-1 §7.6.1).
+                // Cross-reference streams are never encrypted, nor are the
+                // strings in their dictionaries (ISO 32000-1 §7.5.8.2): the
+                // /ID is one. Metadata streams are exempt when the document
+                // sets /EncryptMetadata false (§7.6.1).
                 let type_name = stream.dict.get("Type").and_then(PdfValue::as_name);
-                let is_xref_stream = type_name == Some("XRef");
+                if type_name == Some("XRef") {
+                    continue;
+                }
                 let is_exempt_metadata =
                     !handler.encrypts_metadata() && type_name == Some("Metadata");
                 decrypt_strings_in_dict(&mut stream.dict, &handler, object_ref)?;
-                if !is_xref_stream && !is_exempt_metadata {
+                if !is_exempt_metadata {
                     stream.data =
                         handler.decrypt_bytes(&stream.data, object_ref, BytesKind::Stream)?;
                 }
@@ -296,20 +444,20 @@ fn parse_header(bytes: &[u8]) -> PdfResult<String> {
         .to_string())
 }
 
-fn find_startxref(bytes: &[u8]) -> PdfResult<usize> {
+fn find_startxref(bytes: &[u8], budget: &Budget) -> PdfResult<usize> {
     let marker = b"startxref";
     let position = bytes
         .windows(marker.len())
         .rposition(|window| window == marker)
         .ok_or_else(|| PdfError::Parse("missing startxref".to_string()))?;
-    let mut parser = Cursor::new(bytes, position + marker.len());
+    let mut parser = Cursor::new(bytes, position + marker.len(), budget);
     parser.skip_ws_and_comments();
     parser.parse_usize()
 }
 
 /// The cross-reference sections of all revisions, merged.
 struct XrefTable {
-    /// At most one entry for an object number.
+    /// At most one entry for an object number, and none for a free one.
     entries: BTreeMap<ObjectRef, XrefEntry>,
     trailer: PdfDictionary,
     form: XrefForm,
@@ -332,8 +480,9 @@ const fn slot(object_number: u32) -> ObjectRef {
 /// a property of the entry, not part of the key. A free entry decides too, so
 /// an object deleted by a later revision stays deleted, and so does the old
 /// object when its number is used again.
-fn parse_xref_table(bytes: &[u8], start_offset: usize) -> PdfResult<XrefTable> {
+fn parse_xref_table(bytes: &[u8], start_offset: usize, budget: &Budget) -> PdfResult<XrefTable> {
     let mut merged: BTreeMap<ObjectRef, XrefEntry> = BTreeMap::new();
+    let mut merged_free = FreeNumbers::default();
     let mut deleted = BTreeSet::new();
     let mut max_object_number = 0;
     // The trailer and the form of the very first section we visit (the one
@@ -341,61 +490,69 @@ fn parse_xref_table(bytes: &[u8], start_offset: usize) -> PdfResult<XrefTable> {
     // reached via /Prev or /XRefStm may use the opposite form, but the
     // writer mirrors the newest section's shape only.
     let mut newest: Option<(PdfDictionary, XrefForm)> = None;
-    // The slots freed by the last section that is not the /XRefStm of another.
-    let mut freed_by_table = BTreeSet::new();
+    // What the last section that is not the /XRefStm of another freed.
+    let mut freed_by_table = FreeNumbers::default();
     let mut visited = BTreeSet::new();
     // A stack of offsets, each with whether it was reached by /XRefStm.
-    let mut pending: Vec<(usize, bool)> = vec![(start_offset, false)];
+    let mut pending = VecDeque::from([(start_offset, false)]);
 
-    while let Some((offset, is_hybrid_stream)) = pending.pop() {
+    while let Some((offset, is_hybrid_stream)) = pending.pop_back() {
         if !visited.insert(offset) {
             continue;
         }
-        let section = parse_xref_section_at(bytes, offset)?;
+        let section = parse_xref_section_at(bytes, offset, budget)?;
 
-        if !is_hybrid_stream {
-            freed_by_table = BTreeSet::new();
-        }
         for (slot, entry) in section.entries {
-            let is_free = entry == XrefEntry::Free;
-            if !is_free {
-                max_object_number = max_object_number.max(slot.object_number);
+            if slot.object_number > MAX_OBJECT_NUMBER {
+                return Err(PdfError::Unsupported(format!(
+                    "object number {} is above {MAX_OBJECT_NUMBER}",
+                    slot.object_number
+                )));
             }
-            match merged.get(&slot) {
-                None => {
-                    if is_free && !is_hybrid_stream {
-                        freed_by_table.insert(slot);
-                    }
-                    merged.insert(slot, entry);
-                }
-                // The table of a hybrid-reference file hides the objects of
-                // its own /XRefStm from old readers by calling them free
-                // (§7.5.8.4). They are not deleted.
-                Some(XrefEntry::Free) if !is_free => {
-                    if is_hybrid_stream && freed_by_table.contains(&slot) {
-                        merged.insert(slot, entry);
-                    } else {
-                        deleted.insert(slot);
-                    }
-                }
-                Some(_) => {}
+            max_object_number = max_object_number.max(slot.object_number);
+            if merged.contains_key(&slot) {
+                continue;
+            }
+            // The table of a hybrid-reference file hides the objects of its
+            // own /XRefStm from old readers by calling them free (§7.5.8.4).
+            // They are not deleted.
+            let is_hidden = is_hybrid_stream && freed_by_table.contains(slot.object_number);
+            if merged_free.contains(slot.object_number) && !is_hidden {
+                deleted.insert(slot);
+            } else {
+                merged.insert(slot, entry);
             }
         }
+        // What a newer section has in use stays in use: `merged` is asked first.
+        if is_hybrid_stream {
+            merged_free.add_all(&section.free);
+        } else {
+            freed_by_table = section.free;
+            freed_by_table.remove_all(&merged_free);
+            merged_free.add_all(&freed_by_table);
+        }
 
-        let link = |key: &str| section.trailer.get(key).and_then(PdfValue::as_integer);
-        if let Some(previous) = link("Prev") {
+        let link = |key: &str| {
+            section
+                .trailer
+                .get(key)
+                .and_then(PdfValue::as_integer)
+                .map(|offset| narrow::<usize>(offset, key))
+                .transpose()
+        };
+        if let Some(previous) = link("Prev")? {
             if is_hybrid_stream {
                 // The table's own /Prev is the chain of revisions; whatever
                 // else the stream points at comes after it.
-                pending.insert(0, (previous as usize, false));
+                pending.push_front((previous, false));
             } else {
-                pending.push((previous as usize, false));
+                pending.push_back((previous, false));
             }
         }
         // Pushed last to be read next: §7.5.8.4 looks into the stream before
         // the previous section.
-        if let Some(stream) = link("XRefStm") {
-            pending.push((stream as usize, true));
+        if let Some(stream) = link("XRefStm")? {
+            pending.push_back((stream, true));
         }
 
         if newest.is_none() {
@@ -484,28 +641,137 @@ fn drop_deleted_in_value(value: &mut PdfValue, deleted: &BTreeSet<ObjectRef>) {
     }
 }
 
+/// The saved file is not linearized, so nothing that describes the old byte
+/// layout goes into it (ISO 32000-1 Annex F): not the parameter dictionary,
+/// whose `/L` and offsets are wrong now, and not the hint streams, which it
+/// names by offset and nothing names by reference.
+fn drop_linearization(
+    objects: &mut BTreeMap<ObjectRef, PdfObject>,
+    xref: &BTreeMap<ObjectRef, XrefEntry>,
+) {
+    let mut hint_offsets = BTreeSet::new();
+    objects.retain(|_, object| {
+        let PdfObject::Value(PdfValue::Dictionary(parameters)) = object else {
+            return true;
+        };
+        // An object that has a type is something else, whatever keys it has.
+        if parameters.contains_key("Type")
+            || !matches!(
+                parameters.get("Linearized"),
+                Some(PdfValue::Integer(_) | PdfValue::Number(_))
+            )
+        {
+            return true;
+        }
+        // Offset and length, and the same again for an overflow hint stream.
+        if let Some(hints) = parameters.get("H").and_then(PdfValue::as_array) {
+            hint_offsets.extend(
+                hints
+                    .iter()
+                    .step_by(2)
+                    .filter_map(|offset| usize::try_from(offset.as_integer()?).ok()),
+            );
+        }
+        false
+    });
+    if hint_offsets.is_empty() {
+        return;
+    }
+    for (object_ref, entry) in xref {
+        let XrefEntry::Uncompressed { offset, .. } = entry else {
+            continue;
+        };
+        let is_hint_stream = hint_offsets.contains(offset)
+            && matches!(objects.get(object_ref), Some(PdfObject::Stream(stream))
+                // `/S`, the place of the shared object table, is required.
+                if matches!(stream.dict.get("S"), Some(PdfValue::Integer(_)))
+                    && !stream.dict.contains_key("Type")
+                    && !stream.dict.contains_key("Subtype"));
+        if is_hint_stream {
+            objects.remove(object_ref);
+        }
+    }
+}
+
+/// A set of object numbers, one bit each, in words of 64 by number / 64. A
+/// table may list eight million free numbers in a few kilobytes, and a tree
+/// with a node for each takes half a minute and half a gigabyte in a browser.
+/// Only the words in use are held, so a section costs what it lists and not
+/// what its highest number is.
+#[derive(Default)]
+struct FreeNumbers(BTreeMap<u32, u64>);
+
+impl FreeNumbers {
+    fn contains(&self, number: u32) -> bool {
+        self.0
+            .get(&(number / 64))
+            .is_some_and(|word| (word >> (number % 64)) & 1 == 1)
+    }
+
+    /// Passes over a number no object in use may have: it hides nothing.
+    fn insert(&mut self, number: u32) {
+        if number <= MAX_OBJECT_NUMBER {
+            *self.0.entry(number / 64).or_default() |= 1 << (number % 64);
+        }
+    }
+
+    fn add_all(&mut self, other: &Self) {
+        for (index, more) in &other.0 {
+            *self.0.entry(*index).or_default() |= more;
+        }
+    }
+
+    fn remove_all(&mut self, other: &Self) {
+        for (index, word) in &mut self.0 {
+            *word &= !other.0.get(index).unwrap_or(&0);
+        }
+    }
+}
+
 struct XrefSection {
-    /// By [`slot`]. When a section lists a number twice, the first entry
-    /// counts, as it does in poppler, Ghostscript and qpdf.
+    /// The objects in use, by [`slot`].
     entries: BTreeMap<ObjectRef, XrefEntry>,
+    free: FreeNumbers,
     trailer: PdfDictionary,
     form: XrefForm,
 }
 
-fn parse_xref_section_at(bytes: &[u8], offset: usize) -> PdfResult<XrefSection> {
-    let mut probe = Cursor::new(bytes, offset);
-    probe.skip_ws_and_comments();
-    if probe.peek_keyword("xref") {
-        parse_classic_xref_section(bytes, offset)
-    } else {
-        parse_xref_stream_section(bytes, offset)
+/// Adds a row to a section. When the section lists a number twice, the first
+/// row counts, as it does in poppler, Ghostscript and qpdf.
+fn add_row(
+    entries: &mut BTreeMap<ObjectRef, XrefEntry>,
+    free: &mut FreeNumbers,
+    object_number: u32,
+    entry: XrefEntry,
+) {
+    if entry != XrefEntry::Free {
+        if !free.contains(object_number) {
+            entries.entry(slot(object_number)).or_insert(entry);
+        }
+    } else if !entries.contains_key(&slot(object_number)) {
+        free.insert(object_number);
     }
 }
 
-fn parse_classic_xref_section(bytes: &[u8], offset: usize) -> PdfResult<XrefSection> {
-    let mut cursor = Cursor::new(bytes, offset);
+fn parse_xref_section_at(bytes: &[u8], offset: usize, budget: &Budget) -> PdfResult<XrefSection> {
+    let mut probe = Cursor::new(bytes, offset, budget);
+    probe.skip_ws_and_comments();
+    if probe.peek_keyword("xref") {
+        parse_classic_xref_section(bytes, offset, budget)
+    } else {
+        parse_xref_stream_section(bytes, offset, budget)
+    }
+}
+
+fn parse_classic_xref_section(
+    bytes: &[u8],
+    offset: usize,
+    budget: &Budget,
+) -> PdfResult<XrefSection> {
+    let mut cursor = Cursor::new(bytes, offset, budget);
     cursor.expect_keyword("xref")?;
     let mut entries = BTreeMap::new();
+    let mut free = FreeNumbers::default();
     loop {
         cursor.skip_ws_and_comments();
         if cursor.peek_keyword("trailer") {
@@ -546,7 +812,7 @@ fn parse_classic_xref_section(bytes: &[u8], offset: usize) -> PdfResult<XrefSect
             } else {
                 XrefEntry::Free
             };
-            entries.entry(slot(object_number)).or_insert(entry);
+            add_row(&mut entries, &mut free, object_number, entry);
         }
     }
     cursor.expect_keyword("trailer")?;
@@ -554,19 +820,25 @@ fn parse_classic_xref_section(bytes: &[u8], offset: usize) -> PdfResult<XrefSect
         PdfValue::Dictionary(dictionary) => dictionary,
         _ => return Err(PdfError::Parse("trailer is not a dictionary".to_string())),
     };
+    budget.read_file_bytes(cursor.position - offset)?;
     Ok(XrefSection {
         entries,
+        free,
         trailer,
         form: XrefForm::Classic,
     })
 }
 
-fn parse_xref_stream_section(bytes: &[u8], offset: usize) -> PdfResult<XrefSection> {
+fn parse_xref_stream_section(
+    bytes: &[u8],
+    offset: usize,
+    budget: &Budget,
+) -> PdfResult<XrefSection> {
     // The xref stream itself is read while the xref map is still being
     // built, so there is no xref available to resolve indirect /Length
     // references. Pass `None` and fall back to the endstream scan if the
     // xref stream ever uses an indirect /Length (vanishingly rare).
-    let object = parse_indirect_object(bytes, offset, None)?;
+    let object = parse_indirect_object(bytes, offset, None, budget)?;
     let stream = match object {
         PdfObject::Stream(stream) => stream,
         PdfObject::Value(_) => {
@@ -585,8 +857,8 @@ fn parse_xref_stream_section(bytes: &[u8], offset: usize) -> PdfResult<XrefSecti
         .dict
         .get("Size")
         .and_then(PdfValue::as_integer)
-        .ok_or_else(|| PdfError::Corrupt("xref stream missing Size".to_string()))?
-        as u32;
+        .ok_or_else(|| PdfError::Corrupt("xref stream missing Size".to_string()))?;
+    let size: u32 = narrow(size, "xref stream Size")?;
 
     let w = stream
         .dict
@@ -598,15 +870,17 @@ fn parse_xref_stream_section(bytes: &[u8], offset: usize) -> PdfResult<XrefSecti
             "xref stream W must have three entries".to_string(),
         ));
     }
-    let w0 = w[0]
-        .as_integer()
-        .ok_or_else(|| PdfError::Corrupt("invalid W[0]".to_string()))? as usize;
-    let w1 = w[1]
-        .as_integer()
-        .ok_or_else(|| PdfError::Corrupt("invalid W[1]".to_string()))? as usize;
-    let w2 = w[2]
-        .as_integer()
-        .ok_or_else(|| PdfError::Corrupt("invalid W[2]".to_string()))? as usize;
+    let mut widths = [0usize; 3];
+    for (width, entry) in widths.iter_mut().zip(w) {
+        *width = entry
+            .as_integer()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| *value <= 8)
+            .ok_or_else(|| {
+                PdfError::Corrupt("xref stream W must hold widths of 0 to 8 bytes".to_string())
+            })?;
+    }
+    let [w0, w1, w2] = widths;
     let row_len = w0 + w1 + w2;
     if row_len == 0 {
         return Err(PdfError::Corrupt(
@@ -623,15 +897,13 @@ fn parse_xref_stream_section(bytes: &[u8], offset: usize) -> PdfResult<XrefSecti
             }
             let mut pairs = Vec::with_capacity(entries.len() / 2);
             for chunk in entries.chunks(2) {
-                let first = chunk[0]
-                    .as_integer()
-                    .ok_or_else(|| PdfError::Corrupt("invalid Index entry".to_string()))?
-                    as u32;
-                let count = chunk[1]
-                    .as_integer()
-                    .ok_or_else(|| PdfError::Corrupt("invalid Index entry".to_string()))?
-                    as u32;
-                pairs.push((first, count));
+                let number = |entry: &PdfValue| {
+                    let value = entry
+                        .as_integer()
+                        .ok_or_else(|| PdfError::Corrupt("invalid Index entry".to_string()))?;
+                    narrow::<u32>(value, "xref stream Index entry")
+                };
+                pairs.push((number(&chunk[0])?, number(&chunk[1])?));
             }
             pairs
         }
@@ -643,33 +915,46 @@ fn parse_xref_stream_section(bytes: &[u8], offset: usize) -> PdfResult<XrefSecti
         None => vec![(0, size)],
     };
 
-    let decoded = decode_stream(&stream)?;
-    let expected_rows: u32 = index.iter().map(|(_, count)| *count).sum();
-    if decoded.len() < expected_rows as usize * row_len {
+    let decoded = budget.decode(&stream)?;
+    let rows: u64 = index.iter().map(|(_, count)| u64::from(*count)).sum();
+    // The rows are in the stream, so their number is bounded by its length
+    // before anything is allocated for them.
+    let available = decoded.len() / row_len;
+    let Some(rows) = usize::try_from(rows).ok().filter(|rows| *rows <= available) else {
         return Err(PdfError::Corrupt(
             "xref stream body is shorter than declared entries".to_string(),
         ));
-    }
+    };
+    Budget::spend(
+        &budget.xref_rows,
+        rows,
+        "its cross-reference streams have too many rows",
+    )?;
 
     let mut entries = BTreeMap::new();
+    let mut free = FreeNumbers::default();
     let mut cursor = 0usize;
     for (first, count) in index {
         for i in 0..count {
             let row = &decoded[cursor..cursor + row_len];
             cursor += row_len;
-            let field_type = if w0 == 0 { 1u64 } else { read_be(&row[..w0])? };
-            let f2 = read_be(&row[w0..w0 + w1])?;
-            let f3 = read_be(&row[w0 + w1..])?;
-            let object_number = first + i;
+            let field_type = if w0 == 0 { 1u64 } else { read_be(&row[..w0]) };
+            let f2 = read_be(&row[w0..w0 + w1]);
+            let f3 = read_be(&row[w0 + w1..]);
+            let object_number = first
+                .checked_add(i)
+                .ok_or_else(|| PdfError::Corrupt("xref object number overflow".to_string()))?;
+            let out_of_range =
+                |_| PdfError::Corrupt("xref stream field is out of range".to_string());
             let entry = match field_type {
                 0 => XrefEntry::Free,
                 1 => XrefEntry::Uncompressed {
-                    offset: f2 as usize,
-                    generation: f3 as u16,
+                    offset: usize::try_from(f2).map_err(out_of_range)?,
+                    generation: u16::try_from(f3).map_err(out_of_range)?,
                 },
                 2 => XrefEntry::Compressed {
-                    stream_object_number: f2 as u32,
-                    index: f3 as u32,
+                    stream_object_number: u32::try_from(f2).map_err(out_of_range)?,
+                    index: u32::try_from(f3).map_err(out_of_range)?,
                 },
                 other => {
                     return Err(PdfError::Unsupported(format!(
@@ -677,33 +962,29 @@ fn parse_xref_stream_section(bytes: &[u8], offset: usize) -> PdfResult<XrefSecti
                     )));
                 }
             };
-            entries.entry(slot(object_number)).or_insert(entry);
+            add_row(&mut entries, &mut free, object_number, entry);
         }
     }
 
     Ok(XrefSection {
         entries,
+        free,
         trailer: stream.dict,
         form: XrefForm::Stream,
     })
 }
 
-fn read_be(bytes: &[u8]) -> PdfResult<u64> {
-    if bytes.len() > 8 {
-        return Err(PdfError::Corrupt(
-            "xref stream field width exceeds 8 bytes".to_string(),
-        ));
-    }
-    let mut value: u64 = 0;
-    for byte in bytes {
-        value = (value << 8) | *byte as u64;
-    }
-    Ok(value)
+/// A big-endian field of at most eight bytes.
+fn read_be(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0, |value, byte| (value << 8) | u64::from(*byte))
 }
 
 fn materialize_object_streams(
     objects: &mut BTreeMap<ObjectRef, PdfObject>,
     compressed: &[(ObjectRef, u32, u32)],
+    budget: &Budget,
 ) -> PdfResult<()> {
     let mut by_stream: BTreeMap<u32, Vec<(ObjectRef, u32)>> = BTreeMap::new();
     for (object_ref, stream_obj_num, index) in compressed {
@@ -737,16 +1018,16 @@ fn materialize_object_streams(
             .dict
             .get("N")
             .and_then(PdfValue::as_integer)
-            .ok_or_else(|| PdfError::Corrupt("ObjStm missing N".to_string()))?
-            as usize;
+            .ok_or_else(|| PdfError::Corrupt("ObjStm missing N".to_string()))?;
+        let n: usize = narrow(n, "ObjStm N")?;
         let first = stream
             .dict
             .get("First")
             .and_then(PdfValue::as_integer)
-            .ok_or_else(|| PdfError::Corrupt("ObjStm missing First".to_string()))?
-            as usize;
+            .ok_or_else(|| PdfError::Corrupt("ObjStm missing First".to_string()))?;
+        let first: usize = narrow(first, "ObjStm First")?;
 
-        let decoded = decode_stream(&stream)?;
+        let decoded = budget.decode(&stream)?;
         if first > decoded.len() {
             return Err(PdfError::Corrupt(
                 "ObjStm First offset is past end of decoded data".to_string(),
@@ -754,8 +1035,9 @@ fn materialize_object_streams(
         }
 
         let header = &decoded[..first];
-        let mut header_cursor = Cursor::new(header, 0);
-        let mut entries: Vec<(u32, usize)> = Vec::with_capacity(n);
+        let mut header_cursor = Cursor::new(header, 0, budget);
+        // Not reserved for `n`, which is a claim: the header has to hold it.
+        let mut entries: Vec<(u32, usize)> = Vec::new();
         for _ in 0..n {
             header_cursor.skip_ws_and_comments();
             let obj_num = header_cursor.parse_u32()?;
@@ -766,6 +1048,8 @@ fn materialize_object_streams(
 
         // Guard: a compressed entry's index must be in range.
         members.sort_by_key(|(_, index)| *index);
+        // Members do not overlap either.
+        let unread = Cell::new(decoded.len().saturating_mul(4));
         for (member_ref, index) in members {
             let idx = index as usize;
             if idx >= entries.len() {
@@ -788,8 +1072,13 @@ fn materialize_object_streams(
                     "ObjStm member offset is past end of decoded data".to_string(),
                 ));
             }
-            let mut value_cursor = Cursor::new(&decoded, absolute_offset);
+            let mut value_cursor = Cursor::new(&decoded, absolute_offset, budget);
             let value = value_cursor.parse_value()?;
+            Budget::spend(
+                &unread,
+                value_cursor.position - absolute_offset,
+                "the members of an object stream overlap",
+            )?;
             if let PdfValue::Dictionary(dict) = &value {
                 if dict.get("Type").and_then(PdfValue::as_name) == Some("ObjStm") {
                     return Err(PdfError::Unsupported(
@@ -826,8 +1115,20 @@ fn parse_indirect_object(
     bytes: &[u8],
     offset: usize,
     xref: Option<&BTreeMap<ObjectRef, XrefEntry>>,
+    budget: &Budget,
 ) -> PdfResult<PdfObject> {
-    let mut cursor = Cursor::new(bytes, offset);
+    let mut cursor = Cursor::new(bytes, offset, budget);
+    let object = parse_object_at(&mut cursor, xref);
+    // Paid for when it fails too: a bad `/Length` reference is not an error.
+    budget.read_file_bytes(cursor.position - offset)?;
+    object
+}
+
+fn parse_object_at(
+    cursor: &mut Cursor<'_>,
+    xref: Option<&BTreeMap<ObjectRef, XrefEntry>>,
+) -> PdfResult<PdfObject> {
+    let (bytes, budget) = (cursor.bytes, cursor.budget);
     let _object_number = cursor.parse_u32()?;
     cursor.skip_ws_and_comments();
     let _generation = cursor.parse_u16()?;
@@ -853,32 +1154,34 @@ fn parse_indirect_object(
         // `resolve_stream_length_ref`. A missing or unresolvable /Length
         // falls back to scanning forward for `endstream`.
         let length_hint = match dict.get("Length") {
-            Some(PdfValue::Integer(len)) if *len >= 0 => Some(*len as usize),
+            Some(PdfValue::Integer(len)) if *len >= 0 => usize::try_from(*len).ok(),
             Some(PdfValue::Reference(target)) => {
-                xref.and_then(|map| resolve_stream_length_ref(bytes, map, *target))
+                xref.and_then(|map| resolve_stream_length_ref(bytes, map, *target, budget))
             }
             _ => None,
         };
-        let (data, endstream_pos) = match length_hint {
-            Some(len) if stream_start + len <= bytes.len() => {
+        let data_end = length_hint
+            .and_then(|length| stream_start.checked_add(length))
+            .filter(|end| *end <= bytes.len());
+        let (data, endstream_pos) = match data_end {
+            Some(end) => {
                 // Verify the endstream keyword follows at the expected offset.
                 // Tolerate trailing EOL between data and keyword per PDF spec.
-                let mut check = stream_start + len;
+                let mut check = end;
                 while check < bytes.len() && matches!(bytes[check], b'\r' | b'\n') {
                     check += 1;
                 }
+                budget.read_file_bytes(check - end)?;
                 if bytes.get(check..check + 9) == Some(b"endstream") {
-                    (bytes[stream_start..stream_start + len].to_vec(), check)
+                    (bytes[stream_start..end].to_vec(), check)
                 } else {
                     // Length is wrong; fall back to scanning
-                    let pos = find_keyword(bytes, stream_start, b"endstream")
-                        .ok_or_else(|| PdfError::Parse("stream missing endstream".to_string()))?;
+                    let pos = cursor.find_endstream()?;
                     (bytes[stream_start..pos].to_vec(), pos)
                 }
             }
             _ => {
-                let pos = find_keyword(bytes, stream_start, b"endstream")
-                    .ok_or_else(|| PdfError::Parse("stream missing endstream".to_string()))?;
+                let pos = cursor.find_endstream()?;
                 (bytes[stream_start..pos].to_vec(), pos)
             }
         };
@@ -905,6 +1208,7 @@ fn resolve_stream_length_ref(
     bytes: &[u8],
     xref: &BTreeMap<ObjectRef, XrefEntry>,
     target: ObjectRef,
+    budget: &Budget,
 ) -> Option<usize> {
     let entry = xref.get(&target)?;
     let offset = match entry {
@@ -916,28 +1220,29 @@ fn resolve_stream_length_ref(
     // Do not pass `xref` into the recursive parse — a /Length reference
     // should point at a plain integer, and forbidding further recursion
     // keeps a malformed cycle from spiralling.
-    let object = parse_indirect_object(bytes, offset, None).ok()?;
+    let object = parse_indirect_object(bytes, offset, None, budget).ok()?;
     match object {
-        PdfObject::Value(PdfValue::Integer(len)) if len >= 0 => Some(len as usize),
+        PdfObject::Value(PdfValue::Integer(len)) => usize::try_from(len).ok(),
         _ => None,
     }
-}
-
-fn find_keyword(bytes: &[u8], start: usize, keyword: &[u8]) -> Option<usize> {
-    bytes[start..]
-        .windows(keyword.len())
-        .position(|window| window == keyword)
-        .map(|relative| start + relative)
 }
 
 struct Cursor<'a> {
     bytes: &'a [u8],
     position: usize,
+    /// How many arrays and dictionaries are open.
+    depth: usize,
+    budget: &'a Budget,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8], position: usize) -> Self {
-        Self { bytes, position }
+    fn new(bytes: &'a [u8], position: usize, budget: &'a Budget) -> Self {
+        Self {
+            bytes,
+            position,
+            depth: 0,
+            budget,
+        }
     }
 
     fn eof(&self) -> bool {
@@ -989,7 +1294,7 @@ impl<'a> Cursor<'a> {
 
     fn peek_keyword(&self, keyword: &str) -> bool {
         self.bytes
-            .get(self.position..self.position + keyword.len())
+            .get(self.position..self.position.saturating_add(keyword.len()))
             .map(|slice| slice == keyword.as_bytes())
             .unwrap_or(false)
     }
@@ -1001,6 +1306,22 @@ impl<'a> Cursor<'a> {
             Ok(())
         } else {
             Err(PdfError::Parse(format!("expected keyword {keyword}")))
+        }
+    }
+
+    /// Where the next `endstream` begins. Without one the whole rest of the
+    /// file has been read.
+    fn find_endstream(&mut self) -> PdfResult<usize> {
+        let keyword = b"endstream";
+        let found = self.bytes[self.position..]
+            .windows(keyword.len())
+            .position(|window| window == keyword);
+        match found {
+            Some(relative) => Ok(self.position + relative),
+            None => {
+                self.position = self.bytes.len();
+                Err(PdfError::Parse("stream missing endstream".to_string()))
+            }
         }
     }
 
@@ -1049,14 +1370,18 @@ impl<'a> Cursor<'a> {
         Ok(String::from_utf8_lossy(&self.bytes[start..self.position]).to_string())
     }
 
+    fn pay(&self, cost: usize) -> PdfResult<()> {
+        Budget::spend(&self.budget.values, cost, "it holds too many values")
+    }
+
     fn parse_value(&mut self) -> PdfResult<PdfValue> {
         self.skip_ws_and_comments();
-        match self.current() {
+        let value = match self.current() {
             Some(b'/') => self.parse_name(),
             Some(b'(') => self.parse_literal_string(),
-            Some(b'[') => self.parse_array(),
+            Some(b'[') => self.nested(Self::parse_array),
             Some(b'<') if self.bytes.get(self.position + 1) == Some(&b'<') => {
-                self.parse_dictionary()
+                self.nested(Self::parse_dictionary)
             }
             Some(b'<') => self.parse_hex_string(),
             Some(b't') if self.peek_keyword("true") => {
@@ -1073,7 +1398,21 @@ impl<'a> Cursor<'a> {
             }
             Some(_) => self.parse_number_or_reference(),
             None => Err(PdfError::Parse("unexpected end of file".to_string())),
+        }?;
+        self.pay(value_cost(&value))?;
+        Ok(value)
+    }
+
+    fn nested(&mut self, parse: fn(&mut Self) -> PdfResult<PdfValue>) -> PdfResult<PdfValue> {
+        if self.depth == MAX_NESTING_DEPTH {
+            return Err(PdfError::Unsupported(format!(
+                "arrays and dictionaries are nested more than {MAX_NESTING_DEPTH} deep"
+            )));
         }
+        self.depth += 1;
+        let value = parse(self);
+        self.depth -= 1;
+        value
     }
 
     fn parse_name(&mut self) -> PdfResult<PdfValue> {
@@ -1177,20 +1516,22 @@ impl<'a> Cursor<'a> {
             }
             self.position += 1;
         }
-        let raw = String::from_utf8_lossy(&self.bytes[start..self.position])
+        let raw = String::from_utf8_lossy(&self.bytes[start..self.position]);
+        self.position += 1;
+        // Read off the text as it is: a list of its digits would take four
+        // times the memory of a string that may be 256 MiB long.
+        let mut digits = raw
             .chars()
             .filter(|character| !character.is_whitespace())
-            .collect::<String>();
-        self.position += 1;
-        let mut chars = raw.chars().collect::<Vec<_>>();
-        if chars.len() % 2 != 0 {
-            chars.push('0');
-        }
-        let mut bytes = Vec::with_capacity(chars.len() / 2);
-        for pair in chars.chunks(2) {
-            let value = u8::from_str_radix(&pair.iter().collect::<String>(), 16)
-                .map_err(|_| PdfError::Parse("invalid hex string".to_string()))?;
-            bytes.push(value);
+            .map(|character| {
+                character
+                    .to_digit(16)
+                    .ok_or_else(|| PdfError::Parse("invalid hex string".to_string()))
+            });
+        let mut bytes = Vec::new();
+        while let Some(high) = digits.next() {
+            let low = digits.next().unwrap_or(Ok(0))?;
+            bytes.push((high? << 4 | low) as u8);
         }
         Ok(PdfValue::String(PdfString(bytes)))
     }
@@ -1205,10 +1546,15 @@ impl<'a> Cursor<'a> {
                     self.position += 1;
                     break;
                 }
-                Some(_) => values.push(self.parse_value()?),
+                Some(_) => {
+                    self.pay(ELEMENT_COST)?;
+                    values.push(self.parse_value()?);
+                }
                 None => return Err(PdfError::Parse("unterminated array".to_string())),
             }
         }
+        // The smallest buffer of a growing `Vec` has room for four.
+        values.shrink_to_fit();
         Ok(PdfValue::Array(values))
     }
 
@@ -1221,6 +1567,7 @@ impl<'a> Cursor<'a> {
                 self.position += 2;
                 break;
             }
+            self.pay(entry_cost(dictionary.len()))?;
             let key = match self.parse_name()? {
                 PdfValue::Name(name) => name,
                 _ => unreachable!(),
@@ -1233,11 +1580,8 @@ impl<'a> Cursor<'a> {
 
     fn parse_number_or_reference(&mut self) -> PdfResult<PdfValue> {
         let first_token = self.parse_token()?;
-        if first_token.contains('.') || first_token.contains(['e', 'E']) {
-            return first_token
-                .parse::<f64>()
-                .map(PdfValue::Number)
-                .map_err(|_| PdfError::Parse(format!("invalid number token: {first_token}")));
+        if !first_token.bytes().all(|byte| byte.is_ascii_digit()) {
+            return parse_number(&first_token);
         }
 
         let checkpoint = self.position;
@@ -1261,12 +1605,36 @@ impl<'a> Cursor<'a> {
             }
         }
         self.position = checkpoint;
-        first_token
-            .parse::<i64>()
-            .map(PdfValue::Integer)
-            .or_else(|_| first_token.parse::<f64>().map(PdfValue::Number))
-            .map_err(|_| PdfError::Parse(format!("invalid number token: {first_token}")))
+        parse_number(&first_token)
     }
+}
+
+/// A number as ISO 32000-1 7.3.3 spells it: digits, a sign, a point.
+///
+/// Rust also reads `1e3`, `inf` and `nan`. PDF has none of them, and what a
+/// renderer makes of one is an accident: for `1e2` in a matrix, Ghostscript
+/// takes 100 while poppler and pdf.js take 1 and then trip over `e2`. A page
+/// the engine laid out one way and the reader sees another is not one to draw
+/// targets on. So the document is refused, as it is for any other token that
+/// is no PDF value. So is a number too long for an `f64`, which would be
+/// infinite.
+fn parse_number(token: &str) -> PdfResult<PdfValue> {
+    let is_spelled_as_pdf = token
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.'));
+    if is_spelled_as_pdf {
+        if let Ok(value) = token.parse::<i64>() {
+            return Ok(PdfValue::Integer(value));
+        }
+        if let Some(value) = token.parse::<f64>().ok().filter(|value| value.is_finite()) {
+            return Ok(PdfValue::Number(value));
+        }
+    }
+    let shown: String = token.chars().take(40).collect();
+    Err(PdfError::Parse(match token.parse::<f64>() {
+        Ok(_) => format!("{shown} is not a number in PDF, which has no exponents and no infinity"),
+        Err(_) => format!("invalid number token: {shown}"),
+    }))
 }
 
 fn is_whitespace(byte: u8) -> bool {
@@ -1282,9 +1650,72 @@ fn is_delimiter(byte: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_pdf, parse_pdf_with_certificate, parse_pdf_with_password};
+    use super::{
+        Budget, Cursor, materialize_object_streams, parse_pdf, parse_pdf_with_certificate,
+        parse_pdf_with_password, parse_xref_table,
+    };
     use crate::error::PdfError;
-    use crate::types::{PdfObject, PdfValue};
+    use crate::types::{ObjectRef, PdfObject, PdfValue};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn every_value_and_key_is_paid_for() {
+        // The array with places for four elements, a number, a name and its
+        // buffer, the dictionary, a node of its tree with the first key, the
+        // first value, and the second key and value. An empty array and an
+        // empty dictionary hold nothing.
+        let text = b"[ 1 /N << /A 3 /B [] >> << >> ]";
+        let cost = (1 + 4) + 1 + 2 + 1 + (20 + 1) + 1 + 2 + 1;
+        let budget = Budget::for_file(text.len());
+        let value = Cursor::new(text, 0, &budget).parse_value().unwrap();
+        let copy = BTreeMap::from([("K".to_string(), value)]);
+        assert_eq!(super::dictionary_cost(&copy), 21 + cost);
+        for (allowed, accepted) in [(cost, true), (cost - 1, false)] {
+            let budget = Budget::for_file(text.len());
+            budget.values.set(allowed);
+            let read = Cursor::new(text, 0, &budget).parse_value();
+            assert_eq!(read.is_ok(), accepted, "{allowed}: {read:?}");
+        }
+    }
+
+    #[test]
+    fn rows_and_decoded_bytes_are_paid_for_over_all_sections() {
+        let bytes = include_bytes!("../../../tests/fixtures/xref-object-stream.pdf");
+        let start = super::find_startxref(bytes, &Budget::for_file(bytes.len())).unwrap();
+        // Eight rows of five bytes.
+        for (rows, decoded, accepted) in [(8, 40, true), (7, 40, false), (8, 39, false)] {
+            let budget = Budget::for_file(bytes.len());
+            budget.xref_rows.set(rows);
+            budget.decoded_bytes.set(decoded);
+            let table = parse_xref_table(bytes, start, &budget);
+            assert_eq!(table.is_ok(), accepted, "{rows} rows, {decoded} bytes");
+            if accepted {
+                assert_eq!(budget.decoded_bytes.get(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn members_that_overlap_are_not_read_again_and_again() {
+        let count = 100u32;
+        let header: String = (0..count).map(|i| format!("{} 0 ", 10 + i)).collect();
+        let body = format!("{header}({})", "x".repeat(10_000));
+        let dict = BTreeMap::from([
+            ("Type".to_string(), PdfValue::Name("ObjStm".to_string())),
+            ("N".to_string(), PdfValue::Integer(i64::from(count))),
+            ("First".to_string(), PdfValue::Integer(header.len() as i64)),
+        ]);
+        let data = body.into_bytes();
+        let stream = PdfObject::Stream(crate::types::PdfStream { dict, data });
+        let mut objects = BTreeMap::from([(ObjectRef::new(1, 0), stream)]);
+        let members: Vec<_> = (0..count)
+            .map(|i| (ObjectRef::new(10 + i, 0), 1, i))
+            .collect();
+        let budget = Budget::for_file(1_000_000);
+        let error = materialize_object_streams(&mut objects, &members, &budget)
+            .expect_err("100 members at one offset");
+        assert!(error.to_string().contains("overlap"), "{error}");
+    }
 
     #[test]
     fn parses_simple_pdf_fixture() {
@@ -2062,6 +2493,28 @@ mod tests {
         pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
 
         (pdf, content_plain)
+    }
+
+    /// The first cross-reference stream of a linearized file is an object of
+    /// its table. Its `/ID` is 16 bytes in the clear, too short for AES.
+    #[test]
+    fn the_strings_of_a_cross_reference_stream_are_not_encrypted() {
+        let (mut pdf, plain) =
+            build_aes_256_encrypted_pdf(b"", b"ownerpw", crate::crypto::SecurityRevision::R6);
+        let previous = super::find_startxref(&pdf, &Budget::for_file(pdf.len())).unwrap();
+        let offset = pdf.len();
+        pdf.extend_from_slice(
+            b"7 0 obj\n<< /Type /XRef /ID [(sixteen bytes ID)] /Length 0 >>\nstream\n\nendstream\nendobj\n",
+        );
+        let start = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n7 1\n{offset:010} 00000 n \ntrailer\n<< /Size 8 /Root 1 0 R /Encrypt 6 0 R /ID [(sixteen bytes ID)] /Prev {previous} >>\nstartxref\n{start}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let document = parse_pdf(&pdf).expect("reads the clear strings as they are");
+        assert_decrypts_content_stream(&document, plain);
     }
 
     #[test]
