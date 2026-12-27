@@ -973,7 +973,7 @@ fn draw_copy(
         });
         let name = if stays {
             let taken = crate::forms::xobject_entries(file, &page.resources)?;
-            let name = unused_name(&image.name, |name| {
+            let name = unused_name(&image.name, &mut 0, |name| {
                 xobjects.contains_key(name) || taken.is_some_and(|taken| taken.contains_key(name))
             });
             operations[image.op_index].operands[0] = PdfValue::Name(name.clone());

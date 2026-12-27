@@ -201,6 +201,7 @@ impl FormPass<'_> {
         base_ctm: Matrix,
     ) -> PdfResult<BTreeMap<String, ObjectRef>> {
         let mut copies = BTreeMap::new();
+        let mut numbers: BTreeMap<String, usize> = BTreeMap::new();
         let mut ctm = base_ctm;
         let mut saved = StateStack::new();
         for (index, operation) in operations.iter_mut().enumerate() {
@@ -230,7 +231,8 @@ impl FormPass<'_> {
                     };
                     self.path.pop();
                     if let Some(copy) = copy {
-                        let name = unused_name(name, |name| {
+                        let number = numbers.entry(name.to_string()).or_default();
+                        let name = unused_name(name, number, |name| {
                             xobjects.contains_key(name) || copies.contains_key(name)
                         });
                         copies.insert(name.clone(), copy);
@@ -420,11 +422,20 @@ impl FormPass<'_> {
 }
 
 /// `name` with a number behind it that makes it one `is_used` does not know.
-pub(crate) fn unused_name(name: &str, is_used: impl Fn(&str) -> bool) -> String {
-    (1..)
-        .map(|number| format!("{name}-{number}"))
-        .find(|candidate| !is_used(candidate))
-        .expect("a finite map leaves a name free")
+/// `number` is the last one given to this name, 0 at first: a page can draw
+/// one Form thousands of times.
+pub(crate) fn unused_name(
+    name: &str,
+    number: &mut usize,
+    is_used: impl Fn(&str) -> bool,
+) -> String {
+    loop {
+        *number += 1;
+        let candidate = format!("{name}-{number}");
+        if !is_used(&candidate) {
+            return candidate;
+        }
+    }
 }
 
 /// A copy of `resources` whose `/XObject` dictionary is a direct one and has
@@ -581,7 +592,9 @@ mod tests {
 
     #[test]
     fn a_new_name_collides_with_none_in_use() {
-        assert_eq!(unused_name("Fm1", |_| false), "Fm1-1");
-        assert_eq!(unused_name("Fm1", |name| name == "Fm1-1"), "Fm1-2");
+        let mut number = 0;
+        let is_used = |name: &str| name == "Fm1-2";
+        assert_eq!(unused_name("Fm1", &mut number, is_used), "Fm1-1");
+        assert_eq!(unused_name("Fm1", &mut number, is_used), "Fm1-3");
     }
 }
