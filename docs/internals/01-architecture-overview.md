@@ -100,7 +100,7 @@ Every match, whichever path found it, goes through the same recovery: byte offse
 
 **What happens:** For each normalized target quad, the pipeline intersects the quad against:
 - **Glyphs** — any `GlyphQuad` whose bounds overlap the target is removed from the content stream.
-- **Vector paths** — path construction and painting operators whose bounding boxes overlap the target are removed.
+- **Vector paths** — what a path paints inside the target is cut out of it, together with the coordinates that describe it.
 - **Image XObjects** — images whose bounds overlap the target are removed or their stream replaced with a zero-byte placeholder.
 
 The content stream is rewritten with the matched operators removed or replaced. Annotation objects covering the target area are deleted from the page's `/Annots` array. Document-level metadata fields (Author, Subject, Keywords, Producer, Creator) are cleared from the Info dictionary and the XMP metadata stream.

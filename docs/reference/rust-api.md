@@ -322,7 +322,7 @@ Important counters:
 
 - `pages_touched`
 - `text_glyphs_removed`
-- `path_paints_removed`
+- `path_paints_removed`: painted paths that lost all or part of their paint
 - `image_draws_removed`: Image XObject draws removed whole because the targets covered the entire image. This counts intended full-coverage removals only and is disjoint from `image_draws_removed_unsupported`
 - `image_draws_masked`: Image XObject draws whose stream was rewritten in place to mask only the targeted pixel region, via copy-on-write so images shared across pages are unaffected. An image's `/SMask` alpha and stencil `/Mask` are copy-on-written and rewritten over the same region as part of the same masked draw
 - `image_draws_removed_unsupported`: Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Always accompanied by a warning naming the XObject. Only the first source is governed by `unsupported_image_fallback`, and only its `Remove` setting ever produces a report at all

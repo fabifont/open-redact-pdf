@@ -49,6 +49,7 @@ Spec references use ISO 32000-1:2008 section numbers.
 | Digital signatures | ISO 32000 12.8 | `crates/pdf_objects/src/signatures.rs`, `crates/pdf_redact/src/signatures.rs` | `SignatureScan`, `SignatureEntry`, `reject_signed_document`, `strip_signatures` |
 | Path construction | ISO 32000 8.5.2 | `crates/pdf_content/src/content.rs` | `PathSegment` enum |
 | Path painting | ISO 32000 8.5.3 | `crates/pdf_content/src/content.rs` | `PaintOperator` enum |
+| Cutting paths (filling rules, line width, caps, joins, dashes) | ISO 32000 8.4.3, 8.5.3, 8.5.4 | `crates/pdf_redact/src/vector.rs`, `vector/cut.rs` | `PaintWalk`, `PaintJob`, `Blade`, `Pen` |
 | Marked content | ISO 32000 14.6 | `crates/pdf_content/src/content.rs` | `BMC`/`BDC`/`EMC` passthrough |
 
 ---
@@ -63,7 +64,7 @@ The following PDF features are explicitly out of scope. Encountering any of thes
 - **JavaScript actions** (ISO 32000 12.6.4.16) — no JavaScript engine is present. JavaScript actions are passed through unexamined.
 - **Forms / AcroForms** (ISO 32000 12.7): form fields are not extracted, filled, or redacted at the field level, and field values are not searched. The field tree itself *is* walked, but for one question only: `scan_signatures` descends `/AcroForm /Fields` through `/Kids` with `/FT` inherited through `/Parent`, to find fields whose effective `/FT` is `/Sig`. Every other field type is passed over, and a widget annotation is otherwise handled by the geometric annotation sweep, which reads `/Rect` and `/Subtype` and never `/FT`, `/V`, or `/T`. XFA form state is XML this engine does not rewrite at all; an XFA document carrying a signature is refused outright.
 - **Multimedia** (ISO 32000 13) — sound, video, 3D, and rich media annotations are not interpreted.
-- **Transparency and blending** (ISO 32000 11) — transparency groups, soft masks, and blend modes are parsed as content operators but their effect on rendering is not modeled.
+- **Transparency and blending** (ISO 32000 11) — transparency groups, soft masks, and blend modes are parsed as content operators but their effect on rendering is not modeled. A path under a soft mask that meets a target is refused unless the mask is known to hold no text.
 - **Type3 fonts** (ISO 32000 9.6.5) — glyph procedures defined as content streams are not executed.
 - **CFF / OpenType fonts** — CFF (Compact Font Format) embedded font programs are not parsed for advance widths or outlines. Only the built-in `Encoding` table of a `/FontFile3` `/Subtype /Type1C` program is read, and only for a simple font whose dictionary names no base encoding (ISO 32000 9.6.6.2); see `crates/pdf_text/src/cff_encoding.rs`.
-- **Pattern and shading fills** (ISO 32000 8.7) — tiling patterns and shading patterns are passed through uninterpreted; their geometry is not included in path bounds calculations.
+- **Pattern and shading fills** (ISO 32000 8.7) — passed through uninterpreted. A path is cut whatever it is painted with, except that a tiling pattern over a target is refused unless it is known to hold no text.

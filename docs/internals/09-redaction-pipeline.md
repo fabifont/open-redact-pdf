@@ -105,7 +105,7 @@ Walks the content stream operators. For text-painting operators (`Tj`, `TJ`, `'`
 
 ### Step 7: `neutralize_vector_operations`
 
-Scans path construction and painting operators. If the accumulated path's bounding box intersects any target, the painting operator is replaced with `n` (no-paint), which discards the path without drawing it.
+Scans path construction and painting operators. A path that meets a target loses what it paints there and the coordinates that describe it, and keeps the rest. See section 5.
 
 ### Step 8: `neutralize_image_operations`
 
@@ -178,15 +178,40 @@ Strip mode takes the bytes out, keeps the operator, and lets the rest of the lin
 
 ## 5. Vector neutralization
 
-The engine simulates the current transformation matrix (CTM) through the content stream:
+`vector.rs` follows the graphics state (`PaintWalk`) and collects each path from its first construction operator to its paint operator. `vector/cut.rs` holds the geometry. The state is the CTM, the line width, caps, joins, miter limit and dash pattern (from their operators or from `gs`), whether a colour is a pattern, and the active soft mask.
 
-- `q` — pushes a copy of the CTM stack.
-- `Q` — pops the CTM stack.
-- `cm` — concatenates a matrix onto the current CTM.
+The path stays in its own user space and the targets are mapped into that space. There the pen is a circle whatever the matrix does to it, and every coordinate that is not cut keeps the number the file has.
 
-Path construction operators (`m`, `l`, `c`, `v`, `y`, `h`, `re`) accumulate path segments into a working path bounding box. The `v` and `y` bezier shorthands are expanded into full three-point `CurveTo` segments by inferring the control point the operator omits: `v` reuses the current path point as its first control point, and `y` reuses the endpoint as its second. Both therefore contribute to the bounding box exactly as a spelled-out `c` would.
+**What counts as met.** A fill meets a target when an edge of it runs through the target, or when the target lies in an area the filling rule paints (ISO 32000-1 8.5.3.3). The empty inside of a frame is not paint. A stroke meets it when the band along a segment, a cap or a join reaches into it: half the line width to each side, and up to the miter limit at a corner (8.4.3). A line of width 0 is the thinnest a device can draw, so it is met wherever its centre runs through the target. Contact that is only an edge in common does not count, and a path that is not met is written back untouched.
 
-On any paint operator (`S`, `s`, `f`, `F`, `f*`, `B`, `B*`, `b`, `b*`), the engine inflates the path bounding box by the current stroke width, scaled to page space by `/UserUnit` but not yet by the CTM, and tests it against all targets. If any target intersects, the paint operator is replaced with `n`. The path is discarded; the surrounding non-intersecting paths are unaffected.
+**What is left of a met path:**
+
+| the path | what is written |
+|---|---|
+| wholly inside one target | nothing |
+| fill, target inside a subpath | the subpath, and the target drawn the other way round as a hole |
+| fill, edge under the target | for each side of the target the part of the subpath beyond it, cut where its lines and curves cross that side |
+| stroke | the parts of the line before and behind the target; of a thick straight line also the bands that pass beside it and between targets above each other, as strokes of their own width |
+| fill and stroke in one operator | each cut by its own edges, the fill first |
+| a letter-like shape, see below | nothing |
+
+The cut is exact, for curves and slanted shapes too: a Bézier curve is split at the parameter where it crosses the side. It keeps the winding number of every point outside the target and makes it zero inside, so the filling rule still holds. No side of the result runs through a target or through an empty area, not even as two sides that cancel out, because renderers show those as a hairline: what a cut leaves of a concave shape becomes separate outlines, and holes are added after all cuts that divide an outline. For curves in a stroke the ends of the cut are found by halving, and up to 1/512 of the curve more is lost at each end. The cut runs 0.001 points outside the target, so that a second apply of the same plan finds nothing.
+
+Dashes start anew in every subpath, so each piece of a dashed line gets a phase of its own, and the dashes behind the target stay where they were. A line with round or square caps keeps them at its own ends. A new end is square to the line, because a cap could stick out where the line had a corner; a piece that has one end of the line leaves room for the cap at the other. Dashes keep their caps, and leave room for them.
+
+**Letters drawn as outlines.** A shape that is no upright rectangle, and of whose bounding box targets cover a quarter or more, goes whole, with the holes in it. What stuck out of the target could still tell which letter it was. Each shape is judged by its own box, so a letter that is a hole in a panel goes too: the panel is painted there and the target is cut out of it. A hole that takes up a quarter to three quarters of the shape around it takes that shape with it, because filling it could hide what shows through. One that takes up more makes the shape around it a frame, which is only cut. If a part of such a shape was in the clear, the report has a warning. In strokes, single segments and lines made of horizontal and vertical segments are exempt.
+
+**Clips** (8.5.4). A path that clips goes on clipping. Its outline is cut like a fill if it is no rectangle: everything that showed through it under the target is gone anyway. It never goes whole, because all that shows through it would go too. A rectangle stays as it is. If nothing is left of the outline, an empty rectangle is written, because no outline at all would mean no clipping.
+
+**Paths that paint nothing**, ended by `n` or by the end of the stream, are dropped if they touch a target. They are not counted.
+
+**Patterns and soft masks.** The content stream of a tiling pattern (8.7.3) or of a soft mask group (11.6.5.3) can show text. `other_text::paint_source_contains_text` answers that before anything painted with one is cut; unless it says no, the apply is refused. A shading pattern has no content stream and is cut like a colour.
+
+A matrix without an inverse draws the path as a line or a dot. If that meets a target the whole path goes.
+
+`path_paints_removed` counts the painted paths that lost all or part of their paint.
+
+A Form starts with the graphics state at its `Do` (8.10.1). `neutralize_vector_operations_in_state` takes that state, and a caller gets it by running a `PaintWalk` over its own operations. `forms.rs` still passes only the matrix, so inside a Form the line width, dash pattern, colours and soft mask of the caller are not seen.
 
 ## 6. Image neutralization
 

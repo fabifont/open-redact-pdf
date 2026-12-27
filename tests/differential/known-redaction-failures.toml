@@ -18,9 +18,9 @@
 #   RC14  dictionary keys are written without escaping
 # "oracle:" and "design:" entries are meant to stay.
 #
-# Measured with poppler 26.12, Ghostscript 10.08 and qpdf. The fixtures with
-# the fixes of RC1 to RC5, RC11 and RC14 in, the four local documents at the
-# end still on version 0.11.0.
+# Measured with poppler 26.12, Ghostscript 10.08 and qpdf. The fixtures and
+# the local document at the end with the fixes of RC1 to RC5, RC8, RC11 and
+# RC14 in.
 
 ["cff-truncated-program.pdf"]
 cause = "oracle: the font program is cut short on purpose and poppler reads other letters"
@@ -138,12 +138,10 @@ unread = { ink_left = 1 }
 cause = "RC13"
 tight = { lost = 7 }
 
-["vector-vy-curves.pdf"]
-cause = "RC8"
-tight = { graphics = 2, ink_new = 2 }
-loose = { graphics = 2, ink_new = 2 }
-pair = { graphics = 1 }
-search = { graphics = 2, ink_new = 2 }
+["vector-form-line-width.pdf"]
+cause = "RC8: forms.rs does not pass the graphics state at the Do on to the vector step"
+tight = { edge = 2 }
+loose = { edge = 2 }
 
 ["word-spacing-tw.pdf"]
 cause = "oracle: Ghostscript places the font that is not embedded elsewhere"
@@ -164,30 +162,6 @@ loose = { text_gs = 1 }
 search = { refused = 1, search_off = 1 }
 
 ["Buddy.pdf"]
-cause = "RC6, RC8, RC10, design: the description of a figure contains a word of the page"
-tight = { graphics = 6 }
-loose = { graphics = 15, ink_new = 1, moved = 15 }
-pair = { graphics = 4, ink_new = 1, moved = 14 }
-search = { graphics = 7, navigation = 5 }
-every = { bytes = 1, graphics = 11, ink_new = 1, moved = 13 }
-
-["ING.pdf"]
-cause = "RC8"
-tight = { graphics = 16 }
-loose = { graphics = 18 }
-pair = { graphics = 8 }
-search = { graphics = 13 }
-every = { graphics = 14 }
-
-["marzo.pdf"]
-cause = "RC8"
-tight = { graphics = 9 }
-loose = { graphics = 27 }
-pair = { graphics = 7 }
-search = { graphics = 9 }
-every = { graphics = 48 }
-
-["sanitized-4.pdf"]
-cause = "RC8"
-loose = { graphics = 5 }
-every = { graphics = 1 }
+cause = "RC10, design: the description of a figure contains a word of the page"
+search = { navigation = 5 }
+every = { bytes = 1 }
