@@ -61,7 +61,7 @@ The `mode` field on `RedactionPlan` controls the visual and structural output:
 
 ## Apply semantics
 
-- an apply succeeds as a whole or changes nothing, and its result is checked before it is returned. An error that begins with `verification failed` names the check and the page; the document is what it was. When the check is `residue`, a comment or form field of the page repeats the removed text: add a target over it
+- an apply succeeds as a whole or changes nothing, and its result is checked before it is returned. An error that begins with `verification failed` names the check and the page; the document is what it was. When the check is `residue` and the message ends with a place, `(from 200, 20 to 220, 40)`, a comment or form field there says the removed text or a part of it: add a target over it
 - the Rust report says in `targets` what each target removed, the text included. Compare it with what your viewer shows under the box, and never log it. A target that removed nothing gets a warning
 - text glyphs a target touches are removed or replaced according to the selected mode; `minGlyphOverlap` spares letters of the rows above and below that a loose box only grazes, see the [target model](../reference/target-model.md#what-a-target-covers)
 - a target outside the visible page area is applied and reported in `warnings`; text that stays there on a touched page is reported too
