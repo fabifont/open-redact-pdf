@@ -12,6 +12,11 @@ use pdf_objects::{PdfDictionary, PdfFile, PdfValue};
 /// Shorter pieces say too little to be looked for.
 const LEAST_CHARACTERS: usize = 4;
 
+/// A longer run is looked for in parts of about this many bytes. A page can
+/// show a million characters on one line, and every word of a text begins a
+/// piece of that length to compare.
+const LONGEST_RUN: usize = 200;
+
 /// ISO 32000-1 14.9.3 to 14.9.5.
 pub(crate) const REPLACEMENT_TEXT: [&str; 3] = ["ActualText", "Alt", "E"];
 
@@ -58,15 +63,25 @@ impl Needles {
     /// that is to be seen.
     pub(crate) fn new(removed: &Prose, left: &Prose) -> Self {
         let mut needles = Self::default();
-        for run in removed.text.lines() {
-            let run: String = run.chars().filter(|c| c.is_alphanumeric()).collect();
-            if run.chars().count() >= LEAST_CHARACTERS {
+        let mut add = |run: &mut String| {
+            if run.chars().count() >= LEAST_CHARACTERS && run.len() <= 2 * LONGEST_RUN {
                 needles.longest = needles.longest.max(run.len());
-                needles.runs.insert(run);
+                needles.runs.insert(std::mem::take(run));
             }
+            run.clear();
+        };
+        for line in removed.text.lines() {
+            let mut run = String::new();
+            for word in words(line) {
+                run.push_str(word);
+                if run.len() >= LONGEST_RUN {
+                    add(&mut run);
+                }
+            }
+            add(&mut run);
         }
         let shown = needles.said_by(&left.text);
-        let runs = needles.runs.iter().filter(|run| !shown.contains(run));
+        let runs = needles.runs.iter().filter(|run| !shown.contains(*run));
         needles.runs = runs.cloned().collect();
         needles
     }
@@ -82,10 +97,9 @@ impl Needles {
 
     /// The runs that `text`, in lower case, has as whole words, however it
     /// spaces them.
-    fn said_by(&self, text: &str) -> Vec<String> {
-        let words = text.split(|c: char| !c.is_alphanumeric());
-        let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
-        let mut said = Vec::new();
+    fn said_by(&self, text: &str) -> BTreeSet<String> {
+        let words: Vec<&str> = words(text).collect();
+        let mut said = BTreeSet::new();
         for start in 0..words.len() {
             let mut joined = String::new();
             for word in &words[start..] {
@@ -94,7 +108,7 @@ impl Needles {
                     break;
                 }
                 if self.runs.contains(&joined) {
-                    said.push(joined.clone());
+                    said.insert(joined.clone());
                 }
             }
         }
@@ -119,5 +133,63 @@ impl Needles {
         REPLACEMENT_TEXT
             .iter()
             .any(|key| self.are_in(file, list.get(*key)))
+    }
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let words = text.split(|c: char| !c.is_alphanumeric());
+    words.filter(|word| !word.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Needles, Prose};
+    use pdf_graphics::Point;
+
+    /// `text` in 10 pt type of 5 pt a character, with a gap for each space
+    /// and a new line for each line.
+    fn prose(text: &str) -> Prose {
+        let mut prose = Prose::default();
+        for (row, line) in text.lines().enumerate() {
+            for (column, character) in line.chars().enumerate() {
+                let start = Point::new(5.0 * column as f64, -40.0 * row as f64);
+                let end = Point::new(start.x + 5.0, start.y);
+                if character != ' ' {
+                    prose.push(&character.to_string(), start, end, 10.0);
+                }
+            }
+        }
+        prose
+    }
+
+    fn says(removed: &str, left: &str, text: &str) -> bool {
+        let needles = Needles::new(&prose(removed), &prose(left));
+        !needles.said_by(&text.to_lowercase()).is_empty()
+    }
+
+    #[test]
+    fn a_run_is_found_as_whole_words_in_any_spacing() {
+        assert!(says("Nora Quill", "", "For NORA  QUILL, in May"));
+        assert!(says("N o r a", "", "To Nora"));
+        assert!(says("Nora", "", "N.o.r.a"));
+        assert!(says("Vale\nNora", "", "To Nora"));
+        assert!(!says("Nora Quill", "", "Mrs. Quill"));
+        assert!(!says("rent", "", "current"));
+        assert!(!says("Eva", "", "To Eva"));
+    }
+
+    #[test]
+    fn what_the_page_still_shows_is_not_looked_for() {
+        assert!(!says("Nora", "Dear Nora", "To Nora"));
+        assert!(says("Nora", "Dear Norah", "To Nora"));
+    }
+
+    #[test]
+    fn a_long_line_is_found_and_costs_little() {
+        let line: String = (0..20_000).map(|word| format!("w{word} ")).collect();
+        let started = std::time::Instant::now();
+        assert!(says(&line, "", &line));
+        assert!(!says(&line, &line, &line));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 }

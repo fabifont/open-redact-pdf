@@ -299,6 +299,140 @@ fn a_correct_apply_passes_every_check() {
     }
 }
 
+/// Numbers from a fixed seed, so a failure can be repeated.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, from: f64, to: f64) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        let share = (self.0 >> 12) as f64 / (1u64 << 52) as f64;
+        // Two decimals, as producers write them.
+        ((from + (to - from) * share) * 100.0).round() / 100.0
+    }
+
+    fn pick<'a>(&mut self, choices: &[&'a str]) -> &'a str {
+        choices[self.roll(0.0, choices.len() as f64 - 0.01) as usize]
+    }
+}
+
+/// A check that refuses correct output is worse than none. Pages full of
+/// turned, slanted and overlapping things, under targets just as wild.
+#[test]
+fn nothing_correct_is_refused() {
+    let mut dice = Dice(0x0dd5_eed5);
+    let mut met = [0; 3];
+    for round in 0..200 {
+        let mut items: Vec<String> = Vec::new();
+        for _ in 0..12 {
+            let place = |dice: &mut Dice| {
+                let turn = [
+                    dice.roll(0.3, 1.8),
+                    dice.roll(-0.8, 0.8),
+                    dice.roll(-0.8, 0.8),
+                    dice.roll(-1.8, 1.8),
+                ];
+                let [a, b, c, d] = turn;
+                let (e, f) = (dice.roll(20.0, 280.0), dice.roll(20.0, 280.0));
+                format!("{a} {b} {c} {d} {e} {f}")
+            };
+            let near =
+                |dice: &mut Dice| format!("{} {}", dice.roll(-60.0, 60.0), dice.roll(-60.0, 60.0));
+            let matrix = place(&mut dice);
+            items.push(match dice.roll(0.0, 5.99) as u32 {
+                0 => format!(
+                    "BT /F1 {} Tf {} Tc {} Tw {} Tz {matrix} Tm {} TL {} T* (Vale Road) ' ET ",
+                    dice.roll(-14.0, 16.0),
+                    dice.roll(-1.0, 2.0),
+                    dice.roll(-3.0, 9.0),
+                    dice.roll(-110.0, 130.0),
+                    dice.roll(4.0, 20.0),
+                    dice.pick(&[
+                        "(Nora) Tj",
+                        "[(No) -300 (ra) 90 (Quill)] TJ",
+                        "1 .5 (Nora) \""
+                    ]),
+                ),
+                1 => format!("q {matrix} cm /Fm Do Q "),
+                2 => format!("q {matrix} cm 40 0 0 30 0 0 cm /Im Do Q "),
+                kind => {
+                    let mut path = format!("{} m ", near(&mut dice));
+                    for _ in 0..dice.roll(1.0, 5.0) as u32 {
+                        path += &match dice.roll(0.0, 3.0) as u32 {
+                            0 => format!(
+                                "{} {} {} c ",
+                                near(&mut dice),
+                                near(&mut dice),
+                                near(&mut dice)
+                            ),
+                            1 => format!("{} 20 {} re ", near(&mut dice), dice.roll(-30.0, 30.0)),
+                            _ => format!("{} l ", near(&mut dice)),
+                        };
+                    }
+                    let style = format!(
+                        "{} w {} J {} j {} d",
+                        dice.pick(&["0", ".4", "3", "14"]),
+                        dice.pick(&["0", "1", "2"]),
+                        dice.pick(&["0", "1", "2"]),
+                        dice.pick(&["[] 0", "[] 0", "[5 3] 1"]),
+                    );
+                    let paint = if kind == 3 {
+                        ["S", "s", "B", "b*"]
+                    } else {
+                        ["f", "f*", "W n", "h S"]
+                    };
+                    format!("q {matrix} cm {style} {path} {} Q ", dice.pick(&paint))
+                }
+            });
+        }
+        let targets: Vec<RedactionTarget> = (0..1 + round % 4)
+            .map(|index| {
+                let (x, y) = (dice.roll(20.0, 240.0), dice.roll(20.0, 240.0));
+                let (width, height) = (dice.roll(0.5, 90.0), dice.roll(0.5, 40.0));
+                if index % 2 == 0 {
+                    return rect(0, x, y, width, height);
+                }
+                let (dx, dy) = (dice.roll(-20.0, 20.0), dice.roll(-9.0, 9.0));
+                let corner = |x: f64, y: f64| Point { x, y };
+                RedactionTarget::Quad {
+                    page_index: 0,
+                    points: [
+                        corner(x, y),
+                        corner(x + width, y + dy),
+                        corner(x + width + dx, y + dy + height),
+                        corner(x + dx, y + height),
+                    ],
+                    label: None,
+                }
+            })
+            .collect();
+        for mode in MODES {
+            let apply = |items: &[String]| {
+                let original = sheet(&items.concat(), "", &[]);
+                let mut case = Case::new(mode, targets.clone()).on(original);
+                case.plan.min_glyph_overlap = Some([0.0, 0.0, 0.1, 0.2][round / 4 % 4]);
+                case.apply(|_, _| {})
+            };
+            let report = apply(&items).unwrap_or_else(|error| {
+                // Say it with as little of the page as it takes.
+                for index in (0..items.len()).rev() {
+                    let mut fewer = items.clone();
+                    fewer.remove(index);
+                    if apply(&fewer).is_err() {
+                        items = fewer;
+                    }
+                }
+                panic!("round {round}, {mode:?}: {error}\n{items:?}\n{targets:?}")
+            });
+            met[0] += report.text_glyphs_removed;
+            met[1] += report.path_paints_removed;
+            met[2] += report.image_draws_masked;
+        }
+    }
+    assert!(met.iter().all(|count| *count > 200), "{met:?}");
+}
+
 #[test]
 fn ledger_a_letter_too_many_is_gone() {
     for mode in MODES {

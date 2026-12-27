@@ -31,7 +31,7 @@ use crate::overlay_label::encode_overlay_label;
 use crate::redact::{ApplyReport, group_targets};
 use crate::removed::{PageRemovals, RemovedContent};
 use crate::text_ops::GlyphRemovalMap;
-use paint::{is_masked, path_meets, smaller, some_target};
+use paint::{is_masked, is_reached, path_meets, smaller, targets_near};
 use pdf_graphics::{Matrix, Point, Quad};
 use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
 use pdf_targets::{
@@ -383,13 +383,14 @@ impl PageCheck<'_> {
                     None => self.fail(LEDGER, "the page shows text it did not show"),
                 },
                 Event::Path(path) => {
-                    let meets = |target: &Quad| path_meets(&path, target);
+                    let meets =
+                        |target: &Quad| is_reached(target, path.scene) && path_meets(&path, target);
                     let mark = marks.take_quad(&path);
                     if mark == Some(false) {
                         self.fail(MARK, "the mark cannot be seen as it should")
                     } else if mark.is_some() {
                         Ok(())
-                    } else if some_target(&targets, path.scene, meets) {
+                    } else if targets_near(&path, &targets).into_iter().any(meets) {
                         self.fail(EMPTINESS, "a drawn path under a target was left")
                     } else if marks.are_begun() && path.operator != "n" {
                         self.fail(MARK, "the page is painted over the mark")
@@ -403,9 +404,7 @@ impl PageCheck<'_> {
                             .map(|(x, y)| image.to_page.transform_point(Point::new(x, y))),
                     };
                     let met = |target: &&Quad| {
-                        some_target(std::slice::from_ref(*target), image.scene, |target| {
-                            target.intersects_quad(&unit)
-                        })
+                        target.intersects_quad(&unit) && is_reached(target, image.scene)
                     };
                     let met: Vec<&Quad> = targets.iter().filter(met).collect();
                     if marks.are_begun() {

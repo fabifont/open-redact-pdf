@@ -24,13 +24,12 @@ pub(super) fn smaller(quad: &Quad) -> Quad {
     }
 }
 
-/// Whether a target that `scene` lets through is `met`. A Form that a target
-/// does not reach keeps what it draws outside its box: it is not painted.
-pub(super) fn some_target(targets: &[Quad], scene: Scene<'_>, met: impl Fn(&Quad) -> bool) -> bool {
-    targets.iter().any(|target| {
-        let is_in = |area: &Quad| target.intersects_quad(area);
-        scene.boxes.iter().all(is_in) && met(target)
-    })
+/// Whether a target reaches into the boxes of all Forms around a paint. What
+/// a Form draws outside its box is not painted, and stays there when no
+/// target reaches the box.
+pub(super) fn is_reached(target: &Quad, scene: Scene<'_>) -> bool {
+    let mut boxes = scene.boxes.iter();
+    boxes.all(|area| target.intersects_quad(area))
 }
 
 /// Whether an edge of what the path fills, or a part of the line it draws,
@@ -44,22 +43,16 @@ pub(super) fn path_meets(path: &Path<'_>, target: &Quad) -> bool {
     let fills = !matches!(path.operator, "S" | "s" | "n");
     let only_clips = path.operator == "n" && path.clips;
     let to_page = path.to_page;
-    // As far as a line can reach from its path, whatever its caps.
-    let scale = to_page.a.hypot(to_page.b).hypot(to_page.c.hypot(to_page.d));
-    let half = 0.5 * path.pen.width.abs();
-    let reach = if strokes {
-        half * scale * std::f64::consts::SQRT_2
-    } else {
-        0.0
-    };
+    let reach = reach(path);
     let near = target.bounding_rect();
-    path.subpaths.iter().any(|subpath| {
+    let last = path.subpaths.len().saturating_sub(1);
+    path.subpaths.iter().enumerate().any(|(index, subpath)| {
         if !near_box(subpath, to_page, reach).intersects(&near)
             || (only_clips && is_rectangle(subpath))
         {
             return false;
         }
-        let closes = subpath.closed || matches!(path.operator, "s" | "b" | "b*");
+        let closes = subpath.closed || (index == last && matches!(path.operator, "s" | "b" | "b*"));
         let has_edge = (fills || !strokes)
             && chords(subpath, true).any(|(from, to, _)| {
                 let (from, to) = (to_page.transform_point(from), to_page.transform_point(to));
@@ -67,6 +60,30 @@ pub(super) fn path_meets(path: &Path<'_>, target: &Quad) -> bool {
             });
         has_edge || (strokes && line_meets(subpath, closes, path.pen, to_page, target))
     })
+}
+
+/// As far as a line can reach from its path, whatever its caps.
+fn reach(path: &Path<'_>) -> f64 {
+    if matches!(path.operator, "f" | "F" | "f*" | "n") {
+        return 0.0;
+    }
+    let Matrix { a, b, c, d, .. } = path.to_page;
+    let scale = a.hypot(b).hypot(c.hypot(d));
+    0.5 * path.pen.width.abs() * scale * std::f64::consts::SQRT_2
+}
+
+/// The targets near a path. A page can have as many of them as of the other.
+pub(super) fn targets_near<'t>(path: &Path<'_>, targets: &'t [Quad]) -> Vec<&'t Quad> {
+    let reach = reach(path);
+    let areas = path.subpaths.iter();
+    let areas = areas.map(|subpath| near_box(subpath, path.to_page, reach));
+    let Some(area) = areas.reduce(|all, area| all.union(&area)) else {
+        return Vec::new();
+    };
+    let targets = targets.iter();
+    targets
+        .filter(|target| target.bounding_rect().intersects(&area))
+        .collect()
 }
 
 fn near_box(subpath: &Subpath, to_page: Matrix, reach: f64) -> Rect {
