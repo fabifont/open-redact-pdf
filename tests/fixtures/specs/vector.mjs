@@ -30,7 +30,7 @@ const letters = (x, y) => {
 };
 
 export default function ({ writeFixture }) {
-  function page(name, lines, resources = {}) {
+  function page(name, lines, resources = {}, others = []) {
     writeFixture(name, {
       objects: [
         { id: 1, value: { Type: "/Catalog", Pages: ref(2) } },
@@ -58,6 +58,7 @@ export default function ({ writeFixture }) {
             Widths: HELVETICA_WIDTHS,
           },
         },
+        ...others,
       ],
       trailer: { Root: ref(1) },
     });
@@ -122,4 +123,44 @@ export default function ({ writeFixture }) {
     `q ${letters(60, 120)} W n 0.6 0.2 0.2 rg 50 110 100 50 re f Q`,
     `0 g ${text(60, 60, "Paid in March")}`,
   ]);
+
+  // Lines of width 0, the thinnest a device can draw (ISO 32000-1 8.4.3.2),
+  // through the word. The matrix moves them to where sums are rounded.
+  page("vector-hairline.pdf", [
+    text(60, 146, "Rossi"),
+    "q 1 0 0 1 200.3 150.7 cm 0 w",
+    "-170 -5.2 m 120 4.16 l -170 -2.13 m 120 -2.13 l S Q",
+    text(60, 60, "Paid in March"),
+  ]);
+
+  // A column of names on a background drawn as one line 200 points wide.
+  page("vector-thick-line.pdf", [
+    "0.9 G 200 w 40 150 m 360 150 l S",
+    ...Array.from({ length: 13 }, (_, row) => text(60, 60 + 14 * row, "Rossi")),
+    text(200, 60, "Paid in March"),
+  ]);
+
+  // A Form, and one inside it, stroke lines whose width of 20 points only the
+  // page sets. A Form starts with the graphics state at its `Do`.
+  const form = (id, data, resources = {}) => ({
+    id,
+    stream: {
+      dict: {
+        Type: "/XObject",
+        Subtype: "/Form",
+        BBox: [0, 0, 400, 300],
+        Resources: resources,
+      },
+      data,
+    },
+  });
+  page(
+    "vector-form-line-width.pdf",
+    ["0.7 G 20 w /Fm Do", text(60, 106, "Rossi"), text(200, 206, "Milan")],
+    { XObject: { Fm: ref(6) } },
+    [
+      form(6, "50 100 m 350 100 l S /In Do", { XObject: { In: ref(7) } }),
+      form(7, "50 200 m 350 200 l S"),
+    ],
+  );
 }

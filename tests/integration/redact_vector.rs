@@ -843,3 +843,193 @@ fn a_path_inside_a_form_is_cut_where_the_form_is_drawn() {
     let (_, saved) = apply(&original, vec![rect(0, 280.0, 90.0, 40.0, 120.0)]);
     assert_draws(&saved, "0 0 m\n89.9995 0 l\n89.9995 50 l\n0 50 l\nh\nf");
 }
+
+#[test]
+fn a_line_of_no_width_is_cut_too() {
+    let redacted = assert_redacted(
+        &fixture("vector-hairline.pdf"),
+        erase(vec![rect(0, 60.0, 143.0, 30.0, 12.0)]),
+        "Rossi",
+        &["Paid in March"],
+    );
+    assert_eq!(redacted.report.path_paints_removed, 1);
+    // The target reaches from x -140.3 to -110.3 in the space of the lines.
+    // The slanted one rises 9.36 over 290, so it is at -5.2 + 29.699 * 9.36 /
+    // 290 on one side and at -5.2 + 59.701 * 9.36 / 290 on the other.
+    assert_draws(
+        &redacted.saved,
+        "0 w
+         -170 -5.2 m
+         -140.301 -4.241439 l
+         -110.299 -3.273099 m
+         120 4.16 l
+         -170 -2.13 m
+         -140.301 -2.13 l
+         -110.299 -2.13 m
+         120 -2.13 l
+         S",
+    );
+}
+
+#[test]
+fn a_signature_of_no_width_leaves_no_point_in_the_target() {
+    // Twenty points up and down through the target, once in page space and
+    // once behind a turned and moved matrix.
+    let points: Vec<[f64; 2]> = (0..20)
+        .map(|step| {
+            let x = 100.0 + 8.13 * f64::from(step);
+            [x, 150.0 + 17.7 * (2.3 * f64::from(step)).sin()]
+        })
+        .collect();
+    let line = |at: &dyn Fn([f64; 2]) -> [f64; 2]| {
+        let mut content = String::from("0 w");
+        for (index, point) in points.iter().enumerate() {
+            let [x, y] = at(*point);
+            let operator = if index == 0 { "m" } else { "l" };
+            content += &format!(" {x} {y} {operator}");
+        }
+        content + " S"
+    };
+    let [x, y, width, height] = [150.0, 140.0, 60.0, 20.0];
+    let target = || vec![rect(0, x, y, width, height)];
+    let (cos, sin) = (0.8, 0.6);
+    let to_page = |[a, b]: [f64; 2]| [cos * a - sin * b + 33.3, sin * a + cos * b + 7.7];
+    let turned = line(&|[a, b]| {
+        let (a, b) = (a - 33.3, b - 7.7);
+        [cos * a + sin * b, cos * b - sin * a]
+    });
+    for (content, is_turned) in [
+        (line(&|point| point), false),
+        (format!("0.8 0.6 -0.6 0.8 33.3 7.7 cm {turned}"), true),
+    ] {
+        let (report, saved) = apply(&page(&content, "", &[]), target());
+        assert_eq!(report.path_paints_removed, 1);
+        let mut last = [0.0; 2];
+        for operation in operations(&saved) {
+            let numbers: Vec<f64> = operation
+                .operands
+                .iter()
+                .filter_map(PdfValue::as_number)
+                .collect();
+            if !matches!(operation.operator.as_str(), "m" | "l") {
+                continue;
+            }
+            let point = [numbers[0], numbers[1]];
+            let point = if is_turned { to_page(point) } else { point };
+            for step in 0..=50 {
+                let share = f64::from(step) / 50.0;
+                let at = [0, 1].map(|axis| last[axis] + share * (point[axis] - last[axis]));
+                assert!(
+                    operation.operator == "m"
+                        || !(at[0] > x && at[0] < x + width && at[1] > y && at[1] < y + height),
+                    "{at:?} is left"
+                );
+            }
+            last = point;
+        }
+    }
+}
+
+#[test]
+fn a_column_of_targets_on_one_thick_line_leaves_a_band_between_two() {
+    let targets = (0..13).map(|row| rect(0, 60.0, 57.0 + 14.0 * f64::from(row), 30.0, 11.0));
+    let redacted = assert_redacted(
+        &fixture("vector-thick-line.pdf"),
+        erase(targets.collect()),
+        "Rossi",
+        &["Paid in March"],
+    );
+    assert_eq!(redacted.report.path_paints_removed, 1);
+    // What is left of the line, twelve bands between two names, one below
+    // them all and one above.
+    let drawing = drawing(&redacted.saved);
+    let strokes = drawing.lines().filter(|line| *line == "S").count();
+    assert_eq!(strokes, 1 + 12 + 2);
+    // Between the first two, from y 68.001 to 70.999.
+    assert_draws(
+        &redacted.saved,
+        "2.998 w
+         0 J
+         59.499 69.5 m
+         90.501 69.5 l
+         S",
+    );
+}
+
+#[test]
+fn a_new_end_has_no_cap_where_the_line_had_none() {
+    // A closed line 20 points wide has corners and no ends. Its lower side is
+    // under the target from x 180 to 200.
+    let closed = "20 w 1 J 100 100 m 300 100 l 300 200 l 100 200 l h S";
+    let (_, saved) = apply(
+        &page(closed, "", &[]),
+        vec![rect(0, 180.0, 85.0, 20.0, 30.0)],
+    );
+    assert_draws(
+        &saved,
+        "20 w
+         1 J
+         q
+         0 J
+         200.001 100 m
+         300 100 l
+         300 200 l
+         100 200 l
+         100 100 l
+         179.999 100 l
+         S
+         Q",
+    );
+    // An open one keeps the caps at its own ends. Pieces with one of those
+    // leave room for it at the new end too, half the width; the piece between
+    // two targets has none.
+    let open = "20 w 1 J 50 100 m 350 100 l S";
+    let (_, saved) = apply(
+        &page(open, "", &[]),
+        vec![
+            rect(0, 100.0, 85.0, 20.0, 30.0),
+            rect(0, 200.0, 85.0, 20.0, 30.0),
+        ],
+    );
+    let drawing = drawing(&saved);
+    for piece in [
+        "50 100 m\n89.999 100 l",
+        "230.001 100 m\n350 100 l",
+        "q\n0 J\n120.001 100 m\n199.999 100 l\nS\nQ",
+    ] {
+        assert!(drawing.contains(piece), "{piece} is not in\n{drawing}");
+    }
+}
+
+#[test]
+fn dashes_on_a_curve_stay_in_step_behind_a_cut() {
+    // With its first three points in one place this curve is at 100 + 200 t^3
+    // along x, so its length up to a point is x - 100, unlike t.
+    let curve = "[7 3] 0 d 100 100 m 100 100 100 100 300 100 c S";
+    let (_, saved) = apply(
+        &page(curve, "", &[]),
+        vec![rect(0, 180.0, 95.0, 20.0, 10.0)],
+    );
+    let lines = drawing(&saved);
+    let last = |suffix: &str| {
+        let line = lines.lines().rfind(|line| line.ends_with(suffix));
+        let words: Vec<&str> = line.expect("the operator").split(' ').collect();
+        words
+    };
+    let phase: f64 = last(" d")[2].parse().expect("a phase");
+    let start: f64 = last(" m")[0].parse().expect("a number");
+    assert!(start > 200.0 && start < 201.5, "{start}");
+    assert!((phase - (start - 100.0)).abs() < 0.01, "{phase} at {start}");
+}
+
+#[test]
+#[ignore = "forms.rs does not pass the graphics state at the Do on yet"]
+fn a_line_in_a_form_has_the_width_the_page_sets() {
+    // Both lines reach from 10 points below their y to 10 above.
+    let original = fixture("vector-form-line-width.pdf");
+    for (y, line) in [(103.0, 100.0), (203.0, 200.0)] {
+        let (report, saved) = apply(&original, vec![rect(0, 150.0, y, 50.0, 5.0)]);
+        assert_eq!(report.path_paints_removed, 1);
+        assert_draws(&saved, &format!("50 {line} m\n149.999 {line} l"));
+    }
+}

@@ -78,14 +78,18 @@ impl Segment {
         if !self.is_curve {
             return distance(self.start(), self.end());
         }
-        let mut length = 0.0;
-        let mut last = self.start();
-        for step in 1..=32 {
-            let next = self.split(f64::from(step) / 32.0).0.end();
-            length += distance(last, next);
-            last = next;
-        }
-        length
+        let chords = |count: u32| {
+            let mut length = 0.0;
+            let mut last = self.start();
+            for step in 1..=count {
+                let next = self.split(f64::from(step) / f64::from(count)).0.end();
+                length += distance(last, next);
+                last = next;
+            }
+            length
+        };
+        // Twice as many chords miss a quarter of the length.
+        (4.0 * chords(64) - chords(32)) / 3.0
     }
 
     /// The unit directions in which the segment leaves its start and
@@ -378,58 +382,64 @@ impl Blade {
     }
 
     /// The stretches of `segment`, from 0 to 1, along which a pen would
-    /// paint in this area. `margin` is what a cap at a new end adds.
-    ///
-    /// Beside the target a thick straight line can go on: `beside` gets the
-    /// two bands of it, as the line in their middle and half their width.
-    /// They run `overlap` further than the target, because two strokes that
-    /// only touch show a seam.
+    /// paint in this area. `margin` is what a cap at a new end adds. For a
+    /// straight line the answer is also where the area lies along it.
     fn painted_by(
         &self,
         segment: &Segment,
         half: f64,
         margin: f64,
-        overlap: f64,
         hits: &mut Vec<(f64, f64)>,
-        beside: &mut Vec<(Segment, f64)>,
-    ) {
+    ) -> Option<Band> {
         let length = distance(segment.start(), segment.end());
         if !self.is_near(segment, half + margin) {
-            return;
+            return None;
         }
         if segment.is_curve || length == 0.0 {
             self.search_curve(segment, (0.0, 1.0), half + margin, CURVE_DEPTH, hits);
-            return;
+            return None;
         }
         let (start, along) = (segment.start(), segment.directions().0);
-        let offset = |side: f64| Point::new(start.x - along.y * side, start.y + along.x * side);
-        let ahead = |from: Point| Point::new(from.x + along.x, from.y + along.y);
-        let (low, high) = self.extent(start, ahead(start));
+        let (low, high) = self.extent(start, Point::new(start.x + along.x, start.y + along.y));
         let slack = TOUCH * (high - low);
         if low >= half - slack || high <= slack - half {
-            return;
+            return None;
         }
-        let area = clip(&self.outline(), offset(-half), ahead(offset(-half)));
-        let area = clip(&area, ahead(offset(half)), offset(half));
+        // How far along the line the area reaches where it is no further
+        // than `half` from it. A corner lies in that strip or an edge
+        // crosses it, also when the strip has no width.
+        let place = |corner: Point| {
+            let (dx, dy) = (corner.x - start.x, corner.y - start.y);
+            (dx * along.x + dy * along.y, dy * along.x - dx * along.y)
+        };
         let (mut from, mut to) = (f64::INFINITY, f64::NEG_INFINITY);
-        for side in &area {
-            let corner = side.start();
-            let reach = (corner.x - start.x) * along.x + (corner.y - start.y) * along.y;
-            from = from.min(reach);
-            to = to.max(reach);
-        }
-        let slack = TOUCH * (to - from);
-        if from - margin < length - slack && to + margin > slack {
-            hits.push(((from - margin) / length, (to + margin) / length));
-            let (from, to) = ((from - overlap).max(0.0), (to + overlap).min(length));
-            for (bottom, top) in [(-half, low), (high, half)] {
-                if from < to && bottom < top {
-                    let middle = offset(0.5 * (bottom + top));
-                    let at = |s: f64| Point::new(middle.x + along.x * s, middle.y + along.y * s);
-                    beside.push((Segment::line(at(from), at(to)), 0.5 * (top - bottom)));
+        for index in 0..self.corners.len() {
+            let (a, b) = self.edge(index);
+            let ((a, side_a), (b, side_b)) = (place(a), place(b));
+            if side_a.min(side_b) > half || side_a.max(side_b) < -half {
+                continue;
+            }
+            for (reach, side) in [(a, side_a), (b, side_b)] {
+                let mut reach = reach;
+                if side.abs() > half {
+                    let share = (half.copysign(side) - side_a) / (side_b - side_a);
+                    reach = a + (b - a) * share.clamp(0.0, 1.0);
                 }
+                from = from.min(reach);
+                to = to.max(reach);
             }
         }
+        let slack = TOUCH * (to - from);
+        if from - margin >= length - slack || to + margin <= slack {
+            return None;
+        }
+        hits.push(((from - margin) / length, (to + margin) / length));
+        Some(Band {
+            from: from.max(0.0),
+            to: to.min(length),
+            low,
+            high,
+        })
     }
 
     /// The part of `painted_by` for curves, where the answer is an interval
@@ -548,6 +558,16 @@ fn divide(outline: &[Segment], from: Point, to: Point) -> Vec<Vec<Segment>> {
     outlines
 }
 
+/// An upright rectangle in the coordinates of a straight line: how far along
+/// it, and how far to its left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Band {
+    from: f64,
+    to: f64,
+    low: f64,
+    high: f64,
+}
+
 pub(super) struct Pen {
     /// Half the line width.
     pub(super) half: f64,
@@ -555,7 +575,8 @@ pub(super) struct Pen {
     pub(super) has_caps: bool,
     /// The miter limit, for the one kind of join that has corners.
     pub(super) miter_limit: Option<f64>,
-    /// A band narrower than this is not worth keeping beside a target.
+    /// A band narrower than this is not worth keeping beside a target. Bands
+    /// run on by as much into their neighbours.
     pub(super) narrowest: f64,
 }
 
@@ -566,6 +587,19 @@ pub(super) struct Stroke {
     pub(super) offset: f64,
     /// Half the width it is drawn with, when that is not the line's own.
     pub(super) half: Option<f64>,
+    /// Whether it ends square at both ends, whatever cap the line has.
+    pub(super) is_square: bool,
+}
+
+impl Stroke {
+    fn new(segments: Vec<Segment>, offset: f64) -> Self {
+        Self {
+            segments,
+            offset,
+            half: None,
+            is_square: false,
+        }
+    }
 }
 
 impl Pen {
@@ -598,18 +632,75 @@ impl Pen {
         dashed: bool,
         blades: &[Blade],
     ) -> Option<Vec<Stroke>> {
+        if !self.has_caps {
+            return self.cut_with(0.0, segments, closed, dashed, blades);
+        }
+        let capped = self.cut_with(self.half, segments, closed, dashed, blades)?;
+        // Every dash has caps.
+        if dashed {
+            return Some(capped);
+        }
+        // A cap at a new end can stick out where the line had a corner, so
+        // only the pieces with an end of the line itself keep theirs.
+        let mut square = self
+            .cut_with(0.0, segments, closed, dashed, blades)
+            .unwrap_or_else(|| vec![Stroke::new(segments.to_vec(), 0.0)]);
+        for stroke in &mut square {
+            stroke.is_square = true;
+        }
+        if closed {
+            return Some(square);
+        }
+        let (first, last) = (segments[0].start(), segments[segments.len() - 1].end());
+        let has_end = |stroke: &Stroke| {
+            stroke.segments[0].start() == first
+                || stroke.segments[stroke.segments.len() - 1].end() == last
+        };
+        let mut capped: Vec<Stroke> = capped
+            .into_iter()
+            .filter(|stroke| stroke.half.is_none())
+            .collect();
+        let mut strokes = Vec::with_capacity(square.len());
+        // From the last piece to the first, each with what a cut that leaves
+        // room for the caps keeps of it.
+        for stroke in square.into_iter().rev() {
+            if stroke.half.is_some() {
+                strokes.push(stroke);
+                continue;
+            }
+            let from = capped.partition_point(|part| part.offset < stroke.offset);
+            let mut parts = capped.split_off(from);
+            if has_end(&stroke) && parts.iter().any(has_end) {
+                for part in &mut parts {
+                    part.is_square = !has_end(part);
+                }
+                strokes.append(&mut parts);
+            } else {
+                strokes.push(stroke);
+            }
+        }
+        Some(strokes)
+    }
+
+    /// Cuts so that a cap of the length `margin` fits at every new end.
+    fn cut_with(
+        &self,
+        margin: f64,
+        segments: &[Segment],
+        closed: bool,
+        dashed: bool,
+        blades: &[Blade],
+    ) -> Option<Vec<Stroke>> {
         let count = segments.len();
-        let margin = if self.has_caps { self.half } else { 0.0 };
-        let mut beside: Vec<(Vec<(Segment, f64)>, f64)> = Vec::with_capacity(count);
+        let mut under: Vec<Vec<Band>> = Vec::with_capacity(count);
         let mut hits: Vec<Vec<(f64, f64)>> = Vec::with_capacity(count);
         for segment in segments {
             let (mut own, mut bands) = (Vec::new(), Vec::new());
             for blade in blades {
-                let overlap = self.narrowest;
-                blade.painted_by(segment, self.half, margin, overlap, &mut own, &mut bands);
+                bands.extend(blade.painted_by(segment, self.half, margin, &mut own));
             }
             hits.push(own);
-            beside.push((bands, 0.0));
+            under.push(bands);
         }
         let lengths: Vec<f64> = segments.iter().map(Segment::length).collect();
         let mut lifted = vec![false; count];
@@ -641,15 +732,14 @@ impl Pen {
                 let part = segment.between(from, to);
                 match strokes.last_mut() {
                     Some(stroke) if pen_down && from == 0.0 => stroke.segments.push(part),
-                    _ => strokes.push(Stroke {
-                        segments: vec![part],
-                        offset: offset + from * lengths[index],
-                        half: None,
-                    }),
+                    _ => {
+                        // Equal steps along a curve are not equally long.
+                        let before = segment.between(0.0, from).length();
+                        strokes.push(Stroke::new(vec![part], offset + before));
+                    }
                 }
                 pen_down = to == 1.0;
             }
-            beside[index].1 = offset;
             offset += lengths[index];
         }
         // A closed line that is whole around its start stays whole there.
@@ -666,59 +756,124 @@ impl Pen {
                 last.segments.extend(first.segments);
             }
         }
-        for (index, (bands, offset)) in beside.into_iter().enumerate() {
-            for (band, half) in bands {
-                if 2.0 * half >= self.narrowest {
-                    self.keep_band(
-                        &segments[index],
-                        band,
-                        half,
-                        offset,
-                        dashed,
-                        blades,
-                        &mut strokes,
-                    );
-                }
+        let mut offset = 0.0;
+        for (index, segment) in segments.iter().enumerate() {
+            let (start, along) = (segment.start(), segment.directions().0);
+            for band in self.beside(&mut under[index], lengths[index]) {
+                let middle = 0.5 * (band.low + band.high);
+                let at = |s: f64| {
+                    Point::new(
+                        start.x + along.x * s - along.y * middle,
+                        start.y + along.y * s + along.x * middle,
+                    )
+                };
+                strokes.push(Stroke {
+                    segments: vec![Segment::line(at(band.from), at(band.to))],
+                    offset: offset + band.from,
+                    half: Some(0.5 * (band.high - band.low)),
+                    is_square: true,
+                });
             }
+            offset += lengths[index];
         }
         Some(strokes)
     }
 
-    /// Draws one band of a thick line that passes beside a target, unless
-    /// another target reaches into it. `offset` is where `segment` starts.
-    #[allow(clippy::too_many_arguments)]
-    fn keep_band(
-        &self,
-        segment: &Segment,
-        band: Segment,
-        half: f64,
-        offset: f64,
-        dashed: bool,
-        blades: &[Blade],
-        strokes: &mut Vec<Stroke>,
-    ) {
-        let (start, along) = (segment.start(), segment.directions().0);
-        let begin = band.start();
-        let offset = offset + (begin.x - start.x) * along.x + (begin.y - start.y) * along.y;
-        let pen = Pen {
-            half,
-            has_caps: false,
-            miter_limit: None,
-            narrowest: self.narrowest,
-        };
-        let Some(pieces) = pen.cut(&[band], false, dashed, blades) else {
-            strokes.push(Stroke {
-                segments: vec![band],
-                offset,
-                half: Some(half),
-            });
-            return;
-        };
-        for mut piece in pieces {
-            piece.offset += offset;
-            piece.half = piece.half.or(Some(half));
-            strokes.push(piece);
+    /// What a thick straight line still paints beside the targets `under` it,
+    /// where they take up a part of its width. Between two places where a
+    /// target begins or ends the free parts of the width stay the same.
+    fn beside(&self, under: &mut [Band], length: f64) -> Vec<Band> {
+        let mut bands: Vec<Band> = Vec::new();
+        if under.is_empty() || 2.0 * self.half < self.narrowest {
+            return bands;
         }
+        under.sort_by(|a, b| a.low.total_cmp(&b.low));
+        let mut marks: Vec<f64> = under.iter().flat_map(|band| [band.from, band.to]).collect();
+        marks.extend([0.0, length]);
+        marks.sort_by(f64::total_cmp);
+        marks.dedup_by(|a, b| *a - *b <= 1e-9 * length);
+
+        // The free parts of the last stretch, and how long it is. The band
+        // is `None` where no target is and the line itself goes on.
+        let mut before: Vec<(Band, Option<usize>)> = Vec::new();
+        let mut reach_back = 0.0;
+        for mark in marks.windows(2) {
+            let (from, to) = (mark[0], mark[1]);
+            let middle = 0.5 * (from + to);
+            let mut free: Vec<(Band, Option<usize>)> = Vec::new();
+            let mut low = -self.half;
+            let mut is_whole = true;
+            for target in under.iter().filter(|t| t.from < middle && t.to > middle) {
+                is_whole = false;
+                let high = target.low.min(self.half);
+                if high - low >= self.narrowest {
+                    free.push((
+                        Band {
+                            from,
+                            to,
+                            low,
+                            high,
+                        },
+                        None,
+                    ));
+                }
+                low = low.max(target.high);
+            }
+            let high = self.half;
+            if high - low >= self.narrowest {
+                free.push((
+                    Band {
+                        from,
+                        to,
+                        low,
+                        high,
+                    },
+                    None,
+                ));
+            }
+            let reach = self.narrowest.min(to - from);
+            if !is_whole {
+                for (band, slot) in &mut free {
+                    let same = |other: &&(Band, Option<usize>)| {
+                        other.1.is_some() && other.0.low == band.low && other.0.high == band.high
+                    };
+                    let index = before.iter().find(same).and_then(|other| other.1);
+                    let index = index.unwrap_or(bands.len());
+                    if index == bands.len() {
+                        bands.push(*band);
+                    }
+                    bands[index].to = to;
+                    *slot = Some(index);
+                }
+            }
+            // Two strokes that only touch show a seam, so one of the two runs
+            // on into the other.
+            for (left, left_slot) in &before {
+                for (right, right_slot) in &free {
+                    let (low, high) = (left.low.max(right.low), left.high.min(right.high));
+                    if left_slot == right_slot || high - low < self.narrowest {
+                        continue;
+                    }
+                    match (left_slot, right_slot) {
+                        (_, Some(index)) if (low, high) == (right.low, right.high) => {
+                            bands[*index].from = from - reach_back;
+                        }
+                        (Some(index), _) if (low, high) == (left.low, left.high) => {
+                            bands[*index].to = from + reach;
+                        }
+                        _ => bands.push(Band {
+                            from: from - reach_back,
+                            to: from + reach,
+                            low,
+                            high,
+                        }),
+                    }
+                }
+            }
+            before = free;
+            reach_back = reach;
+        }
+        bands
     }
 }
 
@@ -891,7 +1046,7 @@ mod tests {
     fn a_cut_line_paints_nothing_in_the_target_and_keeps_the_rest() {
         let mut numbers = Numbers(2);
         let (mut cut, mut kept) = (0, 0);
-        for round in 0..400 {
+        for round in 0..800 {
             let coarse = round % 2 == 0;
             let mut line = numbers.segments(coarse);
             line.retain(|segment| segment.start() != segment.end());
@@ -903,14 +1058,41 @@ mod tests {
                 line.push(Segment::line(line[line.len() - 1].end(), line[0].start()));
             }
             let pen = Pen {
-                half: numbers.next() * 3.0,
+                // Every fourth line is as thin as the device can draw it.
+                half: if round % 4 > 1 && round % 8 < 4 {
+                    0.0
+                } else {
+                    numbers.next() * 3.0
+                },
                 has_caps: numbers.next() < 0.5,
                 miter_limit: (numbers.next() < 0.5).then_some(10.0),
                 narrowest: 0.5,
             };
             let target = numbers.target(coarse);
-            let (tight, wide) = Blade::pair(&target, Matrix::identity());
+            // The way through a page that is moved and turned leaves the
+            // rounding a real page has.
+            let (turn, scale) = (numbers.next() * 7.0, 0.1 + numbers.next() * 3.0);
+            let page = Matrix {
+                a: scale * turn.cos(),
+                b: scale * turn.sin(),
+                c: -scale * turn.sin(),
+                d: scale * turn.cos(),
+                e: numbers.next() * 400.0,
+                f: numbers.next() * 400.0,
+            };
+            let (tight, wide) = if round % 3 == 0 {
+                Blade::pair(&target, Matrix::identity())
+            } else {
+                let to_user_space = page.inverse().expect("an inverse");
+                Blade::pair(&target.transform(page), to_user_space)
+            };
             let Some(pieces) = pen.cut(&line, closed, false, std::slice::from_ref(&wide)) else {
+                for point in flat(&line)
+                    .windows(2)
+                    .map(|side| lerp(side[0], side[1], 0.5))
+                {
+                    assert!(!tight.holds(point), "round {round}: {point:?} is left");
+                }
                 continue;
             };
             let near = |points: &[Point], point: Point| {
@@ -919,11 +1101,11 @@ mod tests {
                     .map(|side| distance_to_line(side[0], side[1], point))
                     .fold(f64::INFINITY, f64::min)
             };
-            let widths: Vec<Option<f64>> = pieces.iter().map(|piece| piece.half).collect();
+            let ends: Vec<_> = pieces.iter().map(|p| (p.half, p.is_square)).collect();
             let pieces: Vec<Vec<Point>> = pieces.iter().map(|p| flat(&p.segments)).collect();
-            for (piece, band) in pieces.iter().zip(widths) {
+            for (piece, (band, is_square)) in pieces.iter().zip(ends) {
                 // A round cap at the ends of the line is painted.
-                let reach = if pen.has_caps && band.is_none() {
+                let reach = if pen.has_caps && !is_square {
                     pen.half
                 } else {
                     0.0
@@ -979,6 +1161,130 @@ mod tests {
             }
         }
         assert!(cut > 100 && kept > 100, "{cut} {kept}");
+    }
+
+    /// What lies beside targets on a line along the x axis, each given by
+    /// where it begins and ends along the line and to its left.
+    fn left_beside(width: f64, targets: &[[f64; 4]]) -> Vec<[f64; 4]> {
+        let pen = Pen {
+            half: width / 2.0,
+            has_caps: false,
+            miter_limit: None,
+            narrowest: 0.5,
+        };
+        let line = [Segment::line(Point::new(0.0, 0.0), Point::new(400.0, 0.0))];
+        let blades: Vec<Blade> = targets
+            .iter()
+            .map(|[from, to, low, high]| {
+                let area = Rect {
+                    x: *from,
+                    y: *low,
+                    width: to - from,
+                    height: high - low,
+                };
+                Blade::pair(&area.to_quad(), Matrix::identity()).0
+            })
+            .collect();
+        let strokes = pen.cut(&line, false, false, &blades).expect("targets");
+        strokes
+            .iter()
+            .map(|stroke| {
+                let (from, to) = (stroke.segments[0].start(), stroke.segments[0].end());
+                let half = stroke.half.unwrap_or(pen.half);
+                [from.x, to.x, from.y - half, from.y + half]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn targets_above_each_other_leave_one_band_between_two() {
+        // 40 rows, 10 apart and 8 high, on a line that is 400 wide.
+        let rows: Vec<[f64; 4]> = (0..40)
+            .map(|row| {
+                let low = -199.0 + 10.0 * f64::from(row);
+                [100.0, 160.0, low, low + 8.0]
+            })
+            .collect();
+        let left = left_beside(400.0, &rows);
+        // The line before and behind them, 39 bands between two rows and one
+        // at each edge of the line.
+        assert_eq!(left.len(), 2 + 39 + 2);
+        assert!(left.contains(&[0.0, 100.0, -200.0, 200.0]));
+        assert!(left.contains(&[99.5, 160.5, -191.0, -189.0]));
+
+        // Rows of different length, as names are: every row adds a few bands
+        // at most.
+        let uneven: Vec<[f64; 4]> = rows
+            .iter()
+            .enumerate()
+            .map(|(row, [from, to, low, high])| {
+                let more = (row * 7 % 40) as f64;
+                [from - more, to + 2.0 * more, *low, *high]
+            })
+            .collect();
+        let left = left_beside(400.0, &uneven);
+        assert!(left.len() < 6 * 40, "{} pieces", left.len());
+    }
+
+    #[test]
+    fn bands_beside_targets_fill_what_no_target_covers() {
+        let mut numbers = Numbers(3);
+        for round in 0..200 {
+            let targets: Vec<[f64; 4]> = (0..1 + round % 9)
+                .map(|_| {
+                    let mut next = |scale: f64| (numbers.next() * scale / 4.0).round() * 4.0;
+                    let (from, low) = (next(360.0) - 12.0, next(100.0) - 60.0);
+                    [from, from + 4.0 + next(80.0), low, low + 4.0 + next(30.0)]
+                })
+                .collect();
+            if !targets
+                .iter()
+                .any(|[.., low, high]| *low < 40.0 && *high > -40.0)
+            {
+                continue;
+            }
+            let left = left_beside(80.0, &targets);
+            // Every multiple of 4 is where something can begin.
+            for x in 0..100 {
+                for y in 0..20 {
+                    let (x, y) = (2.0 + 4.0 * f64::from(x), -38.0 + 4.0 * f64::from(y));
+                    let holds =
+                        |area: &[f64; 4]| x > area[0] && x < area[1] && y > area[2] && y < area[3];
+                    let is_free = !targets.iter().any(holds);
+                    assert_eq!(left.iter().any(holds), is_free, "round {round}: ({x}, {y})");
+                }
+            }
+            for [from, to, low, high] in &left {
+                for target in &targets {
+                    assert!(
+                        *from >= target[1] - 1e-9
+                            || *to <= target[0] + 1e-9
+                            || *low >= target[3] - 1e-9
+                            || *high <= target[2] + 1e-9,
+                        "round {round}: {:?} meets {target:?}",
+                        [from, to, low, high]
+                    );
+                }
+            }
+            // On both sides of a seam the same paint runs through.
+            for x in 1..100 {
+                for y in 0..20 {
+                    let (x, y) = (4.0 * f64::from(x), -38.0 + 4.0 * f64::from(y));
+                    let is_free = |x: f64| {
+                        !targets
+                            .iter()
+                            .any(|t| x > t[0] && x < t[1] && y > t[2] && y < t[3])
+                    };
+                    if is_free(x - 0.1) && is_free(x + 0.1) {
+                        assert!(
+                            left.iter()
+                                .any(|b| x > b[0] && x < b[1] && y > b[2] && y < b[3]),
+                            "round {round}: a seam at ({x}, {y})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

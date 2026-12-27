@@ -878,14 +878,26 @@ impl Outcome {
         dash: Option<&(Vec<PdfValue>, f64)>,
     ) {
         let mut own = Vec::new();
+        let mut square = Vec::new();
         for piece in pieces {
             if dash.is_some() || piece.half.is_some() {
                 own.push(piece);
             } else {
-                kept.extend(Subpath::on_grid(piece.segments, false, grid));
+                let lines = if piece.is_square {
+                    &mut square
+                } else {
+                    &mut kept
+                };
+                lines.extend(Subpath::on_grid(piece.segments, false, grid));
             }
         }
         self.write_path(&kept, "S");
+        if !square.is_empty() {
+            self.operations.push(operation("q", &[]));
+            self.operations.push(operation("J", &[0.0]));
+            self.write_path(&square, "S");
+            self.operations.push(operation("Q", &[]));
+        }
         for piece in own {
             self.operations.push(operation("q", &[]));
             if let Some(half) = piece.half {
@@ -908,5 +920,50 @@ impl Outcome {
             );
             self.operations.push(operation("Q", &[]));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PaintState, PaintWalk, neutralize_vector_operations_in_state};
+    use crate::test_targets::target;
+    use pdf_content::parse_content_stream;
+    use pdf_graphics::{Matrix, Rect};
+    use pdf_objects::{PdfDictionary, parse_pdf};
+
+    #[test]
+    fn a_form_is_cut_with_the_state_its_caller_hands_on() {
+        let bytes = include_bytes!("../../../tests/fixtures/vector-form-line-width.pdf");
+        let file = parse_pdf(bytes).expect("the fixture parses").file;
+        let resources = PdfDictionary::default();
+        // 10 units under a scale of 2: y 90 to 110 on the page.
+        let caller = parse_content_stream(b"q 3 w Q q 10 w 2 0 0 2 0 0 cm").expect("parses");
+        let form = parse_content_stream(b"25 50 m 175 50 l S").expect("parses");
+        let mut walk = PaintWalk::new(PaintState::new(Matrix::identity()));
+        for operation in &caller.operations {
+            walk.step(&file, &resources, operation).expect("a state");
+        }
+        let area = Rect {
+            x: 150.0,
+            y: 103.0,
+            width: 50.0,
+            height: 5.0,
+        };
+        let place = target(vec![area.to_quad()]);
+        let cut = |state: PaintState| {
+            let mut operations = form.operations.clone();
+            neutralize_vector_operations_in_state(
+                &file,
+                &resources,
+                &mut operations,
+                &[&place],
+                Matrix::identity(),
+                state,
+                &mut Vec::new(),
+            )
+            .expect("no refusal")
+        };
+        assert_eq!(cut(PaintState::new(walk.state.ctm)), 0);
+        assert_eq!(cut(walk.state.clone()), 1);
     }
 }
