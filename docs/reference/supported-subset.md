@@ -70,7 +70,7 @@ This project intentionally targets a narrow, explicit MVP.
 - A target that removes something from a Form XObject that draws itself is rejected explicitly.
 - Redaction targets that intersect an Image XObject invoked inside a Form XObject are rejected explicitly. Page-level Image XObjects retain the documented full-removal and partial-mask behavior; nested Form resources do not yet support the copy-on-write rewrite required to remove the recoverable original raster bytes
 - Text in the cell of a tiling pattern that a path, a line, a letter or a stencil is painted with under a target, and text in a soft mask that lies under one, on the page or in any Form it draws. The error names the pattern or the graphics state
-- Form redaction deeper than `MAX_FORM_REDACTION_DEPTH = 8` is rejected explicitly
+- Forms nested more than 16 deep are rejected explicitly, by extraction and by redaction (`MAX_FORM_REDACTION_DEPTH`)
 - Bidirectional reordering. Line clustering is angle-agnostic, but within a line the reading model is "advance direction, start to end", so a right-to-left script comes back in logical-position order rather than in bidi display order
 - Text in a Type3 font. A page is refused when it shows text with one, not when its resources merely name one; the same goes for every font named below
 - Text in a font whose advance widths cannot be known (an embedded program or an unknown font without `/Widths`, a null or non-numeric element, a glyph name the standard font does not have, Symbol under a Latin `/BaseEncoding` in a dictionary). The error names the font
