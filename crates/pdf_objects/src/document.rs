@@ -429,9 +429,9 @@ mod tests {
         );
         let document = parse_pdf(&bytes).expect("parses");
         // The first key with a node of the tree and its value, the second key
-        // with an array, its buffer and two numbers, and the three streams of
+        // with an array and two numbers in it, and the three streams of
         // the second page.
-        let cost = (20 + 1 + 1) + (1 + 1 + 1 + 2) + 3;
+        let cost = (20 + 1 + 1) + (1 + 1 + 2 * (1 + 1)) + 3;
         for (left, accepted) in [(cost, true), (cost - 1, false)] {
             let result = collect_pages(
                 &document.file,

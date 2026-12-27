@@ -46,7 +46,7 @@ pub const MAX_NESTING_DEPTH: usize = 256;
 /// ordinary dictionary costs about 30 units, so it is also the size of a
 /// document with one and a half million of them.
 ///
-/// [`value_cost`] and [`entry_cost`] say what costs how much. The bytes of
+/// [`value_cost`], [`ELEMENT_COST`] and [`entry_cost`] say what costs how much. The bytes of
 /// long strings are not counted: they are in the file, or paid for as decoded
 /// bytes.
 pub const MAX_DOCUMENT_COST: usize = 3 << 24;
@@ -56,12 +56,16 @@ pub const MAX_DOCUMENT_COST: usize = 3 << 24;
 /// with five million lines.
 pub const MAX_CONTENT_COST: usize = 1 << 25;
 
-/// The value itself and, for a name, a string and an array that is not empty,
-/// the buffer it points at. What an array or a dictionary holds is not in it.
+/// What an element of an array costs on top of its value: the list it is in
+/// doubles as it grows, and the old one is there until the new one is filled.
+/// Without this one array could ask for two gigabytes at once.
+pub const ELEMENT_COST: usize = 1;
+
+/// The value itself and, for a name and a string, the buffer it points at.
+/// What an array or a dictionary holds is not in it.
 pub fn value_cost(value: &PdfValue) -> usize {
     match value {
         PdfValue::Name(_) | PdfValue::String(_) => 2,
-        PdfValue::Array(items) if !items.is_empty() => 2,
         _ => 1,
     }
 }
@@ -80,7 +84,7 @@ pub(crate) fn dictionary_cost(dictionary: &PdfDictionary) -> usize {
         value_cost(value)
             + match value {
                 PdfValue::Dictionary(dictionary) => dictionary_cost(dictionary),
-                PdfValue::Array(items) => items.iter().map(whole).sum(),
+                PdfValue::Array(items) => items.iter().map(|item| ELEMENT_COST + whole(item)).sum(),
                 _ => 0,
             }
     }
@@ -1542,7 +1546,10 @@ impl<'a> Cursor<'a> {
                     self.position += 1;
                     break;
                 }
-                Some(_) => values.push(self.parse_value()?),
+                Some(_) => {
+                    self.pay(ELEMENT_COST)?;
+                    values.push(self.parse_value()?);
+                }
                 None => return Err(PdfError::Parse("unterminated array".to_string())),
             }
         }
@@ -1653,12 +1660,12 @@ mod tests {
 
     #[test]
     fn every_value_and_key_is_paid_for() {
-        // The array and its buffer, a number, a name and its buffer, the
-        // dictionary, a node of its tree with the first key, the first value,
-        // and the second key and value. An empty array and an empty dictionary
-        // hold nothing.
+        // The array with places for four elements, a number, a name and its
+        // buffer, the dictionary, a node of its tree with the first key, the
+        // first value, and the second key and value. An empty array and an
+        // empty dictionary hold nothing.
         let text = b"[ 1 /N << /A 3 /B [] >> << >> ]";
-        let cost = 2 + 1 + 2 + 1 + (20 + 1) + 1 + 2 + 1;
+        let cost = (1 + 4) + 1 + 2 + 1 + (20 + 1) + 1 + 2 + 1;
         let budget = Budget::for_file(text.len());
         let value = Cursor::new(text, 0, &budget).parse_value().unwrap();
         let copy = BTreeMap::from([("K".to_string(), value)]);

@@ -6,7 +6,7 @@ use pdf_graphics::{Matrix, Point, Rect};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfError, PdfFile, PdfResult, PdfString, PdfValue, decode_name,
     document::get_stream,
-    parser::{MAX_CONTENT_COST, MAX_NESTING_DEPTH, entry_cost, value_cost},
+    parser::{ELEMENT_COST, MAX_CONTENT_COST, MAX_NESTING_DEPTH, entry_cost, value_cost},
     stream::{MAX_DECOMPRESSED_SIZE, decode_stream_counted},
 };
 use serde::{Deserialize, Serialize};
@@ -481,10 +481,14 @@ impl<'a> ContentParser<'a> {
                     self.position += 1;
                     break;
                 }
-                Some(_) => values.push(
-                    self.try_parse_operand()?
-                        .ok_or_else(|| PdfError::Parse("unsupported array value".to_string()))?,
-                ),
+                Some(_) => {
+                    self.pay(ELEMENT_COST)?;
+                    values.push(
+                        self.try_parse_operand()?.ok_or_else(|| {
+                            PdfError::Parse("unsupported array value".to_string())
+                        })?,
+                    );
+                }
                 None => return Err(PdfError::Parse("unterminated array".to_string())),
             }
         }
