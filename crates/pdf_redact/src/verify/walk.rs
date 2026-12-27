@@ -6,7 +6,7 @@
 //! the image step each have a walker of their own, and a fault in one of
 //! them must not be a fault here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
@@ -257,7 +257,7 @@ impl<'a> PageView<'a> {
             file: self.file,
             to_page: self.page.page_box.normalized_transform(),
             scopes: vec![self.resources],
-            fonts: BTreeMap::new(),
+            fonts: Vec::new(),
             path: Vec::new(),
             placements: 0,
             drawing: Vec::new(),
@@ -287,7 +287,8 @@ struct Walker<'a, 'v> {
     to_page: Matrix,
     /// The innermost resources last.
     scopes: Vec<&'a PdfDictionary>,
-    fonts: BTreeMap<*const PdfDictionary, Font>,
+    /// By where the dictionary is in the file, in that order.
+    fonts: Vec<(*const PdfDictionary, Font)>,
     path: Vec<usize>,
     placements: u32,
     drawing: Vec<ObjectRef>,
@@ -320,11 +321,16 @@ impl<'a> Walker<'a, '_> {
     fn font(&mut self, value: Option<&'a PdfValue>) -> Option<Font> {
         let file = self.file;
         let dict = file.resolve_dict(value?).ok()?;
-        let font = self
-            .fonts
-            .entry(std::ptr::from_ref(dict))
-            .or_insert_with(|| Rc::new(CodeTable::load(file, dict)));
-        Some(font.clone())
+        let key = std::ptr::from_ref(dict);
+        let at = match self.fonts.binary_search_by_key(&key, |(key, _)| *key) {
+            Ok(at) => at,
+            Err(at) => {
+                let font = Rc::new(CodeTable::load(file, dict));
+                self.fonts.insert(at, (key, font));
+                at
+            }
+        };
+        Some(self.fonts[at].1.clone())
     }
 
     /// Consumes the operations, because a page can be so large that they are
@@ -343,10 +349,7 @@ impl<'a> Walker<'a, '_> {
         let mut index = 0;
         for operation in operations {
             let operands = operation.operands.as_slice();
-            let number = |at: usize| {
-                let value = operands.get(at).and_then(PdfValue::as_number);
-                value.ok_or_else(|| PdfError::Corrupt("operand is not a number".to_string()))
-            };
+            let number = |at: usize| number(operands, at);
             let name = |at: usize| operands.get(at).and_then(PdfValue::as_name);
             let was_hidden = marks.contains(&true);
             match operation.operator.as_str() {
@@ -654,6 +657,12 @@ impl State {
         self.place.advance(x);
         self.other_place.advance(x);
     }
+}
+
+#[inline(never)]
+fn number(operands: &[PdfValue], at: usize) -> PdfResult<f64> {
+    let value = operands.get(at).and_then(PdfValue::as_number);
+    value.ok_or_else(|| PdfError::Corrupt("operand is not a number".to_string()))
 }
 
 fn matrix(operands: &[PdfValue]) -> PdfResult<Matrix> {

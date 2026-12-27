@@ -217,8 +217,9 @@ fn line_meets(subpath: &Subpath, closed: bool, pen: Pen, to_page: Matrix, target
         })
 }
 
-/// Whether the samples of an image are the same all over each of `parts`,
-/// shapes on its unit square, and those of its masks too. What tells nothing
+/// Whether the samples of an image are the same all over each part that
+/// `draws` lists with it, a shape on its unit square, and those of its masks
+/// too. What tells nothing
 /// apart is masked.
 ///
 /// A JPEG blurs the edge of what was painted over, so there only what lies
@@ -226,10 +227,13 @@ fn line_meets(subpath: &Subpath, closed: bool, pen: Pen, to_page: Matrix, target
 pub(super) fn is_masked(
     file: &PdfFile,
     resources: &PdfDictionary,
-    image: ObjectRef,
-    parts: &[Quad],
+    draws: &[(ObjectRef, Quad)],
 ) -> PdfResult<bool> {
-    let PdfObject::Stream(stream) = file.get_object(image)? else {
+    let Some((image, _)) = draws.first() else {
+        return Ok(true);
+    };
+    let parts: Vec<Quad> = draws.iter().map(|(_, part)| *part).collect();
+    let PdfObject::Stream(stream) = file.get_object(*image)? else {
         return Ok(false);
     };
     let spec = resolve_image_spec(file, resources, &stream.dict)?;
@@ -241,7 +245,7 @@ pub(super) fn is_masked(
         bits: spec.bpc,
     };
     let is_jpeg = matches!(classify_mask_path(&spec), Some(MaskPath::Jpeg));
-    if !grid.is_even(stream, is_jpeg, parts)? {
+    if !grid.is_even(stream, is_jpeg, &parts)? {
         return Ok(false);
     }
     for key in ["SMask", "Mask"] {
@@ -259,7 +263,7 @@ pub(super) fn is_masked(
             components: 1,
             bits: spec.bpc,
         };
-        if !grid.is_even(mask, is_jpeg, parts)? {
+        if !grid.is_even(mask, is_jpeg, &parts)? {
             return Ok(false);
         }
     }

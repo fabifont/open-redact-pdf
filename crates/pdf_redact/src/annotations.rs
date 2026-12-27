@@ -95,7 +95,7 @@ pub(crate) fn remove_annotations(
         }
     }
     for annotation in &removed {
-        let by = touched.remove(annotation).unwrap_or_default();
+        let by = touched.get(annotation).cloned().unwrap_or_default();
         credit(reports, by, |report| &mut report.annotations_removed);
     }
 

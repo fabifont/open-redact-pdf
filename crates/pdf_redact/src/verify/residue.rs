@@ -4,7 +4,7 @@
 //! What is handled here is the sensitive text itself. It is only ever
 //! compared, and nothing in this file hands it on.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::objects::catalog_ref;
 use crate::other_text::{fold, text_string};
@@ -67,9 +67,9 @@ impl Needles {
                 needles.runs.insert(run);
             }
         }
-        for said in needles.said_by(&left.text) {
-            needles.runs.remove(&said);
-        }
+        let shown = needles.said_by(&left.text);
+        let runs = needles.runs.iter().filter(|run| !shown.contains(run));
+        needles.runs = runs.cloned().collect();
         needles
     }
 
@@ -128,7 +128,7 @@ impl Needles {
 /// has the needles of each by the page's object.
 pub(super) fn on_pages(
     file: &PdfFile,
-    pages: &BTreeMap<ObjectRef, Needles>,
+    pages: &[(ObjectRef, Needles)],
 ) -> Option<(ObjectRef, &'static str)> {
     for (page_ref, needles) in pages.iter().filter(|(_, needles)| !needles.is_empty()) {
         let annotations = file.get_dictionary(*page_ref).ok();
@@ -169,10 +169,8 @@ pub(super) fn on_pages(
         let Some(page_ref) = page_of(file, element) else {
             continue;
         };
-        if pages
-            .get(&page_ref)
-            .is_some_and(|needles| needles.are_in_list(file, element))
-        {
+        let mut needles = pages.iter().filter(|(page, _)| *page == page_ref);
+        if needles.any(|(_, needles)| needles.are_in_list(file, element)) {
             let reason = "removed text is still in the replacement text of a structure element";
             return Some((page_ref, reason));
         }
@@ -194,8 +192,8 @@ fn page_of(file: &PdfFile, element: &PdfDictionary) -> Option<ObjectRef> {
 }
 
 /// The kinds of places anywhere in the document that say removed text.
-pub(super) fn anywhere(file: &PdfFile, needles: &Needles) -> BTreeSet<&'static str> {
-    let mut kinds = BTreeSet::new();
+pub(super) fn anywhere(file: &PdfFile, needles: &Needles) -> Vec<&'static str> {
+    let mut kinds = Vec::new();
     if needles.is_empty() {
         return kinds;
     }
@@ -205,11 +203,9 @@ pub(super) fn anywhere(file: &PdfFile, needles: &Needles) -> BTreeSet<&'static s
             ("comments of annotations", &["Contents"]),
             ("values of form fields", &["V"]),
         ] {
-            if keys
-                .iter()
-                .any(|key| needles.are_in(file, entries.get(*key)))
-            {
-                kinds.insert(kind);
+            let mut keys = keys.iter();
+            if !kinds.contains(&kind) && keys.any(|key| needles.are_in(file, entries.get(*key))) {
+                kinds.push(kind);
             }
         }
     };
@@ -235,7 +231,7 @@ pub(super) fn anywhere(file: &PdfFile, needles: &Needles) -> BTreeSet<&'static s
         }
     }
     if title_says(file, needles) {
-        kinds.insert("titles of the outline");
+        kinds.push("titles of the outline");
     }
     kinds
 }

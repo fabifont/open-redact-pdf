@@ -23,7 +23,7 @@ mod paint;
 mod residue;
 mod walk;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::ocg::collect_hidden_ocg_refs;
 use crate::overlay_label::encode_overlay_label;
@@ -76,7 +76,7 @@ pub(crate) fn verify_output(
     };
     let nothing = PageRemovals::default();
     let page_targets = group_targets(plan);
-    let mut needles = BTreeMap::new();
+    let mut needles = Vec::new();
     let mut all_needles = Needles::default();
     for (index, (old, new)) in before.pages.iter().zip(after.pages).enumerate() {
         let targets = page_targets.get(&index).map_or(&[][..], Vec::as_slice);
@@ -104,7 +104,7 @@ pub(crate) fn verify_output(
         };
         check.compare(after.file, new, &expected)?;
         all_needles.add(&expected.needles);
-        needles.insert(new.page_ref, expected.needles);
+        needles.push((new.page_ref, expected.needles));
     }
     check_references(before.file, after)?;
 
@@ -128,7 +128,6 @@ pub(crate) fn verify_output(
     let mut kinds = residue::anywhere(after.file, &all_needles);
     kinds.retain(|kind| !is_known(kind));
     if !kinds.is_empty() {
-        let kinds: Vec<&str> = kinds.into_iter().collect();
         report.warnings.push(format!(
             "removed text is still said elsewhere in the document, in the {}",
             kinds.join(" and the ")
@@ -354,7 +353,9 @@ impl PageCheck<'_> {
         let targets: Vec<Quad> = quads.map(smaller).collect();
         let mut marks = Marks::of(self.targets, self.plan)?;
         let mut codes = expected.codes.iter();
-        let mut images: BTreeMap<ObjectRef, Vec<Quad>> = BTreeMap::new();
+        // The copies that are drawn under targets, with what each target covers
+        // on their unit square.
+        let mut images: Vec<(ObjectRef, Quad)> = Vec::new();
         let mut failed = None;
         let walked = view.walk(&BTreeSet::new(), !self.targets.is_empty(), &mut |event| {
             let outcome = match event {
@@ -409,8 +410,11 @@ impl PageCheck<'_> {
                         let copy = image.object.filter(|_| !image.scene.in_form);
                         match (copy, image.to_page.inverse()) {
                             (Some(copy), Some(inverse)) if self.is_new(copy) => {
-                                let parts = met.into_iter().map(|quad| quad.transform(inverse));
-                                images.entry(copy).or_default().extend(parts);
+                                // Each copy with its parts together.
+                                let at = images.partition_point(|(image, _)| *image < copy);
+                                for quad in met {
+                                    images.insert(at, (copy, quad.transform(inverse)));
+                                }
                                 Ok(())
                             }
                             _ => self.fail(EMPTINESS, "an image under a target was left"),
@@ -444,8 +448,8 @@ impl PageCheck<'_> {
             let reason = "a Q without a q can move the mark in some viewers";
             return self.fail(MARK, reason);
         }
-        for (image, parts) in images {
-            if !is_masked(file, view.resources(), image, &parts).map_err(unreadable)? {
+        for draws in images.chunk_by(|a, b| a.0 == b.0) {
+            if !is_masked(file, view.resources(), draws).map_err(unreadable)? {
                 return self.fail(EMPTINESS, "an image is not masked under a target");
             }
         }
@@ -462,23 +466,31 @@ impl PageCheck<'_> {
 /// The codes the apply says it removed from one page, by the content stream
 /// that shows them. The operations are those of the page before any step.
 struct Ledger<'a> {
-    streams: BTreeMap<&'a [usize], &'a GlyphRemovalMap>,
+    /// In the order of the paths that lead to them.
+    streams: Vec<(&'a [usize], &'a GlyphRemovalMap)>,
 }
 
 impl<'a> Ledger<'a> {
     fn of(removed: &'a PageRemovals) -> Self {
-        let mut streams = BTreeMap::from([(&[][..], &removed.page.removals)]);
+        let mut streams = vec![(&[][..], &removed.page.removals)];
         for form in removed.forms.iter() {
             if let Some(glyph) = form.stream.glyphs.first() {
-                streams.insert(&glyph.invocation, &form.stream.removals);
+                let path: &[usize] = &glyph.invocation;
+                let at = streams.partition_point(|(other, _)| *other < path);
+                streams.insert(at, (path, &form.stream.removals));
             }
         }
         Self { streams }
     }
 
     fn holds(&self, text: &Text<'_>) -> bool {
-        let removals = self.streams.get(text.path);
-        let Some(codes) = removals.and_then(|removals| removals.get(&text.operation)) else {
+        let stream = self
+            .streams
+            .binary_search_by_key(&text.path, |(path, _)| *path);
+        let Some(codes) = stream
+            .ok()
+            .and_then(|at| self.streams[at].1.get(&text.operation))
+        else {
             return false;
         };
         let place = (text.element, text.code.byte_start);
@@ -490,7 +502,7 @@ impl<'a> Ledger<'a> {
     /// How many codes it has. One that shows several characters is in the
     /// lists once for each.
     fn count(&self) -> usize {
-        let lists = self.streams.values().flat_map(|stream| stream.values());
+        let lists = self.streams.iter().flat_map(|(_, stream)| stream.values());
         lists
             .map(|codes| {
                 let place = |index: usize| (codes[index].element_index, codes[index].byte_start);
