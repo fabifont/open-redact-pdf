@@ -629,6 +629,7 @@ mod tests {
             ("Helvetica", Identity, true, b"n't", "n't"),
             ("Helvetica", WinAnsi, false, b"a\tb\r\x01", "a b \u{FFFD}"),
             ("Other", Standard, false, b"a\tb", "a b"),
+            ("Other", WinAnsi, true, b"\x81", "\u{2022}"),
         ] {
             assert_eq!(
                 read(name, base, embedded, bytes),

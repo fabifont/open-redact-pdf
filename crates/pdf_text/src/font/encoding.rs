@@ -110,7 +110,10 @@ pub(crate) fn decode_simple_byte(font: &SimpleFont, byte: u8) -> String {
     }
     let character = match encoding.base {
         _ if font.keeps_builtin_encoding() => font.glyph_set.byte_to_char(byte),
-        SimpleEncodingBase::WinAnsi => winansi_byte_to_char(byte),
+        // Annex D.2, note 3: the unused codes above 32 are bullets.
+        SimpleEncodingBase::WinAnsi => {
+            winansi_byte_to_char(byte).or_else(|| (byte > 32).then_some('\u{2022}'))
+        }
         SimpleEncodingBase::MacRoman => mac_roman_byte_to_char(byte),
         SimpleEncodingBase::Standard => standard_byte_to_char(byte),
         SimpleEncodingBase::MacExpert => nth_character(MAC_EXPERT_CHARACTERS, byte),
@@ -135,10 +138,15 @@ fn identity_byte_to_text(byte: u8) -> String {
 /// The character of `byte` in a table that starts at code 32 and has a
 /// U+25A1 at each code without a glyph.
 fn nth_character(table: &str, byte: u8) -> Option<char> {
-    table
-        .chars()
-        .nth(usize::from(byte).checked_sub(32)?)
-        .filter(|character| *character != '\u{25A1}')
+    let mut code = 32;
+    // Not `nth`: what it unrolls to is half a kilobyte of the bundle.
+    for character in table.chars() {
+        if code == u32::from(byte) {
+            return (character != '\u{25A1}').then_some(character);
+        }
+        code += 1;
+    }
+    None
 }
 
 /// `MacExpertEncoding` from code 32 (Annex D.5), by what a reader sees: a
@@ -214,7 +222,11 @@ fn glyph_name_to_text(name: &str, glyph_set: GlyphSet) -> Option<String> {
         return resolve(base);
     }
     if name.contains('_') {
-        return name.split('_').map(resolve).collect();
+        let mut text = String::new();
+        for part in name.split('_') {
+            text.push_str(&resolve(part)?);
+        }
+        return Some(text);
     }
     match name {
         "nbspace" | "nonbreakingspace" => return Some(' '.to_string()),
@@ -237,8 +249,11 @@ fn code_point_of_name(name: &str) -> Option<char> {
             .strip_prefix('u')
             .filter(|digits| (4..=6).contains(&digits.len()))?,
     };
-    let is_hex = digits.bytes().all(|digit| digit.is_ascii_hexdigit());
-    char::from_u32(u32::from_str_radix(digits, 16).ok().filter(|_| is_hex)?)
+    let mut code = 0;
+    for digit in digits.chars() {
+        code = code * 16 + digit.to_digit(16)?;
+    }
+    char::from_u32(code)
 }
 
 fn identity_byte_to_char(byte: u8) -> Option<char> {
