@@ -25,7 +25,7 @@ impl RemovedText {
         let mut text = Self::default();
         for page in pages {
             text.add(&page.page.glyphs);
-            for form in &page.forms {
+            for form in page.forms.iter() {
                 text.add(&form.stream.glyphs);
             }
         }

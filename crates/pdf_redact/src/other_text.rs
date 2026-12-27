@@ -185,7 +185,7 @@ fn clean_forms(
 ) -> PdfResult<Vec<ChangedForm>> {
     let mut copies = Vec::new();
     let mut forms: Vec<ChangedForm> = Vec::new();
-    for form in &removals.forms {
+    for form in removals.forms.iter() {
         let parse = |form_ref| {
             let stream = get_stream(file, form_ref)?;
             Ok((
