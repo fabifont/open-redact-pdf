@@ -1,7 +1,7 @@
 //! Whether a path or an image that the output still draws reaches into a
 //! target.
 
-use super::walk::{Path, Pen, Scene, Subpath};
+use super::walk::{Image, Path, Pen, Scene, Subpath};
 use crate::image_mask::{jpeg_samples, packed_row_stride};
 use crate::image_spec::{MaskPath, classify_mask_path, resolve_alpha_spec, resolve_image_spec};
 use pdf_graphics::{Matrix, Point, Quad, Rect};
@@ -30,6 +30,102 @@ pub(super) fn smaller(quad: &Quad) -> Quad {
 pub(super) fn is_reached(target: &Quad, scene: Scene<'_>) -> bool {
     let mut boxes = scene.boxes.iter();
     boxes.all(|area| target.intersects_quad(area))
+}
+
+impl Image<'_> {
+    /// The targets it is drawn under.
+    pub(super) fn is_under<'t>(&self, targets: &'t [Quad]) -> impl Iterator<Item = &'t Quad> {
+        let unit = unit_square(self.to_page);
+        targets
+            .iter()
+            .filter(move |target| target.intersects_quad(&unit) && is_reached(target, self.scene))
+    }
+}
+
+fn unit_square(to_page: Matrix) -> Quad {
+    Quad {
+        points: [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .map(|(x, y)| to_page.transform_point(Point::new(x, y))),
+    }
+}
+
+/// A path or an image as the ledger compares it: what is painted and where,
+/// small because a page can have a million of them.
+#[derive(Clone, Copy)]
+pub(super) struct Drawn {
+    /// The operator in its first two bytes and the count of the segments, or
+    /// 0 for an image.
+    kind: u64,
+    /// The box of a path, or the matrix of an image.
+    numbers: [f32; 6],
+    /// Whatever the pen does stays in here.
+    reach: f32,
+}
+
+impl Drawn {
+    /// `None` for a path that is not painted.
+    pub(super) fn path(path: &Path<'_>) -> Option<Self> {
+        let operator = path.operator.as_bytes();
+        let areas = path.subpaths.iter();
+        let area = areas.map(|subpath| near_box(subpath, path.to_page, 0.0));
+        let area = area.reduce(|all, area| all.union(&area))?;
+        if path.operator == "n" {
+            return None;
+        }
+        let count: usize = path.subpaths.iter().map(|part| part.segments.len()).sum();
+        let operator = operator
+            .iter()
+            .fold(0, |all, byte| all << 8 | u64::from(*byte));
+        let numbers = [area.x, area.y, area.max_x(), area.max_y(), 0.0, 0.0];
+        Some(Self {
+            kind: operator << 40 | count as u64,
+            numbers: numbers.map(|value| value as f32),
+            // Corners stick out by the limit for mitres, 10 unless set.
+            reach: 1.0 + 10.0 * reach(path) as f32,
+        })
+    }
+
+    pub(super) fn image(to_page: Matrix) -> Self {
+        let Matrix { a, b, c, d, e, f } = to_page;
+        Self {
+            kind: 0,
+            numbers: [a, b, c, d, e, f].map(|value| value as f32),
+            reach: 1.0,
+        }
+    }
+
+    /// Whether no target is anywhere near it, so that nothing the apply does
+    /// can have to do with it.
+    pub(super) fn is_far(&self, targets: &[Quad]) -> bool {
+        let [a, b, c, d, e, f] = self.numbers.map(f64::from);
+        let area = if self.kind == 0 {
+            unit_square(Matrix { a, b, c, d, e, f }).bounding_rect()
+        } else {
+            Rect {
+                x: a,
+                y: b,
+                width: c - a,
+                height: d - b,
+            }
+        };
+        let reach = f64::from(self.reach);
+        let area = Rect {
+            x: area.x - reach,
+            y: area.y - reach,
+            width: area.width + 2.0 * reach,
+            height: area.height + 2.0 * reach,
+        };
+        let mut targets = targets.iter();
+        // What has no place is near everything.
+        area.width.is_finite()
+            && area.height.is_finite()
+            && !targets.any(|target| target.bounding_rect().intersects(&area))
+    }
+
+    pub(super) fn is_same(&self, other: &Self) -> bool {
+        let near = |(a, b): (&f32, &f32)| (a - b).abs() <= 0.05 + 1e-5 * b.abs();
+        self.kind == other.kind && self.numbers.iter().zip(&other.numbers).all(near)
+    }
 }
 
 /// Whether an edge of what the path fills, or a part of the line it draws,
@@ -239,8 +335,9 @@ fn line_meets(subpath: &Subpath, closed: bool, pen: Pen, to_page: Matrix, target
 /// too. What tells nothing
 /// apart is masked.
 ///
-/// A JPEG blurs the edge of what was painted over, so there only what lies
-/// deep enough inside a part is compared, and not to the last bit.
+/// A JPEG blurs the edge of what was painted over. What lies deep enough
+/// inside a part is compared closely, and the rest only as far as print on
+/// paper would show.
 pub(super) fn is_masked(
     file: &PdfFile,
     resources: &PdfDictionary,
@@ -253,6 +350,10 @@ pub(super) fn is_masked(
     let PdfObject::Stream(stream) = file.get_object(*image)? else {
         return Ok(false);
     };
+    // Another version of the image (ISO 32000-1 8.9.5.4) shows what it was.
+    if stream.dict.contains_key("Alternates") {
+        return Ok(false);
+    }
     let spec = resolve_image_spec(file, resources, &stream.dict)?;
     let components = spec.color_space.components().unwrap_or(1);
     let grid = Grid {
@@ -296,74 +397,96 @@ struct Grid {
 
 impl Grid {
     fn is_even(&self, stream: &PdfStream, is_jpeg: bool, parts: &[Quad]) -> PdfResult<bool> {
-        /// A block of a JPEG with halved colour, and what smoothing adds.
-        const JPEG_BLUR: f64 = 18.0;
-        const JPEG_NOISE: u8 = 4;
-        let (samples, components, blur, noise) = if is_jpeg {
+        /// How far inside a part samples are compared, in pixels, and by how
+        /// much they may differ. In a JPEG a block with halved colour, and what
+        /// smoothing adds, ends within 18 pixels. Two pixels inside, what is
+        /// left of the surroundings was measured to be 31 at most.
+        const RAW: &[(f64, u8)] = &[(0.0, 0)];
+        const JPEG: &[(f64, u8)] = &[(18.0, 4), (2.0, 80)];
+        let (samples, components, depths) = if is_jpeg {
             let (samples, components) = jpeg_samples(stream)?;
-            (samples, components, JPEG_BLUR, JPEG_NOISE)
+            (samples, components, JPEG)
         } else {
-            (decode_stream(stream)?, self.components, 0.0, 0)
+            (decode_stream(stream)?, self.components, RAW)
         };
+        let (width, height) = (f64::from(self.width), f64::from(self.height));
+        // Row 0 of the samples is the top of the unit square.
+        let parts: Vec<Quad> = parts
+            .iter()
+            .map(|part| {
+                let points = part.points;
+                let points = points.map(|p| Point::new(p.x * width, (1.0 - p.y) * height));
+                Quad {
+                    points: Quad { points }.outline(),
+                }
+            })
+            .collect();
         let stride = packed_row_stride(self.width, components, self.bits);
         let pixel_bits = usize::from(components) * usize::from(self.bits);
-        let (width, height) = (f64::from(self.width), f64::from(self.height));
-        for part in parts {
-            // Row 0 of the samples is the top of the unit square.
-            let part = Quad {
-                points: part
-                    .points
-                    .map(|p| Point::new(p.x * width, (1.0 - p.y) * height)),
-            };
-            let part = Quad {
-                points: part.outline(),
-            };
-            let area = part.bounding_rect();
-            let range = |from: f64, to: f64, count: f64| {
-                (
-                    from.clamp(0.0, count) as u32,
-                    to.clamp(0.0, count).ceil() as u32,
-                )
-            };
-            let (left, right) = range(area.x, area.max_x(), width);
-            let (top, bottom) = range(area.y, area.max_y(), height);
-            let holds = |x: f64, y: f64| {
-                let center = Point::new(x, y);
-                has_part_inside(&part, center, center)
-            };
+        let pixel = |x: usize, y: usize| {
+            let start = y * stride * 8 + x * pixel_bits;
+            (0..pixel_bits.div_ceil(8)).map({
+                let samples = &samples;
+                move |byte| {
+                    let at = start + 8 * byte;
+                    let count = (pixel_bits - 8 * byte).min(8);
+                    let value = |index: usize| samples.get(index).copied().unwrap_or(0);
+                    let pair = u16::from_be_bytes([value(at / 8), value(at / 8 + 1)]);
+                    ((pair >> (16 - at % 8 - count)) & ((1 << count) - 1)) as u8
+                }
+            })
+        };
+        // One colour fills all the parts, so each pixel is looked at once,
+        // however many of them it is in.
+        for (depth, noise) in depths {
             let mut first: Option<Vec<u8>> = None;
-            for y in top..bottom {
-                for x in left..right {
-                    let (cx, cy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
-                    let is_inside = if blur == 0.0 {
-                        holds(cx, cy)
-                    } else {
-                        [-blur, blur]
-                            .iter()
-                            .all(|dx| [-blur, blur].iter().all(|dy| holds(cx + dx, cy + dy)))
-                    };
-                    if !is_inside {
-                        continue;
-                    }
-                    let start = y as usize * stride * 8 + x as usize * pixel_bits;
-                    let pixel = (0..pixel_bits.div_ceil(8)).map(|byte| {
-                        let at = start + 8 * byte;
-                        let count = (pixel_bits - 8 * byte).min(8);
-                        let value = |index: usize| samples.get(index).copied().unwrap_or(0);
-                        let pair = u16::from_be_bytes([value(at / 8), value(at / 8 + 1)]);
-                        ((pair >> (16 - at % 8 - count)) & ((1 << count) - 1)) as u8
-                    });
-                    match &first {
-                        None => first = Some(pixel.collect()),
-                        Some(first) => {
-                            if !pixel.zip(first).all(|(a, b)| a.abs_diff(*b) <= noise) {
-                                return Ok(false);
-                            }
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            for y in 0..self.height {
+                let middle = f64::from(y) + 0.5;
+                spans.clear();
+                spans.extend(parts.iter().filter_map(|part| {
+                    let (above, below) = (row(part, middle - depth)?, row(part, middle + depth)?);
+                    let left = above.0.max(below.0) + depth;
+                    let right = above.1.min(below.1) - depth;
+                    // The pixels with their middle in between.
+                    let from = ((left - 0.5).floor() + 1.0).clamp(0.0, width);
+                    let to = (right - 0.5).ceil().clamp(0.0, width);
+                    (from < to).then_some((from as usize, to as usize))
+                }));
+                spans.sort_unstable();
+                let mut done = 0;
+                for (from, to) in &spans {
+                    for x in done.max(*from)..*to {
+                        let first = first.get_or_insert_with(|| pixel(x, y as usize).collect());
+                        let pairs = pixel(x, y as usize).zip(first);
+                        if !pairs.into_iter().all(|(a, b)| a.abs_diff(*b) <= *noise) {
+                            return Ok(false);
                         }
                     }
+                    done = done.max(*to);
                 }
             }
         }
         Ok(true)
     }
+}
+
+/// Where the line at height `y` enters and leaves a convex quad with its
+/// corners in counter-clockwise order, or `None` when it only passes by.
+fn row(quad: &Quad, y: f64) -> Option<(f64, f64)> {
+    let (mut left, mut right) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (index, a) in quad.points.iter().enumerate() {
+        let b = quad.points[(index + 1) % 4];
+        // Inside is where `slope * x + rest` is more than 0.
+        let slope = a.y - b.y;
+        let rest = (b.x - a.x) * (y - a.y) - slope * a.x;
+        if slope > 0.0 {
+            left = left.max(-rest / slope);
+        } else if slope < 0.0 {
+            right = right.min(-rest / slope);
+        } else if rest <= 0.0 {
+            return None;
+        }
+    }
+    (left < right).then_some((left, right))
 }

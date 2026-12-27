@@ -4,10 +4,11 @@
 //! compared, and nothing in this file hands it on.
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use crate::other_text::{fold, text_string};
 use pdf_graphics::Point;
-use pdf_objects::{PdfDictionary, PdfFile, PdfValue};
+use pdf_objects::{PdfDictionary, PdfFile, PdfObject, PdfString, PdfValue, decode_stream};
 
 /// Shorter pieces say too little to be looked for.
 const LEAST_CHARACTERS: usize = 4;
@@ -17,8 +18,11 @@ const LEAST_CHARACTERS: usize = 4;
 /// piece of that length to compare.
 const LONGEST_RUN: usize = 200;
 
-/// ISO 32000-1 14.9.3 to 14.9.5.
-pub(crate) const REPLACEMENT_TEXT: [&str; 3] = ["ActualText", "Alt", "E"];
+/// What such a part can grow to with the end of its line.
+const LONGEST_PIECE: usize = 2 * LONGEST_RUN;
+
+/// ISO 32000-1 14.9.3 to 14.9.5, and `/Phoneme` of ISO 32000-2.
+pub(crate) const REPLACEMENT_TEXT: &[&str] = &["ActualText", "Alt", "E", "Phoneme"];
 
 /// Text put together from codes in the order they are shown, with a space where the pen left a gap.
 #[derive(Default)]
@@ -55,51 +59,75 @@ impl Prose {
 pub(crate) struct Needles {
     runs: BTreeSet<String>,
     longest: usize,
+    /// For each page that lost something, what it lost and what it still
+    /// shows. Another place can say only a part of a run.
+    pages: Vec<Rc<(WordIndex, WordIndex)>>,
 }
 
 impl Needles {
-    /// The runs of `removed` that `left`, what the same page still shows,
-    /// does not say. A string that says one of the others repeats something
-    /// that is to be seen.
-    pub(crate) fn new(removed: &Prose, left: &Prose) -> Self {
+    /// The runs of `removed`, the text the targets of a page took out
+    /// together, and of `by_target`, what each took by itself: a target for
+    /// the whole page must not hide the one word another one asks for.
+    ///
+    /// A run that `left`, what the same page still shows, says as well is no
+    /// needle. A string that says it repeats something that is to be seen.
+    pub(crate) fn new<'p>(
+        removed: &'p Prose,
+        by_target: impl IntoIterator<Item = &'p Prose>,
+        left: &Prose,
+    ) -> Self {
         let mut needles = Self::default();
-        let mut add = |run: &mut String| {
-            if run.chars().count() >= LEAST_CHARACTERS && run.len() <= 2 * LONGEST_RUN {
-                needles.longest = needles.longest.max(run.len());
-                needles.runs.insert(std::mem::take(run));
-            }
-            run.clear();
-        };
-        for line in removed.text.lines() {
-            let mut run = String::new();
-            for word in words(line) {
-                run.push_str(word);
-                if run.len() >= LONGEST_RUN {
-                    add(&mut run);
+        let left = WordIndex::new(&left.text);
+        for text in [removed].into_iter().chain(by_target) {
+            for line in text.text.lines() {
+                for run in pieces(line) {
+                    let is_long = run.chars().count() >= LEAST_CHARACTERS;
+                    if is_long && run.len() <= LONGEST_PIECE && !left.says(&run) {
+                        needles.longest = needles.longest.max(run.len());
+                        needles.runs.insert(run);
+                    }
                 }
             }
-            add(&mut run);
         }
-        let shown = needles.said_by(&left.text);
-        let runs = needles.runs.iter().filter(|run| !shown.contains(*run));
-        needles.runs = runs.cloned().collect();
+        let removed = WordIndex::new(&removed.text);
+        if !removed.starts.is_empty() {
+            needles.pages.push(Rc::new((removed, left)));
+        }
         needles
     }
 
     pub(crate) fn add(&mut self, other: &Self) {
         self.longest = self.longest.max(other.longest);
         self.runs.extend(other.runs.iter().cloned());
+        self.pages.extend(other.pages.iter().cloned());
+    }
+
+    /// The single words of what was removed, for whoever wants to know what
+    /// has one in common with it.
+    pub(crate) fn by_word(&self) -> Self {
+        let mut needles = Self::default();
+        for page in &self.pages {
+            for word in words(&page.0.text) {
+                if word.chars().count() >= LEAST_CHARACTERS && !page.1.says(word) {
+                    needles.longest = needles.longest.max(word.len());
+                    needles.runs.insert(word.to_string());
+                }
+            }
+        }
+        if !needles.runs.is_empty() {
+            needles.pages.clone_from(&self.pages);
+        }
+        needles
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.runs.is_empty()
+        self.pages.is_empty()
     }
 
-    /// The runs that `text`, in lower case, has as whole words, however it
-    /// spaces them.
-    fn said_by(&self, text: &str) -> BTreeSet<String> {
+    /// Whether `text`, in lower case, has one of the runs as whole words,
+    /// however it spaces them, or is itself a part of what was removed.
+    fn are_said_by(&self, text: &str) -> bool {
         let words: Vec<&str> = words(text).collect();
-        let mut said = BTreeSet::new();
         for start in 0..words.len() {
             let mut joined = String::new();
             for word in &words[start..] {
@@ -108,25 +136,44 @@ impl Needles {
                     break;
                 }
                 if self.runs.contains(&joined) {
-                    said.insert(joined.clone());
+                    return true;
                 }
             }
         }
-        said
+        // Of a long string the beginning will do.
+        let Some(piece) = pieces(text).next() else {
+            return false;
+        };
+        piece.chars().count() >= LEAST_CHARACTERS
+            && self
+                .pages
+                .iter()
+                .any(|page| page.0.says(&piece) && !page.1.says(&piece))
     }
 
+    fn are_in_string(&self, string: &PdfString) -> bool {
+        self.are_in_text(&text_string(string))
+    }
+
+    fn are_in_text(&self, text: &str) -> bool {
+        let mut folded = String::new();
+        text.chars().for_each(|c| fold(c, &mut folded));
+        self.are_said_by(&folded)
+    }
+
+    /// Whether a string, or one of an array of strings, says removed text.
     pub(crate) fn are_in(&self, file: &PdfFile, value: Option<&PdfValue>) -> bool {
         if self.is_empty() {
             return false;
         }
-        let Some(Ok(PdfValue::String(string))) = value.map(|value| file.resolve(value)) else {
-            return false;
-        };
-        let mut folded = String::new();
-        text_string(string)
-            .chars()
-            .for_each(|c| fold(c, &mut folded));
-        !self.said_by(&folded).is_empty()
+        match value.map(|value| file.resolve(value)) {
+            Some(Ok(PdfValue::String(string))) => self.are_in_string(string),
+            Some(Ok(PdfValue::Array(items))) => items.iter().any(|item| {
+                matches!(file.resolve(item), Ok(PdfValue::String(string))
+                    if self.are_in_string(string))
+            }),
+            _ => false,
+        }
     }
 
     pub(crate) fn are_in_list(&self, file: &PdfFile, list: &PdfDictionary) -> bool {
@@ -134,6 +181,174 @@ impl Needles {
             .iter()
             .any(|key| self.are_in(file, list.get(*key)))
     }
+
+    /// The comment of an annotation, plain and as rich text.
+    pub(crate) fn are_in_comment(&self, file: &PdfFile, annotation: &PdfDictionary) -> bool {
+        self.are_in(file, annotation.get("Contents"))
+            || self.are_in_long_text(file, annotation.get("RC"))
+    }
+
+    /// What a form field itself holds: its value, plain and as rich text,
+    /// and the one it goes back to (ISO 32000-1 12.7.3).
+    pub(crate) fn are_in_field(&self, file: &PdfFile, field: &PdfDictionary) -> bool {
+        ["V", "DV", "RV"].iter().any(|key| {
+            let value = field.get(*key);
+            self.are_in(file, value) || self.are_in_long_text(file, value)
+        })
+    }
+
+    /// The value of a field can be a stream, and rich text can be either.
+    fn are_in_long_text(&self, file: &PdfFile, value: Option<&PdfValue>) -> bool {
+        let Some(value) = value.filter(|_| !self.is_empty()) else {
+            return false;
+        };
+        let text = match value {
+            PdfValue::Reference(object_ref) => match file.objects.get(object_ref) {
+                Some(PdfObject::Stream(stream)) => decode_stream(stream).ok().map(PdfString),
+                Some(PdfObject::Value(PdfValue::String(text))) => Some(text.clone()),
+                _ => None,
+            },
+            PdfValue::String(text) => Some(text.clone()),
+            _ => None,
+        };
+        text.is_some_and(|text| {
+            let text = text_string(&text);
+            self.are_in_text(&text) || self.are_in_text(&without_tags(&text))
+        })
+    }
+
+    /// Whether an annotation or the field it shows says removed text, and
+    /// which of the two. What its appearance shows does not count.
+    pub(crate) fn are_in_annotation(
+        &self,
+        file: &PdfFile,
+        annotation: &PdfDictionary,
+    ) -> Option<&'static str> {
+        if self.are_in_comment(file, annotation) {
+            return Some("removed text is still in the comment of an annotation");
+        }
+        // A widget has the value itself or from a field above it.
+        let mut field = Some(annotation);
+        for _ in 0..32 {
+            let entries = field?;
+            if self.are_in_field(file, entries) {
+                return Some("removed text is still the value of a form field");
+            }
+            let parent = entries.get("Parent");
+            field = parent.and_then(|parent| file.resolve_dict(parent).ok());
+        }
+        None
+    }
+}
+
+/// XHTML without its tags. The end of a block separates words.
+fn without_tags(text: &str) -> String {
+    let mut plain = String::new();
+    for (index, part) in text.split('<').enumerate() {
+        let (tag, after) = match part.split_once('>') {
+            Some(split) if index > 0 => split,
+            _ => ("", part),
+        };
+        if ["/p", "/li", "/div", "br"]
+            .iter()
+            .any(|end| tag.starts_with(end))
+        {
+            plain.push(' ');
+        }
+        plain.push_str(after);
+    }
+    plain
+}
+
+/// The words of a text, to ask whether some of them in a row say something,
+/// however either side spaces it.
+struct WordIndex {
+    /// The words, with a space after each and a line break after each line.
+    text: String,
+    /// Where the words begin, sorted by what follows there.
+    starts: Vec<u32>,
+}
+
+impl WordIndex {
+    fn new(text: &str) -> Self {
+        let mut index = Self {
+            text: String::new(),
+            starts: Vec::new(),
+        };
+        for line in text.lines() {
+            for word in words(line) {
+                index.starts.extend(u32::try_from(index.text.len()));
+                index.text.push_str(word);
+                index.text.push(' ');
+            }
+            index.text.push('\n');
+        }
+        let mut starts = std::mem::take(&mut index.starts);
+        starts.sort_unstable_by(|a, b| {
+            let (a, b) = (index.at(*a), index.at(*b));
+            a.take(LONGEST_PIECE).cmp(b.take(LONGEST_PIECE))
+        });
+        index.starts = starts;
+        index
+    }
+
+    /// The rest of the line from there, without the spaces.
+    fn at(&self, start: u32) -> impl Iterator<Item = u8> + '_ {
+        let rest = self.text.as_bytes()[start as usize..].iter().copied();
+        rest.take_while(|byte| *byte != b'\n')
+            .filter(|byte| *byte != b' ')
+    }
+
+    /// Whether some whole words in a row make up `piece`, which has no
+    /// spaces. It never does when that has more than [`LONGEST_PIECE`] bytes.
+    fn says(&self, piece: &str) -> bool {
+        /// Only a file made for it has more words that begin alike.
+        const MOST_ALIKE: usize = 4096;
+        if piece.len() > LONGEST_PIECE {
+            return false;
+        }
+        let first = self.starts.partition_point(|start| {
+            self.at(*start).take(piece.len()).cmp(piece.bytes()) == std::cmp::Ordering::Less
+        });
+        let ends_with_a_word = |start: u32| {
+            let mut wanted = piece.bytes().peekable();
+            for byte in self.text.as_bytes()[start as usize..].iter() {
+                match wanted.peek() {
+                    None => return *byte == b' ',
+                    Some(next) if next == byte => _ = wanted.next(),
+                    Some(_) if *byte == b' ' => {}
+                    Some(_) => return false,
+                }
+            }
+            false
+        };
+        self.starts[first..]
+            .iter()
+            .take_while(|start| self.at(**start).take(piece.len()).eq(piece.bytes()))
+            .take(MOST_ALIKE)
+            .any(|start| ends_with_a_word(*start))
+    }
+}
+
+/// The words of a line without what separates them, in one piece, or in
+/// several when it is long. What is left at the end belongs to the last one:
+/// one word alone would be found everywhere.
+fn pieces(line: &str) -> impl Iterator<Item = String> + '_ {
+    let mut left: usize = words(line).map(str::len).sum();
+    let mut words = words(line).peekable();
+    std::iter::from_fn(move || {
+        let mut piece = String::new();
+        while let Some(word) = words.peek() {
+            let is_full = piece.len() >= LONGEST_RUN && left >= LONGEST_RUN / 2;
+            if is_full || (!piece.is_empty() && piece.len() + word.len() > LONGEST_PIECE) {
+                break;
+            }
+            piece.push_str(word);
+            left = left.saturating_sub(word.len());
+            words.next();
+        }
+        (!piece.is_empty()).then_some(piece)
+    })
 }
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
@@ -163,8 +378,8 @@ mod tests {
     }
 
     fn says(removed: &str, left: &str, text: &str) -> bool {
-        let needles = Needles::new(&prose(removed), &prose(left));
-        !needles.said_by(&text.to_lowercase()).is_empty()
+        let needles = Needles::new(&prose(removed), [], &prose(left));
+        needles.are_in_text(text)
     }
 
     #[test]
@@ -184,12 +399,66 @@ mod tests {
         assert!(says("Nora", "Dear Norah", "To Nora"));
     }
 
+    /// The other way round: the string says a part of what was removed.
+    #[test]
+    fn a_part_of_a_run_is_found_when_the_string_says_nothing_else() {
+        assert!(says("Pay Nora Quill now", "", "Nora"));
+        assert!(says("Pay Nora Quill now", "", "NORA-QUILL"));
+        assert!(says("P a y N o r a", "", "Nora"));
+        assert!(says("Pay Nora", "Dear Norah", "Nora"));
+        assert!(!says("Pay Nora", "Dear Nora", "Nora"));
+        assert!(!says("Pay Nora", "", "Call Nora"));
+        assert!(!says("Pay Nora", "", "Pay"));
+        assert!(!says("Pay Norah", "", "Nora"));
+        assert!(!says("Eleanora Quill", "", "Nora"));
+        assert!(!says("Pay\nNora", "", "ora"));
+        // Words that begin alike, the whole one last.
+        assert!(says("norab norac nora", "", "Nora"));
+    }
+
+    #[test]
+    fn a_target_is_not_hidden_by_a_larger_one() {
+        let (all, one) = (prose("Pay Nora now"), prose("Nora"));
+        let needles = Needles::new(&all, [&all, &one], &prose(""));
+        assert!(needles.are_in_text("Call Nora"));
+        assert!(!needles.are_in_text("Call me now"));
+    }
+
+    #[test]
+    fn a_word_in_common_is_found_by_the_words() {
+        let needles = Needles::new(&prose("Pay Nora Quill now"), [], &prose("Mr Quill"));
+        assert!(!needles.are_in_text("Call Nora"));
+        assert!(needles.by_word().are_in_text("Call Nora"));
+        assert!(!needles.by_word().are_in_text("Call Mr. Quill now"));
+    }
+
+    #[test]
+    fn letters_are_compared_without_their_accents() {
+        assert!(says("André", "", "Andre\u{301}"));
+        assert!(says("Andre\u{301}", "", "ANDRÉ"));
+        assert!(says("Łódź", "", "lodz"));
+    }
+
+    #[test]
+    fn the_end_of_a_long_line_is_no_needle_of_its_own() {
+        let line: String = "sentence ".repeat(25) + "page";
+        assert!(!says(&line, "", "The next page"));
+        assert!(says(&line, "", &line));
+    }
+
+    #[test]
+    fn rich_text_is_read_without_its_tags() {
+        assert_eq!(super::without_tags("<p>No<b>ra</b></p>1 > 0"), "Nora 1 > 0");
+    }
+
     #[test]
     fn a_long_line_is_found_and_costs_little() {
         let line: String = (0..20_000).map(|word| format!("w{word} ")).collect();
         let started = std::time::Instant::now();
         assert!(says(&line, "", &line));
         assert!(!says(&line, &line, &line));
+        let same = "a ".repeat(20_000);
+        assert!(!says(&same, "", "aaab"));
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 }

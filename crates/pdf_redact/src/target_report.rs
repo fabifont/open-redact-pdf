@@ -85,6 +85,10 @@ pub(crate) fn report_text(
             .last_glyph
             .is_none_or(|last| !is_same_code(&page.glyphs[last], &page.glyphs[*index]));
         reports[*plan_index].glyphs_removed += usize::from(is_new);
+        if line.last_glyph.is_some_and(|last| last + 1 < *index) {
+            line.taken.end_run();
+        }
+        add_to(&mut line.taken, &page.glyphs[*index]);
         line.last_glyph = Some(*index);
     }
 
@@ -132,10 +136,12 @@ pub(crate) fn report_text(
         line.text.push(glyph.text);
         line.pen = Some(end);
     }
+    let by_target = lines.iter().filter(|_| targets.len() > 1);
+    let needles = Needles::new(&gone, by_target.map(|line| &line.taken), &left);
     for (report, line) in reports.iter_mut().zip(lines) {
         report.removed_text.push_str(line.text.trim());
     }
-    Needles::new(&gone, &left)
+    needles
 }
 
 /// The text of one target while it is put together.
@@ -145,6 +151,8 @@ struct Line {
     last_glyph: Option<usize>,
     last_position: Option<usize>,
     pen: Option<Point>,
+    /// The same text in the order it is drawn, for the needles.
+    taken: Prose,
 }
 
 fn is_same_code(a: &Glyph, b: &Glyph) -> bool {

@@ -23,6 +23,11 @@ pub enum PdfError {
         /// `None` when it is not about one page.
         page_index: Option<usize>,
         reason: &'static str,
+        /// Where on the page the annotation is that the failure is about:
+        /// the left, lower, right and upper edge in page space, rounded
+        /// outward. When its text repeats what was removed, a target there makes
+        /// the plan complete.
+        area: Option<[i32; 4]>,
     },
 }
 
@@ -41,12 +46,19 @@ impl Display for PdfError {
                 check,
                 page_index,
                 reason,
+                area,
             } => {
                 write!(f, "verification failed ({check}): ")?;
                 if let Some(page_index) = page_index {
                     write!(f, "page {page_index}: ")?;
                 }
-                f.write_str(reason)
+                f.write_str(reason)?;
+                match area {
+                    Some([left, lower, right, upper]) => {
+                        write!(f, " (from {left}, {lower} to {right}, {upper})")
+                    }
+                    None => Ok(()),
+                }
             }
             PdfError::InvalidPassword => write!(
                 f,

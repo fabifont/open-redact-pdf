@@ -117,15 +117,33 @@ fn distance(a: Point, b: Point) -> f64 {
     (a.x - b.x).hypot(a.y - b.y)
 }
 
-/// Lower case, with the Latin ligatures spelled out.
+/// Lower case, with the Latin ligatures spelled out and without the accents
+/// of the Latin alphabets of Europe: a letter with an accent can also be
+/// written as the letter and a combining mark.
 pub(crate) fn fold(character: char, out: &mut String) {
+    /// What the letters from U+00E0 to U+017F are without their accents.
+    /// A point stands for one that is a letter of its own.
+    const PLAIN: &[u8; 160] = b"aaaaaa.ceeeeiiii.nooooo.ouuuuy.y\
+        aaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiii..jjkk.\
+        llllllllllnnnnnn...oooooo..rrrrrrssssssssttttttuuuuuuuuuuuu\
+        wwyyyzzzzzzs";
     match character {
+        '\u{300}'..='\u{36F}' => {}
         '\u{FB00}' => out.push_str("ff"),
         '\u{FB01}' => out.push_str("fi"),
         '\u{FB02}' => out.push_str("fl"),
         '\u{FB03}' => out.push_str("ffi"),
         '\u{FB04}' => out.push_str("ffl"),
-        _ => out.extend(character.to_lowercase()),
+        _ => {
+            for lower in character.to_lowercase() {
+                let at = u32::from(lower).wrapping_sub(0xE0) as usize;
+                match PLAIN.get(at) {
+                    Some(plain) if *plain != b'.' => out.push(char::from(*plain)),
+                    _ if ('\u{300}'..='\u{36F}').contains(&lower) => {}
+                    _ => out.push(lower),
+                }
+            }
+        }
     }
 }
 

@@ -3,40 +3,44 @@
 
 use std::collections::BTreeSet;
 
+use super::{TouchedPage, annotation, rounded};
 use crate::needles::{Needles, REPLACEMENT_TEXT};
 use crate::objects::catalog_ref;
+use pdf_graphics::Rect;
 use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfValue};
 
-/// The first place of a touched page that still says removed text. `pages`
-/// has the needles of each by the page's object.
+/// The first place of a touched page that still says removed text: the index
+/// of the page, what it is, and where when it is an annotation. What only has
+/// a word in common with it goes to `warnings`.
 pub(super) fn on_pages(
     file: &PdfFile,
-    pages: &[(ObjectRef, Needles)],
-) -> Option<(ObjectRef, &'static str)> {
-    for (page_ref, needles) in pages.iter().filter(|(_, needles)| !needles.is_empty()) {
-        let annotations = file.get_dictionary(*page_ref).ok();
-        let annotations = annotations.and_then(|page| file.resolve(page.get("Annots")?).ok());
-        for annotation in annotations.and_then(PdfValue::as_array).unwrap_or(&[]) {
-            let Ok(annotation) = file.resolve_dict(annotation) else {
-                continue;
+    pages: &[TouchedPage<'_>],
+    warnings: &mut Vec<String>,
+) -> Option<(usize, &'static str, Option<Rect>)> {
+    for touched in pages.iter().filter(|page| !page.needles.is_empty()) {
+        let (mut in_common, mut first) = (0, None);
+        for annotation in annotation::of_page(file, touched.page) {
+            let area = || {
+                let places = annotation::places(file, touched.page, annotation)?;
+                Some(places[1].bounding_rect())
             };
-            if needles.are_in(file, annotation.get("Contents")) {
-                return Some((
-                    *page_ref,
-                    "removed text is still in the comment of an annotation",
-                ));
+            if let Some(reason) = touched.needles.are_in_annotation(file, annotation) {
+                return Some((touched.index, reason, area()));
             }
-            // A widget has the value itself or from a field above it.
-            let mut field = Some(annotation);
-            for _ in 0..32 {
-                let Some(entries) = field else { break };
-                if needles.are_in(file, entries.get("V")) {
-                    return Some((*page_ref, "removed text is still the value of a form field"));
-                }
-                field = entries
-                    .get("Parent")
-                    .and_then(|parent| file.resolve_dict(parent).ok());
+            if touched.words.are_in_annotation(file, annotation).is_some() {
+                in_common += 1;
+                first = first.or_else(|| area().map(rounded));
             }
+        }
+        if in_common > 0 {
+            let place = first.map_or(String::new(), |[left, lower, right, upper]| {
+                format!(", the first from {left}, {lower} to {right}, {upper}")
+            });
+            warnings.push(format!(
+                "page {}: {in_common} comment(s) or form field(s) have a word in common with the \
+                 removed text{place}",
+                touched.index
+            ));
         }
     }
     for object in file.objects.values() {
@@ -52,13 +56,28 @@ pub(super) fn on_pages(
         let Some(page_ref) = page_of(file, element) else {
             continue;
         };
-        let mut needles = pages.iter().filter(|(page, _)| *page == page_ref);
-        if needles.any(|(_, needles)| needles.are_in_list(file, element)) {
+        let mut here = pages.iter().filter(|page| page.page.page_ref == page_ref);
+        if let Some(page) = here.find(|page| page.needles.are_in_list(file, element)) {
             let reason = "removed text is still in the replacement text of a structure element";
-            return Some((page_ref, reason));
+            return Some((page.index, reason, None));
+        }
+        let mut here = pages.iter().filter(|page| page.page.page_ref == page_ref);
+        if let Some(page) = here.find(|page| page.words.are_in_list(file, element)) {
+            let warning = description_warning(page.index);
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
         }
     }
     None
+}
+
+/// For replacement text of other content on a page.
+pub(super) fn description_warning(page_index: usize) -> String {
+    format!(
+        "page {page_index}: the description of other content has a word in common with the \
+         removed text"
+    )
 }
 
 /// The page a structure element belongs to, by its own word or that of an
@@ -81,16 +100,22 @@ pub(super) fn anywhere(file: &PdfFile, needles: &Needles) -> Vec<&'static str> {
         return kinds;
     }
     let mut look = |entries: &PdfDictionary| {
-        for (kind, keys) in [
-            ("replacement text", &REPLACEMENT_TEXT[..]),
-            ("comments of annotations", &["Contents"]),
-            ("values of form fields", &["V"]),
-        ] {
-            let mut keys = keys.iter();
-            if !kinds.contains(&kind) && keys.any(|key| needles.are_in(file, entries.get(*key))) {
+        let mut look_for = |kind: &'static str, is_there: &dyn Fn() -> bool| {
+            if !kinds.contains(&kind) && is_there() {
                 kinds.push(kind);
             }
-        }
+        };
+        look_for("replacement text", &|| needles.are_in_list(file, entries));
+        look_for("comments of annotations", &|| {
+            needles.are_in_comment(file, entries)
+        });
+        // The keys of a field are names of other things elsewhere.
+        let is_field = ["FT", "T", "Parent"]
+            .iter()
+            .any(|key| entries.contains_key(*key));
+        look_for("values of form fields", &|| {
+            is_field && needles.are_in_field(file, entries)
+        });
     };
     fn each(value: &PdfValue, look: &mut dyn FnMut(&PdfDictionary)) {
         match value {

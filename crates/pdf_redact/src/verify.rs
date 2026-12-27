@@ -4,13 +4,15 @@
 //! rewrite itself would not notice:
 //!
 //! 1. *ledger*: are the codes a page shows those it showed before, without
-//!    exactly the removed ones? No geometry is involved.
+//!    exactly the removed ones? No geometry is involved. And are the paths and
+//!    images beside the targets all there, where they were?
 //! 2. *stillness*: is every code that stays where it was?
-//! 3. *emptiness*: does a code, an edge of a path or an image that stays
-//!    reach into a target?
+//! 3. *emptiness*: does a code, an edge of a path, an image or an annotation
+//!    that stays reach into a target?
 //! 4. *mark*: is the mark painted on every target, and last?
 //! 5. *references*: does a reference lead nowhere that led somewhere?
-//! 6. *residue*: does the document say removed text in another place?
+//! 6. *residue*: does the document say removed text in another place, or
+//!    does the file still hold what was replaced?
 //!
 //! The page before and after goes through a state walker of its own
 //! (`walk.rs`). What it cannot find is a wrong advance width: the font says
@@ -19,10 +21,12 @@
 //! No message has any content in it. The type of
 //! `PdfError::VerificationFailed` sees to that.
 
+mod annotation;
 mod paint;
 mod residue;
 mod walk;
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use crate::needles::{Needles, Prose};
@@ -31,8 +35,8 @@ use crate::overlay_label::encode_overlay_label;
 use crate::redact::{ApplyReport, group_targets};
 use crate::removed::{PageRemovals, RemovedContent};
 use crate::text_ops::GlyphRemovalMap;
-use paint::{is_masked, is_reached, path_meets, smaller, targets_near};
-use pdf_graphics::{Matrix, Point, Quad};
+use paint::{Drawn, is_masked, is_reached, path_meets, smaller, targets_near};
+use pdf_graphics::{Matrix, Point, Quad, Rect};
 use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
 use pdf_targets::{
     NormalizedPageTarget, NormalizedRedactionPlan, RedactionMode, targets_select_glyph,
@@ -74,9 +78,11 @@ pub(crate) fn verify_output(
     } else {
         BTreeSet::new()
     };
+    // First, because whatever draws a lost object draws nothing.
+    check_objects(before.file, after)?;
     let nothing = PageRemovals::default();
     let page_targets = group_targets(plan);
-    let mut needles = Vec::new();
+    let mut touched = Vec::new();
     let mut all_needles = Needles::default();
     for (index, (old, new)) in before.pages.iter().zip(after.pages).enumerate() {
         let targets = page_targets.get(&index).map_or(&[][..], Vec::as_slice);
@@ -90,8 +96,8 @@ pub(crate) fn verify_output(
             removed: removed.get(&index).unwrap_or(&nothing),
             hidden: &hidden,
         };
-        let old = PageView::new(before.file, old)?;
-        let expected = match check.expected(&old) {
+        let view = PageView::new(before.file, old)?;
+        let expected = match check.expected(&view) {
             // Nothing says that a page without a target can be read.
             Err(_) if targets.is_empty() => {
                 report.warnings.push(format!(
@@ -102,18 +108,29 @@ pub(crate) fn verify_output(
             }
             expected => expected?,
         };
-        check.compare(after.file, new, &expected)?;
+        let words = expected.needles.by_word();
+        if check.compare(after.file, new, &expected, &words)? {
+            report.warnings.push(residue::description_warning(index));
+        }
+        if plan.remove_intersecting_annotations {
+            if let Some((reason, area)) = annotation::left_under(after.file, new, targets) {
+                return Err(at(area, failure(Some(index), EMPTINESS, reason)));
+            }
+        }
         all_needles.add(&expected.needles);
-        needles.push((new.page_ref, expected.needles));
+        touched.push(TouchedPage {
+            index,
+            page: new,
+            needles: expected.needles,
+            words,
+        });
+        if !targets.is_empty() {
+            check_originals(after.file, old, &check, &expected.images, report)?;
+        }
     }
-    check_references(before.file, after)?;
-
-    if let Some((page_ref, reason)) = residue::on_pages(after.file, &needles) {
-        let index = after
-            .pages
-            .iter()
-            .position(|page| page.page_ref == page_ref);
-        return Err(failure(index, RESIDUE, reason));
+    let left = residue::on_pages(after.file, &touched, &mut report.warnings);
+    if let Some((index, reason, area)) = left {
+        return Err(at(area, failure(Some(index), RESIDUE, reason)));
     }
     // `clean_navigation` has already said so about these two.
     let is_known = |kind: &str| {
@@ -141,7 +158,34 @@ fn failure(page_index: Option<usize>, check: &'static str, reason: &'static str)
         check,
         page_index,
         reason,
+        area: None,
     }
+}
+
+/// The failure with the place of the annotation it is about.
+fn at(place: Option<Rect>, mut failure: PdfError) -> PdfError {
+    if let (PdfError::VerificationFailed { area, .. }, Some(place)) = (&mut failure, place) {
+        *area = Some(rounded(place));
+    }
+    failure
+}
+
+fn rounded(place: Rect) -> [i32; 4] {
+    [
+        place.x.floor() as i32,
+        place.y.floor() as i32,
+        place.max_x().ceil() as i32,
+        place.max_y().ceil() as i32,
+    ]
+}
+
+/// A page that was changed, with the text it lost.
+struct TouchedPage<'a> {
+    index: usize,
+    page: &'a PageInfo,
+    needles: Needles,
+    /// The same by single words.
+    words: Needles,
 }
 
 /// Whether the resources of a page name one of the hidden layers.
@@ -153,33 +197,47 @@ fn names_a_layer(file: &PdfFile, page: &PageInfo, hidden: &BTreeSet<ObjectRef>) 
     })
 }
 
-/// Nothing may lead nowhere that led somewhere before.
-fn check_references(before: &PdfFile, after: Document<'_>) -> PdfResult<()> {
+/// Nothing may lead nowhere that led somewhere before, and nothing may be in
+/// the file that the document does not lead to: the writer writes every
+/// object, and an original nobody refers to can still be read there.
+fn check_objects(before: &PdfFile, after: Document<'_>) -> PdfResult<()> {
     let is_lost = |object_ref: &ObjectRef| {
         !after.file.objects.contains_key(object_ref) && before.objects.contains_key(object_ref)
     };
-    fn holds_lost(value: &PdfValue, is_lost: &dyn Fn(&ObjectRef) -> bool) -> bool {
+    fn each_reference(value: &PdfValue, found: &mut Vec<ObjectRef>) {
         match value {
-            PdfValue::Reference(object_ref) => is_lost(object_ref),
-            PdfValue::Array(items) => items.iter().any(|item| holds_lost(item, is_lost)),
+            PdfValue::Reference(object_ref) => found.push(*object_ref),
+            PdfValue::Array(items) => items.iter().for_each(|item| each_reference(item, found)),
             PdfValue::Dictionary(entries) => {
-                entries.values().any(|entry| holds_lost(entry, is_lost))
+                entries
+                    .values()
+                    .for_each(|entry| each_reference(entry, found));
             }
-            _ => false,
+            _ => {}
         }
     }
-    let mut entries = after.file.trailer.values();
-    let in_file = entries.any(|entry| holds_lost(entry, &is_lost))
-        || after.file.objects.values().any(|object| match object {
-            PdfObject::Value(value) => holds_lost(value, &is_lost),
-            PdfObject::Stream(stream) => {
-                let mut entries = stream.dict.values();
-                entries.any(|entry| holds_lost(entry, &is_lost))
+    let mut queue = Vec::new();
+    for entry in after.file.trailer.values() {
+        each_reference(entry, &mut queue);
+    }
+    let mut used = BTreeSet::new();
+    while let Some(object_ref) = queue.pop() {
+        if !used.insert(object_ref) {
+            continue;
+        }
+        match after.file.objects.get(&object_ref) {
+            Some(PdfObject::Value(value)) => each_reference(value, &mut queue),
+            Some(PdfObject::Stream(stream)) => {
+                for entry in stream.dict.values() {
+                    each_reference(entry, &mut queue);
+                }
             }
-        });
-    if in_file {
-        let reason = "the document still refers to an object that was taken out of it";
-        return Err(failure(None, REFERENCES, reason));
+            None if is_lost(&object_ref) => {
+                let reason = "the document still refers to an object that was taken out of it";
+                return Err(failure(None, REFERENCES, reason));
+            }
+            None => {}
+        }
     }
     for (index, page) in after.pages.iter().enumerate() {
         let mut parts = [page.page_ref].into_iter().chain(
@@ -192,6 +250,56 @@ fn check_references(before: &PdfFile, after: Document<'_>) -> PdfResult<()> {
             let reason = "the page lost an object that it is made of";
             return Err(failure(Some(index), REFERENCES, reason));
         }
+        if !used.contains(&page.page_ref) && before.objects.contains_key(&page.page_ref) {
+            let reason = "the page is not in the document any more";
+            return Err(failure(Some(index), REFERENCES, reason));
+        }
+    }
+    let mut objects = after.file.objects.keys();
+    if objects.any(|object_ref| !used.contains(object_ref)) {
+        let reason = "something the document does not use is still in the file";
+        return Err(failure(None, RESIDUE, reason));
+    }
+    Ok(())
+}
+
+/// The page may not keep a picture or a private copy of how it was.
+///
+/// What it was drawn with before, its content, the Forms with removed
+/// text and the images under a target, can only stay for another place that
+/// draws it, and then the report says so.
+fn check_originals(
+    file: &PdfFile,
+    old: &PageInfo,
+    check: &PageCheck<'_>,
+    images: &BTreeSet<ObjectRef>,
+    report: &ApplyReport,
+) -> PdfResult<()> {
+    let page = file.get_dictionary(old.page_ref)?;
+    if page.contains_key("Thumb") || page.contains_key("PieceInfo") {
+        let reason = "the page still has its thumbnail or private data";
+        return check.fail(RESIDUE, reason);
+    }
+    let stays_untold = |object_ref: &ObjectRef, told: &str| {
+        file.objects.contains_key(object_ref)
+            && !report.warnings.iter().any(|warning| warning.contains(told))
+    };
+    let mut forms = check.removed.forms.iter().map(|form| &form.original_ref);
+    if old
+        .content_refs
+        .iter()
+        .any(|content| stays_untold(content, "original content of a redacted page"))
+        || forms.any(|form| {
+            stays_untold(form, "original Form object") && stays_untold(form, "nested Form original")
+        })
+        || images
+            .iter()
+            .any(|image| stays_untold(image, "original image object"))
+    {
+        return check.fail(
+            RESIDUE,
+            "the original of redacted content is still in the file",
+        );
     }
     Ok(())
 }
@@ -244,6 +352,10 @@ fn add_to(prose: &mut Prose, text: &Text<'_>) {
 /// What a page has to show after the apply.
 struct Expected {
     codes: Vec<Seen>,
+    /// The paths and images that no target comes near.
+    drawn: Vec<Drawn>,
+    /// The images under targets, as the document had them.
+    images: BTreeSet<ObjectRef>,
     needles: Needles,
 }
 
@@ -267,6 +379,15 @@ impl PageCheck<'_> {
         let strips = self.plan.mode == RedactionMode::Strip;
         let mut codes = Vec::new();
         let (mut gone, mut left) = (Prose::default(), Prose::default());
+        // What each target took by itself, with the code it took last.
+        let mut by_target: Vec<(Prose, usize)> = Vec::new();
+        if self.targets.len() > 1 {
+            by_target.resize_with(self.targets.len(), Default::default);
+        }
+        let quads = self.targets.iter().flat_map(|target| &target.quads);
+        let targets: Vec<Quad> = quads.map(smaller).collect();
+        let (mut drawn, mut images) = (Vec::new(), BTreeSet::new());
+        let mut shown = 0;
         let mut found = 0;
         // Strip mode closes the gaps, which the second walk does as well. A
         // target means what was under it before that.
@@ -275,9 +396,24 @@ impl PageCheck<'_> {
                 break;
             }
             codes.clear();
-            page.walk(self.hidden, false, &mut |event| {
-                let Event::Text(text) = event else {
-                    return Ok(true);
+            let wants_paint = !closes_gaps && !targets.is_empty();
+            page.walk(self.hidden, wants_paint, &mut |event| {
+                let text = match event {
+                    Event::Text(text) => text,
+                    Event::Path(path) => {
+                        drawn.extend(Drawn::path(&path).filter(|path| path.is_far(&targets)));
+                        return Ok(true);
+                    }
+                    Event::Image(image) => {
+                        let place = Drawn::image(image.to_page);
+                        if place.is_far(&targets) {
+                            drawn.push(place);
+                        } else if image.is_under(&targets).next().is_some() {
+                            images.extend(image.object);
+                        }
+                        return Ok(true);
+                    }
+                    Event::List(_) => return Ok(true),
                 };
                 let is_removed = ledger.holds(&text);
                 if !closes_gaps {
@@ -287,8 +423,11 @@ impl PageCheck<'_> {
                         }
                         found += 1;
                         add_to(&mut gone, &text);
+                        shown += 1;
+                        self.add_by_target(&mut by_target, &text, shown);
                     } else {
                         gone.end_run();
+                        shown += 1;
                         add_to(&mut left, &text);
                         if self.is_selected(&text, 0.998, self.plan.min_glyph_overlap) {
                             return self.fail(EMPTINESS, "text under a target was left");
@@ -304,53 +443,50 @@ impl PageCheck<'_> {
         if found != ledger.count() {
             return self.fail(LEDGER, "text was removed that the page does not show");
         }
+        let by_target = by_target.iter().map(|(text, _)| text);
         Ok(Expected {
             codes,
-            needles: Needles::new(&gone, &left),
+            drawn,
+            images,
+            needles: Needles::new(&gone, by_target, &left),
         })
     }
 
-    /// Whether the targets select the code when the area in which they find it
-    /// is taken `scale` times as large. A little less or more than 1 keeps
-    /// rounding out of the answer.
-    fn is_selected(&self, text: &Text<'_>, scale: f64, min_glyph_overlap: f64) -> bool {
-        let [left, bottom, right, top] = text.code.selection;
-        let corners = [(left, bottom), (right, bottom), (right, top), (left, top)];
-        let selected = |frame: Matrix, ink_fills: bool| {
-            let mut area = Quad {
-                points: corners.map(|(x, y)| frame.transform_point(Point::new(x, y))),
-            };
-            let mut bounds = area.bounding_rect();
-            if bounds.width < LEAST_EXTENT || bounds.height < LEAST_EXTENT {
-                let more = |extent: f64| (LEAST_EXTENT - extent).max(0.0);
-                let (wider, higher) = (more(bounds.width), more(bounds.height));
-                bounds.x -= wider / 2.0;
-                bounds.y -= higher / 2.0;
-                bounds.width += wider;
-                bounds.height += higher;
-                area = bounds.to_quad();
+    /// Gives a removed code, the `shown`th on the page, to each target that
+    /// selects it, or to all that touch it when none does so alone.
+    fn add_by_target(&self, texts: &mut [(Prose, usize)], text: &Text<'_>, shown: usize) {
+        for least in [self.plan.min_glyph_overlap, 0.0] {
+            let mut is_given = false;
+            for (target, (taken, last)) in self.targets.iter().zip(&mut *texts) {
+                if is_selected(&[*target], text, 1.0, least) {
+                    if *last + 1 < shown {
+                        taken.end_run();
+                    }
+                    add_to(taken, text);
+                    *last = shown;
+                    is_given = true;
+                }
             }
-            let middle = Point::new(
-                area.points.iter().map(|p| p.x).sum::<f64>() / 4.0,
-                area.points.iter().map(|p| p.y).sum::<f64>() / 4.0,
-            );
-            let resize = |p: Point| {
-                Point::new(
-                    middle.x + (p.x - middle.x) * scale,
-                    middle.y + (p.y - middle.y) * scale,
-                )
-            };
-            let area = Quad {
-                points: area.points.map(resize),
-            };
-            targets_select_glyph(self.targets, &area, ink_fills, min_glyph_overlap)
-        };
-        selected(text.frame, text.code.ink_fills_selection)
-            || text.other_frame.is_some_and(|frame| selected(frame, false))
+            if is_given {
+                break;
+            }
+        }
     }
 
-    /// Walks the page as it is now.
-    fn compare(&self, file: &PdfFile, page: &PageInfo, expected: &Expected) -> PdfResult<()> {
+    fn is_selected(&self, text: &Text<'_>, scale: f64, min_glyph_overlap: f64) -> bool {
+        is_selected(self.targets, text, scale, min_glyph_overlap)
+    }
+
+    /// Walks the page as it is now. Says whether the replacement text of a
+    /// mark has one of `words`.
+    fn compare(
+        &self,
+        file: &PdfFile,
+        page: &PageInfo,
+        expected: &Expected,
+        words: &Needles,
+    ) -> PdfResult<bool> {
+        let mut has_word = false;
         let unreadable = |_| {
             let reason = "the page can no longer be read";
             failure(Some(self.page_index), LEDGER, reason)
@@ -360,6 +496,7 @@ impl PageCheck<'_> {
         let targets: Vec<Quad> = quads.map(smaller).collect();
         let mut marks = Marks::of(self.targets, self.plan)?;
         let mut codes = expected.codes.iter();
+        let mut drawn = expected.drawn.iter().peekable();
         // The copies that are drawn under targets, with what each target covers
         // on their unit square.
         let mut images: Vec<(ObjectRef, Quad)> = Vec::new();
@@ -383,6 +520,9 @@ impl PageCheck<'_> {
                     None => self.fail(LEDGER, "the page shows text it did not show"),
                 },
                 Event::Path(path) => {
+                    // The pieces of a path that was cut come in between.
+                    let place = Drawn::path(&path);
+                    drawn.next_if(|next| place.is_some_and(|place| place.is_same(next)));
                     let meets =
                         |target: &Quad| is_reached(target, path.scene) && path_meets(&path, target);
                     let mark = marks.take_quad(&path);
@@ -399,14 +539,9 @@ impl PageCheck<'_> {
                     }
                 }
                 Event::Image(image) => {
-                    let unit = Quad {
-                        points: [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-                            .map(|(x, y)| image.to_page.transform_point(Point::new(x, y))),
-                    };
-                    let met = |target: &&Quad| {
-                        target.intersects_quad(&unit) && is_reached(target, image.scene)
-                    };
-                    let met: Vec<&Quad> = targets.iter().filter(met).collect();
+                    let place = Drawn::image(image.to_page);
+                    drawn.next_if(|next| place.is_same(next));
+                    let met: Vec<&Quad> = image.is_under(&targets).collect();
                     if marks.are_begun() {
                         self.fail(MARK, "the page is painted over the mark")
                     } else if met.is_empty() {
@@ -416,10 +551,11 @@ impl PageCheck<'_> {
                         let copy = image.object.filter(|_| !image.scene.in_form);
                         match (copy, image.to_page.inverse()) {
                             (Some(copy), Some(inverse)) if self.is_new(copy) => {
-                                // Each copy with its parts together.
-                                let at = images.partition_point(|(image, _)| *image < copy);
                                 for quad in met {
-                                    images.insert(at, (copy, quad.transform(inverse)));
+                                    let part = (copy, quad.transform(inverse));
+                                    if images.last() != Some(&part) {
+                                        images.push(part);
+                                    }
                                 }
                                 Ok(())
                             }
@@ -432,6 +568,7 @@ impl PageCheck<'_> {
                         let reason = "removed text is still in the replacement text of a mark";
                         self.fail(RESIDUE, reason)
                     } else {
+                        has_word = has_word || words.are_in_list(file, list);
                         Ok(())
                     }
                 }
@@ -447,6 +584,10 @@ impl PageCheck<'_> {
         if codes.next().is_some() {
             return self.fail(LEDGER, "text that was to stay is gone");
         }
+        if drawn.next().is_some() {
+            let reason = "a path or an image that no target touches is gone or moved";
+            return self.fail(LEDGER, reason);
+        }
         if !marks.are_complete() {
             return self.fail(MARK, "the mark is not painted on every target");
         }
@@ -454,12 +595,22 @@ impl PageCheck<'_> {
             let reason = "a Q without a q can move the mark in some viewers";
             return self.fail(MARK, reason);
         }
+        // Each copy with its parts together, and each part once.
+        let corners = |(_, part): &(ObjectRef, Quad)| part.points.map(|p| [p.x, p.y]);
+        images.sort_unstable_by(|a, b| {
+            let (first, second) = (corners(a), corners(b));
+            let pairs = first.as_flattened().iter().zip(second.as_flattened());
+            let by_place = pairs.map(|(a, b)| a.total_cmp(b));
+            let by_place = by_place.fold(Ordering::Equal, Ordering::then);
+            a.0.cmp(&b.0).then(by_place)
+        });
+        images.dedup();
         for draws in images.chunk_by(|a, b| a.0 == b.0) {
             if !is_masked(file, view.resources(), draws).map_err(unreadable)? {
                 return self.fail(EMPTINESS, "an image is not masked under a target");
             }
         }
-        Ok(())
+        Ok(has_word)
     }
 
     /// Whether the apply made this object. The numbers go on where those of
@@ -467,6 +618,50 @@ impl PageCheck<'_> {
     fn is_new(&self, object_ref: ObjectRef) -> bool {
         object_ref.object_number > self.removed.forms.last_object_before
     }
+}
+
+/// Whether the targets select the code when the area in which they find it is
+/// taken `scale` times as large. A little less or more than 1 keeps rounding
+/// out of the answer.
+fn is_selected(
+    targets: &[&NormalizedPageTarget],
+    text: &Text<'_>,
+    scale: f64,
+    min_glyph_overlap: f64,
+) -> bool {
+    let [left, bottom, right, top] = text.code.selection;
+    let corners = [(left, bottom), (right, bottom), (right, top), (left, top)];
+    let selected = |frame: Matrix, ink_fills: bool| {
+        let mut area = Quad {
+            points: corners.map(|(x, y)| frame.transform_point(Point::new(x, y))),
+        };
+        let mut bounds = area.bounding_rect();
+        if bounds.width < LEAST_EXTENT || bounds.height < LEAST_EXTENT {
+            let more = |extent: f64| (LEAST_EXTENT - extent).max(0.0);
+            let (wider, higher) = (more(bounds.width), more(bounds.height));
+            bounds.x -= wider / 2.0;
+            bounds.y -= higher / 2.0;
+            bounds.width += wider;
+            bounds.height += higher;
+            area = bounds.to_quad();
+        }
+        let middle = Point::new(
+            area.points.iter().map(|p| p.x).sum::<f64>() / 4.0,
+            area.points.iter().map(|p| p.y).sum::<f64>() / 4.0,
+        );
+        let resize = |p: Point| {
+            Point::new(
+                middle.x + (p.x - middle.x) * scale,
+                middle.y + (p.y - middle.y) * scale,
+            )
+        };
+        let area = Quad {
+            points: area.points.map(resize),
+        };
+        targets_select_glyph(targets, &area, ink_fills, min_glyph_overlap)
+    };
+    selected(text.frame, text.code.ink_fills_selection)
+        || text.other_frame.is_some_and(|frame| selected(frame, false))
 }
 
 /// The codes the apply says it removed from one page, by the content stream

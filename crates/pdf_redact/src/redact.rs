@@ -343,19 +343,24 @@ fn rewrite_document(
         // stale snapshot can restore the original unmasked Image XObject.
         page = pages[page_index].clone();
 
-        let annotation_removed = if plan.remove_intersecting_annotations {
-            remove_annotations(
+        if plan.remove_intersecting_annotations {
+            let (count, took_hidden) = remove_annotations(
                 file,
                 &page,
                 &targets,
                 page_transform,
+                &page_removals.needles,
                 &mut displaced,
                 &mut report.targets,
-            )?
-        } else {
-            0
-        };
-        report.annotations_removed += annotation_removed;
+            )?;
+            report.annotations_removed += count;
+            if took_hidden {
+                report.warnings.push(format!(
+                    "page {page_index}: an annotation that no viewer shows said removed text \
+                     and was removed"
+                ));
+            }
+        }
 
         let content_bytes = compose_page_content(
             file,
@@ -379,6 +384,7 @@ fn rewrite_document(
             file,
             &mut pages[page_index],
             &parsed.operations,
+            &targets,
             &page_removals,
         )?;
         removed.insert(page_index, page_removals);

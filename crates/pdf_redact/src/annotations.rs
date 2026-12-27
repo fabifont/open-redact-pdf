@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::needles::Needles;
 use crate::objects::{DictLocation, Displaced, catalog_ref, dict_at_mut};
 use crate::redact::TargetReport;
 use crate::target_report::credit;
@@ -18,6 +19,11 @@ const NO_ROTATE: i64 = 1 << 4;
 /// attachment. A popup goes with the annotation whose text it shows, and an
 /// annotation with its popup when that one is open under a target.
 ///
+/// So does an annotation that no viewer shows, when it or its form field says
+/// something of `needles`: nobody could know where to put a target for it.
+///
+/// Returns how many went, and whether one of them is such a hidden one.
+///
 /// The objects are only named in `displaced`: another page can list the same
 /// annotation, and a form field or a structure element can hold on to it.
 pub(crate) fn remove_annotations(
@@ -25,9 +31,10 @@ pub(crate) fn remove_annotations(
     page: &PageInfo,
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
+    needles: &Needles,
     displaced: &mut Displaced,
     reports: &mut [TargetReport],
-) -> PdfResult<usize> {
+) -> PdfResult<(usize, bool)> {
     let mut removed: BTreeSet<ObjectRef> = BTreeSet::new();
     // The targets that touch each of them.
     let mut touched: BTreeMap<ObjectRef, BTreeSet<usize>> = BTreeMap::new();
@@ -35,6 +42,7 @@ pub(crate) fn remove_annotations(
     let mut popups: BTreeSet<ObjectRef> = BTreeSet::new();
     let mut pairs: Vec<(ObjectRef, ObjectRef)> = Vec::new();
     let mut open_under_target: BTreeSet<ObjectRef> = BTreeSet::new();
+    let mut took_hidden = false;
     for annotation_ref in &page.annotation_refs {
         let dict = match file.get_dictionary(*annotation_ref) {
             Ok(dict) => dict,
@@ -63,7 +71,11 @@ pub(crate) fn remove_annotations(
             // unless they are known-harmless subtypes (Link navigation only).
             None => subtype != "Link",
         };
-        if intersects || subtype == "FileAttachment" {
+        let says_unseen = !intersects
+            && is_never_seen(file, dict, page)
+            && needles.are_in_annotation(file, dict).is_some();
+        took_hidden |= says_unseen;
+        if intersects || says_unseen || subtype == "FileAttachment" {
             removed.insert(*annotation_ref);
             displaced.form_values |= subtype == "Widget";
         }
@@ -122,7 +134,28 @@ pub(crate) fn remove_annotations(
             .into_iter()
             .map(|annotation| (page.page_ref, annotation)),
     );
-    Ok(count)
+    Ok((count, took_hidden))
+}
+
+/// Whether no viewer shows an annotation, on the screen or on paper: it is
+/// hidden, without an extent, or beside the visible page.
+fn is_never_seen(file: &PdfFile, dict: &PdfDictionary, page: &PageInfo) -> bool {
+    /// Flag bits 2, 3 and 6 (ISO 32000-1 12.5.3).
+    const HIDDEN: i64 = 1 << 1;
+    const PRINT: i64 = 1 << 2;
+    const NO_VIEW: i64 = 1 << 5;
+    let flags = entry(file, dict, "F").and_then(PdfValue::as_integer);
+    let flags = flags.unwrap_or(0);
+    if flags & HIDDEN != 0 || flags & (NO_VIEW | PRINT) == NO_VIEW {
+        return true;
+    }
+    let Some(Ok(rect)) = entry(file, dict, "Rect").map(|rect| parse_rect(file, rect)) else {
+        return false;
+    };
+    // A note without a size still has its icon.
+    let is_note = entry(file, dict, "Subtype").and_then(PdfValue::as_name) == Some("Text");
+    let is_empty = rect.width == 0.0 || rect.height == 0.0;
+    (is_empty && !is_note) || !rect.intersects(&page.page_box.crop_box.normalize())
 }
 
 /// Adds to `dead` the form fields that lose their last widget with it. A

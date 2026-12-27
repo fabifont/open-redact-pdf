@@ -10,7 +10,7 @@ mod structure;
 use std::collections::BTreeSet;
 
 use crate::content::serialize_operations;
-use crate::needles::Needles;
+use crate::needles::{Needles, REPLACEMENT_TEXT};
 use crate::objects::{
     DictLocation, catalog_ref, dict_at, dict_at_mut, prune_unreachable_objects, push_direct_refs,
     remove_ref_from_array, write_page_resources_inline,
@@ -23,6 +23,7 @@ use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfStream, PdfValue,
     decode_stream, document::get_stream, flate_encode,
 };
+use pdf_targets::NormalizedPageTarget;
 use pdf_text::analyze_page_text;
 use removed_text::RemovedText;
 use structure::{ChangedForm, clean_structure};
@@ -30,11 +31,6 @@ use structure::{ChangedForm, clean_structure};
 pub(crate) use paint_source::{pattern_shows_text, refuse_text_behind_paint};
 pub(crate) use removed_text::{fold, text_string};
 pub(crate) use structure::PageChanges;
-
-/// The entries of a property list or a structure element that stand for its
-/// content: what to read out or copy instead (ISO 32000-1 14.9.3 to 14.9.5),
-/// and `/Phoneme` of ISO 32000-2.
-const REPLACEMENT_TEXT: &[&str] = &["ActualText", "Alt", "E", "Phoneme"];
 
 /// Removes `/Info`, the document's `/PieceInfo` and every XMP stream, the
 /// document's and those of single pages, images, Forms and fonts.
@@ -139,6 +135,7 @@ pub(crate) fn clean_page(
     file: &mut PdfFile,
     page: &mut PageInfo,
     original_operations: &[Operation],
+    targets: &[&NormalizedPageTarget],
     removals: &PageRemovals,
 ) -> PdfResult<()> {
     let mut detached = Vec::new();
@@ -154,7 +151,7 @@ pub(crate) fn clean_page(
         &mut detached,
     )?;
     drop_page_extras(file, page.page_ref, &["Thumb", "PieceInfo"], &mut detached);
-    let annotations = clean_annotations(file, page, removals, &mut detached)?;
+    let annotations = clean_annotations(file, page, targets, removals, &mut detached)?;
     // Another apply goes by this list.
     page.annotation_refs
         .retain(|annotation| annotations.contains(annotation));
@@ -415,13 +412,15 @@ fn write_stream(
 /// Cleans the annotations the page still has, and returns them.
 ///
 /// An annotation on removed glyphs, kept because the plan says so, loses
-/// `/Contents`, `/RC` and `/Subj`: highlighting tools copy the text there. A
+/// `/Contents`, `/RC` and `/Subj`: highlighting tools copy the text there. So
+/// does one under a target whose comment says removed text. A
 /// pop-up whose annotation was removed goes too, and a reply lets go of it,
 /// because either would keep the removed one in the file (ISO 32000-1
 /// 12.5.6.2, 12.5.6.14).
 fn clean_annotations(
     file: &mut PdfFile,
     page: &PageInfo,
+    targets: &[&NormalizedPageTarget],
     removals: &PageRemovals,
     detached: &mut Vec<PdfValue>,
 ) -> PdfResult<BTreeSet<ObjectRef>> {
@@ -467,7 +466,12 @@ fn clean_annotations(
         let area = rect(file, annotation).map(|area| page_transform.transform_rect(area));
         let covered = removed_glyphs
             .iter()
-            .any(|glyph| area.is_none_or(|area| glyph.selection.intersects_rect(&area)));
+            .any(|glyph| area.is_none_or(|area| glyph.selection.intersects_rect(&area)))
+            || (removals.needles.are_in_comment(file, annotation)
+                && area.is_some_and(|area| {
+                    let mut targets = targets.iter();
+                    targets.any(|target| target.intersects_rect(&area))
+                }));
         if let Some(annotation) = dict_at_mut(file, DictLocation::Object(annotation_ref)) {
             if orphan {
                 detach(annotation, &["IRT"], detached);
