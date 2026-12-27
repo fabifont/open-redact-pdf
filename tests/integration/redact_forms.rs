@@ -293,6 +293,87 @@ fn a_form_that_draws_itself_is_refused() {
     assert_only_lost(&original, elsewhere, &[]);
 }
 
+/// A one-page file whose /XObject dictionary and content are given, with
+/// more objects from number 10 on.
+fn page_drawing(xobjects: &str, content: &str, objects: &[(u32, String)]) -> Vec<u8> {
+    let mut all = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string()),
+        (
+            3,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+                 /Resources << /Font << /F1 5 0 R >> /XObject << {xobjects} >> >> >>"
+            ),
+        ),
+        (4, stream_body("", content)),
+        (
+            5,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ),
+    ];
+    all.extend_from_slice(objects);
+    numbered_pdf(&all)
+}
+
+fn stream_body(dict: &str, data: &str) -> String {
+    let length = data.len();
+    format!("<< {dict} /Length {length} >>\nstream\n{data}\nendstream")
+}
+
+/// A Form whose own /Resources name a font and `xobjects`.
+fn form_body(xobjects: &str, content: &str) -> String {
+    let dict = format!(
+        "/Type /XObject /Subtype /Form /BBox [0 0 400 300] \
+         /Resources << /Font << /F1 5 0 R >> /XObject << {xobjects} >> >>"
+    );
+    stream_body(&dict, content)
+}
+
+#[test]
+fn a_form_that_draws_itself_by_a_name_of_its_caller_is_refused() {
+    let word = "BT /F1 20 Tf 91.12 240 Td (Harbor) Tj ET ";
+    // The page's /A is the Form with the word, or draws it; the Form asks
+    // for /A and has no such entry itself.
+    let itself = page_drawing(
+        "/A 10 0 R",
+        "/A Do",
+        &[(10, form_body("", &format!("{word}/A Do")))],
+    );
+    let by_the_inner_one = page_drawing(
+        "/A 10 0 R",
+        "/A Do",
+        &[
+            (10, form_body("/B 11 0 R", "/B Do")),
+            (11, form_body("", &format!("{word}/A Do"))),
+        ],
+    );
+    // 13 draws the Form by the name /X, which means the Form with the word
+    // under 12 and an empty one under 11.
+    let by_one_of_two_ways = page_drawing(
+        "/A 10 0 R",
+        "/A Do",
+        &[
+            (
+                10,
+                form_body("/B 11 0 R /C 12 0 R", &format!("{word}/B Do /C Do")),
+            ),
+            (11, form_body("/D 13 0 R /X 14 0 R", "/D Do")),
+            (12, form_body("/D 13 0 R /X 10 0 R", "/D Do")),
+            (13, form_body("/E 15 0 R", "/E Do")),
+            (14, form_body("", "n")),
+            (15, form_body("", "/X Do")),
+        ],
+    );
+    for original in [itself, by_the_inner_one, by_one_of_two_ways] {
+        let mut document = PdfDocument::open(&original).expect("the file opens");
+        let error = document
+            .apply_redactions(plan(vec![harbor(0, 240.0)]))
+            .expect_err("the plan is refused");
+        assert!(error.to_string().contains("draws itself"), "{error}");
+    }
+}
+
 #[test]
 fn a_form_that_uses_an_xobject_of_the_page_is_redacted() {
     let original = fixture("form-xobject-of-the-page.pdf");
@@ -384,6 +465,50 @@ fn a_partly_covered_image_is_masked_where_it_was_covered() {
         drawn_images(&saved),
         [vec![logo.clone(), masked], vec![logo]]
     );
+}
+
+const GREY_IMAGE: &str =
+    "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /BitsPerComponent 8";
+
+#[test]
+fn a_form_two_pages_share_keeps_what_each_page_calls_by_a_name() {
+    // The Form asks for /Im1. That is image 10 on page 1 and image 11 on
+    // page 2, and page 1 also draws image 11 itself, covered.
+    let image = |sample: &str| {
+        stream_body(
+            &format!("{GREY_IMAGE} /Width 2 /Height 2"),
+            &sample.repeat(4),
+        )
+    };
+    let page = |id: u32, xobjects: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {} 0 R \
+             /Resources << /XObject << {xobjects} >> >> >>",
+            id + 1
+        )
+    };
+    let original = numbered_pdf(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+        (
+            2,
+            "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".to_string(),
+        ),
+        (3, page(3, "/Fm1 12 0 R /Im1 10 0 R /Im2 11 0 R")),
+        (4, stream_body("", "/Fm1 Do q 80 0 0 80 40 40 cm /Im2 Do Q")),
+        (
+            5,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ),
+        (6, page(6, "/Fm1 12 0 R /Im1 11 0 R")),
+        (7, stream_body("", "/Fm1 Do")),
+        (10, image("@")),
+        (11, image("Q")),
+        (12, form_body("", "q 80 0 0 80 240 40 cm /Im1 Do Q")),
+    ]);
+    let (report, saved) = apply(&original, plan(vec![rect(0, 30.0, 30.0, 100.0, 100.0)]));
+    assert_eq!(report.image_draws_removed, 1);
+    assert_eq!(images(&saved), [b"@@@@".to_vec(), b"QQQQ".to_vec()]);
+    assert_no_dangling_reference(&saved);
 }
 
 /// The samples of the image each `Do` draws, page by page.
@@ -608,7 +733,7 @@ fn form_fields() -> Vec<u8> {
         ),
         plain(
             17,
-            "<< /Type /Annot /Subtype /Popup /Rect [240 60 380 120] /Parent 16 0 R >>",
+            "<< /Type /Annot /Subtype /Popup /Rect [240 60 380 120] /Parent 16 0 R   >>",
         ),
         plain(
             18,

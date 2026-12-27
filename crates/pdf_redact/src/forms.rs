@@ -3,6 +3,7 @@
 //! own.
 
 use std::collections::BTreeMap;
+use std::ops::Bound::{Included, Unbounded};
 
 use crate::content::{
     ContentScope, ensure_supported_operators, matrix_from_operands, operand_name,
@@ -10,7 +11,7 @@ use crate::content::{
 };
 use crate::images::neutralize_image_operations;
 use crate::objects::{
-    Displaced, DisplacedKind, DisplacedOriginal, draws, drop_retellings,
+    Displaced, DisplacedKind, DisplacedOriginal, XObjectNames, drawn_objects, drop_retellings,
     write_page_resources_inline,
 };
 use crate::other_text::clean_marked_content;
@@ -45,6 +46,15 @@ pub(crate) enum XObjectKind {
     /// An XObject this engine cannot handle, with the reason. It is an error
     /// where it is drawn; naming it in the resources harms nobody.
     Unusable(PdfError),
+}
+
+impl XObjectKind {
+    fn object_ref(&self) -> Option<ObjectRef> {
+        match self {
+            Self::Image { object_ref, .. } | Self::Form { object_ref, .. } => Some(*object_ref),
+            Self::Unusable(_) => None,
+        }
+    }
 }
 
 /// The XObjects a page's resources name.
@@ -184,6 +194,8 @@ struct FormPass<'a> {
     drawing: Vec<ObjectRef>,
     /// The page's name for the outermost of them.
     page_name: String,
+    /// The answers [`FormPass::draws_itself`] gave.
+    draws_itself: BTreeMap<(ObjectRef, XObjectNames), bool>,
 }
 
 impl FormPass<'_> {
@@ -254,10 +266,12 @@ impl FormPass<'_> {
             bbox.is_none_or(|bbox| target.intersects_quad(&bbox.to_quad().transform(to_page)))
         };
         self.targets.iter().any(touches_box)
+            // Paths sort in order of the page, so those that go on from this
+            // one follow it.
             || self
                 .glyphs
-                .iter()
-                .filter(|(path, _)| path.starts_with(&self.path))
+                .range::<[usize], _>((Included(self.path.as_slice()), Unbounded))
+                .take_while(|(path, _)| path.starts_with(&self.path))
                 .flat_map(|(_, glyphs)| glyphs)
                 .any(|glyph| {
                     targets_select_glyph(
@@ -266,6 +280,30 @@ impl FormPass<'_> {
                         self.plan.min_glyph_overlap,
                     )
                 })
+    }
+
+    /// Whether a Form draws itself, directly or through another one. The name
+    /// it uses can be its own or that of any caller. A copy draws what the
+    /// original does or copies of that, so the original is what is walked,
+    /// once for all places where the names mean the same.
+    fn draws_itself(
+        &mut self,
+        form_ref: ObjectRef,
+        operations: &[Operation],
+        xobjects: &BTreeMap<String, XObjectKind>,
+    ) -> bool {
+        let names: XObjectNames = xobjects
+            .iter()
+            .filter_map(|(name, kind)| Some((name.clone(), kind.object_ref()?)))
+            .collect();
+        let file = &*self.file;
+        *self
+            .draws_itself
+            .entry((form_ref, names))
+            .or_insert_with_key(|(form_ref, names)| {
+                drawn_objects(file, operations, names.clone())
+                    .is_none_or(|drawn| drawn.contains(form_ref))
+            })
     }
 
     /// Writes the redacted copy of the Form for the placement `self.path`
@@ -364,22 +402,17 @@ impl FormPass<'_> {
             return Ok(None);
         }
 
-        let new_resources =
-            (!copies.is_empty()).then(|| with_xobjects(self.file, resources, copies));
         // The copy is another object, so what drew nothing in the original
         // because it was being drawn already would draw all of it in the
         // copy. ISO 32000-1 8.10.1 does not allow such a Form.
-        if draws(
-            self.file,
-            &operations,
-            new_resources.as_ref().unwrap_or(resources),
-            form_ref,
-        ) {
+        if self.draws_itself(form_ref, &parsed.operations, &xobjects) {
             return Err(PdfError::Unsupported(
                 "a Form XObject that draws itself intersects a redaction target".to_string(),
             ));
         }
 
+        let new_resources =
+            (!copies.is_empty()).then(|| with_xobjects(self.file, resources, copies));
         self.report.text_glyphs_removed += count_removed_glyphs(&removals.removals);
         self.report.path_paints_removed += paths_removed;
         let mut dict = original.dict;
@@ -512,6 +545,7 @@ pub(crate) fn redact_page_forms(
         path: Vec::new(),
         drawing: Vec::new(),
         page_name: String::new(),
+        draws_itself: BTreeMap::new(),
     }
     .redact_drawn_forms(operations, &page.resources, xobjects, Matrix::identity())?;
     report.form_xobjects_rewritten += copies.len();
@@ -570,6 +604,7 @@ mod tests {
             path: vec![0; MAX_FORM_REDACTION_DEPTH + 1],
             drawing: Vec::new(),
             page_name: String::new(),
+            draws_itself: BTreeMap::new(),
         }
         .redact_form(
             ObjectRef::new(1, 0),

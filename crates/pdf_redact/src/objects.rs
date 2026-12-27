@@ -1,7 +1,8 @@
 //! The object graph: what a rewrite displaced, what still reaches it, and
 //! the sweep that drops the rest.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use crate::annotations::{fields_without_widgets, remove_xfa};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
@@ -167,9 +168,27 @@ struct DrawnObjects<'a> {
     whole: BTreeSet<ObjectRef>,
     /// Objects used themselves, whatever their dictionaries name.
     drawn: BTreeSet<ObjectRef>,
-    /// Forms walked so far, by the Form that draws them: that decides what
-    /// the names mean a Form does not define itself.
-    walked: BTreeSet<(ObjectRef, Option<ObjectRef>)>,
+    /// Forms walked so far, with the names in force where they are drawn:
+    /// those decide what a name means that the Form does not define itself.
+    walked: BTreeSet<(ObjectRef, usize)>,
+    /// Every set of names met, with its number.
+    scopes: BTreeMap<Rc<XObjectNames>, usize>,
+    /// How many names `scopes` holds.
+    names_held: usize,
+    /// Whether some content was not followed, so that `drawn` can lack
+    /// something.
+    is_incomplete: bool,
+}
+
+/// What each `/XObject` name draws where a content stream runs: its own
+/// entries, and those of its callers it does not hide.
+pub(crate) type XObjectNames = BTreeMap<String, ObjectRef>;
+
+/// The names in force and the number they have in `DrawnObjects::scopes`.
+#[derive(Clone)]
+struct Scope {
+    names: Rc<XObjectNames>,
+    number: usize,
 }
 
 impl<'a> DrawnObjects<'a> {
@@ -179,6 +198,9 @@ impl<'a> DrawnObjects<'a> {
             whole: BTreeSet::new(),
             drawn: BTreeSet::new(),
             walked: BTreeSet::new(),
+            scopes: BTreeMap::new(),
+            names_held: 0,
+            is_incomplete: false,
         }
     }
 
@@ -204,7 +226,9 @@ impl<'a> DrawnObjects<'a> {
             match parse_page_contents(file, page) {
                 Ok(parsed) => {
                     found.use_resources(&page.resources);
-                    found.walk(&parsed.operations, &mut vec![&page.resources], None);
+                    let names = names_with(file, &page.resources, &XObjectNames::new());
+                    let scope = found.scope(names);
+                    found.walk(&parsed.operations, &scope, 0);
                 }
                 Err(_) => found.whole.extend(near),
             }
@@ -245,93 +269,128 @@ impl<'a> DrawnObjects<'a> {
         );
     }
 
-    /// Follows the `Do` operators of one content stream. `scopes` are the
-    /// resources in force, innermost last, and `form` the Form it belongs to.
-    fn walk(
+    fn scope(&mut self, names: XObjectNames) -> Scope {
+        if let Some((names, number)) = self.scopes.get_key_value(&names) {
+            return Scope {
+                names: Rc::clone(names),
+                number: *number,
+            };
+        }
+        let names = Rc::new(names);
+        let number = self.scopes.len();
+        self.names_held += names.len() + 1;
+        self.scopes.insert(Rc::clone(&names), number);
+        Scope { names, number }
+    }
+
+    /// Follows the `Do` operators of one content stream, `depth` Forms deep.
+    fn walk<'o>(
         &mut self,
-        operations: &[Operation],
-        scopes: &mut Vec<&'a PdfDictionary>,
-        form: Option<ObjectRef>,
+        operations: impl IntoIterator<Item = &'o Operation>,
+        scope: &Scope,
+        depth: usize,
     ) {
         for operation in operations {
             if operation.operator != "Do" {
                 continue;
             }
-            let Some(name) = operation.operands.first().and_then(PdfValue::as_name) else {
+            let Some(object_ref) = operation
+                .operands
+                .first()
+                .and_then(PdfValue::as_name)
+                .and_then(|name| scope.names.get(name))
+            else {
                 continue;
             };
             let file = self.file;
-            let found = scopes.iter().rev().find_map(|scope| {
-                let entries = file.resolve_dict(scope.get("XObject")?).ok()?;
-                let PdfValue::Reference(object_ref) = entries.get(name)? else {
-                    return None;
-                };
-                match file.objects.get(object_ref)? {
-                    PdfObject::Stream(stream) => Some((*object_ref, stream)),
-                    PdfObject::Value(_) => None,
-                }
-            });
-            let Some((object_ref, stream)) = found else {
+            let Some(PdfObject::Stream(stream)) = file.objects.get(object_ref) else {
                 continue;
             };
-            self.drawn.insert(object_ref);
-            if self.walked.insert((object_ref, form)) {
-                self.draw(object_ref, stream, scopes);
+            self.drawn.insert(*object_ref);
+            if self.walked.insert((*object_ref, scope.number)) {
+                self.draw(stream, scope, depth);
             }
         }
     }
 
-    fn draw(
-        &mut self,
-        object_ref: ObjectRef,
-        stream: &'a PdfStream,
-        scopes: &mut Vec<&'a PdfDictionary>,
-    ) {
-        /// Beyond this the content is not followed but taken whole.
-        const MAX_SCOPES: usize = 32;
+    fn draw(&mut self, stream: &PdfStream, caller: &Scope, depth: usize) {
+        /// Beyond these the content is not followed but taken whole. Forms
+        /// that each hide a name of their callers can make as many scopes as
+        /// there are ways through them.
+        const MAX_DEPTH: usize = 32;
+        const MAX_NAMES: usize = 1 << 20;
         let dict = &stream.dict;
         self.use_whole(
             dict.iter()
                 .filter(|(key, _)| *key != "Resources")
                 .map(|(_, value)| value),
         );
-        let content = decode_stream(stream).and_then(|data| parse_content_stream(&data));
-        let is_form = dict
+        let subtype = dict
             .get("Subtype")
-            .and_then(|value| self.file.resolve(value).ok()?.as_name())
-            == Some("Form");
+            .and_then(|value| self.file.resolve(value).ok());
+        if subtype.and_then(PdfValue::as_name) != Some("Form") {
+            return;
+        }
+        let content = decode_stream(stream).and_then(|data| parse_content_stream(&data));
         match (content, form_resources(self.file, dict)) {
-            _ if !is_form => {}
-            (Ok(content), Ok(own)) if scopes.len() < MAX_SCOPES => {
-                let own = own.unwrap_or(scopes[scopes.len() - 1]);
-                self.use_resources(own);
-                scopes.push(own);
-                self.walk(&content.operations, scopes, Some(object_ref));
-                scopes.pop();
+            (Ok(content), Ok(own)) if depth < MAX_DEPTH && self.names_held < MAX_NAMES => {
+                let scope = match own {
+                    Some(own) => {
+                        self.use_resources(own);
+                        self.scope(names_with(self.file, own, &caller.names))
+                    }
+                    // The caller's, which count already.
+                    None => caller.clone(),
+                };
+                self.walk(&content.operations, &scope, depth + 1);
             }
             _ => {
-                let in_force: Vec<&PdfValue> = scopes
-                    .iter()
-                    .flat_map(|scope| scope.values())
-                    .chain(dict.get("Resources"))
+                self.is_incomplete = true;
+                self.use_whole(dict.get("Resources").into_iter());
+                let in_force: Vec<PdfValue> = caller
+                    .names
+                    .values()
+                    .map(|object_ref| PdfValue::Reference(*object_ref))
                     .collect();
-                self.use_whole(in_force.into_iter());
+                self.use_whole(in_force.iter());
             }
         }
     }
 }
 
-/// Whether a content stream draws `object_ref`, itself or through the Forms
-/// it draws.
-pub(crate) fn draws(
+/// The names in force in a stream that has `resources` and is drawn where
+/// `callers` are. An entry with nothing behind it hides none of them.
+pub(crate) fn names_with(
     file: &PdfFile,
-    operations: &[Operation],
     resources: &PdfDictionary,
-    object_ref: ObjectRef,
-) -> bool {
+    callers: &XObjectNames,
+) -> XObjectNames {
+    let mut names = callers.clone();
+    let entries = resources
+        .get("XObject")
+        .and_then(|value| file.resolve_dict(value).ok());
+    for (name, value) in entries.into_iter().flatten() {
+        if let PdfValue::Reference(object_ref) = value
+            && matches!(file.objects.get(object_ref), Some(PdfObject::Stream(_)))
+        {
+            names.insert(name.clone(), *object_ref);
+        }
+    }
+    names
+}
+
+/// The XObjects a content stream draws, itself or through the Forms it
+/// draws. `names` are those in force in it, its callers' included. `None`
+/// when some of its content cannot be followed.
+pub(crate) fn drawn_objects<'o>(
+    file: &PdfFile,
+    operations: impl IntoIterator<Item = &'o Operation>,
+    names: XObjectNames,
+) -> Option<BTreeSet<ObjectRef>> {
     let mut found = DrawnObjects::none(file);
-    found.walk(operations, &mut vec![resources], None);
-    found.drawn.contains(&object_ref)
+    let scope = found.scope(names);
+    found.walk(operations, &scope, 0);
+    (!found.is_incomplete).then_some(found.drawn)
 }
 
 /// Removes every reference to the objects in `dead`, in the file and in the
