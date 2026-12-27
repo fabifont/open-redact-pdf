@@ -298,15 +298,18 @@ fn decrypt_document_if_encrypted(
             .expect("ref obtained from map keys must still be present");
         match object {
             PdfObject::Stream(stream) => {
-                // Cross-reference streams are never encrypted; metadata
-                // streams are exempt when the document sets
-                // /EncryptMetadata false (Tr. ISO 32000-1 §7.6.1).
+                // Cross-reference streams are never encrypted, nor are the
+                // strings in their dictionaries (ISO 32000-1 §7.5.8.2): the
+                // /ID is one. Metadata streams are exempt when the document
+                // sets /EncryptMetadata false (§7.6.1).
                 let type_name = stream.dict.get("Type").and_then(PdfValue::as_name);
-                let is_xref_stream = type_name == Some("XRef");
+                if type_name == Some("XRef") {
+                    continue;
+                }
                 let is_exempt_metadata =
                     !handler.encrypts_metadata() && type_name == Some("Metadata");
                 decrypt_strings_in_dict(&mut stream.dict, &handler, object_ref)?;
-                if !is_xref_stream && !is_exempt_metadata {
+                if !is_exempt_metadata {
                     stream.data =
                         handler.decrypt_bytes(&stream.data, object_ref, BytesKind::Stream)?;
                 }
@@ -2415,6 +2418,28 @@ mod tests {
         pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
 
         (pdf, content_plain)
+    }
+
+    /// The first cross-reference stream of a linearized file is an object of
+    /// its table. Its `/ID` is 16 bytes in the clear, too short for AES.
+    #[test]
+    fn the_strings_of_a_cross_reference_stream_are_not_encrypted() {
+        let (mut pdf, plain) =
+            build_aes_256_encrypted_pdf(b"", b"ownerpw", crate::crypto::SecurityRevision::R6);
+        let previous = super::find_startxref(&pdf, &Budget::for_file(pdf.len())).unwrap();
+        let offset = pdf.len();
+        pdf.extend_from_slice(
+            b"7 0 obj\n<< /Type /XRef /ID [(sixteen bytes ID)] /Length 0 >>\nstream\n\nendstream\nendobj\n",
+        );
+        let start = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n7 1\n{offset:010} 00000 n \ntrailer\n<< /Size 8 /Root 1 0 R /Encrypt 6 0 R /ID [(sixteen bytes ID)] /Prev {previous} >>\nstartxref\n{start}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let document = parse_pdf(&pdf).expect("reads the clear strings as they are");
+        assert_decrypts_content_stream(&document, plain);
     }
 
     #[test]
