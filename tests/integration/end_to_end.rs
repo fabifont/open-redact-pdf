@@ -2748,19 +2748,12 @@ fn line_end_hyphens_and_dashes_join_in_the_search_index() {
     assert_eq!(spaced[0].text, "Cantabile Andante");
     assert_eq!(spaced[0].quads.len(), 2);
 
-    // The other side of that rule, pinned deliberately: an elided dash is
-    // gone from the index, so a query that spells it out no longer
-    // matches, and a line whose only content is a dash cannot be found at
-    // all. A caller writes the query the way the words read, without the
-    // dash the line break carried. Poppler drops the same dash, so this
-    // is the shape of the page both readers agree on, not a defect.
-    assert!(
-        document
-            .search_text(0, "Cantabile - Andante")
-            .expect("search should succeed")
-            .is_empty(),
-        "an elided dash cannot be searched for"
-    );
+    // The dash is on the page, so a query that spells it out matches too.
+    let dashed = document
+        .search_text(0, "Cantabile - Andante")
+        .expect("search should succeed");
+    assert_eq!(dashed.len(), 1, "a printed dash can be searched for");
+    assert_eq!(dashed[0].text, "Cantabile - Andante");
 
     // The same spaced dash in the middle of a line is a real dash and
     // must never be elided.
