@@ -69,6 +69,7 @@ Responsible for:
 - image invocation removal
 - annotation removal
 - overlay fill painting
+- the check of its own result, and the report of what each target removed
 
 ### `pdf_writer`
 

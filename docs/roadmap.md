@@ -36,6 +36,9 @@ title: Roadmap
 - Overlay labels stamped in `redact` mode, oriented and clipped inside one concrete target quad, auto-sized with exact Helvetica WinAnsi advances and AFM-derived vertical ink metrics, and coloured for contrast against the fill. Each target can carry its own `label` that overrides the plan-level `overlayText`; anything outside `WinAnsiEncoding`, or labelled geometry without a non-degenerate parallelogram quad, is rejected with `UnsupportedOption`. Labels that still overflow at the smallest allowed size are listed in the report, with the full text preserved in the text layer
 - Tighter glyph bounding boxes (80% em-square height) to reduce adjacent-line false positives
 - Targets are cut out of filled and stroked paths, curves included, so table rows, frames and covers beside a target stay
+- A check of every result before it is returned (`verify.rs`): text, positions, what lies under a target, the mark, references, and copies of removed text in descriptions, comments, fields and titles. It has a state walker of its own, so a fault has to be made twice to stay hidden
+- Applies that succeed as a whole or change nothing
+- A report of what each target removed (`ApplyReport.targets`), the text included, for a caller to compare with its own viewer. Not in the TypeScript SDK yet
 - Deterministic full-save rewrite with FlateDecode-compressed content streams
 - WASM bindings and a browser demo
 - Demo UI with zoom controls, collapsible pages, search-driven redaction, Form-rewrite count in the report, and in-app error reporting

@@ -19,6 +19,7 @@ A browser-first PDF redaction engine built in Rust and compiled to WebAssembly. 
 - A digitally signed document is refused before anything is modified rather than quietly rewritten around its signature; `allowInvalidatingSignatures` removes the signature structures instead, and `getSignatures` reports what a document carries beforehand. No path preserves a signature, because a full save moves every byte the `/ByteRange` covers
 - Unredacted text stays searchable and selectable where the supported subset allows
 - Unsupported features return an explicit error rather than silently corrupting output
+- Every apply checks its own result before returning it, and one that fails, for whatever reason, leaves the document unchanged
 - Deterministic full-document rewrite on every save
 - The wasm bundle ships under an enforced gzip budget, checked in CI, in the demo deploy, and in the release build
 
