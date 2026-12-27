@@ -1,18 +1,20 @@
 //! The removed text as something a title can be compared with.
 
+use std::collections::BTreeSet;
+
 use crate::removed::PageRemovals;
 use pdf_graphics::Point;
-use pdf_objects::PdfString;
+use pdf_objects::{ObjectRef, PdfFile, PdfObject, PdfString, PdfValue};
 use pdf_text::Glyph;
 
 /// The words and lines an apply removed, in lower case. This is the
 /// sensitive text itself: ask it questions, never print it.
 #[derive(Default)]
 pub(super) struct RemovedText {
-    words: Vec<String>,
+    words: BTreeSet<String>,
     /// Without spaces and punctuation, so that letter-spaced text, which
     /// falls apart into one-letter words, is found as well.
-    lines: Vec<String>,
+    lines: BTreeSet<String>,
 }
 
 /// Shorter pieces only count as a whole word: "Eva" is quoted by "To Eva"
@@ -32,10 +34,10 @@ impl RemovedText {
         text
     }
 
-    fn add(&mut self, glyphs: &[Glyph]) {
+    pub(super) fn add<'a>(&mut self, glyphs: impl IntoIterator<Item = &'a Glyph>) {
         let (mut word, mut line) = (String::new(), String::new());
         let mut pen: Option<Point> = None;
-        for glyph in glyphs.iter().filter(|glyph| glyph.has_text) {
+        for glyph in glyphs.into_iter().filter(|glyph| glyph.has_text) {
             let [start, end, _, top] = glyph.quad.points;
             let height = distance(start, top);
             let gap = pen.map_or(0.0, |pen| distance(pen, start));
@@ -56,7 +58,7 @@ impl RemovedText {
     fn end_word(&mut self, word: &mut String) {
         let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
         if bare.len() >= LEAST_WORD_BYTES {
-            push_new(&mut self.words, bare);
+            self.words.insert(bare.to_string());
         }
         word.clear();
     }
@@ -64,7 +66,7 @@ impl RemovedText {
     fn end_line(&mut self, line: &mut String) {
         line.retain(char::is_alphanumeric);
         if line.len() >= LEAST_WORD_BYTES {
-            push_new(&mut self.lines, line);
+            self.lines.insert(std::mem::take(line));
         }
         line.clear();
     }
@@ -85,18 +87,30 @@ impl RemovedText {
             || self.lines.iter().any(|line| quotes(line, &compact))
             || folded
                 .split(|c: char| !c.is_alphanumeric())
-                .any(|word| self.words.iter().any(|removed| removed == word))
+                .any(|word| self.words.contains(word))
     }
 
     pub(super) fn is_quoted_by_string(&self, string: &PdfString) -> bool {
         self.is_quoted_by(&text_string(string))
     }
+
+    /// The same for a value that can be a reference to a string.
+    pub(super) fn is_quoted_by_value(&self, file: &PdfFile, value: &PdfValue) -> bool {
+        match file.resolve(value) {
+            Ok(PdfValue::String(string)) => self.is_quoted_by_string(string),
+            _ => false,
+        }
+    }
 }
 
-fn push_new(pieces: &mut Vec<String>, piece: &str) {
-    if !pieces.iter().any(|known| known == piece) {
-        pieces.push(piece.to_string());
-    }
+/// The string objects that repeat a removed word or line.
+pub(super) fn quoting_strings(file: &PdfFile, removed: &RemovedText) -> BTreeSet<ObjectRef> {
+    let objects = file.objects.iter();
+    let quoting = objects.filter(|(_, object)| {
+        matches!(object, PdfObject::Value(PdfValue::String(string))
+            if removed.is_quoted_by_string(string))
+    });
+    quoting.map(|(object_ref, _)| *object_ref).collect()
 }
 
 fn distance(a: Point, b: Point) -> f64 {
@@ -140,7 +154,7 @@ mod tests {
     fn removed(words: &[&str]) -> RemovedText {
         RemovedText {
             words: words.iter().map(|word| word.to_string()).collect(),
-            lines: vec![words.concat()],
+            lines: [words.concat()].into(),
         }
     }
 

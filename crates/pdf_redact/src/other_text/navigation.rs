@@ -1,5 +1,6 @@
-//! Outline titles (ISO 32000-1 12.3.3), destination names (12.3.2.3) and
-//! page labels (12.4.2): text about the pages that is kept beside them.
+//! Outline titles (ISO 32000-1 12.3.3), destination names (12.3.2.3), page
+//! labels (12.4.2) and the titles of article threads (12.4.3): text about
+//! the pages that is kept beside them.
 
 use std::collections::BTreeSet;
 
@@ -17,13 +18,11 @@ pub(super) fn quoting_navigation(
     removed: &RemovedText,
 ) -> PdfResult<Vec<&'static str>> {
     let catalog = file.get_dictionary(catalog_ref(file)?)?;
-    let quotes = |value: &PdfValue| match file.resolve(value) {
-        Ok(PdfValue::String(string)) => removed.is_quoted_by_string(string),
-        _ => false,
-    };
+    let quotes = |value: &PdfValue| removed.is_quoted_by_value(file, value);
     let mut kinds = Vec::new();
     if outline_items(file, catalog)
         .iter()
+        .filter_map(|item| dict_at(file, DictLocation::Object(*item)))
         .any(|item| item.get("Title").is_some_and(quotes))
     {
         kinds.push("outline titles");
@@ -42,14 +41,34 @@ pub(super) fn quoting_navigation(
     }) {
         kinds.push("page labels");
     }
+    if threads(file, catalog)
+        .filter_map(|thread| file.resolve_dict(thread.get("I")?).ok())
+        .any(|about| about.values().any(quotes))
+    {
+        kinds.push("thread titles");
+    }
     Ok(kinds)
 }
 
-/// Removes the outline, the destination names and the page labels. Links and
-/// actions that used a name get the destination itself, so they still work.
+/// Removes the outline, the destination names, the page labels and what is
+/// said about article threads. Links and actions that used a name get the
+/// destination itself, so they still work, and so do the threads.
 pub(super) fn remove_navigation(file: &mut PdfFile, detached: &mut Vec<PdfValue>) -> PdfResult<()> {
     let root_ref = catalog_ref(file)?;
-    let destinations = named_destinations(file, file.get_dictionary(root_ref)?);
+    let catalog = file.get_dictionary(root_ref)?;
+    let destinations = named_destinations(file, catalog);
+    let threads: Vec<ObjectRef> = thread_refs(file, catalog).collect();
+    // A link can still lead to an item, by `/PA`.
+    for item in outline_items(file, catalog) {
+        if let Some(item) = dict_at_mut(file, DictLocation::Object(item)) {
+            super::detach(item, &["Title"], detached);
+        }
+    }
+    for thread in threads {
+        if let Some(thread) = dict_at_mut(file, DictLocation::Object(thread)) {
+            super::detach(thread, &["I"], detached);
+        }
+    }
 
     let Some(catalog) = dict_at_mut(file, DictLocation::Object(root_ref)) else {
         return Ok(());
@@ -133,10 +152,15 @@ fn named_destinations(file: &PdfFile, catalog: &PdfDictionary) -> PdfDictionary 
     destinations
 }
 
-fn outline_items<'a>(file: &'a PdfFile, catalog: &'a PdfDictionary) -> Vec<&'a PdfDictionary> {
+/// Every item of the outline. An item has a parent and neighbours that point
+/// at it, so it is always an object of its own; the outline itself need not
+/// be.
+fn outline_items(file: &PdfFile, catalog: &PdfDictionary) -> Vec<ObjectRef> {
     let mut items = Vec::new();
     let mut visited: BTreeSet<ObjectRef> = BTreeSet::new();
-    let mut queue = vec![catalog.get("Outlines")];
+    let outline = catalog.get("Outlines");
+    let outline = outline.and_then(|outline| file.resolve_dict(outline).ok());
+    let mut queue = vec![outline.and_then(|outline| outline.get("First"))];
     while let Some(next) = queue.pop() {
         let Some(PdfValue::Reference(item_ref)) = next else {
             continue;
@@ -145,11 +169,32 @@ fn outline_items<'a>(file: &'a PdfFile, catalog: &'a PdfDictionary) -> Vec<&'a P
             continue;
         }
         if let Some(item) = dict_at(file, DictLocation::Object(*item_ref)) {
-            items.push(item);
+            items.push(*item_ref);
             queue.extend([item.get("First"), item.get("Next")]);
         }
     }
     items
+}
+
+fn thread_refs<'a>(
+    file: &'a PdfFile,
+    catalog: &'a PdfDictionary,
+) -> impl Iterator<Item = ObjectRef> + 'a {
+    let threads = catalog.get("Threads");
+    let threads = threads.and_then(|threads| file.resolve(threads).ok()?.as_array());
+    let threads = threads.into_iter().flatten();
+    threads.filter_map(|thread| match thread {
+        PdfValue::Reference(thread_ref) => Some(*thread_ref),
+        _ => None,
+    })
+}
+
+fn threads<'a>(
+    file: &'a PdfFile,
+    catalog: &'a PdfDictionary,
+) -> impl Iterator<Item = &'a PdfDictionary> + 'a {
+    let threads = thread_refs(file, catalog);
+    threads.filter_map(|thread| dict_at(file, DictLocation::Object(thread)))
 }
 
 /// The pairs of a name tree (`leaves` is `Names`) or a number tree (`Nums`).

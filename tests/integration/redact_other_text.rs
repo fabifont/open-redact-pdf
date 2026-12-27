@@ -572,6 +572,14 @@ impl Sheet<'_> {
     }
 }
 
+/// `sheet` without the name at y = 240, which must be nowhere in the file.
+fn without_nora(sheet: &Sheet<'_>, plan: RedactionPlan) -> (ApplyReport, ParsedDocument) {
+    let (report, saved) = apply(&sheet.build(), plan);
+    assert_absent_from_bytes(&saved, "Nora");
+    assert!(!report.warnings.iter().any(|text| text.contains("Nora")));
+    (report, parse_pdf(&saved).unwrap())
+}
+
 // Soft masks.
 
 const MASK: &str = "/ExtGState << /G0 << /SMask << /S /Luminosity /G 10 0 R >> >> >>";
@@ -743,4 +751,293 @@ fn a_pattern_is_read_once_for_all_its_fills() {
     let start = std::time::Instant::now();
     apply(&original, plan(vec![rect(0, 60.0, 150.0, 20.0, 10.0)]));
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+// The structure tree.
+
+const MARKED: &str = "/Span << /MCID 0 >> BDC BT /F1 20 Tf 80.02 240 Td (Nora) Tj ET EMC";
+const TREE: &str = "/StructTreeRoot 20 0 R";
+
+fn element(entries: &str) -> (u32, String) {
+    let text = "/ActualText (Nora)";
+    (
+        21,
+        format!("<< /Type /StructElem /S /Span /P 20 0 R {text} {entries} >>"),
+    )
+}
+
+fn tree_root(entries: &str) -> (u32, String) {
+    (
+        20,
+        format!("<< /Type /StructTreeRoot /K 21 0 R {entries} >>"),
+    )
+}
+
+#[test]
+fn a_structure_tree_written_in_the_catalog_is_cleaned() {
+    let sheet = Sheet {
+        catalog: "/StructTreeRoot << /Type /StructTreeRoot /K 21 0 R \
+                  /ParentTree << /Nums [0 [21 0 R]] >> >>",
+        page: "/StructParents 0",
+        content: MARKED,
+        objects: vec![element("/K 0 /Pg 3 0 R")],
+        ..Sheet::default()
+    };
+    let (report, parsed) = without_nora(&sheet, plan(vec![over_name(0, 240.0)]));
+    assert!(report.warnings.is_empty());
+    let catalog = dictionary(&parsed, 1);
+    let root = catalog["StructTreeRoot"].as_dictionary().unwrap();
+    assert!(root.contains_key("K") && root.contains_key("ParentTree"));
+}
+
+/// Neither lookup leads from the mark to an element here, so what quotes the
+/// removed text goes, and only that.
+#[test]
+fn a_mark_without_an_owner_costs_the_text_that_quotes_it() {
+    let cases = [
+        ("", "", "/K [] /Pg 3 0 R"),
+        (
+            "/StructParents 0",
+            "/ParentTree << /Nums [0 [null]] >>",
+            "/K 5 /Pg 3 0 R",
+        ),
+        (
+            "/StructParents 0",
+            "/ParentTree << /Nums [0 []] >>",
+            "/K 5 /Pg 3 0 R",
+        ),
+    ];
+    for (page, root, entries) in cases {
+        let mut quoting = element(entries);
+        quoting.1 = quoting.1.replace("(Nora)", "22 0 R");
+        let sheet = Sheet {
+            catalog: TREE,
+            page,
+            content: MARKED,
+            objects: vec![
+                tree_root(root),
+                quoting,
+                (22, "(To NORA)".to_string()),
+                (
+                    23,
+                    "<< /Type /StructElem /S /Figure /P 20 0 R /Alt (A lake) >>".to_string(),
+                ),
+            ],
+            ..Sheet::default()
+        };
+        let (report, saved) = apply(&sheet.build(), plan(vec![over_name(0, 240.0)]));
+        let parsed = parse_pdf(&saved).unwrap();
+        assert!(!dictionary(&parsed, 21).contains_key("ActualText"));
+        assert!(!has_object(&parsed, 22));
+        assert_eq!(
+            text(dictionary(&parsed, 23).get("Alt")).as_deref(),
+            Some("A lake")
+        );
+        assert!(
+            report.warnings[0].contains("structure tree"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(!report.warnings[0].contains("Nora"));
+    }
+}
+
+/// The page draws a tagged Form and the tree counts its marks as marks of
+/// the page.
+#[test]
+fn a_mark_of_a_form_that_the_tree_gives_to_the_page_leads_to_its_element() {
+    let lookups = [
+        ("/ParentTree << /Nums [0 [21 0 R]] >>", "/K []"),
+        ("", "/K 0 /Pg 3 0 R"),
+    ];
+    for (root, entries) in lookups {
+        let sheet = |content| Sheet {
+            catalog: TREE,
+            page: "/StructParents 0",
+            resources: "/XObject << /X1 11 0 R >>",
+            content,
+            objects: vec![
+                tree_root(root),
+                element(entries),
+                (11, stream(&format!("{FORM} {FONT}"), MARKED)),
+            ],
+            ..Sheet::default()
+        };
+        let target = || plan(vec![over_name(0, 240.0)]);
+        let (report, _) = without_nora(&sheet("/X1 Do"), target());
+        assert!(report.warnings.is_empty());
+        // A mark of the page with the same number is the one the tree means;
+        // then nothing owns the Form's, and the text goes as a quotation.
+        let both = sheet("/X1 Do /Span << /MCID 0 >> BDC 0 0 5 5 re f EMC");
+        let (report, _) = without_nora(&both, target());
+        assert_eq!(report.warnings.len(), 1);
+    }
+}
+
+// Marked content.
+
+/// The page gets resources of its own; what it inherited stays for others.
+#[test]
+fn a_named_list_that_shared_resources_keep_is_reported() {
+    let parsed = |resources: &str| {
+        let content = format!("/Span /P0 BDC {} EMC", nora(240));
+        let sheet = Sheet {
+            page: "/Extra 10 0 R",
+            content: &content,
+            objects: vec![(
+                10,
+                format!(
+                    "<< /Font << /F1 5 0 R >> /Properties << /P0 << /ActualText ({resources}) >> \
+                     >> >>"
+                ),
+            )],
+            ..Sheet::default()
+        };
+        let mut parsed = parse_pdf(&sheet.build()).unwrap();
+        let shared = PdfValue::Reference(ObjectRef::new(10, 0));
+        for (number, key) in [(2, "Resources"), (3, "Extra")] {
+            let object_ref = ObjectRef::new(number, 0);
+            if let Ok(PdfObject::Value(PdfValue::Dictionary(entries))) =
+                parsed.file.get_object_mut(object_ref)
+            {
+                entries.remove("Extra");
+                entries.remove("Resources");
+                if key == "Resources" {
+                    entries.insert(key.into(), shared.clone());
+                }
+            }
+        }
+        pdf_objects::serialize_pdf(&parsed.file)
+    };
+    let target = || plan(vec![over_name(0, 240.0)]);
+    let (report, _) = apply(&parsed("Nora"), target());
+    let [warning] = report.warnings.as_slice() else {
+        panic!("one warning, not {:?}", report.warnings);
+    };
+    assert!(warning.contains("property list"), "{warning}");
+    assert!(!warning.contains("Nora"));
+    // It says something else, which can be said of other content too.
+    let (report, _) = apply(&parsed("Logo"), target());
+    assert!(report.warnings.is_empty());
+}
+
+/// A point (`DP`), or a mark with nothing in it, covers no text that could
+/// tell whose replacement it holds.
+#[test]
+fn a_property_list_that_covers_nothing_goes_when_it_quotes_the_name() {
+    let list = "/Span << /ActualText (Nora) >>";
+    let inside = format!("/Span << /MCID 0 >> BDC {} {list} DP EMC", nora(240));
+    let beside = format!("{list} BDC EMC {list} DP {}", nora(240));
+    for content in [inside, beside] {
+        let content = format!("{content} /Span << /ActualText (Otto) >> DP");
+        let sheet = Sheet {
+            content: &content,
+            ..Sheet::default()
+        };
+        let (_, parsed) = without_nora(&sheet, plan(vec![over_name(0, 240.0)]));
+        let points = page_operations(&parsed);
+        let last = points.iter().rfind(|operation| operation.operator == "DP");
+        assert_eq!(keys(&last.unwrap().operands[1]), ["ActualText"]);
+    }
+}
+
+#[test]
+fn a_partly_covered_image_is_told_whatever_the_trailer_says() {
+    for size in [None, Some(""), Some("/Size 1000")] {
+        let sheet = Sheet {
+            resources: "/XObject << /Im1 11 0 R >>",
+            content: "/Figure << /Alt (Nora) >> BDC q 40 0 0 40 300 80 cm /Im1 Do Q EMC",
+            objects: vec![(
+                11,
+                stream(
+                    "/Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 8 \
+                     /ColorSpace /DeviceGray",
+                    "@@@@pppp@@@@pppp",
+                ),
+            )],
+            size,
+            ..Sheet::default()
+        };
+        let part = plan(vec![rect(0, 300.0, 80.0, 10.0, 10.0)]);
+        let (report, _) = without_nora(&sheet, part);
+        assert_eq!(report.image_draws_masked, 1);
+    }
+}
+
+// Annotations and navigation.
+
+#[test]
+fn the_subject_of_a_kept_annotation_and_an_ownerless_popup_go() {
+    let entries = "/Type /Annot /Rect [80 236 123 256]";
+    let highlight = |more: &str| (30, format!("<< {entries} /Subtype /Highlight {more} >>"));
+    let subject = Sheet {
+        page: "/Annots [30 0 R]",
+        content: &nora(240),
+        objects: vec![highlight("/Subj (Nora)")],
+        ..Sheet::default()
+    };
+    let keeping = RedactionPlan {
+        remove_intersecting_annotations: Some(false),
+        ..plan(vec![over_name(0, 240.0)])
+    };
+    without_nora(&subject, keeping);
+
+    // Without /Parent only the annotation knows whose pop-up it is.
+    let popup = "<< /Type /Annot /Subtype /Popup /Rect [300 20 320 40] /Contents (Nora) >>";
+    let popup = Sheet {
+        page: "/Annots [30 0 R 31 0 R]",
+        content: &nora(240),
+        objects: vec![highlight("/Popup 31 0 R"), (31, popup.to_string())],
+        ..Sheet::default()
+    };
+    without_nora(&popup, plan(vec![over_name(0, 240.0)]));
+}
+
+#[test]
+fn an_outline_in_the_catalog_and_the_titles_of_threads_are_navigation() {
+    let content = nora(240);
+    let outline = Sheet {
+        catalog: "/Outlines << /First 21 0 R /Last 21 0 R /Count 1 >>",
+        content: &content,
+        objects: vec![(21, "<< /Title (Nora) /Dest [3 0 R /Fit] >>".to_string())],
+        ..Sheet::default()
+    };
+    let threads = Sheet {
+        catalog: "/Threads [21 0 R]",
+        page: "/B [22 0 R]",
+        content: &content,
+        objects: vec![
+            (21, "<< /F 22 0 R /I << /Title (Nora) >> >>".to_string()),
+            (
+                22,
+                "<< /T 21 0 R /N 22 0 R /V 22 0 R /P 3 0 R /R [0 0 9 9] >>".to_string(),
+            ),
+        ],
+        ..Sheet::default()
+    };
+    for (sheet, kind) in [(outline, "outline titles"), (threads, "thread titles")] {
+        let (report, _) = apply(&sheet.build(), plan(vec![over_name(0, 240.0)]));
+        assert!(report.warnings[0].contains(kind), "{:?}", report.warnings);
+        let stripping = RedactionPlan {
+            strip_navigation: Some(true),
+            ..plan(vec![over_name(0, 240.0)])
+        };
+        let (report, _) = without_nora(&sheet, stripping);
+        assert!(report.warnings.is_empty());
+    }
+}
+
+#[test]
+fn stripping_metadata_removes_the_private_data_of_the_document() {
+    let content = nora(240);
+    let sheet = Sheet {
+        catalog: "/PieceInfo << /Demo << /Private (Nora) >> >>",
+        content: &content,
+        ..Sheet::default()
+    };
+    let stripping = RedactionPlan {
+        strip_metadata: Some(true),
+        ..plan(vec![over_name(0, 240.0)])
+    };
+    without_nora(&sheet, stripping);
 }

@@ -6,17 +6,23 @@
 
 use std::collections::BTreeSet;
 
+use super::removed_text::RemovedText;
 use super::{REPLACEMENT_TEXT, detach};
 use pdf_content::Operation;
-use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfValue};
+use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfValue};
 
 /// What the apply changed in the marked content of one stream.
 #[derive(Default)]
-pub(super) struct ChangedStream {
+pub(crate) struct ChangedStream {
     /// Whether anything at all is different, marked or not.
     pub(super) changed: bool,
     /// The `/MCID`s of the changed marked content.
     pub(super) mcids: BTreeSet<usize>,
+    /// Every `/MCID` the stream uses.
+    pub(super) defined: BTreeSet<usize>,
+    /// The named property lists with replacement text that were dropped from
+    /// the stream's resources. Others can share those.
+    pub(super) dropped_lists: PdfDictionary,
 }
 
 /// Compares `before` with `after` and takes the replacement text out of the
@@ -31,45 +37,111 @@ pub(super) fn clean_stream(
     after: &mut [Operation],
     resources: &mut PdfDictionary,
     draws_the_same: &dyn Fn(&str, &str) -> bool,
+    removed_text: &RemovedText,
     detached: &mut Vec<PdfValue>,
 ) -> (ChangedStream, bool) {
     let (changed, marks) = changed_marks(before, after, draws_the_same);
+    let lists = named_lists(file, resources);
+    let of_marks = |indices: &mut dyn Iterator<Item = usize>| {
+        indices
+            .filter_map(|index| {
+                let list = property_list(file, &lists, &after[index])?;
+                as_mcid(file.resolve(list.get("MCID")?).ok()?)
+            })
+            .collect()
+    };
     let mut result = ChangedStream {
         changed,
-        mcids: BTreeSet::new(),
+        mcids: of_marks(&mut marks.iter().copied()),
+        defined: of_marks(&mut (0..after.len()).filter(|index| after[*index].operator == "BDC")),
+        dropped_lists: PdfDictionary::new(),
     };
-    let lists: PdfDictionary = resources
-        .get("Properties")
-        .and_then(|value| file.resolve_dict(value).ok())
-        .cloned()
-        .unwrap_or_default();
+    let mut speaking: BTreeSet<usize> = marks.iter().copied().collect();
+    if changed {
+        // Nothing says what an empty mark stood for but its own text.
+        let quotes = |index: usize| {
+            property_list(file, &lists, &after[index]).is_some_and(|list| {
+                let mut texts = REPLACEMENT_TEXT.iter().filter_map(|key| list.get(*key));
+                texts.any(|text| removed_text.is_quoted_by_value(file, text))
+            })
+        };
+        let empty = empty_marks(after).into_iter();
+        let gone = empty.filter(|(index, around)| {
+            around.is_some_and(|around| marks.contains(&around)) || quotes(*index)
+        });
+        let gone: Vec<usize> = gone.map(|(index, _)| index).collect();
+        speaking.extend(gone);
+    }
+    let silenced = silence_marks(file, after, speaking, resources, removed_text, detached);
+    result.dropped_lists = drop_unused_lists(file, after, resources, detached);
+    let edited = silenced || !result.dropped_lists.is_empty();
+    (result, edited)
+}
+
+fn named_lists(file: &PdfFile, resources: &PdfDictionary) -> PdfDictionary {
+    let lists = resources.get("Properties");
+    let lists = lists.and_then(|value| file.resolve_dict(value).ok());
+    lists.cloned().unwrap_or_default()
+}
+
+/// The property list of a `BDC` or `DP`, inline or by its name in `lists`.
+fn property_list<'a>(
+    file: &'a PdfFile,
+    lists: &'a PdfDictionary,
+    operation: &'a Operation,
+) -> Option<&'a PdfDictionary> {
+    match operation.operands.get(1)? {
+        PdfValue::Dictionary(list) => Some(list),
+        PdfValue::Name(name) => file.resolve_dict(lists.get(name)?).ok(),
+        _ => None,
+    }
+}
+
+/// Takes the replacement text out of the property lists of the operations
+/// `indices`, and any other string in them that quotes what was removed.
+fn silence_marks(
+    file: &PdfFile,
+    operations: &mut [Operation],
+    indices: BTreeSet<usize>,
+    resources: &PdfDictionary,
+    removed_text: &RemovedText,
+    detached: &mut Vec<PdfValue>,
+) -> bool {
+    let lists = named_lists(file, resources);
     let mut edited = false;
-    for index in marks {
-        let Some(operand) = after[index].operands.get_mut(1) else {
+    for index in indices {
+        let Some(mut list) = property_list(file, &lists, &operations[index]).cloned() else {
             continue; // BMC
         };
-        let mut list = match operand {
-            PdfValue::Dictionary(list) => list.clone(),
-            PdfValue::Name(name) => match lists.get(name).map(|value| file.resolve_dict(value)) {
-                Some(Ok(list)) => list.clone(),
-                _ => continue,
-            },
-            _ => continue,
-        };
-        let mcid = list.get("MCID").and_then(|value| file.resolve(value).ok());
-        result.mcids.extend(mcid.and_then(as_mcid));
-        if detach(&mut list, REPLACEMENT_TEXT, detached) {
+        let quotes = |value: &PdfValue| removed_text.is_quoted_by_value(file, value);
+        let quoting = list.iter().filter(|(_, value)| quotes(value));
+        let quoting: Vec<String> = quoting.map(|(key, _)| key.clone()).collect();
+        let quoting: Vec<&str> = quoting.iter().map(String::as_str).collect();
+        let quoted = detach(&mut list, &quoting, detached);
+        if detach(&mut list, REPLACEMENT_TEXT, detached) || quoted {
             // A list written in the content stream cannot hold a reference
             // (14.6.2).
             remove_where(&mut list, &|value| holds_reference(value));
-            *operand = PdfValue::Dictionary(list);
+            operations[index].operands[1] = PdfValue::Dictionary(list);
             edited = true;
         }
     }
 
-    // A named list that a cleaned mark no longer uses still has the text.
-    let mut kept = lists.clone();
-    for (name, value) in &lists {
+    edited
+}
+
+/// Takes the named property lists with replacement text that no mark of
+/// `operations`, the whole content the names belong to, uses any more out of
+/// `resources`, and returns them.
+pub(super) fn drop_unused_lists(
+    file: &PdfFile,
+    operations: &[Operation],
+    resources: &mut PdfDictionary,
+    detached: &mut Vec<PdfValue>,
+) -> PdfDictionary {
+    let mut kept = named_lists(file, resources);
+    let mut dropped = PdfDictionary::new();
+    for (name, value) in &kept {
         let speaks = file
             .resolve_dict(value)
             .is_ok_and(|list| REPLACEMENT_TEXT.iter().any(|key| list.contains_key(*key)));
@@ -77,15 +149,49 @@ pub(super) fn clean_stream(
             matches!(operation.operator.as_str(), "BDC" | "DP")
                 && operation.operands.get(1).and_then(PdfValue::as_name) == Some(name)
         };
-        if speaks && !after.iter().any(is_used) {
-            detach(&mut kept, &[name], detached);
+        if speaks && !operations.iter().any(is_used) {
+            dropped.insert(name.clone(), value.clone());
         }
     }
-    if kept.len() != lists.len() {
+    if !dropped.is_empty() {
+        kept.retain(|name, _| !dropped.contains_key(name));
         detached.extend(resources.insert("Properties".to_string(), PdfValue::Dictionary(kept)));
-        edited = true;
     }
-    (result, edited)
+    dropped
+}
+
+/// The marks with a property list that cover nothing painted: every `DP`,
+/// and a `BDC` with nothing between it and its `EMC`. Each comes with the
+/// mark right around it.
+fn empty_marks(operations: &[Operation]) -> Vec<(usize, Option<usize>)> {
+    let mut found = Vec::new();
+    // Where each open mark is, and whether something is painted in it.
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    for (index, operation) in operations.iter().enumerate() {
+        match operation.operator.as_str() {
+            "BMC" | "BDC" => open.push((index, false)),
+            "DP" => found.push((index, open.last().map(|(around, _)| *around))),
+            "EMC" => {
+                let Some((opened, painted)) = open.pop() else {
+                    continue;
+                };
+                if let Some((_, outer)) = open.last_mut() {
+                    *outer |= painted;
+                }
+                if !painted {
+                    found.push((opened, open.last().map(|(around, _)| *around)));
+                }
+            }
+            "Tj" | "TJ" | "'" | "\"" | "Do" | "BI" | "sh" | "S" | "s" | "f" | "F" | "f*" | "B"
+            | "B*" | "b" | "b*" => {
+                if let Some((_, painted)) = open.last_mut() {
+                    *painted = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// Whether the streams differ, and the indices in `after` of the operations
@@ -210,11 +316,13 @@ fn holds_reference(value: &PdfValue) -> bool {
 
 /// Whether `new`, looked up in `resources`, draws what `old` drew before the
 /// apply. `forms` says of each redacted copy of a Form whether it differs
-/// from its original.
+/// from its original. An object numbered above `last_object_before` was made
+/// by the apply: a partly covered image keeps its name and gets one.
 pub(super) fn is_same_draw(
     file: &PdfFile,
     resources: &PdfDictionary,
     forms: &[(ObjectRef, bool)],
+    last_object_before: u32,
     old: &str,
     new: &str,
 ) -> bool {
@@ -224,16 +332,10 @@ pub(super) fn is_same_draw(
     let Some(PdfValue::Reference(object_ref)) = xobjects.and_then(|names| names.get(new)) else {
         return old == new;
     };
-    if let Some((_, changed)) = forms.iter().find(|(copy, _)| copy == object_ref) {
-        return !changed;
+    match forms.iter().find(|(copy, _)| copy == object_ref) {
+        Some((_, changed)) => !changed,
+        None => old == new && object_ref.object_number <= last_object_before,
     }
-    // A partly covered image keeps its name and gets a new object, numbered
-    // after every object the file came with.
-    let size = file.trailer.get("Size").and_then(PdfValue::as_integer);
-    let is_masked_copy = size.is_some_and(|size| i64::from(object_ref.object_number) >= size)
-        && matches!(file.objects.get(object_ref), Some(PdfObject::Stream(stream))
-            if stream.dict.get("Subtype").and_then(PdfValue::as_name) == Some("Image"));
-    old == new && !is_masked_copy
 }
 
 #[cfg(test)]
