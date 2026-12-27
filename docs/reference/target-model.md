@@ -66,7 +66,7 @@ The normalization layer:
 - validates page indices
 - rejects empty targets and coordinates that are not finite
 - accepts targets outside the visible page; the apply removes what they cover and adds a warning
-- rejects a `minGlyphOverlap` outside 0 to 0.5
+- rejects a `minGlyphOverlap` outside 0 to 0.2
 - converts rectangles to canonical quads
 - preserves quad groups as independent geometry regions
 
@@ -78,21 +78,33 @@ A glyph is removed when a target touches it. Its box spans the advance, is as hi
 
 ### Loose boxes on tight rows
 
-A box with a margin therefore also removes the letters it grazes in the lines above and below. The plan option `minGlyphOverlap`, 0 to 0.5, spares them:
+A box with a margin therefore also removes the letters it grazes in the lines above and below. The plan option `minGlyphOverlap`, 0 to 0.2, spares them:
 
 ```json
 { "minGlyphOverlap": 0.2, "targets": [] }
 ```
 
-Above 0, contact is not enough for a **letter, digit or space** when every target that touches it **enters its box from above or below**, that is, reaches past the top or the bottom of the box. The targets of the page must then cover at least that share of the box's height between them. Everything else still goes with any contact:
+Above 0, contact is not enough for a **letter, digit or space** when every target that touches it **comes from above or below**, that is, lies outside the glyph's box with more than half of its own height. The targets of the page must then cover at least that share of the box's height between them. Everything else still goes with any contact:
 
-- what a target touches that ends inside the glyph's box at the top and at the bottom, such as a thin box or a strike-through drawn on the row itself
+- what a target touches that lies in the glyph's box with at least half of its height, such as a tight box or a strike-through drawn on the row itself
 - punctuation, accents and other signs, letters of scripts other than Latin, Greek and Cyrillic, and codes without a character: their ink can be a sliver at the edge of the box, so a target can hide all of it and hardly enter the box
 - glyphs a target touches from the side: how much of the width it covers makes no difference
 
 "Above" and "below" are meant across the glyph's own line, so turned and slanted text follows the same rule.
 
-**No covered glyph stays.** A target over all the ink of a letter covers more than half of its box, whichever way it enters. What can stay is a letter that is covered in part: with 0.2, a box from the next row may hide up to a fifth of the box's height, such as the tail of a `g`, and the letter stays in the file with the rest of it in plain view. With 0.5 that can be nearly half a letter. One case is outside this promise: a font whose character map calls a comma or a dash a letter. Drawn tightly, or with 0.2 and less, a box still removes nearly every such sign; the exceptions measured were grave accents under a box from above, and one sign of Symbol under a box from below.
+**No covered letter or digit stays.** A target over all the ink of a letter or digit covers more than a fifth of its box, whichever way it comes, and 0.2 is the most the option takes. What can stay is a letter that is covered in part: a box from the next row may hide up to a fifth of the box's height, such as the tail of a `g`, and the letter stays in the file with the rest of it in plain view.
+
+The limit is 0.2 because of superscripts and subscripts. Fonts have small raised and lowered letters and digits, and their character map often calls them by the plain character. In 1,469 font files with 1.25 million outlines of letters and digits, a target from the next row that covers the ink covers at least 0.219 of the box, apart from three misnamed signs (below). With 0.25, 223 superscripts could stay; with 0.5, a superscript number could stay in the file under a painted mark.
+
+**One case is outside this promise: a font whose character map calls a sign a letter.** The rule goes by the character, so such a sign is treated as the letter it is called. A box drawn tightly around it removes it all the same. A box that comes from the next row can hide it completely and leave it in the file:
+
+| sign, called a letter | box | stays with |
+|---|---|---|
+| underscore | from the row below | 0.06 and more |
+| cedilla, ogonek | from the row below | 0.2 |
+| accents that stand alone | from the row above | about 0.1 and more |
+
+These are signs of the twelve standard text fonts, called "a" or "A". The underscore is the one to think of, in a user name or an e-mail address. The three outlines above are accents that a symbol font calls "ŕ". Where character maps cannot be trusted, leave the option out.
 
 What it saves was measured on words of 52 test files from many generators (LaTeX, browsers, office programs and others), each boxed on its own. The numbers are words whose box also took other letters, and how many letters:
 
@@ -104,7 +116,7 @@ What it saves was measured on words of 52 test files from many generators (LaTeX
 | 0.12 | 11, 21 | 6, 7 | 56, 108 | 20, 22 |
 | **0.2** | **9, 14** | **6, 7** | **43, 72** | **20, 22** |
 
-poppler's box is about 1.1 em high, like the text highlight of a viewer. The ink-high box covers the middle half of it. Most of what is still lost at 0.2 are signs of formulas. No word kept a letter that the default removes. A box drawn tightly around the ink of each glyph of the twelve standard text fonts removed the glyph at every value up to 0.5, and so did a box that came from the row above or below and covered the ink.
+poppler's box is about 1.1 em high, like the text highlight of a viewer. The ink-high box covers the middle half of it. Most of what is still lost at 0.2 are signs of formulas. No word kept a letter that the default removes. A box drawn tightly around the ink of each glyph of the twelve standard text fonts removed the glyph at every value, and so did a box that came from the row above or below and covered the ink.
 
 **Recommended:** 0.2 for boxes drawn by hand, snapped to pixels or taken from a viewer's highlight. Leave the option out when targets come from search, whose quads need no margin, and when nothing a box touches may stay.
 

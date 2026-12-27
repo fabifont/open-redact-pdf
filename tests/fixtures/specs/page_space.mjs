@@ -194,4 +194,54 @@ export default function ({ writeFixture }) {
         .join("\n")}\n`,
     ],
   });
+
+  // Glyphs whose /ToUnicode names another character than they show, 20 pt,
+  // alone in a cell: eight to a row from (30, 60), 45 pt apart, rows 60 pt
+  // apart. First raised letters and digits called by their plain ones, as
+  // fonts with superscript forms do, then signs that are called "a".
+  //   ordfeminine ordmasculine onesuperior twosuperior threesuperior
+  //   underscore comma quotesinglbase quotesingle quoteright grave acute
+  //   dieresis cedilla
+  const RENAMED = [
+    ["aa", "a"], ["ba", "o"], ["b9", "1"], ["b2", "2"], ["b3", "3"],
+    ...["5f", "2c", "82", "27", "92", "60", "b4", "a8", "b8"].map((code) => [code, "a"]),
+  ];
+  page("renamed-glyphs.pdf", {
+    page: { Resources: { Font: { F1: ref(8) } } },
+    contents: [
+      `${RENAMED.map(([code], index) => {
+        const [x, y] = [30 + 45 * (index % 8), 60 + 60 * Math.floor(index / 8)];
+        return `BT /F1 20 Tf ${x} ${y} Td <${code}> Tj ET`;
+      }).join("\n")}\n`,
+    ],
+    extra: [
+      {
+        id: 8,
+        value: {
+          Type: "/Font",
+          Subtype: "/Type1",
+          BaseFont: "/Helvetica",
+          Encoding: "/WinAnsiEncoding",
+          ToUnicode: ref(9),
+        },
+      },
+      {
+        id: 9,
+        stream: {
+          dict: {},
+          data: [
+            "begincmap",
+            "1 begincodespacerange",
+            "<00> <FF>",
+            "endcodespacerange",
+            `${RENAMED.length} beginbfchar`,
+            ...RENAMED.map(([code, text]) => `<${code}> <00${text.charCodeAt(0).toString(16)}>`),
+            "endbfchar",
+            "endcmap",
+            "",
+          ].join("\n"),
+        },
+      },
+    ],
+  });
 }

@@ -289,7 +289,7 @@ Important fields:
 - `fill_color`
 - `overlay_text`: label stamped on every target that carries no `label` of its own
 - `remove_intersecting_annotations`
-- `min_glyph_overlap`: how much of a letter's box, as a share of its height from 0 to 0.5, targets that enter it from above or below must cover together before it is removed. Spares the rows beside a loose box; 0.2 is the recommended value. Punctuation, signs, and what a target on the glyph's own row touches go at any value. Defaults to 0, any contact. Outside that range the plan is refused with `UnsupportedOption`. See [what a target covers](target-model.md#what-a-target-covers)
+- `min_glyph_overlap`: how much of a letter's box, as a share of its height from 0 to 0.2, targets that come from above or below must cover together before it is removed. Spares the rows beside a loose box; 0.2 is the recommended value. Punctuation, signs, and what a target on the glyph's own row touches go at any value. Defaults to 0, any contact. Outside that range the plan is refused with `UnsupportedOption`. See [what a target covers](target-model.md#what-a-target-covers)
 - `strip_metadata`
 - `strip_attachments`
 - `sanitize_hidden_ocgs` — opt in to stripping content gated by hidden Optional Content Groups; defaults to refusing such documents
