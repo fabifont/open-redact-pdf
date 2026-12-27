@@ -526,12 +526,24 @@ mod allocated {
         static BYTES: Cell<usize> = const { Cell::new(0) };
     }
 
+    /// One test may ask for this much in all. Past it the allocation fails and
+    /// the test binary ends, so a parser that has lost its limits fails here
+    /// and does not take the memory of the machine.
+    const HARD_LIMIT: usize = 2 << 30;
+
     struct Counting;
 
-    // SAFETY: every call goes to `System` unchanged.
+    // SAFETY: every call goes to `System` unchanged, or fails as an
+    // allocation may.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let _ = BYTES.try_with(|bytes| bytes.set(bytes.get() + layout.size()));
+            let total = BYTES.try_with(|bytes| {
+                bytes.set(bytes.get().saturating_add(layout.size()));
+                bytes.get()
+            });
+            if total.is_ok_and(|total| total > HARD_LIMIT) {
+                return std::ptr::null_mut();
+            }
             unsafe { System.alloc(layout) }
         }
         unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
@@ -551,15 +563,24 @@ mod allocated {
 
 /// Opens the document, reads its page and saves it, and returns the error or
 /// the saved bytes. Fails when that takes more than `limit` bytes of memory
-/// in all.
+/// in all, or does not end: each of these takes well under a second, and two
+/// minutes are for a debug build on a machine that is busy.
 fn open_and_save(original: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    let (result, allocated) = allocated::during(|| {
-        let document = PdfDocument::open(original).map_err(|error| error.to_string())?;
-        document
-            .extract_text(0)
-            .map_err(|error| error.to_string())?;
-        document.save().map_err(|error| error.to_string())
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let bytes = original.to_vec();
+    std::thread::spawn(move || {
+        let outcome = allocated::during(|| {
+            let document = PdfDocument::open(&bytes).map_err(|error| error.to_string())?;
+            document
+                .extract_text(0)
+                .map_err(|error| error.to_string())?;
+            document.save().map_err(|error| error.to_string())
+        });
+        let _ = sender.send(outcome);
     });
+    let (result, allocated) = receiver
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("the engine panicked or did not end within two minutes");
     assert!(
         allocated <= limit,
         "{allocated} bytes allocated for a file of {}",
@@ -896,6 +917,34 @@ fn hostile_sizes_are_refused_in_bounded_memory() {
             .as_bytes(),
     );
 
+    // 5,000 short sections, each with a /Prev to another byte of the space in
+    // front of one table of 20,000 rows. No offset repeats, so no visited set
+    // ends the walk.
+    let (links, table_rows) = (5_000, 20_000);
+    let mut chain = b"%PDF-1.4\n".to_vec();
+    let space = chain.len();
+    chain.resize(space + links, b' ');
+    chain.extend_from_slice(
+        format!(
+            "xref\n0 {table_rows}\n{}trailer\n<< /Root 1 0 R >>\n",
+            "0000000000 65535 f \n".repeat(table_rows)
+        )
+        .as_bytes(),
+    );
+    let mut previous = space;
+    for link in 1..links {
+        let start = chain.len();
+        chain.extend_from_slice(
+            format!(
+                "xref\ntrailer\n<< /Root 1 0 R /XRefStm {previous} /Prev {} >>\n",
+                space + link
+            )
+            .as_bytes(),
+        );
+        previous = start;
+    }
+    chain.extend_from_slice(format!("startxref\n{previous}\n%%EOF\n").as_bytes());
+
     let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
     let object_stream = |entries: &str, data: &str| {
         let mut output = b"%PDF-1.5\n".to_vec();
@@ -931,6 +980,7 @@ fn hostile_sizes_are_refused_in_bounded_memory() {
     for (name, original, message) in [
         ("one offset", one_offset, "overlap"),
         ("streams in streams", inside, "overlap"),
+        ("section chain", chain, "overlap"),
         (
             "nested object",
             document(&[(7, 0, nested(100_000))]),
@@ -954,6 +1004,12 @@ fn hostile_sizes_are_refused_in_bounded_memory() {
         (
             "/N",
             object_stream("/N 4611686018427387904 /First 4", "7 0 null"),
+            "expected token",
+        ),
+        (
+            "/N",
+            // 320 GB at 16 bytes each, which 0.11.0 asked for.
+            object_stream("/N 20000000000 /First 4", "7 0 null"),
             "expected token",
         ),
         (
