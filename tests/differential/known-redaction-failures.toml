@@ -181,11 +181,11 @@ loose = { text_gs = 1 }
 search = { refused = 1, search_off = 1 }
 
 ["Buddy.pdf"]
-cause = "RC6, RC8, RC10, design: the description of a figure contains a word of the page"
+cause = "RC6, RC8, design: the description of a figure contains a word of the page"
 tight = { graphics = 6 }
 loose = { graphics = 15, ink_new = 1, moved = 15 }
 pair = { graphics = 4, ink_new = 1, moved = 14 }
-search = { graphics = 7, navigation = 5 }
+search = { graphics = 7 }
 every = { bytes = 1, graphics = 11, ink_new = 1, moved = 13 }
 
 ["ING.pdf"]
