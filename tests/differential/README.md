@@ -149,6 +149,15 @@ verdict on the engine.
 `ORP_DIFF_JOBS` sets how many targets run at once. It defaults to the
 number of processors, at most 8.
 
+`ORP_DEVTOOL_MEMORY_MB` is the address space one engine process may map
+(default 2048; 0 lifts the limit). A file can name an object number in the
+billions, and a build that sizes a table by it would take the machine's
+memory and swap, several processes at a time. Under the limit such a run
+fails at once and is reported as a crash of the engine. Scripts of your own
+that start a build on untrusted or deliberately hostile files should do the
+same, for example with `prlimit --as=2147483648 orp-devtool …` or
+`systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 …`.
+
 ## Oracles
 
 - **poppler** (`pdftotext`) is the primary oracle. Install `poppler-utils`.

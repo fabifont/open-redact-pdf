@@ -12,6 +12,8 @@ error body.
 """
 
 import json
+import os
+import resource
 import subprocess
 import tempfile
 
@@ -21,6 +23,14 @@ ERROR_KINDS = frozenset({"usage", "io", "plan_json", "engine"})
 # Cap on how much captured output is quoted back in an exception, so a
 # crash on a large page stays readable.
 _QUOTE_LIMIT = 500
+
+# Address space one engine process may map, in megabytes; 0 lifts the limit.
+# A PDF can name an object number in the billions, and an engine that sizes a
+# table by it takes all memory and swap of the machine before anything fails
+# (0.11.0 does: 21 GB per process, several at once, until the kernel killed
+# whatever it found). With a ceiling the allocation fails at once and the
+# harness reports a crash.
+_MEMORY_LIMIT_MB = int(os.environ.get("ORP_DEVTOOL_MEMORY_MB", "2048"))
 
 
 def _clip(text):
@@ -94,9 +104,24 @@ class DevtoolNotStarted(RuntimeError):
     """The tool was never run, which says nothing about the engine."""
 
 
+def _limit_memory():
+    """Runs in the child before the engine starts; whatever the engine
+    starts in turn inherits the limit."""
+    if _MEMORY_LIMIT_MB <= 0:
+        return
+    limit = _MEMORY_LIMIT_MB * 1024 * 1024
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    except (ValueError, OSError):
+        # A platform that cannot lower it, or a caller already below it.
+        pass
+
+
 def _run(binary, args):
     try:
-        completed = subprocess.run([str(binary), *args], capture_output=True)
+        completed = subprocess.run(
+            [str(binary), *args], capture_output=True, preexec_fn=_limit_memory
+        )
     except OSError as error:
         # Without `from None` a traceback would lead to the frames that hold
         # the query.
