@@ -7,6 +7,7 @@ mod common;
 use common::{assert_absent_from_bytes, assert_redacted, fixture, rect};
 use open_redact_pdf::{
     ApplyReport, GlyphInfo, PdfDocument, RedactionMode, RedactionPlan, RedactionTarget,
+    UnsupportedImageFallback,
 };
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_objects::document::get_stream;
@@ -467,8 +468,71 @@ fn a_partly_covered_image_is_masked_where_it_was_covered() {
     );
 }
 
+#[test]
+fn an_image_is_masked_at_each_place_by_the_target_there() {
+    // The left half of the logo at (40, 40) and the right half of the one at
+    // (240, 40), a hair less than 40 pt wide.
+    let original = fixture("shared-logo.pdf");
+    let left = rect(0, 30.0, 30.0, 49.9, 100.0);
+    let right = rect(0, 280.1, 30.0, 49.9, 100.0);
+    let (report, saved) = assert_only_lost(&original, plan(vec![left, right]), &[]);
+    assert_eq!(report.image_draws_masked, 2);
+    let half = |kept: std::ops::Range<usize>| -> Vec<u8> {
+        (0..64)
+            .map(|at| if kept.contains(&(at % 8)) { b'@' } else { 0 })
+            .collect()
+    };
+    let logo = vec![b'@'; 64];
+    assert_eq!(
+        drawn_images(&saved),
+        [vec![half(4..8), half(0..4)], vec![logo]]
+    );
+    assert_no_dangling_reference(&saved);
+}
+
+#[test]
+fn an_image_masked_alike_at_two_places_is_copied_once() {
+    let original = fixture("shared-logo.pdf");
+    let left = rect(0, 30.0, 30.0, 49.9, 100.0);
+    let right = rect(0, 230.0, 30.0, 49.9, 100.0);
+    let (_, saved) = assert_only_lost(&original, plan(vec![left, right]), &[]);
+    // The copy, and the original for page 2.
+    assert_eq!(images(&saved).len(), 2);
+    let drawn = drawn_images(&saved);
+    assert_eq!(drawn[0][0], drawn[0][1]);
+    assert_eq!(drawn[0][0][0], 0);
+}
+
 const GREY_IMAGE: &str =
     "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /BitsPerComponent 8";
+
+#[test]
+fn a_form_that_uses_the_masked_image_by_the_pages_name_keeps_the_original() {
+    // The page draws /Im1 itself, half covered, and a Form that has no entry
+    // of that name draws it 200 pt to the right.
+    let image = stream_body(&format!("{GREY_IMAGE} /Width 2 /Height 2"), "@@@@");
+    let original = page_drawing(
+        "/Im1 10 0 R /Fm1 11 0 R",
+        "q 80 0 0 80 40 40 cm /Im1 Do Q /Fm1 Do",
+        &[
+            (10, image),
+            (11, form_body("", "q 80 0 0 80 240 40 cm /Im1 Do Q")),
+        ],
+    );
+    let (report, saved) = apply(&original, plan(vec![rect(0, 30.0, 30.0, 49.9, 100.0)]));
+    assert_eq!(report.image_draws_masked, 1);
+    let document = parsed(&saved);
+    let named = document
+        .file
+        .resolve_dict(&document.pages[0].resources["XObject"])
+        .expect("the page has XObjects");
+    let Some(PdfValue::Reference(image)) = named.get("Im1") else {
+        panic!("the Form's name is gone: {named:?}");
+    };
+    let image = get_stream(&document.file, *image).expect("the image is in the file");
+    assert_eq!(decode_stream(image).expect("it decodes"), b"@@@@");
+    assert!(images(&saved).contains(&vec![0, b'@', 0, b'@']));
+}
 
 #[test]
 fn a_form_two_pages_share_keeps_what_each_page_calls_by_a_name() {
@@ -509,6 +573,29 @@ fn a_form_two_pages_share_keeps_what_each_page_calls_by_a_name() {
     assert_eq!(report.image_draws_removed, 1);
     assert_eq!(images(&saved), [b"@@@@".to_vec(), b"QQQQ".to_vec()]);
     assert_no_dangling_reference(&saved);
+}
+
+#[test]
+fn the_declared_height_of_an_image_costs_no_memory() {
+    // Four bytes of samples and four billion rows, under a slanted target.
+    let image = stream_body(&format!("{GREY_IMAGE} /Width 2 /Height 4000000000"), "@@@@");
+    let original = page_drawing(
+        "/Im1 10 0 R",
+        "q 70 70 -70 70 200 100 cm /Im1 Do Q",
+        &[(10, image)],
+    );
+    for fallback in [
+        UnsupportedImageFallback::Error,
+        UnsupportedImageFallback::Remove,
+    ] {
+        let mut plan = plan(vec![rect(0, 190.0, 150.0, 20.0, 20.0)]);
+        plan.unsupported_image_fallback = Some(fallback);
+        let mut document = PdfDocument::open(&original).expect("the file opens");
+        let error = document
+            .apply_redactions(plan)
+            .expect_err("the samples are missing");
+        assert!(error.to_string().contains("less than expected"), "{error}");
+    }
 }
 
 /// The samples of the image each `Do` draws, page by page.

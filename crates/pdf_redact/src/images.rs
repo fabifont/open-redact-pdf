@@ -7,7 +7,8 @@ use crate::content::{matrix_from_operands, operand_name};
 use crate::forms::{XObjectKind, load_xobjects, unused_name, with_xobjects};
 use crate::image_mask::ImagePixelRect;
 use crate::objects::{
-    Displaced, DisplacedKind, DisplacedOriginal, drop_retellings, write_page_resources_inline,
+    Displaced, DisplacedKind, DisplacedOriginal, XObjectNames, drawn_objects, drop_retellings,
+    names_with, write_page_resources_inline,
 };
 use crate::redact::ApplyReport;
 use pdf_content::{Operation, parse_page_contents};
@@ -206,8 +207,8 @@ fn check_partial_mask_support(
 }
 
 /// Copy-on-write body for the alpha image at `alpha_ref`: decode it,
-/// paint `pixel_rects` (given on the base image's grid, rescaled onto
-/// the alpha's own grid) with `fill`, and hand back the rewritten
+/// paint the pixels of `parts` (given on the base image's grid, rescaled
+/// onto the alpha's own grid) with `fill`, and hand back the rewritten
 /// stream.
 ///
 /// Nothing is inserted and nothing is rewired here, so an alpha the
@@ -217,15 +218,15 @@ fn mask_alpha_stream(
     file: &PdfFile,
     alpha_ref: ObjectRef,
     base_dims: (u32, u32),
-    pixel_rects: &[crate::image_mask::ImagePixelRect],
+    parts: &[CoveredPart],
     fill: Color,
 ) -> PdfResult<PdfStream> {
     let (stream, spec) = resolve_supported_alpha(file, alpha_ref)?;
-    let rects: Vec<crate::image_mask::ImagePixelRect> = pixel_rects
+    let mut rects = parts
         .iter()
-        .map(|rect| rescale_rect(*rect, base_dims, (spec.width, spec.height)))
-        .collect();
-    let masked = crate::image_mask::mask_image_region_multi(&stream, &spec, &rects, fill)?;
+        .flat_map(CoveredPart::pixel_rects)
+        .map(|rect| rescale_rect(rect, base_dims, (spec.width, spec.height)));
+    let masked = crate::image_mask::mask_image_region_multi(&stream, &spec, &mut rects, fill)?;
     if masked.palette_note.is_some() {
         // Only an Indexed alpha can land here, which is malformed to
         // begin with. An alpha written to the nearest palette entry
@@ -241,9 +242,8 @@ fn mask_alpha_stream(
     })
 }
 
-/// Writes a copy of the image at `original_ref` with `pixel_rects` painted
-/// over, and returns it. Decodes and encodes once, however many rectangles
-/// there are. `names` is what the page calls the image, for the warnings.
+/// Writes a copy of the image at `original_ref` with `parts` painted over,
+/// and returns it. Decodes and encodes once, however many parts there are. `names` is what the page calls the image, for the warnings.
 ///
 /// Returns [`PdfError::Unsupported`] when the image's format is outside the
 /// supported subset; the caller then drops the invocations or refuses.
@@ -276,7 +276,7 @@ fn mask_image(
     page: &PageInfo,
     page_index: usize,
     original_ref: ObjectRef,
-    pixel_rects: &[ImagePixelRect],
+    parts: &[CoveredPart],
     names: &str,
     fill_color: Color,
     warnings: &mut Vec<String>,
@@ -291,15 +291,16 @@ fn mask_image(
         }
     };
     let spec = crate::image_spec::resolve_image_spec(file, &page.resources, &stream.dict)?;
+    let mut rects = parts.iter().flat_map(CoveredPart::pixel_rects);
     let mut masked =
-        crate::image_mask::mask_image_region_multi(&stream, &spec, pixel_rects, fill_color)?;
+        crate::image_mask::mask_image_region_multi(&stream, &spec, &mut rects, fill_color)?;
     let base_dims = (spec.width, spec.height);
 
     // Alpha rewrites, still computed against an untouched document.
     let smask_cow = spec
         .smask
         .map(|smask_ref| {
-            mask_alpha_stream(file, smask_ref, base_dims, pixel_rects, OPAQUE_ALPHA)
+            mask_alpha_stream(file, smask_ref, base_dims, parts, OPAQUE_ALPHA)
                 .map_err(unsupported_alpha)
         })
         .transpose()?;
@@ -310,7 +311,7 @@ fn mask_image(
     let stencil_cow = match stencil_mask_ref(&spec.mask)? {
         None => None,
         Some(stencil_ref) => Some(
-            mask_alpha_stream(file, stencil_ref, base_dims, pixel_rects, Color::BLACK)
+            mask_alpha_stream(file, stencil_ref, base_dims, parts, Color::BLACK)
                 .map_err(unsupported_alpha)?,
         ),
     };
@@ -357,7 +358,7 @@ pub(crate) struct NeutralizationOutcome {
     removed: Vec<ImageUse>,
     /// Images that went because the covered part could not be computed.
     removed_unsupported: Vec<ImageUse>,
-    partial_masks: Vec<(ImageUse, Vec<ImagePixelRect>)>,
+    partial_masks: Vec<(ImageUse, Vec<CoveredPart>)>,
 }
 
 impl NeutralizationOutcome {
@@ -412,7 +413,7 @@ pub(crate) fn neutralize_image_operations(
                     match overlap {
                         ImageOverlap::Full => outcome.removed.push(image),
                         ImageOverlap::Unsupported => outcome.removed_unsupported.push(image),
-                        ImageOverlap::Partial(rects) => outcome.partial_masks.push((image, rects)),
+                        ImageOverlap::Partial(parts) => outcome.partial_masks.push((image, parts)),
                     }
                 }
                 // An inline image's samples live in the content stream
@@ -638,8 +639,8 @@ pub(crate) fn preflight_image_support(
 #[derive(Debug)]
 enum ImageOverlap {
     Full,
-    /// The covered pixels, as rectangles that can overlap each other.
-    Partial(Vec<ImagePixelRect>),
+    /// The covered parts, which can overlap each other.
+    Partial(Vec<CoveredPart>),
     /// Geometry can't be computed (degenerate CTM, unreadable dict).
     /// Caller falls back to whole-invocation neutralization. An overlap
     /// too small to fill a pixel is not one of these: it is widened to a
@@ -686,8 +687,7 @@ fn compute_image_pixel_rect(
 
     // Each quad covers pixels of its own: two boxes in opposite corners say
     // nothing about what lies between them.
-    let mut rects = Vec::new();
-    let mut covers = Vec::new();
+    let mut parts: Vec<CoveredPart> = Vec::new();
     for quad in targets.iter().flat_map(|target| &target.quads) {
         if !quad.intersects_quad(&image_quad) {
             continue;
@@ -696,74 +696,131 @@ fn compute_image_pixel_rect(
         if !corners.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
             return ImageOverlap::Unsupported;
         }
-        covers.extend(push_covered_pixels(&corners, width, height, &mut rects));
+        parts.push(CoveredPart::of(&corners, width, height));
     }
-    if rects.is_empty() {
+    if parts.is_empty() {
         return ImageOverlap::Unsupported;
     }
+    let covers: Vec<Rect> = parts.iter().filter_map(CoveredPart::rect).collect();
     if cover_unit_square(&covers) {
         return ImageOverlap::Full;
     }
-    ImageOverlap::Partial(rects)
+    ImageOverlap::Partial(parts)
 }
 
-/// Adds to `rects` the pixels of the part of the unit square inside
-/// `corners`, a quad in image space, rounded outward.
+/// The part of an image that lies under one target quad.
 ///
-/// A part whose sides run along the pixel grid gives one rectangle and is
-/// returned as it was before rounding. Any other one gives a rectangle for
-/// each row of pixels it reaches.
-fn push_covered_pixels(
-    corners: &[Point],
+/// It is kept as a shape and not as pixels, because `/Height` is only a
+/// number until the samples were read: four bytes can declare four billion
+/// rows.
+#[derive(Debug, Clone)]
+struct CoveredPart {
+    /// A polygon in the unit square of image space.
+    outline: Vec<Point>,
+    /// Whether its sides run along the pixel grid.
+    is_along_the_grid: bool,
+    /// Size of the image in pixels.
     width: u32,
     height: u32,
-    rects: &mut Vec<ImagePixelRect>,
-) -> Option<Rect> {
-    let mut part = clip_to_band(corners, |p| p.x, 0.0, 1.0);
-    part = clip_to_band(&part, |p| p.y, 0.0, 1.0);
-    if part.is_empty() {
-        // The quads touch, but by less than the arithmetic can hold. The
-        // nearest pixels are masked: masking nothing would be a silent
-        // non-redaction.
-        part = corners
-            .iter()
-            .map(|p| Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0)))
-            .collect();
-    }
-    let (left, right) = extent(&part, |p| p.x);
-    let (bottom, top) = extent(&part, |p| p.y);
-    let on = |value: f64, a: f64, b: f64| (value - a).abs() < 1e-6 || (value - b).abs() < 1e-6;
-    let along_the_grid = part
-        .iter()
-        .all(|p| on(p.x, left, right) && on(p.y, bottom, top));
+}
 
-    // PDF is Y-up and an image Y-down: row 0 is at y = 1.
-    let (first_row, rows) = pixel_span(1.0 - top, 1.0 - bottom, height);
-    if along_the_grid {
-        let (x, w) = pixel_span(left, right, width);
-        rects.push(ImagePixelRect {
-            x,
-            y: first_row,
-            w,
-            h: rows,
-        });
-        return Some(Rect {
+impl CoveredPart {
+    /// The part of the unit square inside `corners`, a quad in image space.
+    fn of(corners: &[Point], width: u32, height: u32) -> Self {
+        let mut outline = clip_to_band(corners, |p| p.x, 0.0, 1.0);
+        outline = clip_to_band(&outline, |p| p.y, 0.0, 1.0);
+        if outline.is_empty() {
+            // The quads touch, but by less than the arithmetic can hold. The
+            // nearest pixels are masked: masking nothing would be a silent
+            // non-redaction.
+            outline = corners
+                .iter()
+                .map(|p| Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0)))
+                .collect();
+        }
+        let (left, right) = extent(&outline, |p| p.x);
+        let (bottom, top) = extent(&outline, |p| p.y);
+        let on = |value: f64, a: f64, b: f64| (value - a).abs() < 1e-6 || (value - b).abs() < 1e-6;
+        let is_along_the_grid = outline
+            .iter()
+            .all(|p| on(p.x, left, right) && on(p.y, bottom, top));
+        Self {
+            outline,
+            is_along_the_grid,
+            width,
+            height,
+        }
+    }
+
+    /// The part itself, before rounding, when it is a rectangle.
+    fn rect(&self) -> Option<Rect> {
+        let (left, right) = extent(&self.outline, |p| p.x);
+        let (bottom, top) = extent(&self.outline, |p| p.y);
+        self.is_along_the_grid.then_some(Rect {
             x: left,
             y: bottom,
             width: right - left,
             height: top - bottom,
-        });
+        })
     }
-    for row in first_row..first_row + rows {
-        let edge = |row: u32| 1.0 - f64::from(row) / f64::from(height);
-        let slice = clip_to_band(&part, |p| p.y, edge(row + 1), edge(row));
-        if !slice.is_empty() {
-            let (left, right) = extent(&slice, |p| p.x);
-            let (x, w) = pixel_span(left, right, width);
-            rects.push(ImagePixelRect { x, y: row, w, h: 1 });
+
+    /// The pixels the part reaches into: one rectangle when its sides run
+    /// along the grid, and otherwise one for each row.
+    fn pixel_rects(&self) -> impl Iterator<Item = ImagePixelRect> + '_ {
+        // PDF is Y-up and an image Y-down: row 0 is at y = 1.
+        let (bottom, top) = extent(&self.outline, |p| p.y);
+        let (first_row, rows) = pixel_span(1.0 - top, 1.0 - bottom, self.height);
+        let step = if self.is_along_the_grid { rows } else { 1 };
+        (0..rows / step).map(move |index| {
+            let row = first_row + index;
+            let (left, right) = if self.is_along_the_grid {
+                extent(&self.outline, |p| p.x)
+            } else {
+                self.extent_in_row(row)
+            };
+            let (x, w) = pixel_span(left, right, self.width);
+            ImagePixelRect {
+                x,
+                y: row,
+                w,
+                h: step,
+            }
+        })
+    }
+
+    fn extent_in_row(&self, row: u32) -> (f64, f64) {
+        let edge = |row: u32| 1.0 - f64::from(row) / f64::from(self.height);
+        // Rounding can leave a sliver just outside the row it was counted
+        // to. It is looked for a hair further, and never dropped.
+        for slack in [0.0, 1e-9] {
+            let slice = clip_to_band(
+                &self.outline,
+                |p| p.y,
+                edge(row + 1) - slack,
+                edge(row) + slack,
+            );
+            if !slice.is_empty() {
+                return extent(&slice, |p| p.x);
+            }
+        }
+        extent(&self.outline, |p| p.x)
+    }
+
+    /// Adds to `key` what tells this part from others that cover different
+    /// pixels.
+    fn add_to_key(&self, key: &mut Vec<u64>) {
+        if self.is_along_the_grid {
+            key.push(0);
+            for rect in self.pixel_rects() {
+                key.extend([rect.x, rect.y, rect.w, rect.h].map(u64::from));
+            }
+        } else {
+            key.push(self.outline.len() as u64);
+            for point in &self.outline {
+                key.extend([point.x.to_bits(), point.y.to_bits()]);
+            }
         }
     }
-    None
 }
 
 /// The pixels of a line of `count` that the part `from..to` of the unit
@@ -880,30 +937,53 @@ pub(crate) fn redact_page_images(
     let mut displaced_uses = outcome.removed;
     displaced_uses.extend(outcome.removed_unsupported);
 
-    // Everything a page masks of one image goes into one copy of it.
-    let mut groups: BTreeMap<ObjectRef, (Vec<ImageUse>, Vec<ImagePixelRect>)> = BTreeMap::new();
-    for (image, rects) in outcome.partial_masks {
-        let (uses, all_rects) = groups.entry(image.object_ref).or_default();
-        uses.push(image);
-        all_rects.extend(rects);
+    // One copy for each set of pixels: at two places the targets can cover
+    // different parts of an image.
+    let mut images: BTreeMap<ObjectRef, MaskedImageUses> = BTreeMap::new();
+    for (image, parts) in outcome.partial_masks {
+        images
+            .entry(image.object_ref)
+            .or_insert_with(|| MaskedImageUses::new(file, image.object_ref))
+            .add(image, parts);
     }
-    for (original_ref, (uses, rects)) in groups {
-        let names = names_of(&uses);
-        match mask_image(
-            file,
-            &pages[page_index],
-            page_index,
-            original_ref,
-            &rects,
-            &names,
-            plan.fill_color,
-            &mut report.warnings,
-        ) {
-            Ok(copy_ref) => {
-                report.image_draws_masked += uses.len();
-                draw_copy(
-                    file, pages, page_index, operations, xobjects, &uses, copy_ref,
-                )?;
+    let mut copies: BTreeMap<usize, ObjectRef> = BTreeMap::new();
+    for (original_ref, image) in images {
+        let uses = || image.copies.iter().flat_map(|copy| &copy.uses);
+        let names = names_of(uses());
+        let mut notes = Vec::new();
+        let masked: PdfResult<Vec<ObjectRef>> = image
+            .copies
+            .iter()
+            .map(|copy| {
+                mask_image(
+                    file,
+                    &pages[page_index],
+                    page_index,
+                    original_ref,
+                    &copy.parts,
+                    &names,
+                    plan.fill_color,
+                    &mut notes,
+                )
+            })
+            .collect();
+        match masked {
+            Ok(masked) => {
+                report.image_draws_masked += uses().count();
+                for (copy, copy_ref) in image.copies.iter().zip(masked) {
+                    copies.extend(copy.uses.iter().map(|image| (image.op_index, copy_ref)));
+                }
+                // Each copy has the same to say.
+                notes.sort();
+                notes.dedup();
+                report.warnings.extend(notes);
+                if image.is_shared_by_different_parts {
+                    report.warnings.push(format!(
+                        "page {page_index}: image(s) {names} are covered in part at too many \
+                         places for a copy each; some share one, on which more is masked than \
+                         the targets cover"
+                    ));
+                }
             }
             // Dropping an image the caller never asked to lose is a
             // decision, not a detail, so the default refuses. The pre-flight
@@ -913,10 +993,10 @@ pub(crate) fn redact_page_images(
             Err(PdfError::Unsupported(reason))
                 if plan.unsupported_image_fallback == UnsupportedImageFallback::Remove =>
             {
-                for image in &uses {
+                for image in uses() {
                     drop_operation(operations, image.op_index);
                 }
-                report.image_draws_removed_unsupported += uses.len();
+                report.image_draws_removed_unsupported += uses().count();
                 report.warnings.push(format!(
                     "page {page_index}: image(s) {names} removed entirely instead of \
                      partially masked: {reason}"
@@ -924,7 +1004,10 @@ pub(crate) fn redact_page_images(
             }
             Err(other) => return Err(other),
         }
-        displaced_uses.extend(uses);
+        displaced_uses.extend(image.copies.into_iter().flat_map(|copy| copy.uses));
+    }
+    if !copies.is_empty() {
+        draw_copies(file, &mut pages[page_index], operations, xobjects, &copies)?;
     }
 
     for image in displaced_uses {
@@ -940,7 +1023,7 @@ pub(crate) fn redact_page_images(
 }
 
 /// The names of the images, each once.
-fn names_of(uses: &[ImageUse]) -> String {
+fn names_of<'a>(uses: impl IntoIterator<Item = &'a ImageUse>) -> String {
     let mut names = BTreeSet::new();
     for image in uses {
         names.insert(image.name.clone());
@@ -948,40 +1031,137 @@ fn names_of(uses: &[ImageUse]) -> String {
     names.into_iter().collect::<Vec<_>>().join(", ")
 }
 
-/// Makes the `Do` operations in `uses` draw the masked copy.
+/// The places where a page draws one image that is covered in part there.
+struct MaskedImageUses {
+    copies: Vec<MaskedCopy>,
+    /// The copy each set of covered pixels has.
+    by_part: BTreeMap<Vec<u64>, usize>,
+    max_copies: usize,
+    is_shared_by_different_parts: bool,
+}
+
+/// One masked copy: what is painted over on it, and where it is drawn.
+#[derive(Default)]
+struct MaskedCopy {
+    uses: Vec<ImageUse>,
+    parts: Vec<CoveredPart>,
+}
+
+impl MaskedImageUses {
+    fn new(file: &PdfFile, image: ObjectRef) -> Self {
+        /// How much the copies of one image on one page may hold. A few
+        /// bytes of page content must not cost a scan each.
+        const MAX_COPIES: u64 = 256;
+        const MAX_PIXELS: u64 = 1 << 27;
+        let copies = MAX_PIXELS / declared_pixels(file, image).max(1);
+        Self {
+            copies: Vec::new(),
+            by_part: BTreeMap::new(),
+            max_copies: copies.clamp(1, MAX_COPIES) as usize,
+            is_shared_by_different_parts: false,
+        }
+    }
+
+    /// Past the limit the last copy takes everything that is covered at the
+    /// places left: too much is masked there then, never too little.
+    fn add(&mut self, image: ImageUse, parts: Vec<CoveredPart>) {
+        let mut key = Vec::new();
+        for part in &parts {
+            part.add_to_key(&mut key);
+        }
+        if let Some(index) = self.by_part.get(&key) {
+            self.copies[*index].uses.push(image);
+            return;
+        }
+        if self.copies.len() < self.max_copies {
+            self.copies.push(MaskedCopy::default());
+        } else {
+            self.is_shared_by_different_parts = true;
+        }
+        let index = self.copies.len() - 1;
+        self.by_part.insert(key, index);
+        self.copies[index].uses.push(image);
+        self.copies[index].parts.extend(parts);
+    }
+}
+
+/// How many pixels an image and its masks have by their dictionaries.
+fn declared_pixels(file: &PdfFile, image: ObjectRef) -> u64 {
+    let stream_dict = |object_ref: ObjectRef| match file.objects.get(&object_ref) {
+        Some(PdfObject::Stream(stream)) => Some(&stream.dict),
+        _ => None,
+    };
+    let pixels = |dict: &PdfDictionary| {
+        ["Width", "Height"]
+            .iter()
+            .map(|key| {
+                let value = dict.get(*key).and_then(|value| file.resolve(value).ok());
+                let number = value.and_then(PdfValue::as_integer).unwrap_or(0);
+                u64::try_from(number).unwrap_or(0)
+            })
+            .fold(1, u64::saturating_mul)
+    };
+    let Some(dict) = stream_dict(image) else {
+        return 0;
+    };
+    let masks = ["SMask", "Mask"]
+        .iter()
+        .filter_map(|key| match dict.get(*key) {
+            Some(PdfValue::Reference(mask)) => stream_dict(*mask),
+            _ => None,
+        });
+    masks.map(pixels).fold(pixels(dict), u64::saturating_add)
+}
+
+/// Makes each `Do` operation in `copies` draw the masked copy it is given
+/// there.
 ///
-/// A name keeps its place when every use of it is among them. When the page
-/// also draws the image where no target is, these get a new name and that
-/// one keeps the original.
-fn draw_copy(
+/// A name keeps its place for one copy when what else the page draws has no
+/// use for the original. Otherwise the copy gets a new name and that one
+/// keeps the original: for a place without a target, or for a Form, which
+/// may look up a name that it does not define itself.
+fn draw_copies(
     file: &mut PdfFile,
-    pages: &mut [PageInfo],
-    page_index: usize,
+    page: &mut PageInfo,
     operations: &mut [Operation],
     xobjects: &BTreeMap<String, XObjectKind>,
-    uses: &[ImageUse],
-    copy_ref: ObjectRef,
+    copies: &BTreeMap<usize, ObjectRef>,
 ) -> PdfResult<()> {
-    let page = &mut pages[page_index];
-    let is_masked = |index: usize| uses.iter().any(|image| image.op_index == index);
-    let mut entries = BTreeMap::new();
-    for image in uses {
-        let stays = operations.iter().enumerate().any(|(index, operation)| {
-            operation.operator == "Do"
-                && !is_masked(index)
-                && operand_name(operation, 0).is_ok_and(|name| name == image.name)
-        });
-        let name = if stays {
-            let taken = crate::forms::xobject_entries(file, &page.resources)?;
-            let name = unused_name(&image.name, &mut 0, |name| {
-                xobjects.contains_key(name) || taken.is_some_and(|taken| taken.contains_key(name))
+    let names = names_with(file, &page.resources, &XObjectNames::new());
+    let others = operations
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !copies.contains_key(index))
+        .map(|(_, operation)| operation);
+    let drawn_besides = drawn_objects(file, others, names.clone());
+    let is_free = |name: &str| match (&drawn_besides, names.get(name)) {
+        (Some(drawn), Some(original)) => !drawn.contains(original),
+        _ => false,
+    };
+    let mut rebound: BTreeSet<String> = BTreeSet::new();
+    let taken = crate::forms::xobject_entries(file, &page.resources)?;
+    let mut entries: BTreeMap<String, ObjectRef> = BTreeMap::new();
+    let mut new_names: BTreeMap<(String, ObjectRef), String> = BTreeMap::new();
+    let mut numbers: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, copy_ref) in copies {
+        let name = operand_name(&operations[*index], 0)?.to_string();
+        let new_name = new_names
+            .entry((name.clone(), *copy_ref))
+            .or_insert_with(|| {
+                let new_name = if is_free(&name) && rebound.insert(name.clone()) {
+                    name
+                } else {
+                    let number = numbers.entry(name.clone()).or_default();
+                    unused_name(&name, number, |name| {
+                        xobjects.contains_key(name)
+                            || taken.is_some_and(|taken| taken.contains_key(name))
+                            || entries.contains_key(name)
+                    })
+                };
+                entries.insert(new_name.clone(), *copy_ref);
+                new_name
             });
-            operations[image.op_index].operands[0] = PdfValue::Name(name.clone());
-            name
-        } else {
-            image.name.clone()
-        };
-        entries.insert(name, copy_ref);
+        operations[*index].operands[0] = PdfValue::Name(new_name.clone());
     }
     page.resources = with_xobjects(file, &page.resources, entries);
     write_page_resources_inline(file, page.page_ref, page.resources.clone())
@@ -989,11 +1169,16 @@ fn draw_copy(
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageOverlap, compute_image_pixel_rect, rescale_rect};
+    use super::{
+        CoveredPart, ImageOverlap, ImageUse, MaskedImageUses, compute_image_pixel_rect,
+        rescale_rect,
+    };
     use crate::image_mask::ImagePixelRect;
     use crate::test_targets::target;
     use pdf_graphics::{Matrix, Point, Quad, Rect};
-    use pdf_objects::{PdfDictionary, PdfValue};
+    use pdf_objects::{
+        ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfStream, PdfValue, XrefForm,
+    };
 
     /// The placement of the shared partial-image fixture: a 32x32 image
     /// over page-space (72, 600)..(232, 760), so one pixel is 5pt.
@@ -1126,7 +1311,7 @@ mod tests {
             let dict = image_dimensions(32, 32);
             match compute_image_pixel_rect(&dict, image_placement(), &[&hit]) {
                 ImageOverlap::Partial(actual) => {
-                    assert_eq!(actual, [expected], "graze {rect:?}")
+                    assert_eq!(pixel_rects(&actual), [expected], "graze {rect:?}")
                 }
                 other => panic!("graze {rect:?} should mask one pixel, got {other:?}"),
             }
@@ -1162,7 +1347,8 @@ mod tests {
         ]);
 
         match compute_image_pixel_rect(&image_dimensions(32, 32), rotated, &[&hit]) {
-            ImageOverlap::Partial(rects) => {
+            ImageOverlap::Partial(parts) => {
+                let rects = pixel_rects(&parts);
                 let [rect] = rects[..] else {
                     panic!("one row of pixels is one rectangle: {rects:?}")
                 };
@@ -1177,11 +1363,16 @@ mod tests {
         }
     }
 
+    fn pixel_rects(parts: &[CoveredPart]) -> Vec<ImagePixelRect> {
+        parts.iter().flat_map(CoveredPart::pixel_rects).collect()
+    }
+
     /// The pixels of a 32x32 image that `overlap` masks, row by row.
     fn masked_pixels(overlap: ImageOverlap) -> Vec<(u32, u32)> {
-        let ImageOverlap::Partial(rects) = overlap else {
+        let ImageOverlap::Partial(parts) = overlap else {
             panic!("expected a partial overlap, got {overlap:?}");
         };
+        let rects = pixel_rects(&parts);
         (0..32)
             .flat_map(|y| (0..32).map(move |x| (x, y)))
             .filter(|(x, y)| {
@@ -1262,6 +1453,46 @@ mod tests {
             })
             .collect();
         assert_eq!(masked_pixels(overlap), expected);
+    }
+
+    #[test]
+    fn a_big_image_shares_its_last_copy_and_a_small_one_has_one_each() {
+        // 2^26 pixels fit twice into what the copies of an image may hold.
+        for (side, expected) in [(8192, vec![1, 3]), (8, vec![1, 1, 2])] {
+            let dict = image_dimensions(side, side);
+            let image = ObjectRef::new(1, 0);
+            let stream = PdfStream {
+                dict: dict.clone(),
+                data: Vec::new(),
+            };
+            let file = PdfFile {
+                version: "1.7".to_string(),
+                objects: [(image, PdfObject::Stream(stream))].into(),
+                trailer: PdfDictionary::new(),
+                max_object_number: 1,
+                xref_form: XrefForm::Classic,
+            };
+            let mut uses = MaskedImageUses::new(&file, image);
+            // A quarter, a half and three quarters of the width, and the
+            // last once more.
+            for (op_index, width) in [40.0, 80.0, 120.0, 120.0].into_iter().enumerate() {
+                let hit = target(vec![page_rect(72.0, 590.0, width, 180.0).to_quad()]);
+                let overlap = compute_image_pixel_rect(&dict, image_placement(), &[&hit]);
+                let ImageOverlap::Partial(parts) = overlap else {
+                    panic!("expected a partial overlap, got {overlap:?}");
+                };
+                let name = "Im1".to_string();
+                let place = ImageUse {
+                    op_index,
+                    name,
+                    object_ref: image,
+                };
+                uses.add(place, parts);
+            }
+            let places: Vec<usize> = uses.copies.iter().map(|copy| copy.uses.len()).collect();
+            assert_eq!(places, expected);
+            assert_eq!(uses.is_shared_by_different_parts, side == 8192);
+        }
     }
 
     #[test]
