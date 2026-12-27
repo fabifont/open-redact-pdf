@@ -1,6 +1,8 @@
 //! The mark painted over a redacted target, and its label.
 
-use crate::content::{format_number, serialize_operations, wrap_page_content};
+use crate::content::{
+    balance_drawn_streams, format_number, serialize_operations, wrapped_page_content,
+};
 use crate::redact::{ApplyReport, OverlayLabelClip};
 use pdf_content::Operation;
 use pdf_graphics::{Color, Matrix, Point, Quad};
@@ -163,8 +165,8 @@ pub(crate) fn overlay_stream_bytes(
         format_coefficient(overlay_transform.b),
         format_coefficient(overlay_transform.c),
         format_coefficient(overlay_transform.d),
-        format_number(overlay_transform.e),
-        format_number(overlay_transform.f)
+        format_coefficient(overlay_transform.e),
+        format_coefficient(overlay_transform.f)
     ));
     output.push_str(&format!("{red:.3} {green:.3} {blue:.3} rg\n"));
     for target in targets {
@@ -219,10 +221,10 @@ pub(crate) fn overlay_stream_bytes(
             ));
             output.push_str(&format!(
                 "{} {} {} {} {} {} Tm\n",
-                format_number(frame.x_axis.x),
-                format_number(frame.x_axis.y),
-                format_number(frame.y_axis.x),
-                format_number(frame.y_axis.y),
+                format_coefficient(frame.x_axis.x),
+                format_coefficient(frame.x_axis.y),
+                format_coefficient(frame.y_axis.x),
+                format_coefficient(frame.y_axis.y),
                 format_number(baseline.x),
                 format_number(baseline.y)
             ));
@@ -241,9 +243,9 @@ pub(crate) fn overlay_stream_bytes(
     })
 }
 
-/// A matrix coefficient, which coordinates are multiplied by: the four
-/// decimals that do for a position would move the mark on a page whose
-/// `/UserUnit` has no short inverse.
+/// A number of a matrix. The four decimals that do for a position in page
+/// space are too few here: coordinates are multiplied by the coefficients,
+/// and the translation to user space by `/UserUnit`.
 fn format_coefficient(value: f64) -> String {
     format!("{value:.12}")
         .trim_end_matches('0')
@@ -325,8 +327,6 @@ pub(crate) fn compose_page_content(
     report: &mut ApplyReport,
 ) -> PdfResult<Vec<u8>> {
     let mut page = pages[page_index].clone();
-    let serialized_ops = serialize_operations(operations);
-    let mut content_bytes: Vec<u8> = Vec::with_capacity(serialized_ops.len() + 16);
     if plan.mode == RedactionMode::Redact {
         let any_label =
             plan.overlay_text.is_some() || targets.iter().any(|target| target.label.is_some());
@@ -341,7 +341,15 @@ pub(crate) fn compose_page_content(
             pages[page_index].resources = new_resources.into();
             page = pages[page_index].clone();
         }
-        wrap_page_content(&serialized_ops, &mut content_bytes);
+        if balance_drawn_streams(file, operations, &page.resources)? {
+            report.warnings.push(format!(
+                "page {page_index}: a Form, soft mask or pattern it draws closed or opened more \
+                 than its own content, and was corrected so that the mark is painted on its \
+                 target; some viewers, pdf.js among them, can now show other parts of the page \
+                 differently, on every page that uses it"
+            ));
+        }
+        let mut content_bytes = wrapped_page_content(operations);
         // The wrap restores the initial graphics state (identity
         // CTM, no clip), so the overlay can draw in mediabox space
         // directly — no need to compensate for whatever CTM the
@@ -369,10 +377,12 @@ pub(crate) fn compose_page_content(
                     }),
             );
         content_bytes.extend_from_slice(&overlay.bytes);
+        Ok(content_bytes)
     } else {
-        content_bytes.extend_from_slice(&serialized_ops);
+        // Nothing is painted after the content, so what it leaves open does
+        // no harm and it stays as the page had it.
+        Ok(serialize_operations(operations))
     }
-    Ok(content_bytes)
 }
 
 #[cfg(test)]
@@ -444,7 +454,7 @@ mod tests {
             "the label clip must be the concrete rotated quad: {text}"
         );
         assert!(
-            text.contains("0.8944 0.4472 -0.4472 0.8944 "),
+            text.contains("0.894427191 0.4472135955 -0.4472135955 0.894427191 "),
             "the text matrix must follow the quad axes: {text}"
         );
     }

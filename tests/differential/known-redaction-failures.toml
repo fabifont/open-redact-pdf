@@ -152,10 +152,6 @@ unread = { ink_left = 1 }
 cause = "RC13"
 tight = { lost = 7 }
 
-["unmatched-q.pdf"]
-cause = "RC4: in redact mode the q ... Q around the page content does not balance it"
-search = { lost = 6 }
-
 ["vector-vy-curves.pdf"]
 cause = "RC8"
 tight = { graphics = 2, ink_new = 2 }

@@ -120,7 +120,7 @@ The rule is simple: **always pre-multiply when applying `cm`**.
 
 The `q` operator saves a snapshot of the graphics state. `Q` restores it.
 
-Every content-stream walker keeps its snapshots in a `StateStack` (`pdf_graphics`). An unmatched `Q` changes nothing, which is what Ghostscript, poppler and pdf.js do, and each Form XObject gets a stack of its own.
+Every content-stream walker keeps its snapshots in a `StateStack` (`pdf_graphics`). An unmatched `Q` changes nothing, which is what Ghostscript, poppler and pdf.js do, and each Form XObject gets a stack of its own. pdf.js does not do the last part: there an unmatched `Q` in a Form restores what the page saved. [Redaction Application Pipeline](09-redaction-pipeline.md) §8 says what follows from that.
 
 One case has no common answer: `q` and `Q` inside `BT … ET`, which the specification does not allow. After the `Q`, Ghostscript and pdf.js return to the text position saved by `q`. poppler restores the text matrix and keeps the pen and the start of the line, so it draws the following text somewhere else, until the next `Tm` or `BT`. Extraction and search use the first position. Redaction covers both: `KeptPosition` follows the second one, and text drawn while the two differ gets a second glyph there with the same bytes and `has_text: false`. A target on either place removes the text.
 

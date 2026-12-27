@@ -156,7 +156,7 @@ Converts the modified operator list back to content-stream bytes.
 
 ### Step 11: Overlay stream (Redact mode only)
 
-If the mode is `Redact`, the rewritten operations are wrapped in a `q` / `Q` pair and `overlay_stream_bytes` produces the bytes that paint filled colored quads, plus any labels, over each target. Both halves are concatenated into the single new content stream written in Step 12; the overlay is not a separate stream object.
+If the mode is `Redact`, the rewritten operations are balanced and wrapped in a `q` / `Q` pair (§8) and `overlay_stream_bytes` produces the bytes that paint filled colored quads, plus any labels, over each target. Both halves are concatenated into the single new content stream written in Step 12; the overlay is not a separate stream object.
 
 ### Step 12: Write new content stream
 
@@ -166,15 +166,15 @@ The new content bytes replace the page's content stream. Old content stream obje
 
 When a glyph is removed in Redact or Erase mode, the surrounding text must not shift. PDF text positioning depends on each glyph's advance width; removing a glyph shortens the line.
 
-`build_compensated_array(string, removed_indices, glyph_starts)` converts a `Tj` string into a `TJ` array:
+`rewrite_text_operations` puts a `TJ` array in the place of the operand:
 
-1. Iterates through each character in the string.
-2. If the character is in the removal set, accumulates its `Glyph::advance_units` in `kern_accum`: the advance width plus `1000 × (Tc + Tw) / Tfs`, in 1/1000 em, with `Tw` only where it applies (ISO 32000-1 §9.4.4). Horizontal scaling cancels out, because it scales the `TJ` number too. At font size 0 with spacing no number can hold the place, and the apply is refused.
-3. If the character is not removed, and `kern_accum > 0`, emits a negative kern entry `PdfValue::Number(-kern_accum)` before emitting the character's byte. In the TJ operator, a negative number moves the text position to the right by that many thousandths of a text-space unit, compensating for the missing glyph width.
-4. Emits the kept character's byte as a string fragment.
-5. Changes the operator from `Tj` to `TJ`.
+1. Kept bytes stay strings. Each removed code becomes the number `-Glyph::advance_units`: the advance width plus `1000 × (Tc + Tw) / Tfs`, in 1/1000 em, with `Tw` only where it applies (ISO 32000-1 §9.4.4). Horizontal scaling cancels out, because it scales the `TJ` number too. At font size 0 with spacing no number can hold the place, and the apply is refused.
+2. Numbers that meet are added up, those the array already had included. A gap is one number, and the widths of the single letters that went cannot be read from it.
+3. `Tj` becomes `TJ`. The other two are written out as the operators they stand for (§9.4.3): `'` as `T*` `TJ`, and `"` as `Tw` `Tc` `T*` `TJ`. So the line starts where it did, the spacing `"` sets stays set, and the gap is held as for `Tj`.
 
-The `'` and `"` operators (move-to-next-line variants of `Tj`) produce side effects on the text position that are not safely reproducible through kern compensation alone. These fall back to Strip mode with a warning logged.
+An operator can become several, and the removals are keyed by operation index, so the function works from the last operation to the first. It is the first step that may change how many operations there are.
+
+Strip mode takes the bytes out, keeps the operator, and lets the rest of the line close up.
 
 ## 5. Vector neutralization
 
@@ -227,6 +227,16 @@ What the sweep deliberately does not do is rewrite or drop resources it cannot p
 `overlay_stream_bytes(targets, color, page_transform, final_ctm, overlay)` produces the bytes for the Redact-mode colored rectangle overlay and its labels.
 
 The overlay bytes are concatenated after the rewritten page operations, and those operations are wrapped in `q` / `Q` first. The wrap is what makes the overlay safe: whatever CTM, clipping path, or color the page content left active is discarded by the `Q`, so the overlay starts from the page's initial graphics state. The engine therefore passes `Matrix::identity()` as `final_ctm` and does not simulate the page's trailing CTM at all.
+
+The wrap only holds if the content cannot reach it, so `wrapped_page_content` balances the content first:
+
+- A `Q` without a `q` is left out. Renderers ignore it (it is not legal, §8.4.2), but inside the wrap it would restore the state the page began with, and the text after it would lose its font and matrix. An `EMC` that ends nothing is left out as well.
+- At the end of the content it closes what is still open: a path without a paint operator (`n`), a text object (`ET`), marked content (`EMC`, because its layer could hide the mark) and each saved state (`Q`).
+- `balance_drawn_streams` does the same to what the page draws: Forms, the groups of soft masks, and tiling patterns, nested ones included. It changes them in place, also where no target touches them. Extraction and poppler give each of them a state of its own, so nothing changes there, but other viewers let a fault in one reach the page. pdf.js lets a stray `Q` restore what the *page* saved, which would undo the wrap, and in a soft mask it then fails to draw the page. In pdf.js and Ghostscript marked content left open goes on after the stream, so a hidden layer would hide the mark. An `EMC` before the mark is not enough for that: pdf.js skips the end of a Form or group while a layer hides it, and the save that belongs to it is never undone. A stray `EMC` goes for the same reason: it would end the layer of the Form around it, and pdf.js would then finish a group it never began, which stops it from drawing the page.
+
+The saved page then looks in every viewer as it does in poppler and as extraction reads it. pdf.js or Ghostscript may have drawn the original differently, for example without the text after a Form that left a hidden layer open. `ApplyReport.warnings` therefore names the page when a stray `Q` or `EMC` was taken out of such a stream, or a layer (`/OC`) closed in it. A stream shared with a page that has no target changes there too. More than 32 of these streams nested in each other are refused.
+
+In `Erase` and `Strip` mode nothing is painted after the content. It is neither wrapped nor balanced, and what the page draws stays as it is.
 
 Steps:
 

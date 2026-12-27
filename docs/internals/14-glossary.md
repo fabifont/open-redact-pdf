@@ -203,7 +203,7 @@ A **redaction mode** in which targeted glyphs are removed with kern compensation
 The engine's rule that unsupported PDF features must return `PdfError::Unsupported` or `PdfError::UnsupportedOption` rather than silently degrading. Silent degradation in a redaction context is a security defect: unredacted content may pass through without any error signal. See `12-security-model.md §5`.
 
 ### Final CTM
-The transformation left active at the end of a rewritten page content stream. The engine no longer simulates it: the rewritten operations are wrapped in a `q` / `Q` pair, so the graphics state is back to the page's initial CTM by the time the **overlay stream** bytes run, and `overlay_stream_bytes` is called with the identity matrix. See `09-redaction-pipeline.md §8`.
+The transformation left active at the end of a rewritten page content stream. The engine no longer simulates it: the rewritten operations are balanced and wrapped in a `q` / `Q` pair, so the graphics state is back to the page's initial CTM by the time the **overlay stream** bytes run, and `overlay_stream_bytes` is called with the identity matrix. See `09-redaction-pipeline.md §8`.
 
 ### Glyph advance
 The horizontal distance by which the **text matrix** advances after a glyph is placed. Computed as `(width_units / 1000) * font_size + character_spacing [+ word_spacing if space] * (horizontal_scaling / 100)`. See `06-text-system.md §3`.
@@ -215,7 +215,7 @@ A four-point polygon in **normalized page space** representing the bounding para
 A LIFO stack of **graphics state** snapshots managed by `q` and `Q` operators. In `pdf_text`, both the **CTM** and the **text state** are pushed; in `pdf_redact`, only the CTM is pushed. Implemented as `Vec` to guarantee LIFO order.
 
 ### Kern compensation
-The technique of converting a `Tj` string to a `TJ` array when glyphs are removed, inserting negative kern adjustments equal to the removed glyphs' advance widths and the character and word spacing after them. Preserves horizontal text positioning so that surrounding text does not shift after removal. See `09-redaction-pipeline.md §4`.
+The technique of converting the string of `Tj`, `'` or `"` to a `TJ` array when glyphs are removed, inserting negative kern adjustments equal to the removed glyphs' advance widths and the character and word spacing after them. Preserves horizontal text positioning so that surrounding text does not shift after removal. See `09-redaction-pipeline.md §4`.
 
 ### Normalized page space
 The engine's canonical coordinate space for all glyph quads, match rectangles, and redaction targets. Origin is at the corner of the **CropBox**; page rotation is already applied; all coordinates are non-negative. Produced by applying the **page transform** to user-space coordinates. See `05-graphics-state.md §1`.

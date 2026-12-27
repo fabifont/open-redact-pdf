@@ -1,11 +1,13 @@
 //! Content streams as the apply pass rewrites them: operand access, the
 //! operators it accepts, serialization, and writing a page's new stream.
 
-use pdf_content::Operation;
+use std::collections::BTreeMap;
+
+use pdf_content::{Operation, PaintOperator, parse_content_stream};
 use pdf_graphics::Matrix;
 use pdf_objects::{
-    PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream, PdfValue,
-    flate_encode, serialize_value,
+    ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
+    PdfValue, decode_stream, flate_encode, serialize_value,
 };
 
 /// Which content stream [`ensure_supported_operators`] is judging. The
@@ -82,18 +84,221 @@ pub(crate) fn ensure_supported_operators(
     Ok(())
 }
 
-/// Wrap the rewritten page content in `q` / `Q` so any state
-/// it leaves behind — clipping path, CTM, colour — is
-/// discarded before the overlay paints. Without this wrap a
-/// rounded clipping path active at the end of the content
-/// (common when an Image XObject was placed inside a
-/// `... W n /Im1 Do ...` block whose `Q` was malformed or
-/// missing) silently re-clips every overlay rectangle to the
-/// image's shape, defeating the redaction visual.
-pub(crate) fn wrap_page_content(serialized_ops: &[u8], content_bytes: &mut Vec<u8>) {
-    content_bytes.extend_from_slice(b"q\n");
-    content_bytes.extend_from_slice(serialized_ops);
-    content_bytes.extend_from_slice(b"\nQ\n");
+/// The page's operations between a `q` and a `Q`, so that whatever state
+/// they leave behind (clip, CTM, colour, soft mask) is gone when the mark is
+/// painted after them.
+pub(crate) fn wrapped_page_content(operations: &[Operation]) -> Vec<u8> {
+    let content = balanced_content(operations);
+    [b"q\n", &content.bytes[..], b"Q\n"].concat()
+}
+
+struct BalancedContent {
+    bytes: Vec<u8>,
+    /// Some `Q` or `EMC` had nothing to end and was left out.
+    dropped_end: bool,
+    /// Some marked content was still open at the end.
+    closed_mark: bool,
+    /// Some of it belongs to a layer.
+    closed_layer: bool,
+}
+
+/// `operations` as a stream that neither closes what it did not open nor
+/// leaves anything open, and draws the same.
+///
+/// A `Q` without a `q` is left out. It is not legal (ISO 32000-1 8.4.2) and
+/// renderers ignore it, but in a `q ... Q` of ours it would restore the
+/// state the page began with. An `EMC` that ends nothing is left out too. In
+/// what a page draws it could end marked content of the page or of a Form
+/// around it. What the content leaves open is closed at its
+/// end, where it can no longer change how the page is drawn: a path the mark
+/// would fill along, a text object, marked content whose layer could hide
+/// the mark, and each saved state.
+fn balanced_content(operations: &[Operation]) -> BalancedContent {
+    let mut saves = 0usize;
+    // Whether each open marked content belongs to a layer.
+    let mut marks = Vec::new();
+    let mut in_text = false;
+    let mut in_path = false;
+    let mut dropped_end = false;
+    let mut bytes = Vec::new();
+    for operation in operations {
+        match operation.operator.as_str() {
+            "q" => saves += 1,
+            "Q" if saves == 0 => {
+                dropped_end = true;
+                continue;
+            }
+            "Q" => saves -= 1,
+            "BT" => in_text = true,
+            "ET" => in_text = false,
+            "BMC" | "BDC" => {
+                let tag = operation.operands.first().and_then(PdfValue::as_name);
+                marks.push(tag == Some("OC"));
+            }
+            "EMC" => {
+                if marks.pop().is_none() {
+                    dropped_end = true;
+                    continue;
+                }
+            }
+            "m" | "l" | "c" | "v" | "y" | "h" | "re" => in_path = true,
+            operator if PaintOperator::from_operator(operator).is_some() => in_path = false,
+            _ => {}
+        }
+        write_operation(&mut bytes, operation);
+    }
+    if in_path {
+        bytes.extend_from_slice(b"n\n");
+    }
+    if in_text {
+        bytes.extend_from_slice(b"ET\n");
+    }
+    bytes.extend_from_slice(&b"EMC\n".repeat(marks.len()));
+    bytes.extend_from_slice(&b"Q\n".repeat(saves));
+    BalancedContent {
+        bytes,
+        dropped_end,
+        closed_mark: !marks.is_empty(),
+        closed_layer: marks.contains(&true),
+    }
+}
+
+/// How deep the streams a page draws may be nested. Extraction refuses
+/// nested Forms long before.
+const MAX_DRAWN_STREAM_DEPTH: usize = 32;
+
+/// Balances the streams that `operations` draw, nested ones included: Forms,
+/// the groups of soft masks, and tiling patterns. Returns whether a viewer
+/// can draw the page in another way than before because of it.
+///
+/// Extraction and poppler give each of them a state of its own, so a fault
+/// in it stays there. Others let it reach the page. In pdf.js a `Q` without
+/// a `q` restores what the page saved, which undoes the `q` around the page
+/// content and puts the mark in another place, or stops the page from being
+/// drawn at all when it is in a soft mask. In pdf.js and Ghostscript marked
+/// content left open goes on after the stream, and a hidden layer hides the
+/// mark. An `EMC` in the page would come too late: pdf.js skips the end of a
+/// Form or group while a layer hides it, and with it the `Q` that belongs
+/// there. For the same reason an `EMC` too many must not end a layer of the
+/// caller halfway through a group.
+pub(crate) fn balance_drawn_streams(
+    file: &mut PdfFile,
+    operations: &[Operation],
+    resources: &PdfDictionary,
+) -> PdfResult<bool> {
+    let mut balanced = BTreeMap::new();
+    collect_unbalanced_streams(file, operations, &mut vec![resources], &mut balanced, 0)?;
+    let mut may_look_different = false;
+    for (stream_ref, content) in balanced {
+        let (Some(content), PdfObject::Stream(stream)) =
+            (content, file.get_object_mut(stream_ref)?)
+        else {
+            continue;
+        };
+        may_look_different |= content.dropped_end || content.closed_layer;
+        stream.dict.remove("Length");
+        stream.dict.remove("DecodeParms");
+        set_flate_data(stream, content.bytes);
+    }
+    Ok(may_look_different)
+}
+
+/// Fills `visited` with every stream drawn, and its new content where it
+/// needs one. `scopes` holds the resources in reach, the innermost last.
+fn collect_unbalanced_streams<'a>(
+    file: &'a PdfFile,
+    operations: &[Operation],
+    scopes: &mut Vec<&'a PdfDictionary>,
+    visited: &mut BTreeMap<ObjectRef, Option<BalancedContent>>,
+    depth: usize,
+) -> PdfResult<()> {
+    if depth > MAX_DRAWN_STREAM_DEPTH {
+        return Err(PdfError::Unsupported(format!(
+            "Forms, soft masks and patterns nested more than {MAX_DRAWN_STREAM_DEPTH} deep are \
+             not supported on redacted pages"
+        )));
+    }
+    for operation in operations {
+        let Some(stream_ref) = drawn_stream(file, operation, scopes) else {
+            continue;
+        };
+        if visited.contains_key(&stream_ref) {
+            continue;
+        }
+        visited.insert(stream_ref, None);
+        let Ok(PdfObject::Stream(stream)) = file.get_object(stream_ref) else {
+            continue;
+        };
+        // Extraction has read every Form the page draws and refused what it
+        // cannot read. Nothing has read a mask or a pattern: one that is
+        // broken is no reason to refuse the page.
+        let Ok(content) = decode_stream(stream).and_then(|data| parse_content_stream(&data)) else {
+            continue;
+        };
+        let own = stream.dict.get("Resources");
+        let own = own.and_then(|value| file.resolve_dict(value).ok());
+        scopes.extend(own);
+        collect_unbalanced_streams(file, &content.operations, scopes, visited, depth + 1)?;
+        if own.is_some() {
+            scopes.pop();
+        }
+        let content = balanced_content(&content.operations);
+        if content.dropped_end || content.closed_mark {
+            visited.insert(stream_ref, Some(content));
+        }
+    }
+    Ok(())
+}
+
+/// The content stream that `operation` draws: a Form, the group of the soft
+/// mask it sets, or the tiling pattern it selects.
+fn drawn_stream(
+    file: &PdfFile,
+    operation: &Operation,
+    scopes: &[&PdfDictionary],
+) -> Option<ObjectRef> {
+    let category = match operation.operator.as_str() {
+        "Do" => "XObject",
+        "gs" => "ExtGState",
+        "scn" | "SCN" => "Pattern",
+        _ => return None,
+    };
+    let name = operation.operands.last()?.as_name()?;
+    let named = scopes.iter().rev().find_map(|resources| {
+        let entries = file.resolve_dict(resources.get(category)?).ok()?;
+        entries.get(name)
+    })?;
+    let drawn = if category == "ExtGState" {
+        let mask = file.resolve_dict(named).ok()?.get("SMask")?;
+        file.resolve_dict(mask).ok()?.get("G")?
+    } else {
+        named
+    };
+    let PdfValue::Reference(stream_ref) = drawn else {
+        return None;
+    };
+    let Ok(PdfObject::Stream(stream)) = file.get_object(*stream_ref) else {
+        return None;
+    };
+    let subtype = stream.dict.get("Subtype");
+    let subtype = subtype.and_then(|value| file.resolve(value).ok()?.as_name());
+    (category != "XObject" || subtype == Some("Form")).then_some(*stream_ref)
+}
+
+/// Makes `bytes` the data of `stream`, compressed so that the saved file
+/// does not bloat, or as they are if that fails.
+fn set_flate_data(stream: &mut PdfStream, bytes: Vec<u8>) {
+    stream.data = match flate_encode(&bytes) {
+        Ok(compressed) => {
+            let filter = PdfValue::Name("FlateDecode".into());
+            stream.dict.insert("Filter".to_string(), filter);
+            compressed
+        }
+        Err(_) => {
+            stream.dict.remove("Filter");
+            bytes
+        }
+    };
 }
 
 pub(crate) fn write_page_contents_without_removal(
@@ -107,18 +312,12 @@ pub(crate) fn write_page_contents_without_removal(
         .ok_or(PdfError::InvalidPageIndex(page_index))?;
 
     let content_ref = file.allocate_object_ref();
-    let mut dict = PdfDictionary::new();
-    // FlateDecode-compress the rewritten content stream so the saved PDF does
-    // not bloat with plaintext bytes. If compression fails for any reason,
-    // fall back to writing the raw bytes.
-    let (data, filter) = match flate_encode(&bytes) {
-        Ok(compressed) => (compressed, true),
-        Err(_) => (bytes, false),
+    let mut stream = PdfStream {
+        dict: PdfDictionary::new(),
+        data: Vec::new(),
     };
-    if filter {
-        dict.insert("Filter".to_string(), PdfValue::Name("FlateDecode".into()));
-    }
-    file.insert_object(content_ref, PdfObject::Stream(PdfStream { dict, data }));
+    set_flate_data(&mut stream, bytes);
+    file.insert_object(content_ref, PdfObject::Stream(stream));
     if let PdfObject::Value(PdfValue::Dictionary(dictionary)) =
         file.get_object_mut(page.page_ref)?
     {
@@ -131,26 +330,30 @@ pub(crate) fn write_page_contents_without_removal(
 pub(crate) fn serialize_operations(operations: &[Operation]) -> Vec<u8> {
     let mut output: Vec<u8> = Vec::new();
     for operation in operations {
-        // An inline image is carried verbatim. `parse_content_stream`
-        // captures the whole `BI ... ID ... EI` run as a single opaque
-        // operand precisely because its payload is not a PDF string:
-        // handing it to `serialize_value` would emit it as a string
-        // literal and destroy the image.
-        if operation.operator == "BI" {
-            if let [PdfValue::String(raw)] = &operation.operands[..] {
-                output.extend_from_slice(&raw.0);
-                output.push(b'\n');
-                continue;
-            }
-        }
-        for operand in &operation.operands {
-            output.extend_from_slice(serialize_value(operand).as_bytes());
-            output.push(b' ');
-        }
-        output.extend_from_slice(operation.operator.as_bytes());
-        output.push(b'\n');
+        write_operation(&mut output, operation);
     }
     output
+}
+
+fn write_operation(output: &mut Vec<u8>, operation: &Operation) {
+    // An inline image is carried verbatim. `parse_content_stream`
+    // captures the whole `BI ... ID ... EI` run as a single opaque
+    // operand precisely because its payload is not a PDF string:
+    // handing it to `serialize_value` would emit it as a string
+    // literal and destroy the image.
+    if operation.operator == "BI" {
+        if let [PdfValue::String(raw)] = &operation.operands[..] {
+            output.extend_from_slice(&raw.0);
+            output.push(b'\n');
+            return;
+        }
+    }
+    for operand in &operation.operands {
+        output.extend_from_slice(serialize_value(operand).as_bytes());
+        output.push(b' ');
+    }
+    output.extend_from_slice(operation.operator.as_bytes());
+    output.push(b'\n');
 }
 
 pub(crate) fn matrix_from_operands(operands: &[PdfValue]) -> PdfResult<Matrix> {
