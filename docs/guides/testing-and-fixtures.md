@@ -179,7 +179,7 @@ The committed corpus used to be unable to detect the word-break defect at all: e
 
 ### Gate status
 
-Gate R has its own status, because its xfails are engine defects that are being fixed. On the committed fixtures it reports **1,643 passed, 503 skipped, 94 xfailed**, its self-tests included. 20 fixtures have an entry in the registry. 5 of them name a root cause in the engine that is still open: Forms drawn twice or using their caller's resources (RC7), dropped paths (RC8), pages with an unmatched `Q` in redact mode (RC4) and a ligature search misses (RC12). The other entries are limits of the oracles or by design. A skip is a document without a target of that kind, mostly `unread` and `every`. These numbers go down as entries leave the registry, so read them from a run rather than from here.
+Gate R has its own status, because its xfails are engine defects that are being fixed. On the committed fixtures it reports **1,658 passed, 512 skipped, 95 xfailed**, its self-tests included. 20 fixtures have an entry in the registry. 5 of them name a root cause in the engine that is still open: Forms drawn twice or using their caller's resources (RC7), dropped paths (RC8), pages with an unmatched `Q` in redact mode (RC4) and a ligature search misses (RC12). The other entries are limits of the oracles or by design. A skip is a document without a target of that kind, mostly `unread` and `every`. These numbers go down as entries leave the registry, so read them from a run rather than from here.
 
 Without gate R (`--ignore tests/differential/test_redaction.py`), `python3 -m pytest tests/differential --corpus all` reported **479 passed, 38 skipped, 2 xfailed** on version 0.11.0, the last time all of the local corpus was run. Every gate in `test_extract_spacing.py` and `test_encoding.py` is a plain assertion, so a regression there fails rather than quietly returning to xfail. Gate E's last holdout was the encoding hole in `sanitized-4.pdf`, closed by reading the built-in encoding of embedded Type1C font programs; `KNOWN_ENCODING_HOLE` is now an empty registry kept for the next one. Gate E also carries a second, inverted registry: `DELIBERATELY_UNDECODABLE` names fixtures whose bytes have no decodable source by construction, where the gate asserts that the replacement characters are *present* so the fixture cannot silently stop reproducing what it was built for.
 
@@ -195,7 +195,7 @@ Gate F scores, measured per document:
 | `marzo.pdf` | 360/360 | 359/360 |
 | `sanitized-4.pdf` | 644/644 | 658/660 |
 
-`just test-diff` does not parametrize the gates over the local corpus, but the pins run whenever those files are present, so on a machine that has them it reports a few passes more, and one xfail, the cluster-split pin. On a checkout without them the pins skip and it is, again without gate R, **705 passed, 58 skipped, 0 xfailed**.
+`just test-diff` does not parametrize the gates over the local corpus, but the pins run whenever those files are present, so on a machine that has them it reports a few passes more, and one xfail, the cluster-split pin. On a checkout without them the pins skip and it is, again without gate R, **714 passed, 60 skipped, 0 xfailed**.
 
 ### Local corpus privacy
 
