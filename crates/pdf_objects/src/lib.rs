@@ -8,6 +8,7 @@ pub mod pubsec;
 pub mod serializer;
 pub mod signatures;
 pub mod stream;
+pub mod token;
 pub mod types;
 
 pub use document::{DocumentCatalog, PageInfo, ParsedDocument};
@@ -18,7 +19,8 @@ pub use parser::{
     parse_pdf_with_password,
 };
 pub use serializer::{
-    decode_name, serialize_dictionary, serialize_pdf, serialize_string, serialize_value,
+    append_value, charge_for_saving, decode_name, escaped_length, serialize_dictionary,
+    serialize_pdf, serialize_string, serialize_value,
 };
 pub use signatures::{
     MAX_FIELD_TREE_DEPTH, SignatureEntry, SignatureKind, SignatureScan, scan_signatures,

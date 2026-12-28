@@ -23,6 +23,26 @@ pub fn flate_encode(data: &[u8]) -> PdfResult<Vec<u8>> {
         .map_err(|error| PdfError::Corrupt(format!("flate encode finalize failed: {error}")))
 }
 
+/// The same for data that comes in parts.
+pub(crate) struct FlateEncoder(ZlibEncoder<Vec<u8>>);
+
+impl Default for FlateEncoder {
+    fn default() -> Self {
+        Self(ZlibEncoder::new(Vec::new(), Compression::default()))
+    }
+}
+
+impl FlateEncoder {
+    pub(crate) fn push(&mut self, data: &[u8]) {
+        let written = self.0.write_all(data);
+        written.expect("writing to memory does not fail");
+    }
+
+    pub(crate) fn finish(self) -> Vec<u8> {
+        self.0.finish().expect("writing to memory does not fail")
+    }
+}
+
 /// How many filters a stream may chain. Two or three occur; each one more is
 /// a pass over up to [`Limit::DecodedBytes`].
 const MAX_FILTERS: usize = 16;

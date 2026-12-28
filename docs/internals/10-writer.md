@@ -15,6 +15,10 @@ Both paths write the same `%PDF-<version>\n%\xFF\xFF\xFF\xFF\n` header and seria
 
 Both write every object of `file.objects`. The parser guarantees that the map holds one generation of a number, the one the newest revision names, and no deleted object (see `03-parsing-model.md`). The writer cannot decide this itself: a redaction replaces content objects, and a deleted object with the same number would then look like the live one.
 
+## 2b. What saving may take
+
+A byte of a string can take four in the file (`\\000`) and one of a name three (`#FF`), so a document that fits into memory need not do so when it is written. `charge_for_saving` works out how long all values become and pays for that before the first byte. The save is refused with `LimitExceeded` when it is too much, and so is the apply whose result could not be saved. Values are written straight into the output; those of an object stream go through a buffer of 64 KiB into the compressor, twice, because their offsets come first.
+
 ## 3. Classic xref path (`serialize_classic`)
 
 1. Write header.

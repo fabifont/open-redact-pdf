@@ -332,7 +332,7 @@ fn clean_forms(
                 let resources = PdfValue::Dictionary(resources);
                 detached.extend(dict.insert("Resources".to_string(), resources));
             }
-            write_stream(file, form.copy_ref, dict, &after);
+            write_stream(file, form.copy_ref, dict, &after)?;
         } else if private {
             if let PdfObject::Stream(stream) = file.get_object_mut(form.copy_ref)? {
                 stream.dict = dict;
@@ -390,7 +390,7 @@ fn clean_page_content(
         write_page_resources_inline(file, page.page_ref, resources)?;
         // The page's step wrote one stream; see `write_page_contents_without_removal`.
         if let [content_ref] = page.content_refs[..] {
-            write_stream(file, content_ref, PdfDictionary::new(), &after);
+            write_stream(file, content_ref, PdfDictionary::new(), &after)?;
         }
     }
     Ok(changed)
@@ -401,8 +401,8 @@ fn write_stream(
     stream_ref: ObjectRef,
     mut dict: PdfDictionary,
     operations: &[Operation],
-) {
-    let serialized = serialize_operations(operations);
+) -> PdfResult<()> {
+    let serialized = serialize_operations(operations)?;
     for key in ["Length", "Filter", "DecodeParms"] {
         dict.remove(key);
     }
@@ -415,6 +415,7 @@ fn write_stream(
     };
     let data = data.into();
     file.insert_object(stream_ref, PdfObject::Stream(PdfStream { dict, data }));
+    Ok(())
 }
 
 /// Cleans the annotations the page still has, and returns them.
@@ -434,10 +435,14 @@ fn clean_annotations(
 ) -> PdfResult<BTreeSet<ObjectRef>> {
     let at = DictLocation::Object(page.page_ref);
     let entries = dict_at(file, at).and_then(|page| file.resolve(page.get("Annots")?).ok());
+    // The page can list what is none, itself among it.
+    let known = set_of(page.annotation_refs.iter().copied());
     let mut live = BTreeSet::new();
     for entry in entries.and_then(PdfValue::as_array).unwrap_or_default() {
         if let PdfValue::Reference(annotation_ref) = entry {
-            live.insert(*annotation_ref);
+            if known.contains(annotation_ref) {
+                live.insert(*annotation_ref);
+            }
         }
     }
 

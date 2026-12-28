@@ -23,10 +23,10 @@ use crate::visible_area::warn_outside_visible_area;
 use pdf_content::{operations_memory, parse_page_contents};
 use pdf_graphics::Matrix;
 use pdf_objects::limits::{
-    GLYPH_BYTES, Limit, ResourceLimits, allow_pages, charge, for_page, page_scope, within,
+    GLYPH_BYTES, Limit, ResourceLimits, allow_pages, charge, for_page, for_step, page_scope, within,
 };
 use pdf_objects::signatures::{SignatureKind, scan_signatures};
-use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfResult};
+use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfResult, charge_for_saving};
 use pdf_targets::{NormalizedPageTarget, NormalizedRedactionPlan, UnsupportedImageFallback};
 use pdf_text::analyze_page_text;
 use serde::{Deserialize, Serialize};
@@ -202,6 +202,8 @@ fn apply_within(
         pages: &new_pages,
     };
     verify_output(before, after, plan, &removed, &stripped, &mut report)?;
+    // A result that cannot be saved is not worth having.
+    for_step(|| charge_for_saving(&new_file))?;
     // Some steps cannot return an error when a limit is passed, and `within`
     // tells the caller only at its end. The document must not have changed then.
     charge(Limit::Steps, 0)?;

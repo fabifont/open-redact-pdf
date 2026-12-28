@@ -334,6 +334,7 @@ Fields "of a page" begin at zero for each walk over a page (`limits::page_scope`
 
 - the file while it is read, and the bytes of the streams;
 - the values, by the memory they take and not by their number. The nine bytes `<</A 0>>` take 700, because a node of a `BTreeMap` has room for eleven entries whatever it holds, while a number in an array takes 32. The unit is 32 bytes, half of that in wasm (`value_cost`, `ELEMENT_COST`, `entry_cost`): a number costs 1, a name or a string 2 and its length, each element of an array 1 more, a dictionary entry 1 with its key and 20 more for every sixth. An ordinary dictionary comes to about 30;
+- a name or a token before it is read: a name has at most 65,536 bytes, and a number or an operator 1,024, because what is made of a byte can take four. A string is paid for by the length it is written with;
 - operators (3 units, and their operands), glyphs (11), font table entries (2), decoded bytes, the segments of a path that is cut.
 
 What a walk over a page took is given back when it ends, and so is what a step over the whole document found out about its streams (`limits::for_step`). A document takes no second share while it is redacted: the copy an apply works on shares every object and every stream with it (`ObjectTable`, `StreamData`).

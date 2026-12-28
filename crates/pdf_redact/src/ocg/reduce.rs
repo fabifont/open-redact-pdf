@@ -375,7 +375,8 @@ mod tests {
         } = reduce(operations, &fates, &codes).map_err(|error| error.to_string())?;
         assert_eq!(origins.len(), operations.len());
         let write = |operation: &Operation| {
-            let bytes = crate::content::serialize_operations(std::slice::from_ref(operation));
+            let bytes = crate::content::serialize_operations(std::slice::from_ref(operation))
+                .expect("short");
             String::from_utf8(bytes).expect("ASCII").trim().to_string()
         };
         Ok(operations.iter().map(write).collect::<Vec<_>>().join(" "))

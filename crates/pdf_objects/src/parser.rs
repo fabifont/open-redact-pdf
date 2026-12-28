@@ -1,19 +1,20 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::str::FromStr;
 
 use crate::crypto::{BytesKind, StandardSecurityHandler};
 use crate::document::build_document;
 use crate::error::{PdfError, PdfResult};
 use crate::limits::{
     ELEMENT_COST, Limit, ResourceLimits, charge, charge_values, entry_cost, for_page, grow, left,
-    unhex, value_cost, within,
+    read_cost, within,
 };
 use crate::pubsec::{PubSecCredential, open_pubsec};
-use crate::serializer::decode_name;
 use crate::stream::decode_stream;
+use crate::token::{read_hex_string, read_literal_string, read_name, read_token};
 use crate::types::{
-    ObjectRef, ObjectTable, PdfDictionary, PdfFile, PdfObject, PdfStream, PdfString, PdfValue,
-    XrefEntry, XrefForm,
+    ObjectRef, ObjectTable, PdfDictionary, PdfFile, PdfObject, PdfStream, PdfValue, XrefEntry,
+    XrefForm,
 };
 
 /// Caller-supplied credential for opening an encrypted PDF. Standard
@@ -1286,39 +1287,36 @@ impl<'a> Cursor<'a> {
     }
 
     fn parse_u32(&mut self) -> PdfResult<u32> {
-        let token = self.parse_token()?;
-        token
-            .parse::<u32>()
-            .map_err(|_| PdfError::Parse(format!("invalid integer token: {token}")))
+        self.parse_integer()
     }
 
     fn parse_u16(&mut self) -> PdfResult<u16> {
-        let token = self.parse_token()?;
-        token
-            .parse::<u16>()
-            .map_err(|_| PdfError::Parse(format!("invalid integer token: {token}")))
+        self.parse_integer()
     }
 
     fn parse_usize(&mut self) -> PdfResult<usize> {
-        let token = self.parse_token()?;
-        token
-            .parse::<usize>()
-            .map_err(|_| PdfError::Parse(format!("invalid offset token: {token}")))
+        self.parse_integer()
     }
 
-    fn parse_token(&mut self) -> PdfResult<String> {
+    /// The error does not say what is there instead: where an offset is
+    /// wrong that can be the text of a page.
+    fn parse_integer<T: FromStr>(&mut self) -> PdfResult<T> {
         self.skip_ws_and_comments();
         let start = self.position;
-        while let Some(byte) = self.current() {
-            if is_delimiter(byte) || is_whitespace(byte) {
-                break;
-            }
-            self.position += 1;
-        }
-        if self.position == start {
+        self.parse_token()?
+            .parse()
+            .map_err(|_| PdfError::Parse(format!("expected an integer at byte {start}")))
+    }
+
+    fn parse_token(&mut self) -> PdfResult<&'a str> {
+        self.skip_ws_and_comments();
+        let token = read_token(self.bytes, self.position)?;
+        if token.is_empty() {
             return Err(PdfError::Parse("expected token".to_string()));
         }
-        Ok(String::from_utf8_lossy(&self.bytes[start..self.position]).to_string())
+        self.position += token.len();
+        // Whatever is no UTF-8 is no number either.
+        Ok(std::str::from_utf8(token).unwrap_or("?"))
     }
 
     fn pay(&self, cost: usize) -> PdfResult<()> {
@@ -1350,7 +1348,7 @@ impl<'a> Cursor<'a> {
             Some(_) => self.parse_number_or_reference(),
             None => Err(PdfError::Parse("unexpected end of file".to_string())),
         }?;
-        self.pay(value_cost(&value))?;
+        self.pay(read_cost(&value))?;
         Ok(value)
     }
 
@@ -1367,103 +1365,21 @@ impl<'a> Cursor<'a> {
     }
 
     fn parse_name(&mut self) -> PdfResult<PdfValue> {
-        self.position += 1;
-        let mut raw = Vec::new();
-        while let Some(byte) = self.current() {
-            if is_delimiter(byte) || is_whitespace(byte) {
-                break;
-            }
-            // Renderers take a `#` without two hex digits as it stands, and
-            // the content-stream parser reads names the same way.
-            let digit = |offset: usize| {
-                let byte = *self.bytes.get(self.position + offset)?;
-                Some((byte as char).to_digit(16)? as u8)
-            };
-            let escaped = (byte == b'#')
-                .then(|| Some(16 * digit(1)? + digit(2)?))
-                .flatten();
-            raw.push(escaped.unwrap_or(byte));
-            self.position += if escaped.is_some() { 3 } else { 1 };
-        }
-        Ok(PdfValue::Name(decode_name(&raw)))
+        let (name, end) = read_name(self.bytes, self.position + 1)?;
+        self.position = end;
+        Ok(PdfValue::Name(name))
     }
 
     fn parse_literal_string(&mut self) -> PdfResult<PdfValue> {
-        self.position += 1;
-        let mut output = Vec::new();
-        let mut depth = 1usize;
-        while let Some(byte) = self.current() {
-            self.position += 1;
-            match byte {
-                b'\\' => {
-                    let escaped = self
-                        .current()
-                        .ok_or_else(|| PdfError::Parse("unterminated string escape".to_string()))?;
-                    self.position += 1;
-                    match escaped {
-                        b'n' => output.push(b'\n'),
-                        b'r' => output.push(b'\r'),
-                        b't' => output.push(b'\t'),
-                        b'b' => output.push(0x08),
-                        b'f' => output.push(0x0C),
-                        b'(' | b')' | b'\\' => output.push(escaped),
-                        b'\n' => {}
-                        b'\r' => {
-                            if self.current() == Some(b'\n') {
-                                self.position += 1;
-                            }
-                        }
-                        b'0'..=b'7' => {
-                            let mut octal = vec![escaped];
-                            for _ in 0..2 {
-                                match self.current() {
-                                    Some(next @ b'0'..=b'7') => {
-                                        octal.push(next);
-                                        self.position += 1;
-                                    }
-                                    _ => break,
-                                }
-                            }
-                            // PDF spec: octal value is taken modulo 256
-                            let value =
-                                u16::from_str_radix(std::str::from_utf8(&octal).unwrap_or("0"), 8)
-                                    .unwrap_or(0);
-                            output.push((value % 256) as u8);
-                        }
-                        other => output.push(other),
-                    }
-                }
-                b'(' => {
-                    depth += 1;
-                    output.push(byte);
-                }
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(PdfValue::String(PdfString(output)));
-                    }
-                    output.push(byte);
-                }
-                _ => output.push(byte),
-            }
-        }
-        Err(PdfError::Parse("unterminated literal string".to_string()))
+        let (string, end) = read_literal_string(self.bytes, self.position + 1)?;
+        self.position = end;
+        Ok(PdfValue::String(string))
     }
 
     fn parse_hex_string(&mut self) -> PdfResult<PdfValue> {
-        self.position += 1;
-        let start = self.position;
-        while self.current() != Some(b'>') {
-            if self.eof() {
-                return Err(PdfError::Parse("unterminated hex string".to_string()));
-            }
-            self.position += 1;
-        }
-        let digits = &self.bytes[start..self.position];
-        self.position += 1;
-        let bytes =
-            unhex(digits).ok_or_else(|| PdfError::Parse("invalid hex string".to_string()))?;
-        Ok(PdfValue::String(PdfString(bytes)))
+        let (string, end) = read_hex_string(self.bytes, self.position + 1)?;
+        self.position = end;
+        Ok(PdfValue::String(string))
     }
 
     fn parse_array(&mut self) -> PdfResult<PdfValue> {
@@ -1511,9 +1427,10 @@ impl<'a> Cursor<'a> {
     }
 
     fn parse_number_or_reference(&mut self) -> PdfResult<PdfValue> {
+        let start = self.position;
         let first_token = self.parse_token()?;
         if !first_token.bytes().all(|byte| byte.is_ascii_digit()) {
-            return parse_number(&first_token);
+            return parse_number(first_token, start);
         }
 
         let checkpoint = self.position;
@@ -1537,7 +1454,7 @@ impl<'a> Cursor<'a> {
             }
         }
         self.position = checkpoint;
-        parse_number(&first_token)
+        parse_number(first_token, start)
     }
 }
 
@@ -1550,7 +1467,7 @@ impl<'a> Cursor<'a> {
 /// targets on. So the document is refused, as it is for any other token that
 /// is no PDF value. So is a number too long for an `f64`, which would be
 /// infinite.
-fn parse_number(token: &str) -> PdfResult<PdfValue> {
+fn parse_number(token: &str, start: usize) -> PdfResult<PdfValue> {
     let is_spelled_as_pdf = token
         .bytes()
         .all(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.'));
@@ -1562,22 +1479,13 @@ fn parse_number(token: &str) -> PdfResult<PdfValue> {
             return Ok(PdfValue::Number(value));
         }
     }
-    let shown: String = token.chars().take(40).collect();
     Err(PdfError::Parse(match token.parse::<f64>() {
-        Ok(_) => format!("{shown} is not a number in PDF, which has no exponents and no infinity"),
-        Err(_) => format!("invalid number token: {shown}"),
+        Ok(_) => format!(
+            "what is at byte {start} is not a number in PDF, which has no exponents and no \
+             infinity"
+        ),
+        Err(_) => format!("invalid number at byte {start}"),
     }))
-}
-
-fn is_whitespace(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0C | 0x00)
-}
-
-fn is_delimiter(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-    )
 }
 
 #[cfg(test)]

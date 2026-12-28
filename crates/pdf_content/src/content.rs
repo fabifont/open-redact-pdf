@@ -3,14 +3,16 @@ use std::ops::Range;
 
 use pdf_graphics::{Matrix, Point, Rect};
 use pdf_objects::{
-    ObjectRef, PageInfo, PdfError, PdfFile, PdfResult, PdfString, PdfValue, decode_name,
-    decode_stream,
+    ObjectRef, PageInfo, PdfError, PdfFile, PdfResult, PdfString, PdfValue, decode_stream,
     document::get_stream,
     limits::{
         ELEMENT_COST, Limit, charge, charge_decoded, charge_values, entry_cost, grow, memory_of,
-        part_of_page, unhex, value_cost,
+        part_of_page, read_cost,
     },
     parser::MAX_NESTING_DEPTH,
+    token::{
+        is_delimiter, is_whitespace, read_hex_string, read_literal_string, read_name, read_token,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +26,7 @@ pub struct Operation {
 pub fn operations_memory(operations: &[Operation]) -> usize {
     let operands = |operation: &Operation| {
         let held = operation.operands.iter().map(memory_of).sum::<usize>();
-        held + 4 * size_of::<PdfValue>()
+        held + operation.operator.len() + 4 * size_of::<PdfValue>()
     };
     operations.iter().map(operands).sum()
 }
@@ -202,6 +204,10 @@ const MAX_SAVED_STATES: usize = 1 << 16;
 /// name.
 const MOST_OPERANDS: usize = 64;
 
+/// The digits of a number that says anything. The rest is a file that wants to
+/// be read slowly.
+const LONGEST_NUMBER: usize = 1 << 10;
+
 /// What it takes to read an operator with its operands, to copy it and to let
 /// go of it.
 const OPERATOR_STEPS: usize = 3;
@@ -256,7 +262,7 @@ fn parse_operations(bytes: &[u8], joints: &[usize], added: &[usize]) -> PdfResul
         let operator = parser.parse_operator()?;
         // The operation in its list, the name of the operator and the buffer
         // of the operands.
-        pay(3 + usize::from(!operands.is_empty()))?;
+        pay(3 + operator.len() / size_of::<PdfValue>() + usize::from(!operands.is_empty()))?;
         charge(Limit::Operators, 1)?;
         charge(Limit::Steps, OPERATOR_STEPS)?;
         match operator.as_str() {
@@ -435,7 +441,7 @@ impl<'a> ContentParser<'a> {
         self.skip_ws_and_comments();
         let value = self.parse_operand()?;
         if let Some(value) = &value {
-            pay(value_cost(value))?;
+            pay(read_cost(value))?;
         }
         Ok(value)
     }
@@ -471,12 +477,7 @@ impl<'a> ContentParser<'a> {
     fn parse_operator(&mut self) -> PdfResult<String> {
         self.skip_ws_and_comments();
         let start = self.position;
-        while let Some(byte) = self.current() {
-            if is_whitespace(byte) || is_delimiter(byte) {
-                break;
-            }
-            self.position += 1;
-        }
+        self.position += read_token(self.bytes, start)?.len();
         // A brace is a delimiter without a meaning in a content stream
         // (ISO 32000-1 7.2.2). Ghostscript and pdf.js skip it as an operator
         // they do not know, and so does extraction.
@@ -486,106 +487,29 @@ impl<'a> ContentParser<'a> {
         if self.position == start {
             return Err(PdfError::Parse("expected operator token".to_string()));
         }
-        Ok(String::from_utf8_lossy(&self.bytes[start..self.position]).to_string())
+        Ok(String::from_utf8_lossy(&self.bytes[start..self.position]).into_owned())
     }
 
     fn parse_name(&mut self) -> PdfResult<PdfValue> {
-        self.position += 1;
-        let mut raw = Vec::new();
-        while let Some(byte) = self.current() {
-            if is_whitespace(byte) || is_delimiter(byte) {
-                break;
-            }
-            // Renderers take a `#` without two hex digits as it stands.
-            let escaped = (byte == b'#')
-                .then(|| self.bytes.get(self.position + 1..self.position + 3))
-                .flatten()
-                .and_then(|digits| Some(16 * hex_digit(digits[0])? + hex_digit(digits[1])?));
-            raw.push(escaped.unwrap_or(byte));
-            self.position += if escaped.is_some() { 3 } else { 1 };
-        }
-        Ok(PdfValue::Name(decode_name(&raw)))
+        let (name, end) = read_name(self.bytes, self.position + 1)?;
+        self.position = end;
+        Ok(PdfValue::Name(name))
     }
 
     fn parse_literal_string(&mut self) -> PdfResult<PdfValue> {
         let start = self.position;
-        self.position += 1;
-        let mut output = Vec::new();
-        let mut depth = 1usize;
-        while let Some(byte) = self.current() {
-            self.position += 1;
-            match byte {
-                b'\\' => {
-                    let escaped = self
-                        .current()
-                        .ok_or_else(|| PdfError::Parse("unterminated string escape".to_string()))?;
-                    self.position += 1;
-                    match escaped {
-                        b'n' => output.push(b'\n'),
-                        b'r' => output.push(b'\r'),
-                        b't' => output.push(b'\t'),
-                        b'b' => output.push(0x08),
-                        b'f' => output.push(0x0C),
-                        b'(' | b')' | b'\\' => output.push(escaped),
-                        b'\n' => {}
-                        b'\r' => {
-                            if self.current() == Some(b'\n') {
-                                self.position += 1;
-                            }
-                        }
-                        b'0'..=b'7' => {
-                            let mut octal = vec![escaped];
-                            for _ in 0..2 {
-                                match self.current() {
-                                    Some(next @ b'0'..=b'7') => {
-                                        octal.push(next);
-                                        self.position += 1;
-                                    }
-                                    _ => break,
-                                }
-                            }
-                            // PDF spec: octal value is taken modulo 256
-                            let value =
-                                u16::from_str_radix(std::str::from_utf8(&octal).unwrap_or("0"), 8)
-                                    .unwrap_or(0);
-                            output.push((value % 256) as u8);
-                        }
-                        other => output.push(other),
-                    }
-                }
-                b'(' => {
-                    depth += 1;
-                    output.push(byte);
-                }
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.is_in_one_part(start)?;
-                        return Ok(PdfValue::String(PdfString(output)));
-                    }
-                    output.push(byte);
-                }
-                _ => output.push(byte),
-            }
-        }
-        Err(PdfError::Parse("unterminated literal string".to_string()))
+        let (string, end) = read_literal_string(self.bytes, start + 1)?;
+        self.position = end;
+        self.is_in_one_part(start)?;
+        Ok(PdfValue::String(string))
     }
 
     fn parse_hex_string(&mut self) -> PdfResult<PdfValue> {
-        self.position += 1;
         let start = self.position;
-        while self.current() != Some(b'>') {
-            if self.eof() {
-                return Err(PdfError::Parse("unterminated hex string".to_string()));
-            }
-            self.position += 1;
-        }
-        let digits = &self.bytes[start..self.position];
-        self.position += 1;
-        self.is_in_one_part(start - 1)?;
-        let bytes =
-            unhex(digits).ok_or_else(|| PdfError::Parse("invalid hex string".to_string()))?;
-        Ok(PdfValue::String(PdfString(bytes)))
+        let (string, end) = read_hex_string(self.bytes, start + 1)?;
+        self.position = end;
+        self.is_in_one_part(start)?;
+        Ok(PdfValue::String(string))
     }
 
     fn parse_array(&mut self) -> PdfResult<PdfValue> {
@@ -625,24 +549,28 @@ impl<'a> ContentParser<'a> {
             }
             self.position += 1;
         }
-        let token = String::from_utf8_lossy(&self.bytes[start..self.position]).to_string();
-        if token.contains('.') {
-            token
-                .parse::<f64>()
-                .ok()
+        let token = &self.bytes[start..self.position];
+        let number = std::str::from_utf8(token)
+            .ok()
+            .filter(|token| token.len() <= LONGEST_NUMBER);
+        let number = number.and_then(|token| {
+            if token.contains('.') {
                 // Digits enough to overflow would be written as `inf`.
-                .filter(|number| number.is_finite())
-                .map(PdfValue::Number)
-                .ok_or_else(|| {
-                    let shown: String = token.chars().take(40).collect();
-                    PdfError::Parse(format!("invalid content number: {shown}"))
-                })
-        } else {
-            token
-                .parse::<i64>()
-                .map(PdfValue::Integer)
-                .map_err(|_| PdfError::Parse(format!("invalid content integer: {token}")))
-        }
+                let number = token
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|number| number.is_finite());
+                number.map(PdfValue::Number)
+            } else {
+                token.parse::<i64>().ok().map(PdfValue::Integer)
+            }
+        });
+        // Not what is there: that can be the text of the page.
+        number.ok_or_else(|| {
+            PdfError::Parse(format!(
+                "invalid number at byte {start} of the page content"
+            ))
+        })
     }
 
     fn parse_dictionary(&mut self) -> PdfResult<PdfValue> {
@@ -756,21 +684,6 @@ impl<'a> ContentParser<'a> {
 /// Pays for operators and operands, in sizes of a value.
 fn pay(values: usize) -> PdfResult<()> {
     charge_values(values)
-}
-
-fn is_whitespace(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0x00)
-}
-
-fn is_delimiter(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-    )
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    (byte as char).to_digit(16).map(|digit| digit as u8)
 }
 
 #[cfg(test)]

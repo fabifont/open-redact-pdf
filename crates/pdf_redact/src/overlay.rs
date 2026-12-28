@@ -349,7 +349,7 @@ pub(crate) fn compose_page_content(
                  differently, on every page that uses it"
             ));
         }
-        let mut content_bytes = wrapped_page_content(operations);
+        let mut content_bytes = wrapped_page_content(operations)?;
         // The wrap restores the initial graphics state (identity
         // CTM, no clip), so the overlay can draw in mediabox space
         // directly — no need to compensate for whatever CTM the
@@ -381,7 +381,7 @@ pub(crate) fn compose_page_content(
     } else {
         // Nothing is painted after the content, so what it leaves open does
         // no harm and it stays as the page had it.
-        Ok(serialize_operations(operations))
+        serialize_operations(operations)
     }
 }
 

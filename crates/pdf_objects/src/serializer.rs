@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
-use std::fmt::Write;
+use std::io::Write;
 
+use crate::error::PdfResult;
+use crate::limits::{Limit, charge, grow};
 use crate::parser::MAX_OBJECT_NUMBER;
-use crate::stream::flate_encode;
+use crate::stream::{FlateEncoder, flate_encode};
+use crate::token::is_delimiter;
 use crate::types::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfString, PdfValue, XrefForm};
 
 /// Maximum number of compressible objects packed into a single
@@ -54,6 +57,75 @@ fn has_numbers_for_streams(file: &PdfFile) -> bool {
     file.max_object_number as usize + added <= MAX_OBJECT_NUMBER as usize
 }
 
+/// What compressing a byte costs, in shares of a step.
+const PACKED_BYTES_PER_STEP: usize = 8;
+
+/// Pays for writing `file`, before anything is written. The streams are left
+/// out: they are copied as they are, and [`Limit::FileBytes`] bounds them.
+///
+/// A byte of a string can take four in the file, and one of a name three, so a
+/// document that fits into memory need not do so when it is written. An apply
+/// asks this too: its result has to be one that can be saved.
+pub fn charge_for_saving(file: &PdfFile) -> PdfResult<()> {
+    let packs = file.xref_form == XrefForm::Stream && has_numbers_for_streams(file);
+    let of_dictionary =
+        |dictionary: &PdfDictionary| dictionary.iter().map(written_entry).fold([0; 2], add);
+    let mut direct = of_dictionary(&file.trailer)[0];
+    for (object_ref, object) in file.objects.iter() {
+        match object {
+            PdfObject::Value(value) if packs && object_ref.generation == 0 => {
+                let [written, held] = written_length(value);
+                charge(Limit::Steps, written / PACKED_BYTES_PER_STEP)?;
+                // The digits that stand for a byte are compressed to little
+                // more than that byte.
+                direct = direct.saturating_add(written.min(held.saturating_mul(2)));
+            }
+            PdfObject::Value(value) => direct = direct.saturating_add(written_length(value)[0]),
+            PdfObject::Stream(stream) => {
+                direct = direct.saturating_add(of_dictionary(&stream.dict)[0]);
+            }
+        }
+    }
+    charge(Limit::Steps, direct / 32)?;
+    charge(Limit::Memory, direct)
+}
+
+fn add([a, b]: [usize; 2], [c, d]: [usize; 2]) -> [usize; 2] {
+    [a.saturating_add(c), b.saturating_add(d)]
+}
+
+/// How long a value is in the file, and how long the bytes it stands for are.
+/// Numbers count as the longest of their kind.
+fn written_length(value: &PdfValue) -> [usize; 2] {
+    const NUMBER: usize = 24;
+    match value {
+        PdfValue::Name(name) => written_name(name),
+        PdfValue::String(string) => [escaped_length(string), 2 + string.0.len()],
+        PdfValue::Array(values) => values
+            .iter()
+            .map(|value| add(written_length(value), [1; 2]))
+            .fold([2; 2], add),
+        PdfValue::Dictionary(entries) => entries.iter().map(written_entry).fold([4; 2], add),
+        // One of 10^300 has all its digits.
+        PdfValue::Number(number) if number.abs() > 1e15 => [NUMBER + 300; 2],
+        _ => [NUMBER; 2],
+    }
+}
+
+/// How long a string is in the file, with its parentheses.
+pub fn escaped_length(string: &PdfString) -> usize {
+    let written = string.0.iter().map(|byte| ESCAPES[usize::from(*byte)].1);
+    2 + written.map(usize::from).sum::<usize>()
+}
+
+fn written_entry((key, value): (&String, &PdfValue)) -> [usize; 2] {
+    add(add(written_name(key), written_length(value)), [2; 2])
+}
+
+fn written_name(name: &str) -> [usize; 2] {
+    [1 + 3 * name.len(), 1 + name.len()]
+}
+
 /// Room for the whole file. The streams can be most of the memory there is, and
 /// a list that doubles as it grows would ask for three times as much.
 fn output_for(file: &PdfFile) -> Vec<u8> {
@@ -63,6 +135,53 @@ fn output_for(file: &PdfFile) -> Vec<u8> {
         PdfObject::Value(_) => 0,
     });
     Vec::with_capacity(lengths.sum::<usize>() + file.objects.len() * BYTES_PER_OBJECT)
+}
+
+/// Where values are written: a list of bytes, which is emptied into `drain`
+/// whenever it has become long. Without one it holds everything.
+struct Output<'o> {
+    bytes: &'o mut Vec<u8>,
+    drain: Option<Drain<'o>>,
+}
+
+type Drain<'o> = &'o mut dyn FnMut(&mut Vec<u8>);
+
+impl Output<'_> {
+    /// Called often enough that little is written between two calls.
+    fn make_room(&mut self) {
+        const MOST_HELD: usize = 1 << 16;
+        match &mut self.drain {
+            Some(drain) if self.bytes.len() >= MOST_HELD => drain(self.bytes),
+            _ => {}
+        }
+    }
+}
+
+/// Writes the values of `chunk` one after the other, with a space behind each,
+/// through a buffer that `drain` empties. Hands `after` the number of bytes
+/// written so far, once behind each value.
+fn write_packed(
+    chunk: &[(ObjectRef, &PdfValue)],
+    drain: &mut dyn FnMut(&[u8]),
+    after: &mut dyn FnMut(usize),
+) {
+    let mut total = 0;
+    let mut buffer = Vec::new();
+    let mut empty = |buffer: &mut Vec<u8>| {
+        total += buffer.len();
+        drain(buffer);
+        buffer.clear();
+        total
+    };
+    for (_, value) in chunk {
+        let mut output = Output {
+            bytes: &mut buffer,
+            drain: Some(&mut |bytes| _ = empty(bytes)),
+        };
+        write_value(&mut output, value);
+        buffer.push(b' ');
+        after(empty(&mut buffer));
+    }
 }
 
 fn serialize_classic(file: &PdfFile) -> Vec<u8> {
@@ -102,7 +221,7 @@ fn serialize_classic(file: &PdfFile) -> Vec<u8> {
     trailer.remove("Prev");
     trailer.remove("XRefStm");
     output.extend_from_slice(b"trailer\n");
-    output.extend_from_slice(serialize_dictionary(&trailer).as_bytes());
+    append_dictionary(&mut output, &trailer);
     output.extend_from_slice(format!("\nstartxref\n{startxref}\n%%EOF\n").as_bytes());
     output
 }
@@ -117,13 +236,11 @@ enum XrefRow {
     InObjStm { stream_objnum: u32, index: u32 },
 }
 
-/// A freshly-built `Type /ObjStm` container. `members` records each
-/// packed value's original `ObjectRef` and its index inside the stream.
+/// The data of a freshly-built `Type /ObjStm` container.
 struct PackedObjStm {
-    container_objnum: u32,
     body: Vec<u8>,
     first: usize,
-    members: Vec<(ObjectRef, u32)>,
+    members: usize,
 }
 
 /// Nesting depth `must_stay_direct` will descend before giving up and
@@ -206,28 +323,22 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
         }
     }
 
-    // 2. Pack compressible objects into one or more ObjStm containers.
-    //    Allocate fresh object numbers from `max_object_number + 1`.
-    let mut next_objnum = file.max_object_number + 1;
-    let mut packed_streams = Vec::new();
-    for chunk in compressible.chunks(OBJSTM_CHUNK_SIZE) {
-        let pack = pack_objstm_chunk(next_objnum, chunk);
-        next_objnum += 1;
-        packed_streams.push(pack);
-    }
-
-    // 3. Allocate xref-stream object number after all ObjStm containers.
-    let xref_stream_objnum = next_objnum;
+    // 2. Compressible objects go into one or more ObjStm containers, with
+    //    fresh object numbers from `max_object_number + 1`, and the xref
+    //    stream comes after them.
+    let first_container = file.max_object_number + 1;
+    let containers = compressible.len().div_ceil(OBJSTM_CHUNK_SIZE) as u32;
+    let xref_stream_objnum = first_container + containers;
     let xref_size = xref_stream_objnum + 1;
 
-    // 4. Emit header + direct objects + ObjStm containers, capturing
+    // 3. Emit header + direct objects + ObjStm containers, capturing
     //    each object's byte offset.
     let mut output = output_for(file);
     output.extend_from_slice(
         format!("%PDF-{}\n%\u{00FF}\u{00FF}\u{00FF}\u{00FF}\n", file.version).as_bytes(),
     );
 
-    // 5. Collect the xref rows on the way, one for each object there is.
+    // 4. Collect the xref rows on the way, one for each object there is.
     let mut rows = BTreeMap::new();
     let mut max_offset = 0;
     for (object_ref, object) in &direct {
@@ -239,18 +350,19 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
         rows.insert(object_ref.object_number, row);
         write_indirect_object(&mut output, *object_ref, object);
     }
-    for pack in &packed_streams {
+    // One container after the other, so that no two are held at once.
+    for (container, chunk) in (first_container..).zip(compressible.chunks(OBJSTM_CHUNK_SIZE)) {
         max_offset = output.len();
         let row = XrefRow::Direct {
             offset: max_offset,
             generation: 0,
         };
-        rows.insert(pack.container_objnum, row);
-        write_objstm_container(&mut output, pack);
-        for (member_ref, index) in &pack.members {
+        rows.insert(container, row);
+        write_objstm_container(&mut output, container, &pack_objstm_chunk(chunk));
+        for (index, (member_ref, _)) in chunk.iter().enumerate() {
             let row = XrefRow::InObjStm {
-                stream_objnum: pack.container_objnum,
-                index: *index,
+                stream_objnum: container,
+                index: index as u32,
             };
             rows.insert(member_ref.object_number, row);
         }
@@ -259,16 +371,16 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
     // The xref stream is not in its own table: `startxref` leads to it.
     rows.insert(xref_stream_objnum, XrefRow::Free);
 
-    // 6. Pick widths and serialize entry table.
-    let max_member_index = packed_streams
-        .iter()
-        .flat_map(|p| p.members.iter().map(|(_, i)| *i))
-        .max()
-        .unwrap_or(0)
-        .max(file.max_object_number);
+    // 5. Pick widths and serialize entry table.
+    let most_members = compressible.len().min(OBJSTM_CHUNK_SIZE) as u32;
+    let max_member_index = most_members.max(file.max_object_number);
     // Field 2 also holds the container number of a packed object, and field 3
     // the generation of a direct one.
-    let max_container = packed_streams.last().map_or(0, |p| p.container_objnum);
+    let max_container = if containers == 0 {
+        0
+    } else {
+        xref_stream_objnum - 1
+    };
     let max_generation = direct.iter().map(|(r, _)| r.generation).max().unwrap_or(0);
     let widths = xref_entry_widths(
         max_offset.max(max_container as usize),
@@ -277,7 +389,7 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
     let subsections = xref_subsections(&rows, xref_size);
     let xref_data = build_xref_stream_data(&rows, &subsections, widths);
 
-    // 7. Build the xref-stream dict (carry trailer keys minus ones we
+    // 6. Build the xref-stream dict (carry trailer keys minus ones we
     //    rewrite ourselves).
     let mut xref_dict = file.trailer.clone();
     for key in [
@@ -326,15 +438,15 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
         PdfValue::Integer(compressed_xref.len() as i64),
     );
 
-    // 8. Emit xref stream as the final object; capture its offset.
+    // 7. Emit xref stream as the final object; capture its offset.
     let startxref = output.len();
     output.extend_from_slice(format!("{} 0 obj\n", xref_stream_objnum).as_bytes());
-    output.extend_from_slice(serialize_dictionary(&xref_dict).as_bytes());
+    append_dictionary(&mut output, &xref_dict);
     output.extend_from_slice(b"\nstream\n");
     output.extend_from_slice(&compressed_xref);
     output.extend_from_slice(b"\nendstream\nendobj\n");
 
-    // 9. Trailer + EOF.
+    // 8. Trailer + EOF.
     output.extend_from_slice(format!("startxref\n{startxref}\n%%EOF\n").as_bytes());
     output
 }
@@ -349,7 +461,7 @@ fn write_indirect_object(output: &mut Vec<u8>, object_ref: ObjectRef, object: &P
     );
     match object {
         PdfObject::Value(value) => {
-            output.extend_from_slice(serialize_value(value).as_bytes());
+            append_value(output, value);
             output.extend_from_slice(b"\nendobj\n");
         }
         PdfObject::Stream(stream) => {
@@ -358,7 +470,7 @@ fn write_indirect_object(output: &mut Vec<u8>, object_ref: ObjectRef, object: &P
                 "Length".to_string(),
                 PdfValue::Integer(stream.data.len() as i64),
             );
-            output.extend_from_slice(serialize_dictionary(&dict).as_bytes());
+            append_dictionary(output, &dict);
             output.extend_from_slice(b"\nstream\n");
             output.extend_from_slice(&stream.data);
             if !stream.data.ends_with(b"\n") {
@@ -369,13 +481,10 @@ fn write_indirect_object(output: &mut Vec<u8>, object_ref: ObjectRef, object: &P
     }
 }
 
-fn write_objstm_container(output: &mut Vec<u8>, pack: &PackedObjStm) {
+fn write_objstm_container(output: &mut Vec<u8>, number: u32, pack: &PackedObjStm) {
     let mut dict = PdfDictionary::new();
     dict.insert("Type".to_string(), PdfValue::Name("ObjStm".to_string()));
-    dict.insert(
-        "N".to_string(),
-        PdfValue::Integer(pack.members.len() as i64),
-    );
+    dict.insert("N".to_string(), PdfValue::Integer(pack.members as i64));
     dict.insert("First".to_string(), PdfValue::Integer(pack.first as i64));
     dict.insert(
         "Filter".to_string(),
@@ -385,8 +494,9 @@ fn write_objstm_container(output: &mut Vec<u8>, pack: &PackedObjStm) {
         "Length".to_string(),
         PdfValue::Integer(pack.body.len() as i64),
     );
-    output.extend_from_slice(format!("{} 0 obj\n", pack.container_objnum).as_bytes());
-    output.extend_from_slice(serialize_dictionary(&dict).as_bytes());
+    grow(output, pack.body.len());
+    output.extend_from_slice(format!("{number} 0 obj\n").as_bytes());
+    append_dictionary(output, &dict);
     output.extend_from_slice(b"\nstream\n");
     output.extend_from_slice(&pack.body);
     if !pack.body.ends_with(b"\n") {
@@ -395,34 +505,26 @@ fn write_objstm_container(output: &mut Vec<u8>, pack: &PackedObjStm) {
     output.extend_from_slice(b"endstream\nendobj\n");
 }
 
-fn pack_objstm_chunk(container_objnum: u32, chunk: &[(ObjectRef, &PdfValue)]) -> PackedObjStm {
-    // Build the prefix "objnum1 offset1 objnum2 offset2 ..." and the
-    // body of serialized values back-to-back. The header length is the
-    // /First entry; each value's offset is its position in the body.
-    let mut header = String::new();
-    let mut body_text = String::new();
-    let mut members: Vec<(ObjectRef, u32)> = Vec::new();
-    let mut running_offset = 0usize;
-    for (index, (object_ref, value)) in chunk.iter().enumerate() {
-        write!(header, "{} {} ", object_ref.object_number, running_offset)
-            .expect("string writes should succeed");
-        let serialized = serialize_value(value);
-        body_text.push_str(&serialized);
-        body_text.push(' ');
-        running_offset += serialized.len() + 1;
-        members.push((*object_ref, index as u32));
+/// The prefix "objnum1 offset1 objnum2 offset2 ..." and behind it the values
+/// back-to-back. Its length is the /First entry; each value's offset is its
+/// position behind it. The values are written twice, first for the offsets:
+/// their text can take far more memory than they do, so it is never held as a
+/// whole.
+fn pack_objstm_chunk(chunk: &[(ObjectRef, &PdfValue)]) -> PackedObjStm {
+    let mut ends = vec![0];
+    write_packed(chunk, &mut |_| {}, &mut |end| ends.push(end));
+    let mut encoder = FlateEncoder::default();
+    let mut first = 0;
+    for ((object_ref, _), offset) in chunk.iter().zip(&ends) {
+        let row = format!("{} {offset} ", object_ref.object_number);
+        first += row.len();
+        encoder.push(row.as_bytes());
     }
-    let header_bytes = header.into_bytes();
-    let first = header_bytes.len();
-    let mut decompressed = header_bytes;
-    decompressed.extend_from_slice(body_text.as_bytes());
-    let body =
-        flate_encode(&decompressed).expect("flate_encode is infallible for in-memory buffers");
+    write_packed(chunk, &mut |bytes| encoder.push(bytes), &mut |_| {});
     PackedObjStm {
-        container_objnum,
-        body,
+        body: encoder.finish(),
         first,
-        members,
+        members: chunk.len(),
     }
 }
 
@@ -487,26 +589,70 @@ fn push_be(output: &mut Vec<u8>, value: u64, width: u8) {
 }
 
 pub fn serialize_value(value: &PdfValue) -> String {
+    text_of(|output| write_value(output, value))
+}
+
+fn text_of(write: impl FnOnce(&mut Output<'_>)) -> String {
+    let mut bytes = Vec::new();
+    write(&mut Output {
+        bytes: &mut bytes,
+        drain: None,
+    });
+    String::from_utf8(bytes).expect("everything else is escaped")
+}
+
+/// Writes a value behind what `output` holds.
+pub fn append_value(output: &mut Vec<u8>, value: &PdfValue) {
+    write_value(
+        &mut Output {
+            bytes: output,
+            drain: None,
+        },
+        value,
+    );
+}
+
+fn append_dictionary(output: &mut Vec<u8>, dictionary: &PdfDictionary) {
+    write_dictionary(
+        &mut Output {
+            bytes: output,
+            drain: None,
+        },
+        dictionary,
+    );
+}
+
+fn write_value(output: &mut Output<'_>, value: &PdfValue) {
     match value {
-        PdfValue::Null => "null".to_string(),
-        PdfValue::Bool(value) => value.to_string(),
-        PdfValue::Integer(value) => value.to_string(),
-        PdfValue::Number(value) => serialize_number(*value),
-        PdfValue::Name(name) => serialize_name(name),
-        PdfValue::String(string) => serialize_string(string),
-        PdfValue::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(serialize_value)
-                .collect::<Vec<_>>()
-                .join(" ")
-        ),
-        PdfValue::Dictionary(dictionary) => serialize_dictionary(dictionary),
-        PdfValue::Reference(object_ref) => {
-            format!("{} {} R", object_ref.object_number, object_ref.generation)
+        PdfValue::Null => output.bytes.extend_from_slice(b"null"),
+        PdfValue::Bool(true) => output.bytes.extend_from_slice(b"true"),
+        PdfValue::Bool(false) => output.bytes.extend_from_slice(b"false"),
+        // Writing to a list of bytes cannot fail.
+        PdfValue::Integer(value) => _ = write!(output.bytes, "{value}"),
+        PdfValue::Number(value) => {
+            output
+                .bytes
+                .extend_from_slice(serialize_number(*value).as_bytes());
         }
+        PdfValue::Name(name) => write_name(output, name),
+        PdfValue::String(string) => write_string(output, string),
+        PdfValue::Array(values) => {
+            output.bytes.push(b'[');
+            for (index, value) in values.iter().enumerate() {
+                if index > 0 {
+                    output.bytes.push(b' ');
+                }
+                write_value(output, value);
+            }
+            output.bytes.push(b']');
+        }
+        PdfValue::Dictionary(dictionary) => write_dictionary(output, dictionary),
+        PdfValue::Reference(ObjectRef {
+            object_number,
+            generation,
+        }) => _ = write!(output.bytes, "{object_number} {generation} R"),
     }
+    output.make_room();
 }
 
 /// Six decimals, and below 0.1 one more for each zero after the point, so
@@ -585,73 +731,101 @@ fn raw_name_byte(character: char) -> Option<u8> {
         .and_then(|byte| u8::try_from(byte).ok())
 }
 
-fn serialize_name(name: &str) -> String {
-    let mut encoded = String::from("/");
+fn write_name(output: &mut Output<'_>, name: &str) {
+    output.bytes.push(b'/');
+    let mut buffer = [0; 4];
     for character in name.chars() {
-        let mut buffer = [0; 4];
         match raw_name_byte(character) {
-            Some(byte) => push_name_byte(&mut encoded, byte),
+            Some(byte) => push_name_byte(output.bytes, byte),
             None => {
                 for byte in character.encode_utf8(&mut buffer).bytes() {
-                    push_name_byte(&mut encoded, byte);
+                    push_name_byte(output.bytes, byte);
                 }
             }
         }
     }
-    encoded
 }
 
 /// Writes one byte of a name: itself when it is a regular character in
 /// `!`..`~` other than `#`, and `#xx` otherwise (ISO 32000-1 §7.3.5).
-fn push_name_byte(encoded: &mut String, byte: u8) {
-    if byte == b'#'
-        || byte <= b' '
-        || byte >= 0x7F
-        || matches!(
-            byte,
-            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-        )
-    {
-        write!(encoded, "#{byte:02X}").expect("string writes should succeed");
+fn push_name_byte(encoded: &mut Vec<u8>, byte: u8) {
+    if byte == b'#' || !(b'!'..=b'~').contains(&byte) || is_delimiter(byte) {
+        const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+        let digits = [byte >> 4, byte & 15].map(|digit| DIGITS[usize::from(digit)]);
+        encoded.extend_from_slice(&[b'#', digits[0], digits[1]]);
     } else {
-        encoded.push(byte as char);
+        encoded.push(byte);
     }
 }
 
 pub fn serialize_dictionary(dictionary: &PdfDictionary) -> String {
-    let mut output = String::from("<<");
+    text_of(|output| write_dictionary(output, dictionary))
+}
+
+fn write_dictionary(output: &mut Output<'_>, dictionary: &PdfDictionary) {
+    output.bytes.extend_from_slice(b"<<");
     for (key, value) in dictionary {
-        write!(output, "{} {}", serialize_name(key), serialize_value(value))
-            .expect("string writes should succeed");
-        output.push(' ');
+        write_name(output, key);
+        output.bytes.push(b' ');
+        write_value(output, value);
+        output.bytes.push(b' ');
     }
-    output.push_str(">>");
-    output
+    output.bytes.extend_from_slice(b">>");
 }
 
 pub fn serialize_string(string: &PdfString) -> String {
-    let mut output = String::from("(");
-    for byte in &string.0 {
-        match byte {
-            b'(' | b')' | b'\\' => {
-                output.push('\\');
-                output.push(*byte as char);
-            }
-            b'\n' => output.push_str("\\n"),
-            b'\r' => output.push_str("\\r"),
-            b'\t' => output.push_str("\\t"),
-            0x08 => output.push_str("\\b"),
-            0x0C => output.push_str("\\f"),
-            byte if byte.is_ascii_graphic() || *byte == b' ' => output.push(*byte as char),
-            other => output.push_str(&format!("\\{:03o}", other)),
-        }
+    text_of(|output| write_string(output, string))
+}
+
+/// How each byte is written in a literal string, and how many bytes that is.
+static ESCAPES: [([u8; 4], u8); 256] = {
+    let mut escapes = [([0; 4], 4); 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let value = byte as u8;
+        let short = match value {
+            b'(' | b')' | b'\\' => value,
+            b'\n' => b'n',
+            b'\r' => b'r',
+            b'\t' => b't',
+            0x08 => b'b',
+            0x0C => b'f',
+            _ => 0,
+        };
+        escapes[byte] = if short != 0 {
+            ([b'\\', short, 0, 0], 2)
+        } else if value >= b' ' && value <= b'~' {
+            ([value, 0, 0, 0], 1)
+        } else {
+            let digits = [value >> 6, (value >> 3) & 7, value & 7];
+            (
+                [b'\\', b'0' + digits[0], b'0' + digits[1], b'0' + digits[2]],
+                4,
+            )
+        };
+        byte += 1;
     }
-    output.push(')');
-    output
+    escapes
+};
+
+fn write_string(output: &mut Output<'_>, PdfString(bytes): &PdfString) {
+    output.bytes.push(b'(');
+    for part in bytes.chunks(1 << 12) {
+        for byte in part {
+            let (escaped, length) = &ESCAPES[usize::from(*byte)];
+            output
+                .bytes
+                .extend_from_slice(&escaped[..usize::from(*length)]);
+        }
+        output.make_room();
+    }
+    output.bytes.push(b')');
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
     use crate::types::PdfStream;
     use proptest::prelude::*;
@@ -672,25 +846,41 @@ mod tests {
     }
 
     #[test]
-    fn pack_objstm_chunk_preserves_member_indices() {
-        let v1 = PdfValue::Integer(42);
-        let v2 = PdfValue::Name("Foo".to_string());
-        let v3 = PdfValue::Bool(true);
-        let chunk: Vec<(ObjectRef, &PdfValue)> = vec![
-            (ObjectRef::new(7, 0), &v1),
-            (ObjectRef::new(8, 0), &v2),
-            (ObjectRef::new(9, 0), &v3),
-        ];
-        let pack = pack_objstm_chunk(100, &chunk);
-        assert_eq!(pack.container_objnum, 100);
-        assert_eq!(pack.members.len(), 3);
-        assert_eq!(pack.members[0].1, 0);
-        assert_eq!(pack.members[1].1, 1);
-        assert_eq!(pack.members[2].1, 2);
-        assert_eq!(pack.members[0].0.object_number, 7);
-        assert_eq!(pack.members[1].0.object_number, 8);
-        assert_eq!(pack.members[2].0.object_number, 9);
-        assert!(pack.first > 0, "ObjStm header must have positive length");
+    fn a_container_is_packed_the_same_however_long_its_values_are() {
+        let long = PdfValue::String(PdfString((0..=255).cycle().take(300_000).collect()));
+        let values = [PdfValue::Integer(42), long, PdfValue::Bool(true)];
+        let chunk: Vec<(ObjectRef, &PdfValue)> = (7..)
+            .map(|number| ObjectRef::new(number, 0))
+            .zip(&values)
+            .collect();
+        let pack = pack_objstm_chunk(&chunk);
+        let texts: Vec<String> = values.iter().map(serialize_value).collect();
+        let last = 4 + texts[1].len();
+        let header = format!("7 0 8 3 9 {last} ");
+        let whole = format!("{header}{} ", texts.join(" "));
+        assert_eq!((pack.first, pack.members), (header.len(), 3));
+        assert!(pack.body == flate_encode(whole.as_bytes()).unwrap());
+    }
+
+    #[test]
+    fn no_value_is_longer_than_it_is_said_to_be() {
+        let name = PdfValue::Name(decode_name(b"a#\xFF \xC3\xBC"));
+        let all = PdfValue::String(PdfString((0..=255).collect()));
+        let numbers = [f64::MAX, f64::MIN, -1.0e-12, 0.1 + 0.2, -123456.789].map(PdfValue::Number);
+        let entries = PdfDictionary::from([("K\u{e9}".to_string(), all.clone())]);
+        let mut values = vec![PdfValue::Null, PdfValue::Integer(i64::MIN), name, all];
+        values.extend(numbers);
+        values.push(PdfValue::Dictionary(entries));
+        values.push(PdfValue::Reference(ObjectRef::new(8_388_607, 65_535)));
+        values.push(PdfValue::Array(values.clone()));
+        for value in &values {
+            let text = serialize_value(value);
+            assert!(text.len() <= written_length(value)[0], "{text}");
+        }
+    }
+
+    fn name_text(name: &str) -> String {
+        text_of(|output| write_name(output, name))
     }
 
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1042,17 +1232,14 @@ mod tests {
     fn name_bytes_that_are_not_utf8_keep_their_value() {
         // Latin-1 "caf\xe9" and "caf\xe8" used to become one name.
         assert_ne!(decode_name(b"caf\xe9"), decode_name(b"caf\xe8"));
-        assert_eq!(serialize_name(&decode_name(b"caf\xe9")), "/caf#E9");
+        assert_eq!(name_text(&decode_name(b"caf\xe9")), "/caf#E9");
         // UTF-8 stays readable in memory.
         assert_eq!(decode_name(b"caf\xc3\xa9"), "caf\u{e9}");
-        assert_eq!(serialize_name("caf\u{e9}"), "/caf#C3#A9");
+        assert_eq!(name_text("caf\u{e9}"), "/caf#C3#A9");
         // A code point of the stand-in block that the file itself holds.
         let own = "\u{10FEE9}";
         assert_ne!(decode_name(own.as_bytes()), decode_name(b"\xe9"));
-        assert_eq!(
-            serialize_name(&decode_name(own.as_bytes())),
-            "/#F4#8F#BB#A9"
-        );
+        assert_eq!(name_text(&decode_name(own.as_bytes())), "/#F4#8F#BB#A9");
     }
 
     proptest! {
@@ -1073,11 +1260,9 @@ mod tests {
         fn any_name_is_written_with_the_bytes_it_was_read_from(
             raw in proptest::collection::vec(any::<u8>(), 0..24)
         ) {
-            let expected: String = raw.iter().fold(String::from("/"), |mut text, byte| {
-                push_name_byte(&mut text, *byte);
-                text
-            });
-            prop_assert_eq!(serialize_name(&decode_name(&raw)), expected);
+            let mut expected = vec![b'/'];
+            raw.iter().for_each(|byte| push_name_byte(&mut expected, *byte));
+            prop_assert_eq!(name_text(&decode_name(&raw)).into_bytes(), expected);
         }
     }
 

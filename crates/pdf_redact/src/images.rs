@@ -177,9 +177,9 @@ fn stencil_mask_ref(mask: &Option<PdfValue>) -> PdfResult<Option<ObjectRef>> {
     match mask {
         None | Some(PdfValue::Array(_)) => Ok(None),
         Some(PdfValue::Reference(stencil_ref)) => Ok(Some(*stencil_ref)),
-        Some(other) => Err(PdfError::Corrupt(format!(
-            "Image /Mask is neither a stencil reference nor a colour-key array: {other:?}"
-        ))),
+        Some(_) => Err(PdfError::Corrupt(
+            "Image /Mask is neither a stencil reference nor a colour-key array".to_string(),
+        )),
     }
 }
 

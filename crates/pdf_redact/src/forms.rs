@@ -444,7 +444,7 @@ impl FormPass<'_> {
         if let Some(resources) = new_resources {
             dict.insert("Resources".to_string(), PdfValue::Dictionary(resources));
         }
-        let serialized = serialize_operations(&operations);
+        let serialized = serialize_operations(&operations)?;
         let data = match pdf_objects::flate_encode(&serialized) {
             Ok(compressed) => {
                 dict.insert("Filter".to_string(), PdfValue::Name("FlateDecode".into()));

@@ -568,6 +568,15 @@ pub fn value_cost(value: &PdfValue) -> usize {
     }
 }
 
+/// [`value_cost`] of a value that was just read. The bytes of a string are
+/// paid for before it is made.
+pub fn read_cost(value: &PdfValue) -> usize {
+    match value {
+        PdfValue::String(_) => 2,
+        value => value_cost(value),
+    }
+}
+
 /// The key of a dictionary entry and its share of the tree, when the
 /// dictionary has `held` entries already. A node of a `BTreeMap` has room for
 /// eleven, 632 bytes also for the first. Keys that come in order leave the

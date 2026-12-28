@@ -7,7 +7,8 @@ use pdf_content::{Operation, PaintOperator, parse_content_stream};
 use pdf_graphics::Matrix;
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
-    PdfValue, decode_stream, flate_encode, serialize_value,
+    PdfValue, append_value, decode_stream, escaped_length, flate_encode,
+    limits::{Limit, charge},
 };
 
 /// Which content stream [`ensure_supported_operators`] is judging. The
@@ -75,10 +76,14 @@ pub(crate) fn ensure_supported_operators(
             | "BMC" | "BDC" | "EMC" | "MP" | "DP"
         ) || (op == "BI" && scope == ContentScope::Page);
         if !supported && compat_depth == 0 {
-            return Err(PdfError::Unsupported(format!(
-                "operator {} is not supported on redacted pages",
-                operation.operator
-            )));
+            // Text between two operators is read as one when its parenthesis
+            // is lost, so only what can be an operator is repeated.
+            let is_word = op.len() <= 3 && op.bytes().all(|byte| byte.is_ascii_alphanumeric());
+            return Err(PdfError::Unsupported(if is_word {
+                format!("operator {op} is not supported on redacted pages")
+            } else {
+                "an operator that PDF does not have is not supported on redacted pages".to_string()
+            }));
         }
     }
     Ok(())
@@ -87,9 +92,12 @@ pub(crate) fn ensure_supported_operators(
 /// The page's operations between a `q` and a `Q`, so that whatever state
 /// they leave behind (clip, CTM, colour, soft mask) is gone when the mark is
 /// painted after them.
-pub(crate) fn wrapped_page_content(operations: &[Operation]) -> Vec<u8> {
-    let content = balanced_content(operations);
-    [b"q\n", &content.bytes[..], b"Q\n"].concat()
+pub(crate) fn wrapped_page_content(operations: &[Operation]) -> PdfResult<Vec<u8>> {
+    let mut output = room_for(operations)?;
+    output.extend_from_slice(b"q\n");
+    let mut content = balanced_content(operations, output).bytes;
+    content.extend_from_slice(b"Q\n");
+    Ok(content)
 }
 
 struct BalancedContent {
@@ -113,14 +121,15 @@ struct BalancedContent {
 /// end, where it can no longer change how the page is drawn: a path the mark
 /// would fill along, a text object, marked content whose layer could hide
 /// the mark, and each saved state.
-fn balanced_content(operations: &[Operation]) -> BalancedContent {
+///
+/// It is written behind what `bytes` has already.
+fn balanced_content(operations: &[Operation], mut bytes: Vec<u8>) -> BalancedContent {
     let mut saves = 0usize;
     // Whether each open marked content belongs to a layer.
     let mut marks = Vec::new();
     let mut in_text = false;
     let mut in_path = false;
     let mut dropped_end = false;
-    let mut bytes = Vec::new();
     for operation in operations {
         match operation.operator.as_str() {
             "q" => saves += 1,
@@ -242,7 +251,7 @@ fn collect_unbalanced_streams<'a>(
         if own.is_some() {
             scopes.pop();
         }
-        let content = balanced_content(&content.operations);
+        let content = balanced_content(&content.operations, room_for(&content.operations)?);
         if content.dropped_end || content.closed_mark {
             visited.insert(stream_ref, Some(content));
         }
@@ -328,12 +337,31 @@ pub(crate) fn write_page_contents_without_removal(
     Ok(())
 }
 
-pub(crate) fn serialize_operations(operations: &[Operation]) -> Vec<u8> {
-    let mut output: Vec<u8> = Vec::new();
+pub(crate) fn serialize_operations(operations: &[Operation]) -> PdfResult<Vec<u8>> {
+    let mut output = room_for(operations)?;
     for operation in operations {
         write_operation(&mut output, operation);
     }
-    output
+    Ok(output)
+}
+
+/// Pays for writing the operations, and makes room for their strings: a byte
+/// of one can take four in the content. What else there is was paid for by its
+/// number when it was read.
+fn room_for(operations: &[Operation]) -> PdfResult<Vec<u8>> {
+    fn strings(value: &PdfValue) -> usize {
+        match value {
+            PdfValue::String(string) => escaped_length(string),
+            PdfValue::Array(values) => values.iter().map(strings).sum(),
+            PdfValue::Dictionary(entries) => entries.values().map(strings).sum(),
+            _ => 0,
+        }
+    }
+    let operands = operations.iter().flat_map(|operation| &operation.operands);
+    let length = operands.map(strings).sum::<usize>();
+    charge(Limit::Steps, length / 8)?;
+    charge(Limit::Memory, length)?;
+    Ok(Vec::with_capacity(length))
 }
 
 fn write_operation(output: &mut Vec<u8>, operation: &Operation) {
@@ -350,7 +378,7 @@ fn write_operation(output: &mut Vec<u8>, operation: &Operation) {
         }
     }
     for operand in &operation.operands {
-        output.extend_from_slice(serialize_value(operand).as_bytes());
+        append_value(output, operand);
         output.push(b' ');
     }
     output.extend_from_slice(operation.operator.as_bytes());

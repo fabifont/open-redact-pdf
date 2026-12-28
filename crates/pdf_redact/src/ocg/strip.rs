@@ -38,7 +38,7 @@ struct NewContent {
 
 impl NewContent {
     fn of(reduced: Reduced) -> PdfResult<Self> {
-        let bytes = serialize_operations(&reduced.operations);
+        let bytes = serialize_operations(&reduced.operations)?;
         let origins = reduced.origins;
         // The numbers are there until the output is checked.
         keep(origins.len() * size_of::<u32>());
@@ -91,8 +91,13 @@ pub(crate) fn sanitize_hidden_optional_content(
     }
     // All pages are read, and not only those with targets. A long document has
     // more of them, but also more content.
-    allow_pages(stored_content(file) / BYTES_PER_PAGE);
+    allow_all_pages(file);
     for_step(|| take_layers_out(file, pages, layers, displaced, warnings))
+}
+
+/// Allows the steps of a pass over all pages.
+pub(crate) fn allow_all_pages(file: &PdfFile) {
+    allow_pages(stored_content(file) / BYTES_PER_PAGE);
 }
 
 /// How many bytes of streams count as one more page that the plan has targets
