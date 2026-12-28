@@ -14,6 +14,8 @@ use pdf_text::{
 use pdf_writer::save_document;
 use serde::{Deserialize, Serialize};
 
+use crate::error_details::{Remedy, remedy_for};
+
 /// Normalized page size in PDF user-space units.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageSize {
@@ -416,9 +418,14 @@ impl PdfDocument {
     /// document is what it was before the call, and can be saved, read or
     /// redacted with another plan. The work is done on a copy, so the
     /// document is in memory twice for as long as this runs.
+    ///
+    /// A target that cannot be used is a [`PdfError::UnsupportedOption`]: one
+    /// without an extent, or with a coordinate that is no number or more than
+    /// 10^12 from the origin.
     pub fn apply_redactions(&mut self, plan: pdf_targets::RedactionPlan) -> PdfResult<ApplyReport> {
         let normalized = self.normalize_plan(plan)?;
-        let report = apply_redactions(&mut self.parsed.file, &mut self.parsed.pages, &normalized)?;
+        let report = apply_redactions(&mut self.parsed.file, &mut self.parsed.pages, &normalized)
+            .map_err(|error| self.without_a_vain_remedy(error))?;
         // Content streams have been rewritten, so any cached extraction
         // from before the plan applied is stale.
         if let Ok(mut cache) = self.text_cache.lock() {
@@ -475,7 +482,46 @@ impl PdfDocument {
             .iter()
             .map(|page| page.page_box.size())
             .collect::<Vec<_>>();
-        normalize_plan(plan, &sizes)
+        // All that can be wrong with a plan is its values. `Parse` would say
+        // that the document cannot be read.
+        let plan = normalize_plan(plan, &sizes).map_err(|error| match error {
+            PdfError::Parse(reason) => PdfError::UnsupportedOption(reason),
+            other => other,
+        })?;
+        let mut points = plan
+            .targets
+            .iter()
+            .flat_map(|target| &target.quads)
+            .flat_map(|quad| quad.points);
+        // Not the bounds, in which a coordinate that is no number is lost.
+        let is_usable = |value: f64| value.abs() <= MAX_TARGET_COORDINATE;
+        if !points.all(|point| is_usable(point.x) && is_usable(point.y)) {
+            return Err(PdfError::UnsupportedOption(format!(
+                "redaction target coordinates must be numbers from -{MAX_TARGET_COORDINATE} to \
+                 {MAX_TARGET_COORDINATE}"
+            )));
+        }
+        Ok(plan)
+    }
+
+    /// The refusal of a signed document names the option that accepts one. An
+    /// XFA form is refused under that option too, so it is said at once.
+    fn without_a_vain_remedy(&self, error: PdfError) -> PdfError {
+        let PdfError::Unsupported(feature) = &error else {
+            return error;
+        };
+        if remedy_for(feature) != Some(Remedy::AllowInvalidatingSignatures) {
+            return error;
+        }
+        match (self.signatures(), feature.rsplit_once("; set ")) {
+            (Ok(signatures), Some((reason, _))) if signatures.has_xfa => {
+                PdfError::Unsupported(format!(
+                    "{reason}; the document carries an /AcroForm /XFA as well, which no plan \
+                     option accepts together with a signature"
+                ))
+            }
+            _ => error,
+        }
     }
 
     fn get_page(&self, page_index: usize) -> PdfResult<&PageInfo> {
@@ -485,6 +531,10 @@ impl PdfDocument {
             .ok_or(pdf_objects::PdfError::InvalidPageIndex(page_index))
     }
 }
+
+/// How far from the origin a target may reach. Much further out a number no
+/// longer holds a place to a point, and one the engine writes cannot be read.
+const MAX_TARGET_COORDINATE: f64 = 1e12;
 
 pub use pdf_graphics::{Point, Quad, Rect};
 pub use pdf_objects::PdfError;

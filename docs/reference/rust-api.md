@@ -293,11 +293,11 @@ pub enum RedactionMode {
 
 ### `RedactionPlan`
 
-Re-exported from `pdf_targets`.
+Re-exported from `pdf_targets`. Reading one with serde passes over names it does not know: a caller that takes plans from outside should refuse those itself, as `orp-devtool` and the TypeScript SDK do.
 
 Important fields:
 
-- `targets`
+- `targets`: a target without an extent, or with a coordinate that is no number or beyond ±10^12, is refused with `UnsupportedOption`
 - `mode` — controls visual output (see `RedactionMode`)
 - `fill_color`
 - `overlay_text`: label stamped on every target that carries no `label` of its own
@@ -423,12 +423,12 @@ Typical categories in the MVP:
 - parse or corruption errors
 - unsupported PDF features
 - unsupported options
-- a failed verification: `VerificationFailed { check, page_index, reason, area }`. The engine checks the result of every apply and found it wrong. `check` is one of `ledger`, `stillness`, `emptiness`, `mark`, `references` and `residue` ([what they ask](../internals/09-redaction-pipeline.md#9b-the-check-of-the-output)), `page_index` is `None` when it is not about one page, `reason` is a fixed sentence that never has content of the document in it, and `area` is the place of the annotation it is about, as left, lower, right and upper edge in page space. The document is unchanged. For `residue` with an `area` the caller can help: a comment or form field there says the removed text or a part of it, and a target over it completes the plan
+- a failed verification: `VerificationFailed { check, page_index, reason, area }`. The engine checks the result of every apply and found it wrong. `check` is one of `ledger`, `stillness`, `emptiness`, `mark`, `references` and `residue` ([what they ask](../internals/09-redaction-pipeline.md#9b-the-check-of-the-output)), `page_index` is `None` when it is not about one page, `reason` is a fixed sentence that never has content of the document in it, and `area` is the place of the annotation it is about, as left, lower, right and upper edge in page space, which are equal for an annotation without an extent; `PdfErrorDetails` turns it into a rectangle that can be a target. The document is unchanged. For `residue` with an `area` the caller can help: a comment or form field there says the removed text or a part of it, and a target over it completes the plan
 - invalid password — the supplied password does not authenticate as the user or owner password on an encrypted document
 
 ### `PdfErrorDetails`
 
-`PdfErrorDetails::from(&error)` is a `PdfError` as plain data with serde, for callers on the other side of JSON or wasm. The TypeScript SDK throws it, `orp-devtool` prints it, and its fields are described in the [SDK reference](ts-sdk.md#errors). It has a stable `kind` in camel case, the `message`, and the parts of the error in fields of their own. `Unsupported` has `remedy: Option<Remedy>`, the plan option that lifts the refusal, and `VerificationFailed` has its `area` as a `Rect`. `InvalidInput` is for layers that read plans from outside; no `PdfError` becomes it.
+`PdfErrorDetails::from(&error)` is a `PdfError` as plain data with serde, for callers on the other side of JSON or wasm. The TypeScript SDK throws it, `orp-devtool` prints it, and its fields are described in the [SDK reference](ts-sdk.md#errors). It has a stable `kind` in camel case, the `message`, and the parts of the error in fields of their own. `Unsupported` has `remedy: Option<Remedy>`, the plan option that lifts the refusal, and `VerificationFailed` has its `area` as a `Rect` at least 1 wide and high, so that it can be a target. `InvalidInput` is for layers that read plans from outside; no `PdfError` becomes it.
 
 ## Example
 

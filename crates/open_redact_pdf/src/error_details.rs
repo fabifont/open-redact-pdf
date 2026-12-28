@@ -51,7 +51,8 @@ pub enum PdfErrorDetails {
         /// One of a fixed set of sentences. Never quotes the document.
         reason: String,
         /// Where the comment or form field is that the failure is about, in
-        /// page space. For `residue`, a target there completes the plan.
+        /// page space, at least 1 wide and high. For `residue`, a target
+        /// there completes the plan.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         area: Option<Rect>,
     },
@@ -104,21 +105,33 @@ impl From<&PdfError> for PdfErrorDetails {
                 check: (*check).to_string(),
                 page_index: *page_index,
                 reason: (*reason).to_string(),
-                area: area.map(|[left, lower, right, upper]| Rect {
-                    x: f64::from(left),
-                    y: f64::from(lower),
-                    width: f64::from(right) - f64::from(left),
-                    height: f64::from(upper) - f64::from(lower),
+                area: area.map(|[left, lower, right, upper]| {
+                    let (x, width) = extent(left, right);
+                    let (y, height) = extent(lower, upper);
+                    Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    }
                 }),
             },
         }
     }
 }
 
+/// Start and length of a side. An annotation may have none, and a target
+/// without an extent is refused, so it gets the least one around its place.
+fn extent(from: i32, to: i32) -> (f64, f64) {
+    let length = f64::from(to) - f64::from(from);
+    let missing = (1.0 - length).max(0.0);
+    (f64::from(from) - missing / 2.0, length + missing)
+}
+
 /// `PdfError::Unsupported` holds only a sentence, so the refusals an option
 /// lifts are told by theirs. A sentence that changes costs the caller the
 /// hint and nothing else; `sdk_types.rs` applies each remedy to a real file.
-fn remedy_for(feature: &str) -> Option<Remedy> {
+pub(crate) fn remedy_for(feature: &str) -> Option<Remedy> {
     let is_partly_covered_image = || {
         let (page, rest) = feature.split_once(": ")?;
         Some(page.starts_with("page ") && rest.starts_with("image /"))
@@ -129,7 +142,9 @@ fn remedy_for(feature: &str) -> Option<Remedy> {
         || feature.starts_with("documents with /OCProperties /D /BaseState")
     {
         Some(Remedy::SanitizeHiddenOcgs)
-    } else if is_partly_covered_image() == Some(true) {
+    } else if is_partly_covered_image() == Some(true)
+        || feature.starts_with("DCTDecode JPEG decode failed")
+    {
         Some(Remedy::UnsupportedImageFallback)
     } else {
         None

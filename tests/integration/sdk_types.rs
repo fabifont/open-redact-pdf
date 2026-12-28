@@ -400,7 +400,7 @@ fn refusal(original: &[u8], plan: RedactionPlan) -> PdfErrorDetails {
 }
 
 /// A page with a square image nobody here can decode, at 100, 100.
-fn page_with_jpx() -> Vec<u8> {
+fn page_with_undecodable(filter: &str) -> Vec<u8> {
     numbered_pdf(&[
         (1, text("<< /Type /Catalog /Pages 2 0 R >>")),
         (2, text("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
@@ -415,8 +415,10 @@ fn page_with_jpx() -> Vec<u8> {
         (
             5,
             stream_body(
-                "/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 \
-                 /ColorSpace /DeviceGray /Filter /JPXDecode",
+                &format!(
+                    "/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 \
+                     /ColorSpace /DeviceGray /Filter /{filter}"
+                ),
                 "no picture",
             ),
         ),
@@ -446,7 +448,13 @@ fn the_option_a_refusal_names_lifts_it() {
             Remedy::SanitizeHiddenOcgs,
         ),
         (
-            page_with_jpx(),
+            page_with_undecodable("JPXDecode"),
+            over(120.0, 120.0, 30.0, 30.0),
+            Remedy::UnsupportedImageFallback,
+        ),
+        // Only the attempt to decode it shows that this one is damaged.
+        (
+            page_with_undecodable("DCTDecode"),
             over(120.0, 120.0, 30.0, 30.0),
             Remedy::UnsupportedImageFallback,
         ),
@@ -503,6 +511,142 @@ fn a_refusal_nothing_lifts_names_no_option() {
         ),
         "{details:?}"
     );
+}
+
+/// `allowInvalidatingSignatures` accepts a signed document, but not one with
+/// an XFA form, so its refusal must not name the option.
+#[test]
+fn a_signed_xfa_form_is_refused_without_a_vain_remedy() {
+    let form = |xfa: &str| {
+        numbered_pdf(&[
+            (
+                1,
+                format!(
+                    "<< /Type /Catalog /Pages 2 0 R \
+                     /AcroForm << /Fields [5 0 R] /SigFlags 3 {xfa} >> >>"
+                ),
+            ),
+            (2, text("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                text(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R \
+                     /Resources << >> /Annots [5 0 R] >>",
+                ),
+            ),
+            (4, stream_body("", "0 0 9 9 re f")),
+            (
+                5,
+                text(
+                    "<< /Type /Annot /Subtype /Widget /FT /Sig /T (S) /Rect [0 0 0 0] \
+                     /P 3 0 R /V 6 0 R >>",
+                ),
+            ),
+            (
+                6,
+                text(
+                    "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
+                     /ByteRange [0 10 20 10] /Contents <3082AABB> >>",
+                ),
+            ),
+            (7, stream_body("", "<xdp/>")),
+        ])
+    };
+    let plan = |allow| RedactionPlan {
+        targets: vec![rect(0, 0.0, 0.0, 9.0, 9.0)],
+        allow_invalidating_signatures: allow,
+        ..RedactionPlan::default()
+    };
+    let remedy_and_feature = |details| match details {
+        PdfErrorDetails::Unsupported {
+            remedy, feature, ..
+        } => (remedy, feature),
+        other => panic!("{other:?}"),
+    };
+
+    let (remedy, _) = remedy_and_feature(refusal(&form(""), plan(None)));
+    assert_eq!(remedy, Some(Remedy::AllowInvalidatingSignatures));
+    for allow in [None, Some(true)] {
+        let (remedy, feature) = remedy_and_feature(refusal(&form("/XFA 7 0 R"), plan(allow)));
+        assert_eq!(remedy, None, "{feature}");
+        assert!(feature.contains("/XFA"), "{feature}");
+        assert!(!feature.contains("set allow"), "{feature}");
+    }
+}
+
+/// The document is fine, so none of these may be reported as `parse`.
+#[test]
+fn a_target_that_cannot_be_used_is_an_unsupported_option() {
+    let quad = |x| RedactionTarget::Quad {
+        page_index: 0,
+        points: [Point::new(x, 2.5), POINTS[1], POINTS[2], POINTS[3]],
+        label: None,
+    };
+    let targets = [
+        rect(0, f64::NAN, 0.0, 9.0, 9.0),
+        rect(0, 0.0, 0.0, f64::INFINITY, 9.0),
+        rect(0, 20.0, 20.0, 0.0, 0.0),
+        rect(0, 20.0, 20.0, 9.0, 0.0),
+        rect(0, -1e300, 0.0, 2e300, 9.0),
+        rect(0, 0.0, 1.1e12, 9.0, 9.0),
+        quad(f64::NAN),
+        quad(f64::NEG_INFINITY),
+        quad(-1e30),
+        RedactionTarget::QuadGroup {
+            page_index: 0,
+            quads: Vec::new(),
+            label: None,
+        },
+    ];
+    for target in targets {
+        let plan = RedactionPlan {
+            targets: vec![target.clone()],
+            ..RedactionPlan::default()
+        };
+        let details = refusal(&fixture("simple-text.pdf"), plan);
+        assert!(
+            matches!(&details, PdfErrorDetails::UnsupportedOption { .. }),
+            "{target:?}: {details:?}"
+        );
+    }
+    // Far outside the page, and still a target like any other.
+    PdfDocument::open(&fixture("simple-text.pdf"))
+        .expect("opens")
+        .apply_redactions(RedactionPlan {
+            targets: vec![rect(0, -1e12, -1e12, 2e12, 2e12)],
+            ..RedactionPlan::default()
+        })
+        .expect("applies");
+}
+
+/// A comment may have a rectangle without an extent. A target there has to be
+/// one the engine takes.
+#[test]
+fn the_area_of_a_failed_check_is_never_empty() {
+    for (area, expected) in [
+        ([200, 20, 200, 20], [199.5, 19.5, 1.0, 1.0]),
+        ([200, 20, 200, 40], [199.5, 20.0, 1.0, 20.0]),
+        ([200, 20, 201, 21], [200.0, 20.0, 1.0, 1.0]),
+    ] {
+        let details = PdfErrorDetails::from(&PdfError::VerificationFailed {
+            check: "residue",
+            page_index: Some(0),
+            reason: "reason",
+            area: Some(area),
+        });
+        let [x, y, width, height] = expected;
+        let expected = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert!(
+            matches!(&details, PdfErrorDetails::VerificationFailed { area: Some(area), .. }
+                if *area == expected),
+            "{details:?}"
+        );
+    }
 }
 
 #[test]
