@@ -146,7 +146,7 @@ pub(crate) fn remedy_for(feature: &str) -> Option<Remedy> {
     };
     if feature.contains("set allowInvalidatingSignatures") {
         Some(Remedy::AllowInvalidatingSignatures)
-    } else if feature.starts_with("documents with Optional Content Groups that are off")
+    } else if feature.starts_with("documents with Optional Content ")
         || feature.starts_with("documents with /OCProperties /D /BaseState")
     {
         Some(Remedy::SanitizeHiddenOcgs)

@@ -454,6 +454,29 @@ fn page_with_undecodable(filter: &str) -> Vec<u8> {
     ])
 }
 
+/// A page with a rule at 100, 100 and one layer, which is on.
+fn page_with_layer(resources: &str, layer: &str) -> Vec<u8> {
+    numbered_pdf(&[
+        (
+            1,
+            text(
+                "<< /Type /Catalog /Pages 2 0 R /OCProperties \
+                 << /OCGs [5 0 R] /D << /ON [5 0 R] >> >> >>",
+            ),
+        ),
+        (2, text("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+        (
+            3,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R \
+                 /Resources << {resources} >> >>"
+            ),
+        ),
+        (4, stream_body("", "100 100 99 9 re f")),
+        (5, text(layer)),
+    ])
+}
+
 #[test]
 fn the_option_a_refusal_names_lifts_it() {
     let over = |x, y, width, height| RedactionPlan {
@@ -474,6 +497,24 @@ fn the_option_a_refusal_names_lifts_it() {
         (
             fixture("ocg-base-state-off.pdf"),
             over(72.0, 595.0, 100.0, 30.0),
+            Remedy::SanitizeHiddenOcgs,
+        ),
+        // No layer is off here: one is hidden by its usage, content of the
+        // other by a membership dictionary.
+        (
+            page_with_layer(
+                "",
+                "<< /Type /OCG /Name (L) /Usage << /View << /ViewState /OFF >> >> >>",
+            ),
+            over(120.0, 120.0, 30.0, 30.0),
+            Remedy::SanitizeHiddenOcgs,
+        ),
+        (
+            page_with_layer(
+                "/Properties << /M << /Type /OCMD /P /AllOff /OCGs 5 0 R >> >>",
+                "<< /Type /OCG /Name (L) >>",
+            ),
+            over(120.0, 120.0, 30.0, 30.0),
             Remedy::SanitizeHiddenOcgs,
         ),
         (
