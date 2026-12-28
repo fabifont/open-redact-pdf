@@ -547,3 +547,37 @@ fn the_limits_are_the_callers_to_set() {
     assert_eq!(strict.save().unwrap(), before);
     assert_eq!(open(12).extract_text(0).unwrap().text, "Secret Alpha");
 }
+
+/// Each `/OBJR` stands for the next one, and the last for an annotation under
+/// the target (ISO 32000-1 14.7.4.3). Taking the annotation out empties them
+/// one after the other, and each time every object was looked at.
+#[test]
+fn a_chain_of_objects_that_empty_each_other_is_paid_for() {
+    let chain = |length: usize| {
+        let mut objects = vec![
+            format!(
+                "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot {} 0 R >>",
+                6 + length
+            )
+            .into_bytes(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [6 0 R] \
+              /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_vec(),
+            packed("", LINE.as_bytes()),
+            HELVETICA.as_bytes().to_vec(),
+        ];
+        objects.push(b"<< /Type /Annot /Subtype /Text /Rect [73 601 100 612] >>".to_vec());
+        for index in 0..length {
+            objects.push(format!("<< /Type /OBJR /Obj {} 0 R >>", 6 + index).into_bytes());
+        }
+        assemble(&objects)
+    };
+    let steps = ResourceLimits {
+        steps: 1_000_000,
+        ..ResourceLimits::default()
+    };
+    assert_eq!(refusal(chain(20), steps).0, None);
+    let (error, _) = refusal(chain(2_000), steps);
+    assert_eq!(limit_of(&error.expect("2,000 rounds")), "steps");
+}

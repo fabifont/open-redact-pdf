@@ -465,7 +465,9 @@ fn unlink_objects(
     mut dead: BTreeSet<ObjectRef>,
     originals: &[DisplacedOriginal],
 ) {
-    loop {
+    // Every round goes over all objects, and a chain of elements that each
+    // stand for the next one empties one in a round.
+    while spend(8 * file.objects.len()) {
         let mut emptied = Vec::new();
         file.objects.change_each(|object_ref, object| match object {
             PdfObject::Value(value) => {
