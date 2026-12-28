@@ -1,10 +1,15 @@
-// Makes the wasm bundle small to download: wasm-opt, and an order of the
-// functions that suits the compressor.
+// Makes the wasm bundle small to download: wasm-opt, no panic messages, and an
+// order of the functions that suits the compressor.
+//
+// A panic ends in the instruction `unreachable`, and the browser throws a
+// RuntimeError. Before that the standard library builds a message and has
+// nowhere to print it. Here `unreachable` takes the place of the functions that
+// every panic goes through, none of which returns, and wasm-opt drops what only
+// they needed.
 //
 // gzip finds a repetition only within the last 32 KiB, so the order of the
 // functions decides how much of the bundle repeats. The order is written into
-// the name section, as a number before each name, and wasm-opt sorts by it:
-// nothing here moves or changes code.
+// the name section, as a number before each name, and wasm-opt sorts by it.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -28,6 +33,16 @@ const WASM_OPT_ARGS = [
   "--low-memory-unused",
 ];
 
+const PANICS = new RegExp(
+  "^core::(" +
+    "panicking::(panic|panic_fmt|panic_bounds_check|assert_failed|panic_const::panic_const_\\w+)" +
+    "|option::(unwrap|expect)_failed|result::unwrap_failed" +
+    "|slice::index::slice_index_fail|str::slice_error_fail" +
+    ")::h[0-9a-f]{16}$"
+);
+// No locals, `unreachable`, `end`.
+const TRAP = Buffer.from([0x00, 0x00, 0x0b]);
+
 /** Optimises the bundle at `wasmPath` in place. It needs its function names. */
 export function optimizeWasm(wasmPath, wasmPackCache) {
   const wasmOpt = findWasmOpt(wasmPackCache);
@@ -37,7 +52,8 @@ export function optimizeWasm(wasmPath, wasmPackCache) {
   }
   const named = `${wasmPath}.named`;
   try {
-    run(wasmOpt, [wasmPath, "-o", named, ...WASM_OPT_ARGS, "-g"]);
+    writeFileSync(named, withoutPanics(readFileSync(wasmPath)));
+    run(wasmOpt, [named, "-o", named, ...WASM_OPT_ARGS, "-g"]);
     writeFileSync(named, numberNames(readFileSync(named)));
     run(wasmOpt, [named, "-o", wasmPath, "--reorder-functions-by-name", ...WASM_OPT_ARGS]);
   } finally {
@@ -60,6 +76,27 @@ function findWasmOpt(cache) {
     .filter((name) => name.startsWith("wasm-opt-"))
     .map((name) => join(cache, name, "bin", "wasm-opt"))
     .find((path) => existsSync(path));
+}
+
+function withoutPanics(wasm) {
+  const { sections, imported, bodies, names } = readModule(wasm);
+  const panics = new Set(names.filter(([, name]) => PANICS.test(name)).map(([index]) => index));
+  if (panics.size === 0) {
+    throw new Error("no panic function found in the bundle: were they renamed?");
+  }
+  const code = Buffer.concat([
+    leb(bodies.length),
+    ...bodies.flatMap((body, at) => {
+      const kept = panics.has(at + imported) ? TRAP : body;
+      return [leb(kept.length), kept];
+    }),
+  ]);
+  return Buffer.concat([
+    wasm.subarray(0, 8),
+    ...sections.map(({ id, bytes }) =>
+      id === 10 ? Buffer.concat([Buffer.from([10]), leb(code.length), code]) : bytes
+    ),
+  ]);
 }
 
 function numberNames(wasm) {
@@ -201,7 +238,7 @@ function readModule(wasm) {
         at = next;
       }
     }
-    sections.push({ name, bytes: wasm.subarray(start, end) });
+    sections.push({ id, name, bytes: wasm.subarray(start, end) });
     at = end;
   }
   if (names.length === 0) {
