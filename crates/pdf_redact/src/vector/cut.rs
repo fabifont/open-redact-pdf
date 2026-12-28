@@ -4,7 +4,7 @@
 //! pen is a circle and the points the cut does not touch keep the numbers
 //! the file has. Targets come in as convex polygons mapped into that space.
 
-use pdf_graphics::{Matrix, Point, Quad, Rect};
+use pdf_graphics::{Matrix, Point, Quad, Rect, sort_indices};
 use pdf_objects::limits::spend;
 
 /// How far beyond the target a cut reaches, in points, so that rounding
@@ -534,8 +534,12 @@ fn divide(outline: &[Segment], from: Point, to: Point) -> Vec<Vec<Segment>> {
         ends.pop();
         starts.remove(0);
     }
-    ends.sort_by(|a, b| along(end(*a)).total_cmp(&along(end(*b))));
-    starts.sort_by(|a, b| along(start(*a)).total_cmp(&along(start(*b))));
+    sort_indices(&mut ends, &mut |a, b| {
+        along(end(a)).total_cmp(&along(end(b)))
+    });
+    sort_indices(&mut starts, &mut |a, b| {
+        along(start(a)).total_cmp(&along(start(b)))
+    });
     for (from, to) in ends.into_iter().zip(starts) {
         next[from] = to;
     }

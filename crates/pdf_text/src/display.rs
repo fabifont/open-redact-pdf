@@ -2,7 +2,7 @@
 //! the page, word breaks inferred from gaps.
 
 use crate::text::{ExtractedPageText, Glyph, TextItem};
-use pdf_graphics::{Quad, Rect};
+use pdf_graphics::{Quad, Rect, sort_indices};
 use pdf_objects::limits::spend;
 
 /// Fraction of the smaller glyph height that an inter-glyph gap must exceed
@@ -184,9 +184,9 @@ fn build_visual_display(glyphs: &[Glyph]) -> VisualDisplay {
     let mut lines = build_visual_lines(glyphs, &accents);
     for line in &mut lines {
         let dir = line.dir;
-        line.indices.sort_by(|left, right| {
+        sort_indices(&mut line.indices, &mut |left, right| {
             let start = |index: usize| glyph_along_extent(&glyphs[index], dir).0;
-            in_order(start(*left), start(*right))
+            in_order(start(left), start(right))
         });
     }
     // Lines are ordered against each other in one common frame. A line's
@@ -659,9 +659,9 @@ fn build_visual_lines(glyphs: &[Glyph], accents: &Accents) -> Vec<LineCluster> {
     // Line grouping itself is handled by the anchor-based check below,
     // which tolerates intra-line jitter from subscripts or baseline
     // adjustments via the proportional `height_ref * 0.10` window.
-    indices.sort_by(|left, right| {
-        let (left_perp, left_along) = glyph_sort_key(&glyphs[*left]);
-        let (right_perp, right_along) = glyph_sort_key(&glyphs[*right]);
+    sort_indices(&mut indices, &mut |left, right| {
+        let (left_perp, left_along) = glyph_sort_key(&glyphs[left]);
+        let (right_perp, right_along) = glyph_sort_key(&glyphs[right]);
         in_order(right_perp, left_perp).then_with(|| in_order(left_along, right_along))
     });
 

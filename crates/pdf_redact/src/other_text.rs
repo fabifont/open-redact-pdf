@@ -18,7 +18,7 @@ use crate::objects::{
 use crate::removed::{PageRemovals, RemovedContent};
 use marks::{ChangedStream, clean_stream, is_same_draw};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
-use pdf_graphics::Rect;
+use pdf_graphics::{Rect, set_of};
 use pdf_objects::limits::{Limit, charge, memory_of, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfStream, PdfValue,
@@ -448,7 +448,7 @@ fn clean_annotations(
             _ => None,
         }
     });
-    let popups: BTreeSet<ObjectRef> = popups.collect();
+    let popups = set_of(popups);
 
     let page_transform = page.page_box.normalized_transform();
     let in_forms = removals.forms.iter().flat_map(|form| &form.stream.glyphs);

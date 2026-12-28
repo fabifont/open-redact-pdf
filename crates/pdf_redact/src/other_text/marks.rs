@@ -10,6 +10,7 @@ use super::removed_text::RemovedText;
 use super::{REPLACEMENT_TEXT, detach};
 use crate::needles::Needles;
 use pdf_content::Operation;
+use pdf_graphics::set_of;
 use pdf_objects::limits::spend;
 use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfValue};
 
@@ -60,7 +61,7 @@ pub(super) fn clean_stream(
         defined: of_marks(&mut (0..after.len()).filter(|index| after[*index].operator == "BDC")),
         dropped_lists: PdfDictionary::new(),
     };
-    let mut speaking: BTreeSet<usize> = marks.iter().copied().collect();
+    let mut speaking = set_of(marks.iter().copied());
     if changed {
         // Nothing says what an empty mark stood for but its own text.
         let quotes = |index: usize| {

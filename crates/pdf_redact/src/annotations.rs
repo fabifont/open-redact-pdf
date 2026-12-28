@@ -6,7 +6,7 @@ use crate::needles::Needles;
 use crate::objects::{DictLocation, Displaced, catalog_ref, dict_at_mut};
 use crate::redact::TargetReport;
 use crate::target_report::credit;
-use pdf_graphics::{Matrix, Point, Rect};
+use pdf_graphics::{Matrix, Point, Rect, set_of};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
 };
@@ -62,7 +62,7 @@ pub(crate) fn remove_annotations(
                     target.intersects_rect(&plain)
                         || upright.is_some_and(|rect| target.intersects_rect(&rect))
                 });
-                let by: BTreeSet<usize> = by.map(|target| target.plan_index).collect();
+                let by = set_of(by.map(|target| target.plan_index));
                 let intersects = !by.is_empty();
                 touched.insert(*annotation_ref, by);
                 intersects

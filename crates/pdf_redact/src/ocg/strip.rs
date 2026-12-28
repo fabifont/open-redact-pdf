@@ -12,6 +12,7 @@ use crate::objects::{Displaced, prune_unreachable_objects, unlink_objects};
 use crate::other_text::{StrippedForm, StrippedLayers, each_dictionary, glyphs_of_stream};
 use crate::text_ops::{GlyphByteRef, GlyphRemovalMap};
 use pdf_content::{parse_content_stream, parse_page_contents};
+use pdf_graphics::set_of;
 use pdf_objects::limits::{Limit, allow_pages, charge, for_step, keep};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
@@ -369,7 +370,7 @@ fn look_at_other_pages(
     layers: &Layers,
     survey: &mut Survey<'_>,
 ) -> PdfResult<()> {
-    let known: BTreeSet<ObjectRef> = pages.iter().map(|page| page.page_ref).collect();
+    let known = set_of(pages.iter().map(|page| page.page_ref));
     for (object_ref, object) in &file.objects {
         let PdfObject::Value(PdfValue::Dictionary(page)) = object else {
             continue;

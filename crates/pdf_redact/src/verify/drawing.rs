@@ -10,6 +10,7 @@ use super::{Document, LAYERS, failure};
 use crate::objects::reach;
 use crate::ocg::{Layers, Reader, Step, Steps, Visit, address, image_parts, number_of, visit_of};
 use pdf_content::parse_page_contents;
+use pdf_graphics::set_of;
 use pdf_objects::{ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfValue};
 
 struct Drawing<'a> {
@@ -55,8 +56,8 @@ pub(super) fn is_left(before: Document<'_>, after: Document<'_>, layers: &Layers
         _ => false,
     });
 
-    let pages = after.pages.iter().map(|page| (page.page_ref, page));
-    let pages: BTreeMap<ObjectRef, &PageInfo> = pages.collect();
+    let mut pages = BTreeMap::new();
+    pages.extend(after.pages.iter().map(|page| (page.page_ref, page)));
     for (place, names) in &old.marks {
         let content = match (pages.get(place), after.file.objects.get(place)) {
             (Some(page), _) => parse_page_contents(after.file, page)?.operations,
@@ -215,7 +216,7 @@ impl<'a> Drawing<'a> {
     /// The pages that are not in the page tree count with all they can reach.
     fn other_pages(&mut self, pages: &[PageInfo]) {
         let file = self.file;
-        let known: BTreeSet<ObjectRef> = pages.iter().map(|page| page.page_ref).collect();
+        let known = set_of(pages.iter().map(|page| page.page_ref));
         for (object_ref, object) in &file.objects {
             let PdfObject::Value(PdfValue::Dictionary(dict)) = object else {
                 continue;

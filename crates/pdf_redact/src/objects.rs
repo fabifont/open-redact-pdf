@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use crate::annotations::{fields_without_widgets, remove_xfa};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
+use pdf_graphics::set_of;
 use pdf_objects::limits::{Limit, charge, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
@@ -75,7 +76,7 @@ impl Displaced {
     ) -> PdfResult<()> {
         // Those of one page follow each other.
         for taken in self.annotations.chunk_by(|a, b| a.0 == b.0) {
-            let of_page: BTreeSet<ObjectRef> = taken.iter().map(|(_, taken)| *taken).collect();
+            let of_page = set_of(taken.iter().map(|(_, taken)| *taken));
             for page in &mut *pages {
                 if page.page_ref == taken[0].0 {
                     page.annotation_refs
@@ -116,7 +117,7 @@ impl Displaced {
         }
         let left = self.annotations.iter();
         let left = left.filter(|(_, annotation)| file.objects.contains_key(annotation));
-        let left: BTreeSet<ObjectRef> = left.map(|(page_ref, _)| *page_ref).collect();
+        let left = set_of(left.map(|(page_ref, _)| *page_ref));
         for (page_index, page) in pages.iter().enumerate() {
             if left.contains(&page.page_ref) {
                 warnings.push(format!(
@@ -268,7 +269,7 @@ impl<'a> DrawnObjects<'a> {
             }
         }
         // Pages outside the page tree, such as the templates of a form.
-        let in_tree: BTreeSet<ObjectRef> = pages.iter().map(|page| page.page_ref).collect();
+        let in_tree = set_of(pages.iter().map(|page| page.page_ref));
         for (object_ref, object) in &file.objects {
             let PdfObject::Value(PdfValue::Dictionary(dictionary)) = object else {
                 continue;

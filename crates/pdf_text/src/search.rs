@@ -1,10 +1,10 @@
 //! Literal and regex search over the visual display, and match geometry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::display::{glyph_along_extent, glyph_perp_extent};
 use crate::text::{ExtractedPageText, Glyph, SearchOptions, TextMatch};
-use pdf_graphics::{Point, Quad};
+use pdf_graphics::{Point, Quad, set_of, sort_indices};
 use pdf_objects::{PdfError, PdfResult};
 use regex::RegexBuilder;
 
@@ -474,15 +474,9 @@ fn matches_from_spans(page: &ExtractedPageText, spans: Vec<MatchSpan>) -> Vec<Te
     spans
         .into_iter()
         .filter_map(|span| {
-            let glyph_indices = page
-                .display_to_glyph
-                .get(span.start..span.end)?
-                .iter()
-                .copied()
-                .flatten()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
+            let glyphs = page.display_to_glyph.get(span.start..span.end)?;
+            let glyphs = set_of(glyphs.iter().copied().flatten());
+            let glyph_indices = glyphs.into_iter().collect::<Vec<_>>();
             let quads = coalesce_match_quads(page, &glyph_indices);
             (!quads.is_empty()).then_some(TextMatch {
                 text: span.text,
@@ -653,10 +647,10 @@ fn coalesce_match_quads(page: &ExtractedPageText, glyph_indices: &[usize]) -> Ve
             .get(line_index as usize)
             .copied()
             .unwrap_or((1.0, 0.0));
-        members.sort_by(|left, right| {
-            glyph_along_extent(&page.glyphs[*left], dir)
+        sort_indices(&mut members, &mut |left, right| {
+            glyph_along_extent(&page.glyphs[left], dir)
                 .0
-                .total_cmp(&glyph_along_extent(&page.glyphs[*right], dir).0)
+                .total_cmp(&glyph_along_extent(&page.glyphs[right], dir).0)
         });
 
         let mut run: Option<MatchRun> = None;

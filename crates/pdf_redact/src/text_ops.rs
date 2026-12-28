@@ -1,10 +1,11 @@
 //! Text-showing operators: which glyph bytes go, and what is written in
 //! their place.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::removed::StreamRemovals;
 use pdf_content::Operation;
+use pdf_graphics::set_of;
 use pdf_objects::{PdfError, PdfResult, PdfString, PdfValue};
 use pdf_targets::{NormalizedPageTarget, RedactionMode, targets_select_glyph};
 use pdf_text::{Glyph, GlyphLocation};
@@ -247,11 +248,10 @@ pub(crate) fn count_removed_glyphs(removals: &GlyphRemovalMap) -> usize {
     removals
         .values()
         .map(|entries| {
-            entries
+            let codes = entries
                 .iter()
-                .map(|r| (r.operand_index, r.element_index, r.byte_start, r.byte_end))
-                .collect::<BTreeSet<_>>()
-                .len()
+                .map(|r| (r.operand_index, r.element_index, r.byte_start, r.byte_end));
+            set_of(codes).len()
         })
         .sum()
 }
