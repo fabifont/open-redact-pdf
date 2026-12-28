@@ -121,6 +121,11 @@ impl StandardSecurityHandler {
         if v == 5 {
             return open_v5(encrypt_dict, revision, password);
         }
+        if matches!(revision, SecurityRevision::R5 | SecurityRevision::R6) {
+            return Err(PdfError::Unsupported(format!(
+                "V={v} Encrypt dictionary with R={r}: revisions 5 and 6 belong to V=5"
+            )));
+        }
 
         let (string_method, stream_method, key_length_bytes) = match v {
             1 | 2 => {
@@ -1209,6 +1214,22 @@ mod tests {
         );
         let u = test_helpers::compute_u_r3(&file_key, id_first);
         (build_encrypt_dict_r3(o, u, permissions), file_key)
+    }
+
+    #[test]
+    fn every_version_with_every_revision_opens_or_is_refused() {
+        let id_first = b"synthetic-id-0123456789abcdef";
+        let (mut dict, _) = build_r3_handler_inputs(b"userpw", b"ownerpw", id_first);
+        for version in [0, 1, 2, 3, 4, 5, 6] {
+            for revision in 0..=7 {
+                dict.insert("V".to_string(), PdfValue::Integer(version));
+                dict.insert("R".to_string(), PdfValue::Integer(revision));
+                let opened = StandardSecurityHandler::open(&dict, id_first, b"userpw");
+                if revision >= 5 || !matches!(version, 1 | 2 | 4) {
+                    assert!(opened.is_err(), "V={version} R={revision}");
+                }
+            }
+        }
     }
 
     #[test]
