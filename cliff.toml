@@ -24,22 +24,37 @@ body = """
 ## [Unreleased]
 {% endif %}\
 {% if version and version == "v0.12.0" %}
-**Redact again what matters.** Versions up to 0.11.0 could leave text under a painted box in the file, readable for anyone who copies or extracts it: in Forms and images drawn at several places, on turned and cropped pages, in fonts without widths, beside spaced or slanted text, in descriptions, comments, form fields and hidden layers. They could also remove what nobody asked for. A file that an older version wrote is not repaired by an upgrade: redact it again from the original.
+**Redact again what matters.** Versions up to 0.11.0, with 0.6.0 the last one published before this, could draw a box and leave the text under it in the file, where anyone who copies or extracts the text can read it. There was no warning. It happened:
 
-0.12 fixes the causes that are known, checks every result before it returns it, and refuses where it cannot be right. [Migrating to 0.12](docs/guides/migrating-to-0.12.md) has every change with what to do about it.
+- in fonts that do not state their widths, which are common in generated files, and in spaced, mirrored or unusually encoded text;
+- on pages turned by 90 or 270 degrees, and on some cropped ones: the box removed something else, or nothing;
+- in Forms and images that are drawn at several places, and in text drawn as outlines;
+- beside the page itself: in descriptions for screen readers, comments, form fields, thumbnails, patterns, and layers that are switched off.
 
-What breaks:
+They could also damage what nobody asked for: table lines and fills went whole, text beside a box moved, and an image or page that another page shares disappeared. A file that an older version wrote is not repaired by an upgrade: redact it again from the original.
 
-- **Errors.** The SDK throws subclasses of `PdfError` instead of strings. In Rust `PdfError` has the new variants `VerificationFailed` and `LimitExceeded`.
-- **Coordinates** on pages with `/Rotate` 90 or 270, an inherited or oversized `/CropBox`, or `/UserUnit` are those a viewer shows. Make stored plans for them again.
-- **Boxes with a margin** take more letters of the rows beside them, because a glyph is tested as high as its ink. `minGlyphOverlap: 0.2` spares them.
-- **Text and search.** Extracted text and the offsets into it change, and a search finds more.
-- **Names** in a plan, a target or options that do not exist are refused.
-- **The report** has the removed text in `targets`. Do not log it.
-- **Removed along**: the form field and value behind a widget, descriptions of what goes, the thumbnail and private data of a changed page.
+0.12 fixes the causes that are known. It also checks every result before it returns it: what was removed, what stayed and where, that nothing is left under a target, and that the page does not say the removed text elsewhere. A result that fails is refused, and an apply that fails for any reason leaves the document as it was. A check cannot find everything; [the security model](docs/security-model.md#current-limitations) says what it misses.
+
+**What breaks**, and what to do. [Migrating to 0.12](docs/guides/migrating-to-0.12.md) has the details and a checklist.
+
+- **Errors.** The SDK throws subclasses of `PdfError` instead of strings. Catch them by class or `kind`; the former string is `message`. In Rust `PdfError` has the new variants `VerificationFailed` and `LimitExceeded`.
+- **Coordinates** on pages with `/Rotate` 90 or 270, an inherited or oversized `/CropBox`, or `/UserUnit` are now those a viewer shows. Remove corrections of your own, and make stored plans for such pages again.
+- **Glyph, item and match boxes** leave out the spacing after a letter, use the real widths of the standard fonts, and are slanted for slanted text. Draw the quads as polygons, and compute stored boxes again.
+- **Boxes with a margin** take more letters of the rows beside them, because a glyph is tested as high as its ink. Set `minGlyphOverlap: 0.2` for boxes drawn by hand; leave it out for targets from a search.
+- **Text and search.** Extracted text and the offsets into it change, and a search finds more. Throw stored offsets away.
+- **Names** in a plan, a target or options that do not exist are refused. Keep an `id` of your own out of the targets.
+- **The report** has the removed text of each target in `targets`. Show it to the person who redacts, and never log it.
+- **New warnings** say where removed text is still quoted, which box removed nothing, and what was kept. Show them, and do not match on their words.
+- **Removed along**: the form field and value behind a widget, descriptions of what goes, the thumbnail and private data of a changed page, and what no page draws.
 - **Rust types**: new fields in `Glyph`, `ApplyReport`, `RedactionPlan`, `NormalizedRedactionPlan` and `PageBox`; `PdfFile::objects`, `PdfStream::data` and `PageInfo::resources` are shared types; `save_document` returns a `Result`; `ContentStream::decoded` and `ParsedPageContent::bytes` are gone.
 
-What is refused now, always with a reason: a comment or form field that still says removed text; fonts whose widths the file does not give, vertical writing and unmapped codes; text or pictures in a tiling pattern or soft mask under a target; layers hidden in ways 0.11 did not notice; numbers PDF does not have; and documents beyond the new limits on memory and work.
+**What is refused now**, always with a reason: a comment or form field that still says removed text (the error has its place, so you can offer to redact it too); fonts whose widths the file does not give, vertical writing and unmapped codes; text or pictures in a tiling pattern or soft mask under a target; layers hidden in ways 0.11 did not notice; numbers PDF does not have; and documents beyond the limits.
+
+**New options.** `minGlyphOverlap` (0 to 0.2, default 0) spares letters that a loose box only touches from the row above or below. `stripNavigation` removes the outline, named destinations and page labels. `openPdfWithLimits` and `open_with_limits` change the [limits on memory and work](docs/reference/supported-subset.md#limits); one that is passed is a `PdfLimitError`.
+
+**What it still cannot do**: text in Type3 fonts and images inside Forms under a target are refused, and scans cannot be searched. Text on other pages, in attached files and in the names of tags and fonts is not looked at. [Known limitations](docs/internals/13-limitations.md) has the full list.
+
+**The browser bundle grew** from 572,096 to about 643,000 bytes gzipped. The fixes, the check of every result and the limits cost more than that; a better build took the rest back.
 
 A `fix` below can also be about something that no released version had.
 {% endif %}\
