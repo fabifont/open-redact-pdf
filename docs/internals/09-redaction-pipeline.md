@@ -6,7 +6,7 @@
 
 Accepts the parsed PDF file, the extracted page representations, and a `NormalizedRedactionPlan`, and leaves a redacted document in their place, ready for serialization by `pdf_writer`.
 
-All steps below work on a clone. It replaces the caller's document after the last of them, so an error at any point leaves that document as it was, byte for byte when saved. The price is the memory of a second document while the apply runs. Page resources are shared between the two until one changes.
+All steps below work on a clone. It replaces the caller's document after the last of them, so an error at any point leaves that document as it was, byte for byte when saved. The clone shares every object, stream and resource dictionary with the original until one of them changes (`ObjectTable`, `SharedDictionary`), so it takes little memory.
 
 ## 2. Phase 1: Global operations
 

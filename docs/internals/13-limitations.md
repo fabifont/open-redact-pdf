@@ -14,8 +14,8 @@ This page documents the current known limitations of the engine, organized by su
 - **Stream Length indirect references:** The parser resolves indirect `/Length` references against the xref table at parse time, so `<< /Length 5 0 R >>` streams whose resolved length points at a plain non-negative integer are framed exactly per the PDF spec. Lengths that point at compressed (ObjStm-backed) integers, or lengths whose resolved object is not a simple integer, still fall back to scanning forward for the `endstream` keyword.
 
 - **Numbers with an exponent, `inf` and `nan` are refused:** PDF has none of them (ISO 32000-1 §7.3.3) and viewers read them differently, so one anywhere in the document fails the open, also in an object no page uses. In page content `1e5` is the number 1 and an unknown operator `e5`, which fails that page.
-- **Size limits:** see §9 of `03-parsing-model.md`. Among them is the highest object number, 8,388,607. A document whose numbers end right below it has none left for the objects a redaction adds, and saving it afterwards is `Unsupported`.
-- **Forms drawn many times:** the limits hold for each content stream by itself. Forms are decoded and laid out at every `Do`, up to 16 deep, and nothing limits the total: a file of a few kilobytes in which each Form draws the next one eight times, or in which a page draws one large Form a million times, takes all the memory or time there is.
+- **Size limits:** see §9 of `03-parsing-model.md`. Among those that cannot be raised is the highest object number, 8,388,607. A document whose numbers end right below it has none left for the objects a redaction adds, and saving it afterwards is `Unsupported`.
+- **Very large documents are refused with the default limits:** a document whose objects take more than 896 MiB of memory, a page with more than a million operators or 500,000 glyphs, or an apply over so many pages that it takes more than a hundred million steps. `openPdfWithLimits` and `open_with_limits` raise them. The time a step takes differs, so the limit bounds the time to seconds and not to a number of them.
 
 ### Font System
 

@@ -193,7 +193,7 @@ fn inflate(data: &[u8], kind: Limit) -> PdfResult<Vec<u8>> {
         let length = output.len();
         // Most streams are short and come to less than this in one go.
         let least = data.len().saturating_mul(4).clamp(1 << 10, 1 << 16);
-        output.reserve_exact((length / 4).max(least));
+        output.reserve_exact((length / 4).max(least).min(limit - length + 1));
         let room = (output.capacity() - length) as u64;
         let read = decoder
             .by_ref()

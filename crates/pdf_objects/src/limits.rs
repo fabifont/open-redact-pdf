@@ -312,11 +312,11 @@ pub fn spend(steps: usize) -> bool {
     charge(Limit::Steps, steps).is_ok()
 }
 
-/// Makes room for one more in a list whose length the file decides. A long
-/// one grows by a quarter: doubling asks for three times what it holds.
-pub fn grow<T>(list: &mut Vec<T>) {
-    if list.len() == list.capacity() && list.len() >= 1 << 16 {
-        list.reserve_exact(list.len() / 4);
+/// Makes room for `more` in a list whose length the file decides. A long one
+/// grows by a quarter: doubling asks for three times what it holds.
+pub fn grow<T>(list: &mut Vec<T>, more: usize) {
+    if list.capacity() - list.len() < more && list.len() >= 1 << 16 {
+        list.reserve_exact(more.max(list.len() / 4));
     }
 }
 

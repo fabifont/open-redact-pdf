@@ -673,7 +673,7 @@ fn build_visual_lines(glyphs: &[Glyph], accents: &Accents) -> Vec<LineCluster> {
         let glyph_height = glyph_height(glyph, glyph_dir);
 
         // The first line that takes it. Pages have few writing directions.
-        if !spend(rows.len() / 4) {
+        if !spend(rows.len()) {
             break;
         }
         let fits = |line: &usize| {

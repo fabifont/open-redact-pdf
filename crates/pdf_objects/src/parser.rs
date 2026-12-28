@@ -1478,7 +1478,7 @@ impl<'a> Cursor<'a> {
                 }
                 Some(_) => {
                     self.pay(ELEMENT_COST)?;
-                    grow(&mut values);
+                    grow(&mut values, 1);
                     values.push(self.parse_value()?);
                 }
                 None => return Err(PdfError::Parse("unterminated array".to_string())),

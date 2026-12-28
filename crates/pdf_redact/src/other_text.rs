@@ -312,7 +312,7 @@ fn clean_forms(
         let own = dict.get("Resources").map(|value| file.resolve_dict(value));
         let resources = own.transpose()?.unwrap_or(&page.resources);
         // Two copies for each placement, and a look through those before it.
-        let copied = dictionary_cost(resources) / 2 + (copies.len() + forms.len()) / 8;
+        let copied = 2 * dictionary_cost(resources) + (copies.len() + forms.len()) / 8;
         charge(Limit::Steps, copied)?;
         let mut resources = resources.clone();
         let draws = resources.clone();

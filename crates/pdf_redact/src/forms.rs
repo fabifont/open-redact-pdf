@@ -174,7 +174,7 @@ const MAX_FORM_REDACTION_DEPTH: usize = 16;
 
 /// What rewriting a Form for one placement costs whatever is in it, in steps:
 /// it is read, written, compared with the original and read again.
-const FORM_COPY_STEPS: usize = 512;
+const FORM_COPY_STEPS: usize = 1024;
 
 /// Gives the Forms one page draws their redacted copies.
 ///
@@ -353,11 +353,11 @@ impl FormPass<'_> {
             }
         };
         // The names in reach are copied for each placement, and compared.
-        charge(Limit::Steps, 4 * caller_xobjects.len())?;
+        charge(Limit::Steps, 16 * caller_xobjects.len())?;
         let own_resources = form_resources(self.file, &original.dict)?;
         charge(
             Limit::Steps,
-            own_resources.map_or(0, dictionary_cost) / 4 + FORM_COPY_STEPS,
+            own_resources.map_or(0, dictionary_cost) + FORM_COPY_STEPS,
         )?;
         let own_resources = own_resources.cloned();
         let mut xobjects = caller_xobjects.clone();

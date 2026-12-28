@@ -60,7 +60,7 @@ This project intentionally targets a narrow, explicit MVP.
 
 - Adobe.PubSec SubFilter `/adbe.pkcs7.s3` (V=1 RC4-40, deprecated since the early 2010s) and key-agreement (`KeyAgreeRecipientInfo`, ECDH) recipients — both rejected with `Unsupported`. Standard Security Handler V=1/2/4/5 (RC4 / AES-128 / AES-256) is in via the `open_with_password` / `openPdfWithPassword` entry points; PubSec `/adbe.pkcs7.s4` (V=4 / AES-128) and `/adbe.pkcs7.s5` (V=5 / AES-256) with key-transport (`KeyTransRecipientInfo`, RSA-PKCS1v15 or RSA-OAEP) recipients are in via the `open_with_certificate` / `openPdfWithCertificate` entry points
 - Numbers PDF does not have: an exponent (`1e-5`), an infinity, `nan`, or more digits than an `f64` can hold. Viewers read them differently, so a document that has one in any object is refused when it is opened
-- Documents beyond these sizes: an object numbered above 8,388,607, arrays or dictionaries nested more than 256 deep, values that take more than 0.8 GB in the browser (about one and a half million dictionaries, or twenty-five million numbers in arrays), a page with more than about five million drawing operations or one and a half million bytes of text, more than 65,536 `q` without a `Q`, more than 256 MiB of decoded object streams or page content, more than 16 filters on a stream. Objects or cross-reference sections that overlap so far that the file would be read four times over are refused too. A document that already uses the highest number can be redacted but not saved, because the new objects have no numbers
+- Documents that ask for more than the [limits](#limits), objects numbered above 8,388,607, arrays or dictionaries nested more than 256 deep, more than 65,536 `q` without a `Q`, more than 16 filters on a stream. Objects or cross-reference sections that overlap so far that the file would be read four times over are refused too. A document that already uses the highest number can be redacted but not saved, because the new objects have no numbers
 - Linearization: a linearized document is read, and saved without its linearization dictionary and hint streams
 - Incremental update preservation (output is always a flat rewrite; xref streams are rewritten as a classic xref table)
 - Documents whose catalog has `/OCProperties` with any layer off in the default configuration or with `/BaseState /OFF` / `/Unchanged` are rejected up front unless the caller opts in via `sanitizeHiddenOcgs: true`. The opt-in pass strips `BDC /OC /<name> ... EMC` content gated by hidden OCGs and clears the catalog's hidden-layer state on save, but OCG markers inside nested Form XObjects are not yet rewritten — a warning is emitted when a page with sanitizable content also has XObjects
@@ -75,11 +75,31 @@ This project intentionally targets a narrow, explicit MVP.
 - Bidirectional reordering. Line clustering is angle-agnostic, but within a line the reading model is "advance direction, start to end", so a right-to-left script comes back in logical-position order rather than in bidi display order
 - Text in a Type3 font. A page is refused when it shows text with one, not when its resources merely name one; the same goes for every font named below
 - Text in a font whose advance widths cannot be known (an embedded program or an unknown font without `/Widths`, a null or non-numeric element, a glyph name the standard font does not have, Symbol under a Latin `/BaseEncoding` in a dictionary). The error names the font
-- `ToUnicode` CMaps whose `bfrange` entries expand to more than 1,048,576 UTF-16 units
 - Composite (Type0) fonts without `/Encoding` or with encodings other than `Identity-H`, an embedded horizontal CMap and the four supported Unicode-keyed CMaps (`UniGB-UCS2-H`, `UniKS-UCS2-H`, `UniJIS-UTF16-H`, `UniCNS-UTF16-H`); vertical writing (`-V` variants, `WMode 1`), embedded CMaps based on another CMap, and registry-keyed CMaps such as `90ms-RKSJ-H` are rejected with an explicit error
 - Partial masking of an image using `JBIG2Decode`, `JPXDecode`, `Lab`, `Separation`, `DeviceN`, `/ImageMask true` as the base image, 16 bits per component, an array-valued `/DecodeParms`, a TIFF predictor at anything but 8 bits per component, a `/Decode` array on a `DCTDecode` or `Indexed` image, a sub-byte or 16-bit `DCTDecode` image, a `DCTDecode` image wrapped in another filter, or a `CCITTFaxDecode` stream whose dictionary claims anything other than 1 bit in a gray device space. The same list applies to an image's `/SMask` or stencil `/Mask`, and an alpha the engine cannot rewrite takes its base image with it rather than leaving the shape legible. Under the default `unsupportedImageFallback: "error"` these refuse the apply; under `"remove"` the whole invocation is dropped (the `Do` is replaced with `n`) and counted in `imageDrawsRemovedUnsupported` with a warning naming the image and the blocker
 - Stream filters outside the `FlateDecode` / `ASCII85Decode` / `ASCIIHexDecode` / `LZWDecode` / `RunLengthDecode` / `CCITTFaxDecode` set, notably `JBIG2Decode` and `JPXDecode`. `DCTDecode` is not decoded by the general stream path either: it is read only by the image mask path, which drives its own JPEG decoder over the raw stream bytes
 - Overlay label text outside `WinAnsiEncoding`. A plan whose `overlayText` or whose per-target `label` contains such a character returns `UnsupportedOption` naming every offending character, and the document is left untouched. This covers CJK, control characters, and any other code point the Helvetica overlay font cannot address
+
+## Limits
+
+A small file can ask for more memory or time than a browser tab has. A call that would pass one of these limits returns `LimitExceeded`, whose message ends with the name of the limit in parentheses. The defaults are at least @@LEAST@@ times what any real document we measured needs, except where noted, and can be changed with `openPdfWithLimits`, `PdfDocument::open_with_limits` or `orp-devtool --limits`.
+
+| Limit | Default |
+|---|---|
+| `memory` | 896 MiB for everything held at the same time, estimated |
+| `fileBytes` | 384 MiB |
+| `objects` | 2,000,000 |
+| `xrefRows` | 16,777,216 rows of cross-reference tables over all revisions |
+| `decodedBytes` | 256 MiB of decoded streams for a page, its Forms and fonts included |
+| `imageBytes` | 512 MiB of samples in one image under a target; an A3 page scanned in colour at 600 dpi has 199 |
+| `operators` | 1,000,000 on a page |
+| `pathSegments` | 2,000,000 on a page |
+| `glyphs` | 500,000 on a page |
+| `formDraws` | 50,000 on a page |
+| `fontEntries` | 2,097,152 in the tables of the fonts of a page |
+| `steps` | 100,000,000 for one call, which is a target on each of several thousand pages |
+
+How they work is in [§9 of the parsing model](../internals/03-parsing-model.md#9-what-a-file-may-cost).
 
 ## Failure model
 

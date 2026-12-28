@@ -30,6 +30,16 @@ Releases the memory held by a document handle. Call this before replacing a hand
 
 Returns the page count for the parsed PDF.
 
+### `openPdfWithLimits(input: Uint8Array, limits: Partial<ResourceLimits>, credential?): PdfHandle`
+
+Opens a PDF under other limits on memory and work than the [defaults](supported-subset.md#limits). Every later call on the handle keeps to them too. `credential` is `{ password }` or `{ certDer, privateKeyDer }`, and is left out for a document that is not encrypted. A limit that does not exist throws.
+
+```ts
+const handle = openPdfWithLimits(bytes, { glyphs: 2_000_000 });
+```
+
+The defaults keep the engine under a gigabyte. Raise the limit a refusal names only for a document that is known to be that large: a tab that runs out of memory is gone, with everything in it.
+
 ### `getPageSize(handle: PdfHandle, pageIndex: number): PageSize`
 
 Returns the size of the page as it is displayed, in points: after crop box, rotation and `/UserUnit`. It equals the size of a PDF.js viewport at `scale: 1`. See the [target model](target-model.md#coordinate-system).

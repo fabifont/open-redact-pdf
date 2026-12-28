@@ -298,31 +298,55 @@ No `Prev` or `XRefStm` key in the trailer, so the chain walk stops. The merged x
 
 ---
 
-## 9. What the numbers in a file may cost
+## 9. What a file may cost
 
-The engine runs in a browser tab on files from anyone, and a panic or a failed allocation there ends the tab. No number in the file reserves memory by itself. A file can still make the parser do much more than it holds by having one part of it read many times, so all of the following are paid for from one `Budget` per document (`parser.rs`). Running out is `Unsupported("the document is too large to read: ...")`.
+The engine runs in a browser tab on files from anyone, and a panic or a failed allocation there ends the tab. A few bytes can ask for gigabytes: a stream that decompresses a thousandfold, a Form that draws a Form, a range that repeats a text for 65,536 codes, the four bytes in the header of a JPEG that say how large it is. So whatever a number, a count, a length or a reference in the file multiplies is charged to one budget before it is made.
+
+### The budget
+
+`ResourceLimits` (`limits.rs`) has the limits, and `limits::within` runs one call of the engine under them. The charges go to a meter of the current thread, so the many functions that decode, parse or compare something need no parameter for it, and a new one cannot forget to pass it on.
+
+| Field | Counts | Default | Most in a real document | Margin |
+|---|---|---|---|---|
+@@TABLE@@
+
+Fields "of a page" begin at zero for each walk over a page (`limits::page_scope`), and the Forms it draws count as often as they are drawn. The others hold for one call: opening, reading a page, or an apply with all its pages.
+
+- **Passing one** is `PdfError::LimitExceeded`, which names the field. It stays passed: every later charge fails, and `within` returns that error even when a step in between took the failure for a font it cannot read and would have gone on without it.
+- **Raising one:** `PdfDocument::open_with_limits`, `openPdfWithLimits` in the browser, `--limits '{"glyphs": 2000000}'` of `orp-devtool`. `--usage` prints how much of each a document takes.
+- **"Most in a real document"** is over the committed fixtures, the files the investigators made with 20 producers, four private documents, and the 1,561 different PDFs a TeX and developer installation has (manuals of up to several hundred pages, icon sets with 30,000 objects, vector maps of banknotes), with a target on every page.
+
+### Memory
+
+`memory` is one estimate for everything held at the same time, so a large document leaves less for its pages, and the limits need not be small enough to add up. It is made of
+
+- the file while it is read, and the bytes of the streams;
+- the values, by the memory they take and not by their number. The nine bytes `<</A 0>>` take 700, because a node of a `BTreeMap` has room for eleven entries whatever it holds, while a number in an array takes 32. The unit is 32 bytes, half of that in wasm (`value_cost`, `ELEMENT_COST`, `entry_cost`): a number costs 1, a name or a string 2 and its length, each element of an array 1 more, a dictionary entry 1 with its key and 20 more for every sixth. An ordinary dictionary comes to about 30;
+- operators (3 units, and their operands), glyphs (11), font table entries (2), decoded bytes, the segments of a path that is cut.
+
+What a walk over a page took is given back when it ends. A document takes no second share while it is redacted: the copy an apply works on shares every object and every stream with it (`ObjectTable`, `StreamData`).
+
+The default is 896 MiB, natively and in wasm. Natively, no file we could build needs more than one gigabyte of address space. In wasm the structures take half, and the largest accepted document peaks at @@WASM@@ of the 4,096 MB a tab can have.
+
+### Time
+
+`steps` bounds it: about one for an operator, a glyph or 32 decoded bytes, and one for each comparison where two lists of the file meet, such as the codes of a text and the ranges of a CMap, or the titles of an outline and the removed words. A list that is looked through for each element of another has to charge for it, or a file with both of them long takes hours.
+
+### Limits that are not fields
 
 | Controlled by the file | Bound |
 |---|---|
-| Entries for one offset, objects inside each other, `/Length` references, the chain of `/Prev` and `/XRefStm` | all sections and objects together are read at most four times the length of the file |
-| Bytes a stream decodes to | 256 MiB (`MAX_DECOMPRESSED_SIZE`) |
-| Object streams and cross-reference streams | 256 MiB decoded, all together, what each filter of a chain makes counted by itself; the members of one object stream are read at most four times its length |
-| `/N` and `/First` of an object stream | nothing is reserved for `/N`; the header has to hold the pairs |
-| Rows of cross-reference streams (`/Size`, `/Index`) | the stream has to hold them, and 16,777,216 over all sections; free numbers take one bit each, and one above `MAX_OBJECT_NUMBER` none |
+| Entries for one offset, objects inside each other, `/Length` references, the chain of `/Prev` and `/XRefStm` | all sections and objects together are read at most four times the length of the file; more is `Unsupported("the document is too large to read: ...")` |
+| Members of one object stream | read at most four times its length |
+| `/N` and `/First` of an object stream, `/Size` and `/Index` of a cross-reference stream | nothing is reserved for them; the data has to be there |
 | `/W` of a cross-reference stream | three widths of 0 to 8 bytes |
 | Offsets, generations, counts | converted with a check; a negative or an overlong one is `Corrupt`, never cut to size |
+| Object numbers | `MAX_OBJECT_NUMBER`, 8,388,607 |
 | Stream `/Length` | used only when it ends inside the file and before `endstream` |
-| Elements of arrays, keys and values of dictionaries | `MAX_DOCUMENT_COST`: 1.6 GB of memory, 0.8 GB in wasm, for the document and the copies its pages get |
 | Nesting of arrays and dictionaries | `MAX_NESTING_DEPTH`, 256; decryption, serialization and `Drop` recurse as deep |
+| Nesting of Forms, of the page tree and of form fields | 16, 64 and 64 |
+| `q` without `Q` in one content stream | 65,536 deep |
 | `/Columns`, `/Colors` of a predictor | the product saturates, and the data must be whole rows |
 | Filters of one stream | 16 |
-| Operands and operators of a page | `MAX_CONTENT_COST`: 1 GB of memory, 0.5 GB in wasm; a byte of a string counts as a glyph, 640 bytes |
-| `q` without `Q` in one content stream | 65,536 deep |
-| `/Contents` | 256 MiB, what each filter makes counted by itself; a stream named many times is decoded once |
-| `/W` of a CID font | 1,048,576 widths set, repeated ones included |
 
-An ordinary document stays far below all of these: its objects do not overlap, so it is read about once.
-
-**Values are paid for by the memory they take, not by their number.** The nine bytes `<</A 0>>` take 700 in memory, because a node of a `BTreeMap` has room for eleven entries whatever it holds, while a number in an array takes 32. Counted alike, five million of the former passed as 16 million values and took four gigabytes, out of a file of 65 kB. The unit is 32 bytes, half of that in wasm (`value_cost`, `ELEMENT_COST`, `entry_cost`): a number costs 1, a name or a string 2, each element of an array 1 more, a dictionary entry 1 with its key and 20 more for every sixth, an operator 3. An ordinary dictionary comes to about 30, so a document may have one and a half million of them. The largest documents and pages that are accepted, both at once, made the wasm build take 2.7 GB of the 4 GB there are.
-
-What a content stream draws again and again is not in this table: Forms that draw Forms multiply their glyphs, see `13-limitations.md`.
+The depths cannot be raised, because the stack of a browser cannot either.

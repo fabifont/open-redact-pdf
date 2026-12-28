@@ -192,7 +192,7 @@ fn parse_operations(bytes: &[u8]) -> PdfResult<Vec<Operation>> {
             break;
         }
         if let Some(value) = parser.try_parse_operand()? {
-            grow(&mut operands);
+            grow(&mut operands, 1);
             operands.push(value);
             continue;
         }
@@ -243,7 +243,7 @@ fn parse_operations(bytes: &[u8]) -> PdfResult<Vec<Operation>> {
             });
             continue;
         }
-        grow(&mut operations);
+        grow(&mut operations, 1);
         if let Some(count) = operand_count(&operator) {
             let surplus = operands.len().saturating_sub(count);
             operands.drain(..surplus);
@@ -500,7 +500,7 @@ impl<'a> ContentParser<'a> {
                 }
                 Some(_) => {
                     pay(ELEMENT_COST)?;
-                    grow(&mut values);
+                    grow(&mut values, 1);
                     values.push(
                         self.try_parse_operand()?.ok_or_else(|| {
                             PdfError::Parse("unsupported array value".to_string())

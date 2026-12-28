@@ -830,7 +830,7 @@ fn show_text(
         // text it stays out of display and search, and a target on either
         // place removes the bytes.
         if let Some(elsewhere) = &elsewhere {
-            grow(&mut context.glyphs);
+            grow(&mut context.glyphs, 1);
             context
                 .glyphs
                 .push(glyph(char::REPLACEMENT_CHARACTER, elsewhere, false));
@@ -840,7 +840,7 @@ fn show_text(
             .chars()
             .chain((!has_text).then_some(char::REPLACEMENT_CHARACTER));
         for character in characters {
-            grow(&mut context.glyphs);
+            grow(&mut context.glyphs, 1);
             context.glyphs.push(glyph(character, &boxes, has_text));
             if visible && has_text {
                 context.text.push(character);

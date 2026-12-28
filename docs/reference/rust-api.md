@@ -21,6 +21,8 @@ Methods:
 - `PdfDocument::open(bytes: &[u8]) -> PdfResult<PdfDocument>` — opens an unencrypted PDF, or an encrypted PDF whose user password is empty
 - `PdfDocument::open_with_password(bytes: &[u8], password: &[u8]) -> PdfResult<PdfDocument>` — opens an encrypted PDF using the supplied password. The password is tried first as the user password, then as the owner password. Returns `PdfError::InvalidPassword` if neither authenticates.
 - `PdfDocument::open_with_certificate(bytes: &[u8], cert_der: &[u8], private_key_der: &[u8]) -> PdfResult<PdfDocument>`: opens an Adobe.PubSec-encrypted PDF with the recipient's DER-encoded X.509 certificate and PKCS#8 RSA private key. Returns `PdfError::InvalidPassword` when no recipient blob unwraps with the key, and `PdfError::Unsupported` for password-encrypted or unencrypted documents.
+- `PdfDocument::open_with_limits(bytes: &[u8], credential: PdfCredential<'_>, limits: ResourceLimits) -> PdfResult<PdfDocument>`: opens a PDF under other limits on memory and work than the defaults ([list](supported-subset.md#limits)), which every later call on the document keeps to as well. `credential` is `PdfCredential::Password(b"")` for a document that is not encrypted
+- `PdfDocument::limits(&self) -> &ResourceLimits`
 - `PdfDocument::page_count(&self) -> usize`
 - `PdfDocument::page_size(&self, page_index: usize) -> PdfResult<PageSize>`: the size of the page as it is displayed, in points, after crop box, rotation and `/UserUnit` (see the [target model](target-model.md#coordinate-system))
 - `PdfDocument::extract_text(&self, page_index: usize) -> PdfResult<PageText>`: returns the page text in visual reading order. Results are cached per-page; repeated calls on the same page skip the content-stream walk
@@ -413,6 +415,20 @@ Every entry is a structure that is gone from the saved bytes, not merely unlinke
 
 The signature's own field, value dictionary, and widget objects are then checked absent rather than assumed. If anything the engine does not rewrite still reaches one of them, a tagged document's `/StructTreeRoot` pointing at the widget through an `/OBJR` being the ordinary case, the apply fails with `Unsupported` naming the survivor instead of producing a `RemovedSignature` for it. The appearance streams, `/Perms`, and `/DSS` are swept by the same pass but not each re-verified individually.
 
+### `ResourceLimits`
+
+What a file may ask of the engine: a struct of `u64` fields with a `Default`, listed under [limits](supported-subset.md#limits). It reads from JSON in camel case, where fields may be left out and an unknown one is an error.
+
+```rust
+let limits = ResourceLimits {
+    glyphs: 2_000_000,
+    ..ResourceLimits::default()
+};
+let document = PdfDocument::open_with_limits(&bytes, PdfCredential::Password(b""), limits)?;
+```
+
+`limits::measured(&limits, work)` runs `work` and returns how much of each limit it used, as another `ResourceLimits`. It is the way to find out what a kind of document needs.
+
 ### `PdfError`
 
 Re-exported from `pdf_objects`.
@@ -424,6 +440,7 @@ Typical categories in the MVP:
 - unsupported PDF features
 - unsupported options
 - a failed verification: `VerificationFailed { check, page_index, reason, area }`. The engine checks the result of every apply and found it wrong. `check` is one of `ledger`, `stillness`, `emptiness`, `mark`, `references` and `residue` ([what they ask](../internals/09-redaction-pipeline.md#9b-the-check-of-the-output)), `page_index` is `None` when it is not about one page, `reason` is a fixed sentence that never has content of the document in it, and `area` is the place of the annotation it is about, as left, lower, right and upper edge in page space. The document is unchanged. For `residue` with an `area` the caller can help: a comment or form field there says the removed text or a part of it, and a target over it completes the plan
+- a limit passed: `LimitExceeded { limit, noun, allowed }`. The document asks for more memory or work than `ResourceLimits` allows. `limit` is the name of the field in camel case, such as `glyphs`, `noun` says what it counts and `allowed` how many there may be. The document is unchanged. `open_with_limits` raises it
 - invalid password — the supplied password does not authenticate as the user or owner password on an encrypted document
 
 ## Example

@@ -156,6 +156,9 @@ verdict on the engine.
 `ORP_DIFF_JOBS` sets how many targets run at once. It defaults to the
 number of processors, at most 8.
 
+`orp-devtool --usage` prints to stderr how much of each `ResourceLimits` field a
+command used, and `--limits '{"glyphs": 1000}'` sets some of them.
+
 `ORP_DEVTOOL_MEMORY_MB` is the address space one engine process may map
 (default 2048; 0 lifts the limit). A file can name an object number in the
 billions, and a build that sizes a table by it would take the machine's

@@ -12,6 +12,7 @@
 use hayro_ccitt::{DecodeSettings, Decoder, DecoderContext, EncodingMode};
 
 use crate::error::{PdfError, PdfResult};
+use crate::limits::grow;
 use crate::types::{PdfDictionary, PdfValue};
 
 /// `/Columns` default from ISO 32000-1 Table 11: the scanline width of a
@@ -265,6 +266,7 @@ impl Decoder for PackedSink {
             0
         };
         let byte = if white ^ self.black_is_1 { 0xFF } else { 0 };
+        grow(&mut self.rows, whole);
         self.rows.extend(std::iter::repeat_n(byte, whole));
         self.filled += whole * 8;
         for _ in 0..((count - whole) * 8).min(self.columns - self.filled) {
@@ -274,6 +276,8 @@ impl Decoder for PackedSink {
 
     fn next_line(&mut self) {
         self.row_start += self.columns.div_ceil(8);
+        let missing = self.row_start - self.rows.len();
+        grow(&mut self.rows, missing);
         self.rows.resize(self.row_start, 0);
         self.filled = 0;
     }

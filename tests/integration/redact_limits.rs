@@ -1,0 +1,549 @@
+//! What a small file may make the engine do: for each field of
+//! `ResourceLimits`, a file of a few kilobytes that passes it, and how much
+//! memory that took.
+//!
+//! The memory is measured by the allocator of this test binary, and not by
+//! what the engine says it charged.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{assert_redacted, fixture, rect};
+use open_redact_pdf::{
+    PdfCredential, PdfDocument, PdfError, RedactionMode, RedactionPlan, ResourceLimits, limits,
+};
+
+/// The bytes a thread holds, and the most it held.
+mod held {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<isize> = const { Cell::new(0) };
+        static MOST: Cell<isize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    fn count(change: isize) {
+        let _ = NOW.try_with(|now| {
+            now.set(now.get() + change);
+            let _ = MOST.try_with(|most| most.set(most.get().max(now.get())));
+        });
+    }
+
+    /// One thread may hold this much. A file that has lost its limit fails
+    /// here and does not take the memory of the machine.
+    const HARD_LIMIT: isize = 1 << 30;
+
+    fn is_too_much(more: usize) -> bool {
+        NOW.try_with(|now| now.get() + more as isize > HARD_LIMIT)
+            .unwrap_or(false)
+    }
+
+    // SAFETY: every call goes to `System` unchanged, or fails as an
+    // allocation may.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if is_too_much(layout.size()) {
+                return std::ptr::null_mut();
+            }
+            count(layout.size() as isize);
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            count(-(layout.size() as isize));
+            unsafe { System.dealloc(pointer, layout) }
+        }
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            if is_too_much(size.saturating_sub(layout.size())) {
+                return std::ptr::null_mut();
+            }
+            count(size as isize - layout.size() as isize);
+            unsafe { System.realloc(pointer, layout, size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// The most `work` holds at any time on top of what is there already.
+    pub fn during<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        let before = NOW.get();
+        MOST.set(before);
+        let result = work();
+        (result, (MOST.get() - before) as usize)
+    }
+}
+
+/// The classic file of these objects, numbered from 1. The bodies need not be
+/// text.
+fn assemble(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut output = b"%PDF-1.7\n".to_vec();
+    let mut rows = String::new();
+    for (index, body) in objects.iter().enumerate() {
+        rows.push_str(&format!("{:010} 00000 n \n", output.len()));
+        output.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        output.extend_from_slice(body);
+        output.extend_from_slice(b"\nendobj\n");
+    }
+    let start = output.len();
+    let size = objects.len() + 1;
+    output.extend_from_slice(
+        format!(
+            "xref\n0 {size}\n0000000000 65535 f \n{rows}trailer\n<< /Size {size} /Root 1 0 R >>\n\
+             startxref\n{start}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    output
+}
+
+fn packed(entries: &str, data: &[u8]) -> Vec<u8> {
+    let data = pdf_objects::flate_encode(data).expect("compresses");
+    let mut output = format!(
+        "<< {entries} /Filter /FlateDecode /Length {} >>\nstream\n",
+        data.len()
+    )
+    .into_bytes();
+    output.extend_from_slice(&data);
+    output.extend_from_slice(b"\nendstream");
+    output
+}
+
+const HELVETICA: &str =
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+
+/// A page whose content is object 4 and whose font /F1 is object 5. `more`
+/// are the objects from 6 on.
+fn page_with(font: &str, resources: &str, content: &[u8], more: Vec<Vec<u8>>) -> Vec<u8> {
+    let page = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> {resources} >> >>"
+    );
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        page.into_bytes(),
+        packed("", content),
+        font.as_bytes().to_vec(),
+    ];
+    objects.extend(more);
+    assemble(&objects)
+}
+
+const LINE: &str = "BT /F1 24 Tf 72 600 Td (Secret Alpha) Tj ET\n";
+
+fn secret() -> RedactionPlan {
+    // "Secret" in the AFM advances of Helvetica at 24 pt: 667 + 556 + 500 +
+    // 333 + 556 + 278 = 2890, 69.36 pt.
+    RedactionPlan {
+        targets: vec![rect(0, 73.0, 601.0, 67.36, 12.0)],
+        mode: Some(RedactionMode::Erase),
+        ..Default::default()
+    }
+}
+
+/// Opens the document, reads its page and redacts it, on a thread of its own,
+/// and says what refused it and how much memory was held.
+fn refusal(original: Vec<u8>, limits: ResourceLimits) -> (Option<PdfError>, usize) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let run = || {
+            let credential = PdfCredential::Password(b"");
+            let mut document = PdfDocument::open_with_limits(&original, credential, limits)?;
+            document.extract_text(0)?;
+            document.apply_redactions(secret())?;
+            document.save()
+        };
+        let (result, most) = held::during(run);
+        let _ = sender.send((result.err(), most));
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(300))
+        .expect("the engine panicked or did not end")
+}
+
+fn limit_of(error: &PdfError) -> &'static str {
+    match error {
+        PdfError::LimitExceeded { limit, .. } => limit,
+        other => panic!("refused for another reason: {other}"),
+    }
+}
+
+const MB: usize = 1 << 20;
+
+/// Each file is small and asks for more than one field allows by default.
+#[test]
+fn a_small_file_that_asks_for_too_much_is_refused_by_name() {
+    let form = |entries: &str, content: &str| {
+        packed(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 612 792] {entries}"),
+            content.as_bytes(),
+        )
+    };
+    let type0 = |cmap: Vec<u8>, content: &str| {
+        page_with(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Demo /Encoding /Identity-H \
+             /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Demo /DW 500 >>] \
+             /ToUnicode 6 0 R >>",
+            "",
+            content.as_bytes(),
+            vec![cmap],
+        )
+    };
+    let image = |entries: &str, data: Vec<u8>| {
+        let entries = format!(
+            "<< /Type /XObject /Subtype /Image /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+             {entries} /Length {} >>\nstream\n",
+            data.len()
+        );
+        let stream = [entries.as_bytes(), &data, b"\nendstream"].concat();
+        page_with(
+            HELVETICA,
+            "/XObject << /X 6 0 R >>",
+            b"q 200 0 0 200 60 500 cm /X Do Q",
+            vec![stream],
+        )
+    };
+    // Twelve Forms that each draw the next eight times.
+    let bomb = (0..12)
+        .map(|level| {
+            let next = format!("/Resources << /XObject << /X {} 0 R >> >>", level + 7);
+            match level {
+                11 => form(
+                    "/Resources << /Font << /F1 5 0 R >> >>",
+                    "BT /F1 9 Tf (a) Tj ET",
+                ),
+                _ => form(&next, &"/X Do\n".repeat(8)),
+            }
+        })
+        .collect();
+    // The header of a JPEG with nothing behind it.
+    let jpeg = [
+        &b"\xff\xd8\xff\xc0\x00\x11\x08\xff\xff\xff\xff\x03\x01\x11\x00\x02\x11\x00\x03\x11\x00"[..],
+        b"\xff\xda\x00\x0c\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00\x00\xff\xd9",
+    ]
+    .concat();
+
+    let cases: Vec<(&str, Vec<u8>, usize)> = vec![
+        (
+            "formDraws",
+            page_with(HELVETICA, "/XObject << /X 6 0 R >>", b"/X Do", bomb),
+            100,
+        ),
+        (
+            "memory",
+            page_with(
+                HELVETICA,
+                "",
+                format!("[{}]", "<</A 0>>".repeat(2_000_000)).as_bytes(),
+                vec![],
+            ),
+            950,
+        ),
+        (
+            "decodedBytes",
+            page_with(HELVETICA, "", &vec![b' '; 257 * MB], vec![]),
+            // What the test itself makes is not in it.
+            300,
+        ),
+        (
+            "imageBytes",
+            image("/Width 65535 /Height 65535 /Filter /DCTDecode", jpeg),
+            1,
+        ),
+        (
+            "operators",
+            page_with(HELVETICA, "", &b"q Q ".repeat(500_001), vec![]),
+            400,
+        ),
+        (
+            "pathSegments",
+            page_with(HELVETICA, "", &b"1 1 1 1 re ".repeat(500_001), vec![]),
+            400,
+        ),
+        (
+            "glyphs",
+            page_with(
+                HELVETICA,
+                "",
+                format!("BT /F1 1 Tf ({}) Tj ET", "A".repeat(500_001)).as_bytes(),
+                vec![],
+            ),
+            100,
+        ),
+        (
+            // One code that stands for 2,000 letters, shown a thousand times.
+            "glyphs",
+            type0(
+                packed(
+                    "",
+                    format!("1 beginbfchar <0001> <{}> endbfchar", "0041".repeat(2_000)).as_bytes(),
+                ),
+                &format!("BT /F1 1 Tf <{}> Tj ET", "0001".repeat(1_000)),
+            ),
+            100,
+        ),
+        (
+            "fontEntries",
+            type0(
+                packed(
+                    "",
+                    &b"1 beginbfchar "
+                        .iter()
+                        .copied()
+                        .chain(b"a ".repeat(3_000_000))
+                        .collect::<Vec<u8>>(),
+                ),
+                "BT /F1 1 Tf <0001> Tj ET",
+            ),
+            200,
+        ),
+    ];
+    for (name, original, megabytes) in cases {
+        let length = original.len();
+        assert!(length < 1_200_000, "{name}: {length} bytes are not small");
+        let (error, most) = refusal(original, ResourceLimits::default());
+        let error = error.unwrap_or_else(|| panic!("{name}: accepted"));
+        assert_eq!(limit_of(&error), name, "{error}");
+        assert!(most <= megabytes * MB, "{name}: held {} MB", most / MB);
+    }
+}
+
+/// Every field, set to one less than what the document uses, refuses it and
+/// is named; set to exactly that, it does not.
+#[test]
+fn every_limit_is_kept_to_the_unit() {
+    let original = fixture("form-xobject-nested.pdf");
+    let plan = || RedactionPlan {
+        targets: vec![rect(0, 0.0, 0.0, 612.0, 792.0)],
+        mode: Some(RedactionMode::Erase),
+        ..Default::default()
+    };
+    let run = |limits: &ResourceLimits| {
+        let mut most = ResourceLimits::default();
+        for name in NAMES {
+            assert!(most.set(name, 0), "{name}");
+        }
+        let (document, used) = limits::measured(limits, || {
+            PdfDocument::open_with_limits(&original, PdfCredential::Password(b""), *limits)
+        });
+        most = most.max(used);
+        let result = document.and_then(|mut document| {
+            let (result, used) = limits::measured(limits, || document.apply_redactions(plan()));
+            most = most.max(used);
+            result.map(|_| ())
+        });
+        (result, most)
+    };
+    let (result, used) = run(&ResourceLimits::default());
+    assert_eq!(result, Ok(()));
+    let used = serde_json::to_value(used).expect("serializes");
+    let mut checked = 0;
+    for name in NAMES {
+        let count = used[name].as_u64().expect("a number");
+        if count == 0 {
+            continue;
+        }
+        checked += 1;
+        let mut limits = ResourceLimits::default();
+        limits.set(name, count);
+        assert_eq!(run(&limits).0, Ok(()), "{name} at {count}");
+        limits.set(name, count - 1);
+        let error = run(&limits).0.expect_err(name);
+        assert_eq!(limit_of(&error), name);
+    }
+    // This document has no path and no image.
+    assert_eq!(checked, NAMES.len() - 2, "{used}");
+}
+
+const NAMES: [&str; 12] = [
+    "memory",
+    "fileBytes",
+    "objects",
+    "xrefRows",
+    "decodedBytes",
+    "imageBytes",
+    "operators",
+    "pathSegments",
+    "glyphs",
+    "formDraws",
+    "fontEntries",
+    "steps",
+];
+
+/// Work between two lists of the file. Each of these took minutes, or would
+/// at the size the counts alone allow.
+#[test]
+fn lists_that_meet_are_paid_for_in_steps() {
+    let few = ResourceLimits {
+        steps: 3_000_000,
+        ..ResourceLimits::default()
+    };
+    // Each glyph is written along another direction, so none can share a row.
+    let turned: String = (0..4_000)
+        .map(|index| {
+            let (sine, cosine) = (f64::from(index) * 1e-3).sin_cos();
+            let (x, y) = (index * 37 % 600, index * 53 % 780);
+            format!(
+                "{cosine:.6} {sine:.6} {:.6} {cosine:.6} {x} {y} Tm (a) Tj\n",
+                -sine
+            )
+        })
+        .collect();
+    let turned = format!("BT /F1 5 Tf\n{turned}ET");
+    // A CMap with 20,000 ranges and as many codes to look up in it.
+    let ranges: String = (0..20_000)
+        .map(|code| format!("<{code:04X}> <{code:04X}> {code}\n"))
+        .collect();
+    let cmap = format!(
+        "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidrange {ranges} endcidrange"
+    );
+    let embedded = page_with(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /Demo /Encoding 6 0 R \
+         /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Demo /DW 500 >>] >>",
+        "",
+        format!("BT /F1 1 Tf <{}> Tj ET", "0001".repeat(20_000)).as_bytes(),
+        vec![packed("/Type /CMap", cmap.as_bytes())],
+    );
+    for (name, original) in [
+        (
+            "directions",
+            page_with(HELVETICA, "", turned.as_bytes(), vec![]),
+        ),
+        ("ranges", embedded),
+    ] {
+        let (error, _) = refusal(original, few);
+        let error = error.unwrap_or_else(|| panic!("{name}: accepted"));
+        assert_eq!(limit_of(&error), "steps", "{name}");
+    }
+}
+
+/// These had a cost that grew with the square of the file, and have none now:
+/// an ordinary number of steps is enough.
+#[test]
+fn lists_that_need_not_meet_do_not() {
+    let steps = ResourceLimits {
+        steps: 2_000_000,
+        ..ResourceLimits::default()
+    };
+    let nested = format!(
+        "{}{LINE}{}",
+        "/A BMC ".repeat(20_000),
+        "EMC ".repeat(20_000)
+    );
+    let rows: String = (0..20_000)
+        .map(|row| {
+            format!(
+                "1 0 0 1 72 {:.3} Tm (ab) Tj\n",
+                500.0 - f64::from(row) * 0.02
+            )
+        })
+        .collect();
+    let rows = format!("{LINE}BT /F1 0.01 Tf\n{rows}ET");
+    for (name, content) in [("nested marks", nested), ("rows", rows)] {
+        let original = page_with(HELVETICA, "", content.as_bytes(), vec![]);
+        let (error, _) = refusal(original, steps);
+        assert_eq!(error, None, "{name}");
+    }
+}
+
+/// The copy an apply works on shares what it does not change: a document with
+/// 60 MB of images is not in memory twice.
+#[test]
+fn an_apply_does_not_copy_the_document() {
+    // Noise does not compress, so the streams of the file are as large.
+    let mut state = 1u32;
+    let mut noise = || {
+        (0..20 * MB)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (state >> 16) as u8
+            })
+            .collect::<Vec<u8>>()
+    };
+    let images = (0..3)
+        .map(|_| {
+            let head = format!(
+                "<< /Type /XObject /Subtype /Image /Width 5120 /Height 4096 /BitsPerComponent 8 \
+                 /ColorSpace /DeviceGray /Length {} >>\nstream\n",
+                20 * MB
+            );
+            [head.as_bytes(), &noise(), b"\nendstream"].concat()
+        })
+        .collect();
+    let original = page_with(
+        HELVETICA,
+        "/XObject << /A 6 0 R /B 7 0 R /C 8 0 R >>",
+        format!("{LINE}q 9 0 0 9 0 0 cm /A Do /B Do /C Do Q").as_bytes(),
+        images,
+    );
+    let mut document = PdfDocument::open(&original).expect("opens");
+    let (report, most) = held::during(|| document.apply_redactions(secret()));
+    report.expect("applies");
+    assert!(most < 4 * MB, "the apply held {most} bytes");
+    let redacted = assert_redacted(&original, secret(), "Secret", &["Alpha"]);
+    assert!(redacted.saved.len() > 60 * MB);
+}
+
+/// Text on many pages is not kept for all of them at once.
+#[test]
+fn the_pages_that_were_read_are_not_all_kept() {
+    let count = 40;
+    let kids: String = (0..count)
+        .map(|page| format!("{} 0 R ", 5 + page))
+        .collect();
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!(
+            "<< /Type /Pages /Count {count} /Kids [{kids}] /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F1 4 0 R >> >> >>"
+        )
+        .into_bytes(),
+        packed(
+            "",
+            format!("BT /F1 1 Tf ({}) Tj ET", "A".repeat(50_000)).as_bytes(),
+        ),
+        HELVETICA.as_bytes().to_vec(),
+    ];
+    for _ in 0..count {
+        objects.push(b"<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>".to_vec());
+    }
+    let original = assemble(&objects);
+    let limits = ResourceLimits {
+        glyphs: 100_000,
+        ..ResourceLimits::default()
+    };
+    let document =
+        PdfDocument::open_with_limits(&original, PdfCredential::Password(b""), limits).unwrap();
+    let ((), most) = held::during(|| {
+        for page in 0..count {
+            assert_eq!(document.extract_text(page).unwrap().text.len(), 50_000);
+        }
+    });
+    // Three pages of 50,000 glyphs, and not 40.
+    assert!(most < 80 * MB, "held {} MB", most / MB);
+}
+
+/// A caller can lower a limit, and raise one that refuses its document.
+#[test]
+fn the_limits_are_the_callers_to_set() {
+    let original = page_with(HELVETICA, "", LINE.as_bytes(), vec![]);
+    let open = |glyphs: u64| {
+        let limits = ResourceLimits {
+            glyphs,
+            ..ResourceLimits::default()
+        };
+        PdfDocument::open_with_limits(&original, PdfCredential::Password(b""), limits).unwrap()
+    };
+    let mut strict = open(11);
+    let error = strict.extract_text(0).expect_err("twelve glyphs");
+    assert_eq!(limit_of(&error), "glyphs");
+    // After a refusal the document is what it was.
+    let before = strict.save().unwrap();
+    assert_eq!(strict.apply_redactions(secret()).expect_err("apply"), error);
+    assert_eq!(strict.save().unwrap(), before);
+    assert_eq!(open(12).extract_text(0).unwrap().text, "Secret Alpha");
+}
