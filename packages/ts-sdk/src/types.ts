@@ -435,6 +435,8 @@ export type ResourceLimits = {
   formDraws: number;
   /** Entries in the tables of the fonts of a page. Default 2,097,152. */
   fontEntries: number;
-  /** Steps of work, which bound the time. Default 100,000,000. */
+  /** Steps of work, which bound the time. Default 60,000,000. */
   steps: number;
+  /** Steps that an apply gets on top for each page with targets. Default 40,000,000. */
+  pageSteps: number;
 };

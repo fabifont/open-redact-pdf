@@ -183,7 +183,10 @@ export function openPdfWithCertificate(
  * Opens a PDF under other limits than the defaults on the memory and work it
  * may take. Every later call on the handle keeps to them as well.
  *
- * The defaults keep the engine under a gigabyte, far from the four a tab has.
+ * With the defaults the wasm memory was measured to grow to 1.75 GB for a
+ * document of 380 MB, of the four a tab can have. `memory` is an estimate of
+ * what the engine holds and not the size of that memory, which can be twice as
+ * large.
  * Raise the limit a refusal names for a document that is known to be that
  * large; lower them where less memory is there. A field that does not exist
  * throws.
@@ -195,7 +198,9 @@ export function openPdfWithCertificate(
 export function openPdfWithLimits(
   input: Uint8Array,
   limits: Partial<ResourceLimits>,
-  credential: { password?: string; certDer?: Uint8Array; privateKeyDer?: Uint8Array } = {}
+  credential:
+    | { password?: string; certDer?: never; privateKeyDer?: never }
+    | { password?: never; certDer: Uint8Array; privateKeyDer: Uint8Array } = {}
 ): PdfHandle {
   const { password, certDer, privateKeyDer } = credential;
   return requireWasm().openPdfWithLimits(input, limits, password, certDer, privateKeyDer);

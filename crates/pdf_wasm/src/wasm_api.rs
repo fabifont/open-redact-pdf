@@ -42,8 +42,9 @@ pub fn open_pdf_with_certificate(
 /// may take. `limits` is an object with some of the fields of
 /// `ResourceLimits` in camel case; those left out keep their defaults.
 ///
-/// The certificate counts when there is one, and the password otherwise. A
-/// document that is not encrypted needs neither.
+/// The certificate counts when there is one, and the password otherwise. One
+/// without its key is an error. A document that is not encrypted needs
+/// neither.
 #[wasm_bindgen(js_name = openPdfWithLimits)]
 pub fn open_pdf_with_limits(
     input: Vec<u8>,
@@ -59,7 +60,12 @@ pub fn open_pdf_with_limits(
             cert_der,
             private_key_der,
         },
-        _ => PdfCredential::Password(password.as_deref().unwrap_or("").as_bytes()),
+        (None, None) => PdfCredential::Password(password.as_deref().unwrap_or("").as_bytes()),
+        _ => {
+            return Err(JsValue::from_str(
+                "a certificate and its private key are needed together",
+            ));
+        }
     };
     let document =
         PdfDocument::open_with_limits(&input, credential, limits).map_err(to_js_error)?;
