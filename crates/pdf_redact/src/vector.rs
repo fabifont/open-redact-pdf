@@ -13,8 +13,9 @@ use crate::other_text::pattern_shows_text;
 use crate::redact::TargetReport;
 use crate::target_report::credit;
 use cut::{Blade, Pen, Segment, Stroke, bounds};
-use pdf_content::Operation;
+use pdf_content::{Operation, operations_memory};
 use pdf_graphics::{Matrix, Point, Quad, Rect, StateStack};
+use pdf_objects::limits::{Limit, charge, memory_of, page_scope, spend};
 use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
 use pdf_targets::NormalizedPageTarget;
 
@@ -91,6 +92,7 @@ pub(crate) fn neutralize_vector_operations<'a>(
                 changed += 1;
                 credit(reports, outcome.met_by, |report| &mut report.paths_removed);
             }
+            charge(Limit::Memory, operations_memory(&outcome.operations))?;
             reaches_outside += usize::from(outcome.reaches_outside);
             rewrites.push((path.operations, outcome.operations));
         }
@@ -504,6 +506,12 @@ impl PaintJob<'_> {
         let fills = !matches!(self.operator, "S" | "s" | "n");
         let strokes = matches!(self.operator, "S" | "s" | "B" | "B*" | "b" | "b*");
         let even_odd = self.operator.ends_with('*');
+        // The path, and the copy that is worked on.
+        let _scope = page_scope();
+        let segments = path.subpaths.iter().map(|part| part.segments.len());
+        let segments = segments.sum::<usize>();
+        let memory = segments * size_of::<Segment>() + path.subpaths.len() * size_of::<Subpath>();
+        charge(Limit::Memory, memory.saturating_mul(2))?;
         let mut subpaths: Vec<Subpath> = path
             .subpaths
             .iter()
@@ -561,6 +569,10 @@ impl PaintJob<'_> {
         if near.is_empty() {
             return Ok(None);
         }
+        // Each segment is held against each target near the path. Its lines,
+        // its areas and what is left of them are lists of segments again.
+        charge(Limit::Steps, segments.saturating_mul(near.len()))?;
+        charge(Limit::Memory, memory.saturating_mul(4))?;
         let blades = Blades::new(&near, matrix, scale);
         // Without an inverse matrix the path is a line or a dot on the page,
         // and nothing can be cut out of it.
@@ -853,6 +865,10 @@ impl Outcome {
             if is_plain(&subpaths[index]) {
                 continue;
             }
+            // It is held against all the others.
+            if !spend(1 + boxes.len() / 4) {
+                return whole;
+            }
             // The largest shape around it, itself included, that targets
             // cover enough of: a letter with its hole, but not the panel
             // the letter is a hole in.
@@ -867,6 +883,9 @@ impl Outcome {
                     continue;
                 }
                 let share = *shares[candidate].get_or_insert_with(|| {
+                    if !spend(1 + boxes.len() / 4) {
+                        return 0.0;
+                    }
                     let is_hole_of_frame = fills
                         && boxes.iter().zip(subpaths).any(|(frame, subpath)| {
                             frame.is_some_and(|frame| {
@@ -892,7 +911,8 @@ impl Outcome {
             // much of it that could hide what showed through, so the two go
             // together.
             while let Some(around) = boxes.iter().flatten().find(|around| {
-                area(around) > area(&outer)
+                spend(1)
+                    && area(around) > area(&outer)
                     && area(&outer) >= WHOLE_SHAPE_SHARE * area(around)
                     && fills
                     && holds(around, &outer)
@@ -946,7 +966,12 @@ impl Outcome {
             self.write_path(&square, "S");
             self.operations.push(operation("Q", &[]));
         }
+        // Each piece writes the whole array again.
+        let array_memory = dash.map_or(0, |(array, _)| array.iter().map(memory_of).sum());
         for piece in own {
+            if charge(Limit::Memory, array_memory).is_err() {
+                return;
+            }
             self.operations.push(operation("q", &[]));
             if let Some(half) = piece.half {
                 let width = (2.0 * half * grid).round() / grid;

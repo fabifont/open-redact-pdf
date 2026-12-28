@@ -5,6 +5,9 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 
 use crate::error::{PdfError, PdfResult};
+use crate::limits::{
+    Limit, ResourceLimits, charge, charge_decoded, for_page, left, part_of_page, within,
+};
 use crate::types::{PdfStream, PdfValue};
 
 /// Compress `data` with FlateDecode (zlib / deflate) at the default
@@ -21,20 +24,25 @@ pub fn flate_encode(data: &[u8]) -> PdfResult<Vec<u8>> {
 }
 
 /// How many filters a stream may chain. Two or three occur; each one more is
-/// a pass over up to [`MAX_DECOMPRESSED_SIZE`] bytes.
+/// a pass over up to [`Limit::DecodedBytes`].
 const MAX_FILTERS: usize = 16;
 
+/// Decodes a stream, paying for what each of its filters makes
+/// ([`Limit::DecodedBytes`]). The last result says little about the work: 250
+/// MB of spaces from a first filter are nothing after an `/ASCIIHexDecode`.
 pub fn decode_stream(stream: &PdfStream) -> PdfResult<Vec<u8>> {
-    decode_stream_counted(stream, |_| Ok(()))
+    part_of_page(|| decode_within(stream, Limit::DecodedBytes))
 }
 
-/// Decodes a stream and tells `spend` the length of what each of its filters
-/// makes. The last result says little about the work: 250 MB of spaces from a
-/// first filter are nothing after an `/ASCIIHexDecode`.
-pub fn decode_stream_counted(
-    stream: &PdfStream,
-    spend: impl Fn(usize) -> PdfResult<()>,
-) -> PdfResult<Vec<u8>> {
+/// The same for the samples of an image, which count as such
+/// ([`Limit::ImageBytes`]) and for each image by itself.
+pub fn decode_samples(stream: &PdfStream) -> PdfResult<Vec<u8>> {
+    within(&ResourceLimits::default(), || {
+        for_page(|| decode_within(stream, Limit::ImageBytes))
+    })
+}
+
+fn decode_within(stream: &PdfStream, kind: Limit) -> PdfResult<Vec<u8>> {
     let filter_names = normalize_filter_list(stream.dict.get("Filter"))?;
     if filter_names.len() > MAX_FILTERS {
         return Err(PdfError::Unsupported(format!(
@@ -42,10 +50,14 @@ pub fn decode_stream_counted(
         )));
     }
     let decode_parms = stream.dict.get("DecodeParms");
-    let mut decoded = stream.data.clone();
+    if filter_names.is_empty() {
+        charge_decoded(kind, stream.data.len())?;
+    }
+    let mut decoded: Option<Vec<u8>> = None;
     for (index, filter_name) in filter_names.iter().enumerate() {
         let is_last = index + 1 == filter_names.len();
-        decoded = match filter_name.as_str() {
+        let data = decoded.as_deref().unwrap_or(&stream.data);
+        let next = match filter_name.as_str() {
             // LZW needs `DecodeParms /EarlyChange`; every other filter ignores
             // DecodeParms here because predictors are applied after the chain.
             "LZWDecode" | "LZW" => {
@@ -54,7 +66,7 @@ pub fn decode_stream_counted(
                 } else {
                     true
                 };
-                lzw_decode(&decoded, early_change)?
+                lzw_decode(data, early_change, kind)?
             }
             // CCITT needs its DecodeParms and the stream dictionary: the
             // row count lives in /Rows when present and in the image's
@@ -67,16 +79,34 @@ pub fn decode_stream_counted(
                         "CCITTFaxDecode must terminate the filter chain".to_string(),
                     ));
                 }
-                crate::ccitt::ccitt_decode(&decoded, decode_parms, &stream.dict)?
+                crate::ccitt::ccitt_decode(data, decode_parms, &stream.dict, left(kind))?
             }
-            _ => apply_filter(filter_name, &decoded)?,
+            _ => apply_filter(filter_name, data, kind)?,
         };
-        spend(decoded.len())?;
+        charge_decoded(kind, next.len())?;
+        decoded = Some(next);
     }
-    if filter_names.is_empty() {
-        spend(decoded.len())?;
+    apply_predictor(
+        decoded.unwrap_or_else(|| stream.data.to_vec()),
+        decode_parms,
+    )
+}
+
+/// The most one filter may still make. One byte more is an error, so a
+/// filter that stops there says what a longer one would.
+fn output_limit(kind: Limit) -> usize {
+    usize::try_from(left(kind))
+        .unwrap_or(usize::MAX)
+        .saturating_add(1)
+}
+
+/// Adds to what a filter makes, and stops at the limit before memory is
+/// asked for.
+fn check_length(kind: Limit, length: usize, limit: usize) -> PdfResult<()> {
+    if length >= limit {
+        charge(kind, length)?;
     }
-    apply_predictor(&decoded, decode_parms)
+    Ok(())
 }
 
 /// Return the /Filter entry as an ordered list of filter names, whether
@@ -107,13 +137,13 @@ fn normalize_filter_list(value: Option<&PdfValue>) -> PdfResult<Vec<String>> {
     }
 }
 
-fn apply_filter(filter: &str, data: &[u8]) -> PdfResult<Vec<u8>> {
+fn apply_filter(filter: &str, data: &[u8], kind: Limit) -> PdfResult<Vec<u8>> {
     match filter {
-        "FlateDecode" | "Fl" => inflate(data),
+        "FlateDecode" | "Fl" => inflate(data, kind),
         "ASCII85Decode" | "A85" => ascii85_decode(data),
         "ASCIIHexDecode" | "AHx" => ascii_hex_decode(data),
-        "LZWDecode" | "LZW" => lzw_decode(data, true),
-        "RunLengthDecode" | "RL" => run_length_decode(data),
+        "LZWDecode" | "LZW" => lzw_decode(data, true, kind),
+        "RunLengthDecode" | "RL" => run_length_decode(data, kind),
         other => Err(PdfError::Unsupported(format!(
             "stream filter /{other} is not supported"
         ))),
@@ -153,23 +183,30 @@ fn lzw_early_change(decode_parms: Option<&PdfValue>) -> PdfResult<bool> {
     }
 }
 
-/// Maximum decompressed stream size (256 MiB). Prevents decompression bombs from
-/// exhausting memory in WASM or native contexts.
-pub const MAX_DECOMPRESSED_SIZE: u64 = 256 * 1024 * 1024;
-
-fn inflate(data: &[u8]) -> PdfResult<Vec<u8>> {
-    let decoder = ZlibDecoder::new(data);
+fn inflate(data: &[u8], kind: Limit) -> PdfResult<Vec<u8>> {
+    let limit = output_limit(kind);
+    let mut decoder = ZlibDecoder::new(data).take(limit as u64);
     let mut output = Vec::new();
-    decoder
-        .take(MAX_DECOMPRESSED_SIZE + 1)
-        .read_to_end(&mut output)
-        .map_err(|error| PdfError::Corrupt(format!("failed to decode flate stream: {error}")))?;
-    if output.len() as u64 > MAX_DECOMPRESSED_SIZE {
-        return Err(PdfError::Corrupt(
-            "decompressed stream exceeds maximum allowed size".to_string(),
-        ));
+    // Grown by a quarter and not doubled: an image can take most of the
+    // memory there is, and doubling asks for as much again.
+    loop {
+        let length = output.len();
+        // Most streams are short and come to less than this in one go.
+        let least = data.len().saturating_mul(4).clamp(1 << 10, 1 << 16);
+        output.reserve_exact((length / 4).max(least));
+        let room = (output.capacity() - length) as u64;
+        let read = decoder
+            .by_ref()
+            .take(room)
+            .read_to_end(&mut output)
+            .map_err(|error| {
+                PdfError::Corrupt(format!("failed to decode flate stream: {error}"))
+            })?;
+        if (read as u64) < room {
+            output.shrink_to_fit();
+            return Ok(output);
+        }
     }
-    Ok(output)
 }
 
 /// Decode an LZW-encoded byte run (PDF § 7.4.4). Uses the TIFF-compatible
@@ -178,7 +215,7 @@ fn inflate(data: &[u8]) -> PdfResult<Vec<u8>> {
 /// `early_change` mirrors `DecodeParms /EarlyChange` — `true` (the PDF
 /// default) switches to a wider code one entry before the dictionary is
 /// fully populated at the current width.
-fn lzw_decode(data: &[u8], early_change: bool) -> PdfResult<Vec<u8>> {
+fn lzw_decode(data: &[u8], early_change: bool, kind: Limit) -> PdfResult<Vec<u8>> {
     const CLEAR: u32 = 256;
     const EOD: u32 = 257;
     const MAX_WIDTH: u32 = 12;
@@ -202,6 +239,7 @@ fn lzw_decode(data: &[u8], early_change: bool) -> PdfResult<Vec<u8>> {
     };
     reset_dict(&mut dict);
 
+    let limit = output_limit(kind);
     let mut output: Vec<u8> = Vec::new();
     let mut code_width: u32 = 9;
     let mut previous: Option<Vec<u8>> = None;
@@ -244,11 +282,7 @@ fn lzw_decode(data: &[u8], early_change: bool) -> PdfResult<Vec<u8>> {
                 "LZW code {code} outside dictionary"
             )));
         };
-        if output.len() + entry.len() > MAX_DECOMPRESSED_SIZE as usize {
-            return Err(PdfError::Corrupt(
-                "decompressed stream exceeds maximum allowed size".to_string(),
-            ));
-        }
+        check_length(kind, output.len() + entry.len(), limit)?;
         output.extend_from_slice(&entry);
         if let Some(prev_entry) = previous.take() {
             let mut new_entry = prev_entry;
@@ -433,8 +467,9 @@ fn ascii_hex_decode(data: &[u8]) -> PdfResult<Vec<u8>> {
 /// the end-of-data marker (`128`). A stream that ends before the EOD
 /// marker is accepted — some producers omit it — but truncated literal
 /// or repeat runs are treated as corruption.
-fn run_length_decode(data: &[u8]) -> PdfResult<Vec<u8>> {
-    let mut output: Vec<u8> = Vec::with_capacity(data.len());
+fn run_length_decode(data: &[u8], kind: Limit) -> PdfResult<Vec<u8>> {
+    let limit = output_limit(kind);
+    let mut output: Vec<u8> = Vec::with_capacity(data.len().min(limit));
     let mut index = 0usize;
     while index < data.len() {
         let length_byte = data[index];
@@ -465,20 +500,16 @@ fn run_length_decode(data: &[u8]) -> PdfResult<Vec<u8>> {
             index += 1;
             output.extend(std::iter::repeat_n(byte, repeat));
         }
-        if output.len() as u64 > MAX_DECOMPRESSED_SIZE {
-            return Err(PdfError::Corrupt(
-                "decompressed stream exceeds maximum allowed size".to_string(),
-            ));
-        }
+        check_length(kind, output.len(), limit)?;
     }
     Ok(output)
 }
 
-fn apply_predictor(data: &[u8], decode_parms: Option<&PdfValue>) -> PdfResult<Vec<u8>> {
+fn apply_predictor(data: Vec<u8>, decode_parms: Option<&PdfValue>) -> PdfResult<Vec<u8>> {
     let parms = match decode_parms {
-        None => return Ok(data.to_vec()),
+        None => return Ok(data),
         Some(PdfValue::Dictionary(dict)) => dict,
-        Some(PdfValue::Null) => return Ok(data.to_vec()),
+        Some(PdfValue::Null) => return Ok(data),
         Some(PdfValue::Array(_)) => {
             // Per-filter DecodeParms arrays are legal when multiple filters are
             // chained. We only support a single FlateDecode filter today so any
@@ -499,7 +530,7 @@ fn apply_predictor(data: &[u8], decode_parms: Option<&PdfValue>) -> PdfResult<Ve
         .and_then(PdfValue::as_integer)
         .unwrap_or(1);
     match predictor {
-        1 => Ok(data.to_vec()),
+        1 => Ok(data),
         2 => tiff_predictor_decode(data, parms),
         10..=15 => png_predictor_decode(data, parms),
         other => Err(PdfError::Unsupported(format!(
@@ -508,7 +539,12 @@ fn apply_predictor(data: &[u8], decode_parms: Option<&PdfValue>) -> PdfResult<Ve
     }
 }
 
-fn tiff_predictor_decode(data: &[u8], parms: &crate::types::PdfDictionary) -> PdfResult<Vec<u8>> {
+/// Undone in place, like the other predictor: an image can be as large as the
+/// limits allow, and a second copy of it is not needed.
+fn tiff_predictor_decode(
+    mut data: Vec<u8>,
+    parms: &crate::types::PdfDictionary,
+) -> PdfResult<Vec<u8>> {
     let columns = parms
         .get("Columns")
         .and_then(PdfValue::as_integer)
@@ -544,22 +580,19 @@ fn tiff_predictor_decode(data: &[u8], parms: &crate::types::PdfDictionary) -> Pd
             data.len()
         )));
     }
-    let mut output = Vec::with_capacity(data.len());
-    for row in data.chunks_exact(row_stride) {
-        for (component_index, byte) in row.iter().enumerate() {
-            if component_index < colors {
-                // First pixel in a row is stored as-is per component.
-                output.push(*byte);
-            } else {
-                let previous = output[output.len() - colors];
-                output.push(previous.wrapping_add(*byte));
-            }
+    for row in data.chunks_exact_mut(row_stride) {
+        // The first pixel in a row is stored as it is.
+        for index in colors..row.len() {
+            row[index] = row[index].wrapping_add(row[index - colors]);
         }
     }
-    Ok(output)
+    Ok(data)
 }
 
-fn png_predictor_decode(data: &[u8], parms: &crate::types::PdfDictionary) -> PdfResult<Vec<u8>> {
+fn png_predictor_decode(
+    mut data: Vec<u8>,
+    parms: &crate::types::PdfDictionary,
+) -> PdfResult<Vec<u8>> {
     let columns = parms
         .get("Columns")
         .and_then(PdfValue::as_integer)
@@ -604,13 +637,6 @@ fn png_predictor_decode(data: &[u8], parms: &crate::types::PdfDictionary) -> Pdf
         ));
     };
 
-    // An empty stream decodes to nothing at any row length. Returning
-    // here keeps the row buffers below bounded by the data we actually
-    // have, since a non-empty stream whose length is a multiple of the
-    // stride proves the stride is no larger than the stream.
-    if data.is_empty() {
-        return Ok(Vec::new());
-    }
     if data.len() % row_stride != 0 {
         return Err(PdfError::Corrupt(format!(
             "PNG predictor row length mismatch: data={} stride={row_stride}",
@@ -618,75 +644,45 @@ fn png_predictor_decode(data: &[u8], parms: &crate::types::PdfDictionary) -> Pdf
         )));
     }
     let row_count = data.len() / row_stride;
-    let mut output = Vec::with_capacity(row_count * row_data_len);
-    let mut prev_row = vec![0u8; row_data_len];
-    let mut row = vec![0u8; row_data_len];
-
-    for r in 0..row_count {
-        let base = r * row_stride;
-        let filter = data[base];
-        let src = &data[base + 1..base + row_stride];
-        row.copy_from_slice(src);
-        match filter {
-            0 => {} // None
-            1 => {
-                // Sub
-                for i in 0..row_data_len {
-                    let left = if i >= bytes_per_pixel {
-                        row[i - bytes_per_pixel]
-                    } else {
-                        0
-                    };
-                    row[i] = row[i].wrapping_add(left);
-                }
-            }
-            2 => {
-                // Up
-                for i in 0..row_data_len {
-                    row[i] = row[i].wrapping_add(prev_row[i]);
-                }
-            }
-            3 => {
-                // Average
-                for i in 0..row_data_len {
-                    let left = if i >= bytes_per_pixel {
-                        row[i - bytes_per_pixel]
-                    } else {
-                        0
-                    };
-                    let up = prev_row[i];
-                    let avg = ((left as u16 + up as u16) / 2) as u8;
-                    row[i] = row[i].wrapping_add(avg);
-                }
-            }
-            4 => {
-                // Paeth
-                for i in 0..row_data_len {
-                    let left = if i >= bytes_per_pixel {
-                        row[i - bytes_per_pixel]
-                    } else {
-                        0
-                    };
-                    let up = prev_row[i];
-                    let up_left = if i >= bytes_per_pixel {
-                        prev_row[i - bytes_per_pixel]
-                    } else {
-                        0
-                    };
-                    row[i] = row[i].wrapping_add(paeth(left, up, up_left));
-                }
-            }
-            other => {
-                return Err(PdfError::Corrupt(format!(
-                    "unknown PNG row filter type {other}"
-                )));
-            }
+    for row in 0..row_count {
+        // A row moves down by the filter bytes of those up to it, so what it
+        // is written over has been read.
+        let read = row * row_stride + 1;
+        let write = row * row_data_len;
+        let filter = data[read - 1];
+        if filter > 4 {
+            return Err(PdfError::Corrupt(format!(
+                "unknown PNG row filter type {filter}"
+            )));
         }
-        output.extend_from_slice(&row);
-        prev_row.copy_from_slice(&row);
+        for index in 0..row_data_len {
+            let at = write + index;
+            let has_left = index >= bytes_per_pixel;
+            let left = if has_left {
+                data[at - bytes_per_pixel]
+            } else {
+                0
+            };
+            let up = if row > 0 { data[at - row_data_len] } else { 0 };
+            let predicted = match filter {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                _ => {
+                    let up_left = if has_left && row > 0 {
+                        data[at - row_data_len - bytes_per_pixel]
+                    } else {
+                        0
+                    };
+                    paeth(left, up, up_left)
+                }
+            };
+            data[at] = data[read + index].wrapping_add(predicted);
+        }
     }
-
-    Ok(output)
+    data.truncate(row_count * row_data_len);
+    Ok(data)
 }
 
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
@@ -706,12 +702,16 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::measured;
     use crate::types::{PdfDictionary, PdfStream, PdfValue};
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;
 
     fn make_stream(dict: PdfDictionary, data: Vec<u8>) -> PdfStream {
-        PdfStream { dict, data }
+        PdfStream {
+            dict,
+            data: data.into(),
+        }
     }
 
     /// 40 spaces after the first filter and nothing after the second.
@@ -725,14 +725,16 @@ mod tests {
             ]),
         )]);
         let data = super::flate_encode(&[b' '; 40]).unwrap();
-        let stream = PdfStream { dict, data };
-        let lengths = std::cell::RefCell::new(Vec::new());
-        let decoded = super::decode_stream_counted(&stream, |length| {
-            lengths.borrow_mut().push(length);
-            Ok(())
-        });
-        assert_eq!(decoded.unwrap(), Vec::<u8>::new());
-        assert_eq!(lengths.into_inner(), [40, 0]);
+        let stream = make_stream(dict, data);
+        for (allowed, accepted) in [(40, true), (39, false)] {
+            let limits = ResourceLimits {
+                decoded_bytes: allowed,
+                ..ResourceLimits::default()
+            };
+            let (decoded, most) = measured(&limits, || decode_stream(&stream));
+            assert_eq!(decoded.is_ok(), accepted, "{allowed}");
+            assert_eq!(most.decoded_bytes, 40);
+        }
     }
 
     #[test]
@@ -834,7 +836,7 @@ mod tests {
         for predictor in [2, 12] {
             for (colors, columns) in [(wide, wide), (i64::MAX, 2), (-1, 4), (4, -1)] {
                 let parms = predictor_parms(predictor, colors, 8, columns);
-                let error = apply_predictor(&[1, 2, 3, 4], Some(&parms)).unwrap_err();
+                let error = apply_predictor(vec![1, 2, 3, 4], Some(&parms)).unwrap_err();
                 assert!(matches!(error, PdfError::Corrupt(_)), "{error}");
             }
         }
@@ -858,7 +860,7 @@ mod tests {
         data.extend_from_slice(&up);
 
         let parms = predictor_parms(15, 1, 1, 10);
-        let decoded = apply_predictor(&data, Some(&parms)).expect("1 bpc predictor");
+        let decoded = apply_predictor(data, Some(&parms)).expect("1 bpc predictor");
         assert_eq!(
             decoded,
             vec![0b1010_1010, 0b1100_0000, 0b0101_0101, 0b0100_0000]
@@ -879,7 +881,7 @@ mod tests {
         }
 
         let parms = predictor_parms(15, 3, 4, 4);
-        let decoded = apply_predictor(&data, Some(&parms)).expect("4 bpc predictor");
+        let decoded = apply_predictor(data, Some(&parms)).expect("4 bpc predictor");
         assert_eq!(decoded, raw.to_vec());
     }
 
@@ -888,7 +890,7 @@ mod tests {
         // 3 is not a legal /BitsPerComponent anywhere in PDF, so the
         // stream is malformed rather than merely outside our subset.
         let parms = predictor_parms(15, 1, 3, 4);
-        match apply_predictor(&[0x00, 0x00, 0x00], Some(&parms)) {
+        match apply_predictor(vec![0x00, 0x00, 0x00], Some(&parms)) {
             Err(PdfError::Corrupt(msg)) => assert!(msg.contains("BitsPerComponent"), "got: {msg}"),
             other => panic!("expected Corrupt, got: {other:?}"),
         }
@@ -900,7 +902,7 @@ mod tests {
         // subtracts the previous sample, not the previous byte), and no
         // real file has been seen carrying it.
         let parms = predictor_parms(2, 1, 1, 10);
-        match apply_predictor(&[0xAA, 0xC0], Some(&parms)) {
+        match apply_predictor(vec![0xAA, 0xC0], Some(&parms)) {
             Err(PdfError::Unsupported(msg)) => {
                 assert!(msg.contains("TIFF predictor"), "got: {msg}")
             }

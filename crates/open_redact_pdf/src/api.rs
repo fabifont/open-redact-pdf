@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use pdf_graphics::Size;
+use pdf_objects::limits::{Limit, within};
 use pdf_objects::{
-    PageInfo, ParsedDocument, PdfResult, parse_pdf, parse_pdf_with_certificate,
-    parse_pdf_with_password, scan_signatures,
+    PageInfo, ParsedDocument, PdfResult, parse_pdf_with_credential, scan_signatures,
 };
 use pdf_redact::apply_redactions;
 use pdf_targets::{NormalizedRedactionPlan, normalize_plan};
@@ -152,11 +152,16 @@ pub struct SignatureField {
 /// Parsed PDF document handle used for inspection, redaction, and save.
 pub struct PdfDocument {
     parsed: ParsedDocument,
+    /// What each call may take, from the one that opened the document on.
+    limits: ResourceLimits,
+    /// What the document takes of [`ResourceLimits::memory`].
+    held: usize,
     /// Per-page cached results of [`analyze_page_text`]. Successive
     /// `extract_text` / `search_text` calls on the same page reuse the
     /// cached extraction instead of walking the content stream again;
     /// `apply_redactions` clears the cache since the underlying content
-    /// streams are about to be rewritten.
+    /// streams are about to be rewritten. It holds no more glyphs than one
+    /// page may have, because a file can have any number of large pages.
     text_cache: Mutex<HashMap<usize, Arc<ExtractedPageText>>>,
 }
 
@@ -166,7 +171,7 @@ impl PdfDocument {
     /// user- or owner-supplied password, use
     /// [`PdfDocument::open_with_password`].
     pub fn open(bytes: &[u8]) -> PdfResult<Self> {
-        Ok(Self::with_parsed(parse_pdf(bytes)?))
+        Self::open_with_password(bytes, b"")
     }
 
     /// Opens an encrypted PDF from raw bytes using the supplied password.
@@ -175,7 +180,8 @@ impl PdfDocument {
     /// [`pdf_objects::PdfError::InvalidPassword`]. For unencrypted
     /// documents the password is ignored.
     pub fn open_with_password(bytes: &[u8], password: &[u8]) -> PdfResult<Self> {
-        Ok(Self::with_parsed(parse_pdf_with_password(bytes, password)?))
+        let credential = PdfCredential::Password(password);
+        Self::open_with_limits(bytes, credential, ResourceLimits::default())
     }
 
     /// Opens an Adobe.PubSec-encrypted PDF using the recipient's X.509
@@ -193,18 +199,46 @@ impl PdfDocument {
         cert_der: &[u8],
         private_key_der: &[u8],
     ) -> PdfResult<Self> {
-        Ok(Self::with_parsed(parse_pdf_with_certificate(
-            bytes,
+        let credential = PdfCredential::Certificate {
             cert_der,
             private_key_der,
-        )?))
+        };
+        Self::open_with_limits(bytes, credential, ResourceLimits::default())
     }
 
-    fn with_parsed(parsed: ParsedDocument) -> Self {
-        Self {
+    /// Opens a PDF under limits of the caller's choice instead of the
+    /// defaults, which every later call on the document keeps to as well.
+    ///
+    /// A document that passes one is refused with
+    /// [`PdfError::LimitExceeded`], which names the limit. Raise the ones a
+    /// known document needs; lower them where less memory is there than the
+    /// defaults count on, which is one gigabyte natively and half of that in
+    /// WebAssembly. An unencrypted document takes any credential.
+    pub fn open_with_limits(
+        bytes: &[u8],
+        credential: PdfCredential<'_>,
+        limits: ResourceLimits,
+    ) -> PdfResult<Self> {
+        let parsed = within(&limits, || parse_pdf_with_credential(bytes, credential))?;
+        Ok(Self {
+            held: parsed.memory(),
             parsed,
+            limits,
             text_cache: Mutex::new(HashMap::new()),
-        }
+        })
+    }
+
+    /// Runs one call under the limits, with the document in memory.
+    fn within_limits<T>(&self, work: impl FnOnce() -> PdfResult<T>) -> PdfResult<T> {
+        within(&self.limits, || {
+            limits::charge(Limit::Memory, self.held)?;
+            work()
+        })
+    }
+
+    /// The limits the document was opened with.
+    pub fn limits(&self) -> &ResourceLimits {
+        &self.limits
     }
 
     /// Returns the number of pages in the parsed document.
@@ -310,7 +344,7 @@ impl PdfDocument {
     /// rewrite renumbers every object and moves every offset, so no
     /// signature in the document survives a round trip.
     pub fn signatures(&self) -> PdfResult<DocumentSignatures> {
-        let scan = scan_signatures(&self.parsed.file, &self.parsed.pages)?;
+        let scan = self.within_limits(|| scan_signatures(&self.parsed.file, &self.parsed.pages))?;
         Ok(DocumentSignatures {
             signed_count: scan.signed_count(),
             unsigned_field_count: scan.unsigned_field_count(),
@@ -356,7 +390,7 @@ impl PdfDocument {
         options: &SearchOptions,
     ) -> PdfResult<Vec<TextMatch>> {
         let extracted = self.cached_page_text(page_index)?;
-        Ok(search_page_text_with_options(&extracted, query, options))
+        self.within_limits(|| Ok(search_page_text_with_options(&extracted, query, options)))
     }
 
     /// Searches page text with a regular expression and returns
@@ -407,18 +441,23 @@ impl PdfDocument {
         options: &SearchOptions,
     ) -> PdfResult<Vec<TextMatch>> {
         let extracted = self.cached_page_text(page_index)?;
-        search_page_regex(&extracted, pattern, options)
+        self.within_limits(|| search_page_regex(&extracted, pattern, options))
     }
 
     /// Applies a redaction plan to the opened document.
     ///
     /// It succeeds as a whole or changes nothing: after an error the
     /// document is what it was before the call, and can be saved, read or
-    /// redacted with another plan. The work is done on a copy, so the
-    /// document is in memory twice for as long as this runs.
+    /// redacted with another plan. The work is done on a copy that shares
+    /// with the document whatever the apply does not change.
     pub fn apply_redactions(&mut self, plan: pdf_targets::RedactionPlan) -> PdfResult<ApplyReport> {
         let normalized = self.normalize_plan(plan)?;
-        let report = apply_redactions(&mut self.parsed.file, &mut self.parsed.pages, &normalized)?;
+        let ParsedDocument { file, pages, .. } = &mut self.parsed;
+        let report = within(&self.limits, || {
+            limits::charge(Limit::Memory, self.held)?;
+            apply_redactions(file, pages, &normalized)
+        })?;
+        self.held = self.parsed.memory();
         // Content streams have been rewritten, so any cached extraction
         // from before the plan applied is stale.
         if let Ok(mut cache) = self.text_cache.lock() {
@@ -434,8 +473,14 @@ impl PdfDocument {
             }
         }
         let page = self.get_page(page_index)?;
-        let extracted = Arc::new(analyze_page_text(&self.parsed.file, page_index, page)?);
+        let extracted =
+            self.within_limits(|| analyze_page_text(&self.parsed.file, page_index, page))?;
+        let extracted = Arc::new(extracted);
         if let Ok(mut cache) = self.text_cache.lock() {
+            let held: usize = cache.values().map(|page| page.glyphs.len()).sum();
+            if (held + extracted.glyphs.len()) as u64 > self.limits.glyphs {
+                cache.clear();
+            }
             cache.insert(page_index, extracted.clone());
         }
         Ok(extracted)
@@ -462,7 +507,7 @@ impl PdfDocument {
     /// does refuse, because it has a plan to opt into and a report to
     /// speak through.
     pub fn save(&self) -> PdfResult<Vec<u8>> {
-        save_document(&self.parsed.file)
+        self.within_limits(|| save_document(&self.parsed.file))
     }
 
     fn normalize_plan(
@@ -487,8 +532,8 @@ impl PdfDocument {
 }
 
 pub use pdf_graphics::{Point, Quad, Rect};
-pub use pdf_objects::PdfError;
 pub use pdf_objects::signatures::SignatureKind;
+pub use pdf_objects::{PdfCredential, PdfError, ResourceLimits, limits};
 pub use pdf_redact::{ApplyReport, OverlayLabelClip, RemovedSignature, TargetReport};
 pub use pdf_targets::{
     FillColor, RedactionMode, RedactionPlan, RedactionTarget, UnsupportedImageFallback,

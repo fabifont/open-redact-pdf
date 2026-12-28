@@ -10,6 +10,7 @@ use super::removed_text::RemovedText;
 use super::{REPLACEMENT_TEXT, detach};
 use crate::needles::Needles;
 use pdf_content::Operation;
+use pdf_objects::limits::spend;
 use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfValue};
 
 /// What the apply changed in the marked content of one stream.
@@ -192,15 +193,17 @@ pub(super) fn drop_unused_lists(
 ) -> PdfDictionary {
     let mut kept = named_lists(file, resources);
     let mut dropped = PdfDictionary::new();
+    let mut used = BTreeSet::new();
+    for operation in operations {
+        if matches!(operation.operator.as_str(), "BDC" | "DP") {
+            used.extend(operation.operands.get(1).and_then(PdfValue::as_name));
+        }
+    }
     for (name, value) in &kept {
         let speaks = file
             .resolve_dict(value)
             .is_ok_and(|list| REPLACEMENT_TEXT.iter().any(|key| list.contains_key(*key)));
-        let is_used = |operation: &Operation| {
-            matches!(operation.operator.as_str(), "BDC" | "DP")
-                && operation.operands.get(1).and_then(PdfValue::as_name) == Some(name)
-        };
-        if speaks && !operations.iter().any(is_used) {
+        if speaks && !used.contains(name.as_str()) {
             dropped.insert(name.clone(), value.clone());
         }
     }
@@ -437,6 +440,10 @@ pub(super) fn is_same_draw(
     let Some(PdfValue::Reference(object_ref)) = xobjects.and_then(|names| names.get(new)) else {
         return old == new;
     };
+    // One for each placement of a Form that lost something.
+    if !spend(forms.len() / 8) {
+        return false;
+    }
     match forms.iter().find(|(copy, _)| copy == object_ref) {
         Some((_, changed)) => !changed,
         None => old == new && object_ref.object_number <= last_object_before,

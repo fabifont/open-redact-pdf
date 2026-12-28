@@ -1118,7 +1118,7 @@ fn hostile_sizes_are_refused_in_bounded_memory() {
         (
             "CID ranges",
             composite(&"0 65535 500 ".repeat(1_000)),
-            "more than 1048576 widths",
+            "(fontEntries)",
         ),
     ] {
         let limit = 8_000_000 + 40 * original.len();
@@ -1208,7 +1208,7 @@ fn small_dictionaries_are_paid_for_by_their_size() {
         (
             "object",
             assemble_packed("4 0 R", resources, &[text, (7, member)]),
-            "holds too many values",
+            "(memory)",
         ),
         (
             "content",
@@ -1220,7 +1220,7 @@ fn small_dictionaries_are_paid_for_by_their_size() {
                     packed("/Filter /FlateDecode", format!("[{many}]").as_bytes()),
                 )],
             ),
-            "holds too many operands",
+            "(memory)",
         ),
     ] {
         let error = open_and_save(&original, usize::MAX)
@@ -1257,7 +1257,7 @@ fn what_an_operator_makes_the_engine_keep_is_limited() {
         "A".repeat(1_700_000)
     ));
     let error = open_and_save(&shown, usize::MAX).expect_err("too much text");
-    assert!(error.contains("too many operands"), "{error}");
+    assert!(error.contains("(glyphs)"), "{error}");
 }
 
 /// `/Contents` names a stream of four megabytes of spaces a thousand times,

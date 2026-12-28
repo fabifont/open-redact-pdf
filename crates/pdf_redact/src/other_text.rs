@@ -7,7 +7,7 @@ mod paint_source;
 mod removed_text;
 mod structure;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::content::serialize_operations;
 use crate::needles::{Needles, REPLACEMENT_TEXT};
@@ -19,12 +19,13 @@ use crate::removed::{PageRemovals, RemovedContent};
 use marks::{ChangedStream, clean_stream, is_same_draw};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::Rect;
+use pdf_objects::limits::{Limit, charge, dictionary_cost, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfStream, PdfValue,
     decode_stream, document::get_stream, flate_encode,
 };
 use pdf_targets::NormalizedPageTarget;
-use pdf_text::analyze_page_text;
+use pdf_text::{Glyph, analyze_page_text};
 use removed_text::RemovedText;
 use structure::{ChangedForm, clean_structure};
 
@@ -162,6 +163,7 @@ pub(crate) fn clean_page(
         annotations: Some(annotations),
         detached,
         needles: removals.needles.clone(),
+        text: removed_text,
     };
     if removals.changes.set(changes).is_err() {
         unreachable!("a page is cleaned once");
@@ -259,6 +261,7 @@ impl StrippedLayers {
             annotations: None,
             detached: Vec::new(),
             needles: Needles::default(),
+            text: RemovedText::default(),
         };
         self.pages.push(page_changes);
         let left = parse_page_contents(file, page)?.operations;
@@ -307,7 +310,11 @@ fn clean_forms(
         let (_, before) = parse(form.original_ref)?;
         let (mut dict, mut after) = parse(form.copy_ref)?;
         let own = dict.get("Resources").map(|value| file.resolve_dict(value));
-        let mut resources = own.transpose()?.unwrap_or(&page.resources).clone();
+        let resources = own.transpose()?.unwrap_or(&page.resources);
+        // Two copies for each placement, and a look through those before it.
+        let copied = dictionary_cost(resources) / 2 + (copies.len() + forms.len()) / 8;
+        charge(Limit::Steps, copied)?;
+        let mut resources = resources.clone();
         let draws = resources.clone();
         let (stream, edited) = clean_stream(
             file,
@@ -406,6 +413,7 @@ fn write_stream(
         }
         Err(_) => serialized,
     };
+    let data = data.into();
     file.insert_object(stream_ref, PdfObject::Stream(PdfStream { dict, data }));
 }
 
@@ -444,7 +452,7 @@ fn clean_annotations(
 
     let page_transform = page.page_box.normalized_transform();
     let in_forms = removals.forms.iter().flat_map(|form| &form.stream.glyphs);
-    let removed_glyphs: Vec<_> = removals.page.glyphs.iter().chain(in_forms).collect();
+    let removed_glyphs = GlyphMap::new(removals.page.glyphs.iter().chain(in_forms));
     for annotation_ref in live.clone() {
         let Some(annotation) = dict_at(file, DictLocation::Object(annotation_ref)) else {
             continue;
@@ -464,9 +472,7 @@ fn clean_annotations(
         let orphan = points_at_removed("IRT");
         // One without a readable /Rect could be anywhere.
         let area = rect(file, annotation).map(|area| page_transform.transform_rect(area));
-        let covered = removed_glyphs
-            .iter()
-            .any(|glyph| area.is_none_or(|area| glyph.selection.intersects_rect(&area)))
+        let covered = removed_glyphs.any_in(area)
             || (removals.needles.are_in_comment(file, annotation)
                 && area.is_some_and(|area| {
                     let mut targets = targets.iter();
@@ -482,6 +488,73 @@ fn clean_annotations(
         }
     }
     Ok(live)
+}
+
+/// Glyphs by the squares of the page they are in, so that one of thousands of
+/// annotations is compared with those near it and not with all that a page
+/// lost.
+struct GlyphMap<'a> {
+    squares: BTreeMap<(i32, i32), Vec<&'a Glyph>>,
+    /// Those in too many squares.
+    large: Vec<&'a Glyph>,
+    all: Vec<&'a Glyph>,
+}
+
+impl<'a> GlyphMap<'a> {
+    /// The side of a square, in points.
+    const SIDE: f64 = 16.0;
+    const MOST_SQUARES: i64 = 64;
+
+    fn new(glyphs: impl Iterator<Item = &'a Glyph>) -> Self {
+        let mut map = Self {
+            squares: BTreeMap::new(),
+            large: Vec::new(),
+            all: glyphs.collect(),
+        };
+        for glyph in &map.all {
+            match Self::squares_of(&glyph.selection.bounding_rect()) {
+                Some(squares) => {
+                    for square in squares {
+                        map.squares.entry(square).or_default().push(glyph);
+                    }
+                }
+                None => map.large.push(glyph),
+            }
+        }
+        map
+    }
+
+    /// The squares `area` touches, or `None` when they are too many to look
+    /// at one by one.
+    fn squares_of(area: &Rect) -> Option<impl Iterator<Item = (i32, i32)> + use<>> {
+        // `as` stops at the ends of the range, which then is too long.
+        let square = |at: f64| (at / Self::SIDE).floor() as i32;
+        let (left, right) = (square(area.x), square(area.max_x()));
+        let (lower, upper) = (square(area.y), square(area.max_y()));
+        let count = |from: i32, to: i32| i64::from(to) - i64::from(from) + 1;
+        let is_small = area.x.is_finite()
+            && area.y.is_finite()
+            && count(left, right).saturating_mul(count(lower, upper)) <= Self::MOST_SQUARES;
+        is_small.then(|| (left..=right).flat_map(move |x| (lower..=upper).map(move |y| (x, y))))
+    }
+
+    /// Whether one of them is in `area`, or anywhere when that is `None`.
+    fn any_in(&self, area: Option<Rect>) -> bool {
+        let Some(area) = area else {
+            return !self.all.is_empty();
+        };
+        let meets = |glyph: &&Glyph| !spend(1) || glyph.selection.intersects_rect(&area);
+        match Self::squares_of(&area.normalize()) {
+            Some(mut squares) => {
+                self.large.iter().any(meets)
+                    || squares.any(|square| {
+                        let near = self.squares.get(&square);
+                        near.is_some_and(|near| near.iter().any(meets))
+                    })
+            }
+            None => self.all.iter().any(meets),
+        }
+    }
 }
 
 fn rect(file: &PdfFile, annotation: &PdfDictionary) -> Option<Rect> {
@@ -516,9 +589,9 @@ pub(crate) fn clean_navigation(
     removed: &RemovedContent,
     warnings: &mut Vec<String>,
 ) -> PdfResult<()> {
-    let text = RemovedText::of(removed.values());
     let changes = removed.values().filter_map(|page| page.changes.get());
     let changes: Vec<&PageChanges> = changes.collect();
+    let text = RemovedText::all(changes.iter().map(|page| &page.text));
     let mut detached = Vec::new();
     clean_structure(file, &changes, &text, &mut detached, warnings);
     if strip_navigation {
@@ -637,18 +710,16 @@ fn each_dictionary(file: &mut PdfFile, visit: &mut dyn FnMut(&mut PdfDictionary)
             _ => {}
         }
     }
-    for object in file.objects.values_mut() {
-        match object {
-            PdfObject::Value(value) => walk(value, visit),
-            PdfObject::Stream(stream) => {
-                visit(&mut stream.dict);
-                stream
-                    .dict
-                    .values_mut()
-                    .for_each(|entry| walk(entry, visit));
-            }
+    file.objects.change_each(|_, object| match object {
+        PdfObject::Value(value) => walk(value, visit),
+        PdfObject::Stream(stream) => {
+            visit(&mut stream.dict);
+            stream
+                .dict
+                .values_mut()
+                .for_each(|entry| walk(entry, visit));
         }
-    }
+    });
 }
 
 /// Deletes what only the `detached` values led to. An object the document

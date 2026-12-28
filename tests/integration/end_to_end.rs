@@ -3954,7 +3954,7 @@ fn decode_jpeg_image(saved: &[u8]) -> (u32, u32, Vec<u8>) {
         .get("Height")
         .and_then(|v| v.as_integer())
         .unwrap_or(0) as u32;
-    let mut decoder = Decoder::new(stream.data.as_slice());
+    let mut decoder = Decoder::new(&stream.data[..]);
     let pixels = decoder.decode().expect("JPEG decode");
     (width, height, pixels)
 }

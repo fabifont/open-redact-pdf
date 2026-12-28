@@ -250,7 +250,7 @@ pub fn assert_absent_from_bytes(saved: &[u8], word: &str) {
                 }
                 // An image codec the engine does not decode is searched as
                 // it is stored.
-                let data = decode_stream(stream).unwrap_or_else(|_| stream.data.clone());
+                let data = decode_stream(stream).unwrap_or_else(|_| stream.data.to_vec());
                 assert!(
                     !holds(&data),
                     "{word:?} is in the stream of object {number}"

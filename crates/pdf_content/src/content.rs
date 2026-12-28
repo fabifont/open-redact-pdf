@@ -1,13 +1,16 @@
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 use pdf_graphics::{Matrix, Point, Rect};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfError, PdfFile, PdfResult, PdfString, PdfValue, decode_name,
+    decode_stream,
     document::get_stream,
-    parser::{ELEMENT_COST, MAX_CONTENT_COST, MAX_NESTING_DEPTH, entry_cost, value_cost},
-    stream::{MAX_DECOMPRESSED_SIZE, decode_stream_counted},
+    limits::{
+        ELEMENT_COST, Limit, charge, charge_decoded, charge_values, entry_cost, grow, memory_of,
+        part_of_page, unhex, value_cost,
+    },
+    parser::MAX_NESTING_DEPTH,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,15 +20,22 @@ pub struct Operation {
     pub operands: Vec<PdfValue>,
 }
 
+/// The memory the operations take, as parsing them pays for it.
+pub fn operations_memory(operations: &[Operation]) -> usize {
+    let operands = |operation: &Operation| {
+        let held = operation.operands.iter().map(memory_of).sum::<usize>();
+        held + 4 * size_of::<PdfValue>()
+    };
+    operations.iter().map(operands).sum()
+}
+
 #[derive(Debug, Clone)]
 pub struct ContentStream {
-    pub decoded: Vec<u8>,
     pub operations: Vec<Operation>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ParsedPageContent {
-    pub bytes: Vec<u8>,
     pub operations: Vec<Operation>,
 }
 
@@ -118,41 +128,40 @@ impl Default for GraphicsState {
 }
 
 pub fn parse_page_contents(file: &PdfFile, page: &PageInfo) -> PdfResult<ParsedPageContent> {
-    let limit = MAX_DECOMPRESSED_SIZE as usize;
-    let too_large =
-        || PdfError::Unsupported("page content decodes to more than 256 MiB".to_string());
+    part_of_page(|| {
+        let operations = parse_operations(&page_bytes(file, page)?)?;
+        Ok(ParsedPageContent { operations })
+    })
+}
+
+/// The content streams of a page as one.
+fn page_bytes(file: &PdfFile, page: &PageInfo) -> PdfResult<Vec<u8>> {
+    if let [content_ref] = page.content_refs[..] {
+        let mut bytes = decode_stream(get_stream(file, content_ref)?)?;
+        if bytes.last() != Some(&b'\n') {
+            bytes.push(b'\n');
+        }
+        return Ok(bytes);
+    }
     let mut bytes = Vec::new();
     // `/Contents` may name one stream as often as it likes. It is decoded the
     // first time, and `decoded` says where in `bytes` the result is.
     let mut decoded: BTreeMap<ObjectRef, Range<usize>> = BTreeMap::new();
-    let left = Cell::new(limit);
     for content_ref in &page.content_refs {
         let start = bytes.len();
         if let Some(range) = decoded.get(content_ref) {
-            if bytes.len() + range.len() > limit {
-                return Err(too_large());
-            }
+            charge_decoded(Limit::DecodedBytes, range.len())?;
             bytes.extend_from_within(range.clone());
         } else {
-            let part = decode_stream_counted(get_stream(file, *content_ref)?, |length| {
-                left.set(left.get().checked_sub(length).ok_or_else(too_large)?);
-                Ok(())
-            })?;
+            let part = decode_stream(get_stream(file, *content_ref)?)?;
             bytes.extend_from_slice(&part);
             decoded.insert(*content_ref, start..bytes.len());
         }
         if bytes[start..].last() != Some(&b'\n') {
             bytes.push(b'\n');
         }
-        if bytes.len() > limit {
-            return Err(too_large());
-        }
     }
-    let stream = parse_content_stream(&bytes)?;
-    Ok(ParsedPageContent {
-        bytes,
-        operations: stream.operations,
-    })
+    Ok(bytes)
 }
 
 /// How many graphics states a content stream may have saved at once. Everything
@@ -160,13 +169,19 @@ pub fn parse_page_contents(file: &PdfFile, page: &PageInfo) -> PdfResult<ParsedP
 /// of its `q`.
 const MAX_SAVED_STATES: usize = 1 << 16;
 
-/// What each byte of a string costs on top, in the units of
-/// [`MAX_CONTENT_COST`]. A string is there to be shown, and the glyph of a
-/// one-byte code takes some 300 bytes, in a list that doubles as it grows.
-/// This is a page with a million and a half characters.
-const STRING_BYTE_COST: usize = 20;
+/// What a walker keeps for a `q`, in sizes of a value. A Form has a stack of
+/// its own on top of those of its callers.
+const SAVED_STATE_COST: usize = 10;
 
 pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
+    part_of_page(|| {
+        Ok(ContentStream {
+            operations: parse_operations(bytes)?,
+        })
+    })
+}
+
+fn parse_operations(bytes: &[u8]) -> PdfResult<Vec<Operation>> {
     let mut parser = ContentParser::new(bytes);
     let mut operations = Vec::new();
     let mut operands = Vec::new();
@@ -177,6 +192,7 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
             break;
         }
         if let Some(value) = parser.try_parse_operand()? {
+            grow(&mut operands);
             operands.push(value);
             continue;
         }
@@ -188,11 +204,21 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
         let operator = parser.parse_operator()?;
         // The operation in its list, the name of the operator and the buffer
         // of the operands.
-        parser.pay(3 + usize::from(!operands.is_empty()))?;
+        pay(3 + usize::from(!operands.is_empty()))?;
+        charge(Limit::Operators, 1)?;
+        charge(Limit::Steps, 1)?;
+        match operator.as_str() {
+            "m" | "l" | "c" | "v" | "y" | "h" => charge(Limit::PathSegments, 1)?,
+            "re" => charge(Limit::PathSegments, 4)?,
+            _ => {}
+        }
         // A buffer that has grown has room for at least four operands.
         operands.shrink_to_fit();
         match operator.as_str() {
-            "q" => saved_states += 1,
+            "q" => {
+                pay(SAVED_STATE_COST)?;
+                saved_states += 1;
+            }
             "Q" => saved_states = saved_states.saturating_sub(1),
             _ => {}
         }
@@ -217,6 +243,7 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
             });
             continue;
         }
+        grow(&mut operations);
         if let Some(count) = operand_count(&operator) {
             let surplus = operands.len().saturating_sub(count);
             operands.drain(..surplus);
@@ -231,10 +258,7 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
             "content stream ended with dangling operands".to_string(),
         ));
     }
-    Ok(ContentStream {
-        decoded: bytes.to_vec(),
-        operations,
-    })
+    Ok(operations)
 }
 
 /// How many operands an operator takes (ISO 32000-1 annex A), or `None` when
@@ -260,8 +284,6 @@ struct ContentParser<'a> {
     position: usize,
     /// How many arrays and dictionaries are open.
     depth: usize,
-    /// What the operands and operators to come may cost.
-    cost_left: usize,
 }
 
 impl<'a> ContentParser<'a> {
@@ -270,7 +292,6 @@ impl<'a> ContentParser<'a> {
             bytes,
             position: 0,
             depth: 0,
-            cost_left: MAX_CONTENT_COST,
         }
     }
 
@@ -313,21 +334,11 @@ impl<'a> ContentParser<'a> {
         value
     }
 
-    fn pay(&mut self, cost: usize) -> PdfResult<()> {
-        self.cost_left = self.cost_left.checked_sub(cost).ok_or_else(|| {
-            PdfError::Unsupported("page content holds too many operands and operators".to_string())
-        })?;
-        Ok(())
-    }
-
     fn try_parse_operand(&mut self) -> PdfResult<Option<PdfValue>> {
         self.skip_ws_and_comments();
         let value = self.parse_operand()?;
         if let Some(value) = &value {
-            self.pay(value_cost(value))?;
-            if let PdfValue::String(string) = value {
-                self.pay(string.0.len().saturating_mul(STRING_BYTE_COST))?;
-            }
+            pay(value_cost(value))?;
         }
         Ok(value)
     }
@@ -470,23 +481,10 @@ impl<'a> ContentParser<'a> {
             }
             self.position += 1;
         }
-        let raw = String::from_utf8_lossy(&self.bytes[start..self.position]);
+        let digits = &self.bytes[start..self.position];
         self.position += 1;
-        // Read off the text as it is: a list of its digits would take four
-        // times the memory of a string that may be 256 MiB long.
-        let mut digits = raw
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .map(|character| {
-                character
-                    .to_digit(16)
-                    .ok_or_else(|| PdfError::Parse("invalid hex string".to_string()))
-            });
-        let mut bytes = Vec::new();
-        while let Some(high) = digits.next() {
-            let low = digits.next().unwrap_or(Ok(0))?;
-            bytes.push((high? << 4 | low) as u8);
-        }
+        let bytes =
+            unhex(digits).ok_or_else(|| PdfError::Parse("invalid hex string".to_string()))?;
         Ok(PdfValue::String(PdfString(bytes)))
     }
 
@@ -501,7 +499,8 @@ impl<'a> ContentParser<'a> {
                     break;
                 }
                 Some(_) => {
-                    self.pay(ELEMENT_COST)?;
+                    pay(ELEMENT_COST)?;
+                    grow(&mut values);
                     values.push(
                         self.try_parse_operand()?.ok_or_else(|| {
                             PdfError::Parse("unsupported array value".to_string())
@@ -560,11 +559,12 @@ impl<'a> ContentParser<'a> {
                     "unterminated dictionary in content stream".to_string(),
                 ));
             }
-            self.pay(entry_cost(dictionary.len()))?;
+            pay(entry_cost(dictionary.len()))?;
             let key = match self.parse_name()? {
                 PdfValue::Name(name) => name,
                 _ => unreachable!(),
             };
+            pay(key.len() / size_of::<PdfValue>())?;
             let value = self.try_parse_operand()?.ok_or_else(|| {
                 PdfError::Parse("unsupported dictionary value in content stream".to_string())
             })?;
@@ -640,6 +640,11 @@ impl<'a> ContentParser<'a> {
             .map(|slice| slice == keyword.as_bytes())
             .unwrap_or(false)
     }
+}
+
+/// Pays for operators and operands, in sizes of a value.
+fn pay(values: usize) -> PdfResult<()> {
+    charge_values(values)
 }
 
 fn is_whitespace(byte: u8) -> bool {

@@ -697,12 +697,11 @@ fn resolved_integer(file: &PdfFile, value: Option<&PdfValue>) -> PdfResult<Optio
 mod tests {
     use super::*;
     use pdf_objects::{ObjectRef, PdfObject, PdfStream, XrefForm};
-    use std::collections::BTreeMap;
 
     fn empty_file() -> PdfFile {
         PdfFile {
             version: "1.7".to_string(),
-            objects: BTreeMap::new(),
+            objects: Default::default(),
             trailer: PdfDictionary::default(),
             max_object_number: 0,
             xref_form: XrefForm::Classic,
@@ -778,7 +777,7 @@ mod tests {
             profile_ref,
             PdfObject::Stream(PdfStream {
                 dict: profile_dict,
-                data: Vec::new(),
+                data: Vec::new().into(),
             }),
         );
         file.max_object_number = 5;
@@ -1409,7 +1408,7 @@ mod tests {
             profile_ref,
             PdfObject::Stream(PdfStream {
                 dict: profile_dict,
-                data: Vec::new(),
+                data: Vec::new().into(),
             }),
         );
         file.max_object_number = 5;

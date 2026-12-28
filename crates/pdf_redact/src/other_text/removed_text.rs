@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::removed::PageRemovals;
 use pdf_graphics::Point;
+use pdf_objects::limits::spend;
 use pdf_objects::{ObjectRef, PdfFile, PdfObject, PdfString, PdfValue};
 use pdf_text::Glyph;
 
@@ -32,6 +33,15 @@ impl RemovedText {
             }
         }
         text
+    }
+
+    pub(super) fn all<'a>(texts: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut all = Self::default();
+        for text in texts {
+            all.words.extend(text.words.iter().cloned());
+            all.lines.extend(text.lines.iter().cloned());
+        }
+        all
     }
 
     pub(super) fn add<'a>(&mut self, glyphs: impl IntoIterator<Item = &'a Glyph>) {
@@ -77,6 +87,11 @@ impl RemovedText {
 
     /// Whether `text` repeats a removed word or line.
     pub(super) fn is_quoted_by(&self, text: &str) -> bool {
+        // Each piece is looked for in the whole text.
+        let pieces = self.words.len() + self.lines.len();
+        if !spend(pieces.saturating_mul(1 + text.len() / 64) / 8) {
+            return false;
+        }
         let mut folded = String::new();
         text.chars().for_each(|c| fold(c, &mut folded));
         let compact: String = folded.chars().filter(|c| c.is_alphanumeric()).collect();

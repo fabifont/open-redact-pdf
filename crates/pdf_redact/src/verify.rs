@@ -37,6 +37,7 @@ use crate::removed::{PageRemovals, RemovedContent};
 use crate::text_ops::GlyphRemovalMap;
 use paint::{Drawn, is_masked, is_reached, path_meets, smaller, targets_near};
 use pdf_graphics::{Matrix, Point, Quad, Rect};
+use pdf_objects::limits::{Limit, charge, page_scope};
 use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
 use pdf_targets::{
     NormalizedPageTarget, NormalizedRedactionPlan, RedactionMode, targets_select_glyph,
@@ -96,6 +97,8 @@ pub(crate) fn verify_output(
             removed: removed.get(&index).unwrap_or(&nothing),
             hidden: &hidden,
         };
+        // What is known of the page before is held while it is read again.
+        let _scope = page_scope();
         let view = PageView::new(before.file, old)?;
         let expected = match check.expected(&view) {
             // Nothing says that a page without a target can be read.
@@ -108,6 +111,7 @@ pub(crate) fn verify_output(
             }
             expected => expected?,
         };
+        charge(Limit::Memory, expected.memory())?;
         let words = expected.needles.by_word();
         if check.compare(after.file, new, &expected, &words)? {
             report.warnings.push(residue::description_warning(index));
@@ -357,6 +361,13 @@ struct Expected {
     /// The images under targets, as the document had them.
     images: BTreeSet<ObjectRef>,
     needles: Needles,
+}
+
+impl Expected {
+    /// In bytes, with room for the lists of removed and remaining text.
+    fn memory(&self) -> usize {
+        self.codes.len() * (size_of::<Seen>() + 16) + self.drawn.len() * size_of::<Drawn>()
+    }
 }
 
 struct PageCheck<'a> {

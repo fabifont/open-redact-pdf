@@ -10,6 +10,16 @@ pub enum PdfError {
     MissingObject(String),
     UnsupportedOption(String),
     InvalidPassword,
+    /// The file asks for more than [`crate::ResourceLimits`] allows. The
+    /// limits can be raised for a document that is really that large; the
+    /// defaults keep a browser tab alive.
+    LimitExceeded {
+        /// The field of the limits, as JSON spells it: `glyphs`.
+        limit: &'static str,
+        /// What it counts: `glyphs on a page`.
+        noun: &'static str,
+        allowed: u64,
+    },
     /// The engine checked what an apply made and found it wrong. The
     /// document is unchanged.
     ///
@@ -42,6 +52,14 @@ impl Display for PdfError {
             PdfError::InvalidPageIndex(index) => write!(f, "invalid page index: {index}"),
             PdfError::MissingObject(message) => write!(f, "missing object: {message}"),
             PdfError::UnsupportedOption(message) => write!(f, "unsupported option: {message}"),
+            PdfError::LimitExceeded {
+                limit,
+                noun,
+                allowed,
+            } => write!(
+                f,
+                "resource limit exceeded: more than {allowed} {noun} ({limit})"
+            ),
             PdfError::VerificationFailed {
                 check,
                 page_index,

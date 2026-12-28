@@ -298,7 +298,8 @@ fn set_flate_data(stream: &mut PdfStream, bytes: Vec<u8>) {
             stream.dict.remove("Filter");
             bytes
         }
-    };
+    }
+    .into();
 }
 
 pub(crate) fn write_page_contents_without_removal(
@@ -314,7 +315,7 @@ pub(crate) fn write_page_contents_without_removal(
     let content_ref = file.allocate_object_ref();
     let mut stream = PdfStream {
         dict: PdfDictionary::new(),
-        data: Vec::new(),
+        data: Vec::new().into(),
     };
     set_flate_data(&mut stream, bytes);
     file.insert_object(content_ref, PdfObject::Stream(stream));

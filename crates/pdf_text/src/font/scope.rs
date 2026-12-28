@@ -264,7 +264,7 @@ mod tests {
     fn the_extent_comes_from_the_descriptor() {
         let file = PdfFile {
             version: "1.7".to_string(),
-            objects: BTreeMap::new(),
+            objects: Default::default(),
             trailer: BTreeMap::new(),
             max_object_number: 0,
             xref_form: XrefForm::Classic,

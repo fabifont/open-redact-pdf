@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::{Matrix, Point, Quad, Rect};
+use pdf_objects::limits::{Limit, charge, for_page};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
     decode_stream,
@@ -229,6 +230,15 @@ impl<'a> PageView<'a> {
         wants_paint: bool,
         visit: Visit<'_>,
     ) -> PdfResult<bool> {
+        for_page(|| self.walk_page(hidden, wants_paint, visit))
+    }
+
+    fn walk_page(
+        &self,
+        hidden: &BTreeSet<ObjectRef>,
+        wants_paint: bool,
+        visit: Visit<'_>,
+    ) -> PdfResult<bool> {
         let operations = parse_page_contents(self.file, &self.page)?.operations;
         let identity = Matrix::identity();
         let state = State {
@@ -346,12 +356,14 @@ impl<'a> Walker<'a, '_> {
         let mut clips = false;
         // Whether each open mark belongs to a hidden layer.
         let mut marks: Vec<bool> = Vec::new();
+        // How many of them do.
+        let mut hidden_marks = 0usize;
         let mut index = 0;
         for operation in operations {
             let operands = operation.operands.as_slice();
             let number = |at: usize| number(operands, at);
             let name = |at: usize| operands.get(at).and_then(PdfValue::as_name);
-            let was_hidden = marks.contains(&true);
+            let was_hidden = hidden_marks > 0;
             match operation.operator.as_str() {
                 "q" => saved.push(state.clone()),
                 "Q" => match saved.pop() {
@@ -466,18 +478,17 @@ impl<'a> Walker<'a, '_> {
                             && matches!(named, Some(PdfValue::Reference(layer))
                                 if self.hidden.contains(layer));
                         marks.push(hides);
+                        hidden_marks += usize::from(hides);
                     }
                     let list = named.or(list).map(|list| self.file.resolve(list));
                     if let Some(Ok(PdfValue::Dictionary(list))) = list {
                         (self.visit)(Event::List(list))?;
                     }
                 }
-                "EMC" => {
-                    marks.pop();
-                }
+                "EMC" => hidden_marks -= usize::from(marks.pop() == Some(true)),
                 _ => {}
             }
-            index += usize::from(!was_hidden && !marks.contains(&true));
+            index += usize::from(!was_hidden && hidden_marks == 0);
         }
         Ok(())
     }
@@ -605,6 +616,7 @@ impl<'a> Walker<'a, '_> {
         if self.drawing.len() == MAX_DEPTH {
             return Err(PdfError::Unsupported("Forms are nested too deep".into()));
         }
+        charge(Limit::FormDraws, 1)?;
         let mut state = state.clone();
         state.ctm = form_matrix(file, &stream.dict)?.multiply(state.ctm);
         let operations = parse_content_stream(&decode_stream(stream)?)?.operations;

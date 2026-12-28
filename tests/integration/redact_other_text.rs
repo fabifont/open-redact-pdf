@@ -364,7 +364,7 @@ fn stripping_metadata_reaches_the_metadata_of_a_page() {
         dict: [("Type", "Metadata"), ("Subtype", "XML")]
             .map(|(key, name)| (key.to_string(), PdfValue::Name(name.into())))
             .into(),
-        data: b"<dc:title>Pay Nora</dc:title>".to_vec(),
+        data: b"<dc:title>Pay Nora</dc:title>".to_vec().into(),
     };
     parsed.file.insert_object(xmp, PdfObject::Stream(stream));
     if let Ok(PdfObject::Value(PdfValue::Dictionary(page))) = parsed.file.get_object_mut(page_ref) {
@@ -449,7 +449,10 @@ fn a_form_that_inherits_a_pattern_with_text_is_refused() {
         let page = parsed.pages[0].clone();
         let stream = |dict: PdfDictionary, data: &str| {
             let data = data.as_bytes().to_vec();
-            PdfObject::Stream(pdf_objects::PdfStream { dict, data })
+            PdfObject::Stream(pdf_objects::PdfStream {
+                dict,
+                data: data.into(),
+            })
         };
         let form_ref = parsed.file.allocate_object_ref();
         let number = PdfValue::Integer;

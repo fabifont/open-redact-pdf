@@ -804,7 +804,7 @@ mod tests {
         }
         PdfFile {
             version: "1.7".to_string(),
-            objects: map,
+            objects: map.into(),
             trailer: dictionary(vec![("Root", reference(1))]),
             max_object_number,
             xref_form: XrefForm::Classic,

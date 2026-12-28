@@ -9,6 +9,7 @@ use super::removed_text::{RemovedText, quoting_strings};
 use super::{REPLACEMENT_TEXT, detach};
 use crate::needles::Needles;
 use crate::objects::{DictLocation, catalog_ref, dict_at_mut};
+use pdf_objects::limits::spend;
 use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfValue};
 
 /// Deeper than any document nests its headings, lists and tables.
@@ -32,6 +33,8 @@ pub(crate) struct PageChanges {
     pub(super) detached: Vec<PdfValue>,
     /// The removed runs of text that the page does not show any more.
     pub(super) needles: Needles,
+    /// All that was removed, for the text about the pages.
+    pub(super) text: RemovedText,
 }
 
 impl PageChanges {
@@ -140,11 +143,11 @@ pub(super) fn clean_structure(
         _ => false,
     };
     let mut silenced = false;
-    for object in file.objects.values_mut() {
+    file.objects.change_each(|_, object| {
         if let PdfObject::Value(value) = object {
             silenced |= silence_elements(value, &goes, detached);
         }
-    }
+    });
     if silenced {
         let what = if unreadable {
             "the replacement text of every element was removed"
@@ -330,12 +333,11 @@ impl Cleaner<'_> {
                 if !self.visited.insert(object_ref) {
                     return false;
                 }
-                let Some(mut object) = file.objects.remove(&object_ref) else {
-                    return false;
-                };
-                let mut changed = false;
-                if let PdfObject::Value(value) = &mut object {
-                    changed = self.visit(file, value, page, depth + 1);
+                file.change_outside(object_ref, |file, object| {
+                    let PdfObject::Value(value) = object else {
+                        return false;
+                    };
+                    let mut changed = self.visit(file, value, page, depth + 1);
                     if self.owners.contains(&object_ref) {
                         changed = true;
                         if let PdfValue::Dictionary(element) = value {
@@ -345,9 +347,9 @@ impl Cleaner<'_> {
                     if *value == PdfValue::Null {
                         *kid = PdfValue::Null;
                     }
-                }
-                file.objects.insert(object_ref, object);
-                changed
+                    changed
+                })
+                .unwrap_or(false)
             }
             PdfValue::Dictionary(entry) => {
                 let page = match entry.get("Pg") {
@@ -431,7 +433,7 @@ impl Cleaner<'_> {
             let page = self.pages[index];
             let forms = page.forms.len();
             changed |= self.owns(index, forms, mcid);
-            if !page.page.defined.contains(&mcid) {
+            if !page.page.defined.contains(&mcid) && spend(forms) {
                 for form in 0..forms {
                     changed |= self.owns(index, form, mcid);
                 }

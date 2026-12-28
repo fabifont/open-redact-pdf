@@ -20,6 +20,7 @@ use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text
 use crate::vector::{PaintState, PaintWalk, neutralize_vector_operations};
 use pdf_content::Operation;
 use pdf_graphics::{Matrix, Rect};
+use pdf_objects::limits::{Limit, charge, dictionary_cost};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue,
@@ -170,6 +171,10 @@ fn form_bbox(file: &PdfFile, dict: &PdfDictionary) -> Option<Rect> {
 /// How deep Forms may nest. Extraction refuses a page at the same depth, so
 /// every text it finds can be redacted.
 const MAX_FORM_REDACTION_DEPTH: usize = 16;
+
+/// What rewriting a Form for one placement costs whatever is in it, in steps:
+/// it is read, written, compared with the original and read again.
+const FORM_COPY_STEPS: usize = 512;
 
 /// Gives the Forms one page draws their redacted copies.
 ///
@@ -347,7 +352,14 @@ impl FormPass<'_> {
                 )));
             }
         };
-        let own_resources = form_resources(self.file, &original.dict)?.cloned();
+        // The names in reach are copied for each placement, and compared.
+        charge(Limit::Steps, 4 * caller_xobjects.len())?;
+        let own_resources = form_resources(self.file, &original.dict)?;
+        charge(
+            Limit::Steps,
+            own_resources.map_or(0, dictionary_cost) / 4 + FORM_COPY_STEPS,
+        )?;
+        let own_resources = own_resources.cloned();
         let mut xobjects = caller_xobjects.clone();
         if let Some(own) = &own_resources {
             add_xobjects(self.file, own, &mut xobjects)?;
@@ -432,8 +444,9 @@ impl FormPass<'_> {
             Err(_) => serialized,
         };
         let copy_ref = self.file.allocate_object_ref();
-        self.file
-            .insert_object(copy_ref, PdfObject::Stream(PdfStream { dict, data }));
+        let data = data.into();
+        let stream = PdfObject::Stream(PdfStream { dict, data });
+        self.file.insert_object(copy_ref, stream);
         self.removed.push(FormRemovals {
             original_ref: form_ref,
             copy_ref,
@@ -580,7 +593,7 @@ mod tests {
     fn form_redaction_depth_limit_fails_instead_of_leaving_content_untouched() {
         let mut file = PdfFile {
             version: "1.7".to_string(),
-            objects: BTreeMap::new(),
+            objects: Default::default(),
             trailer: BTreeMap::new(),
             max_object_number: 0,
             xref_form: XrefForm::Classic,

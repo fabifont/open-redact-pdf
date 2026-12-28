@@ -12,6 +12,7 @@ use crate::font::encoding::{
     GlyphSet, SimpleEncoding, SimpleEncodingBase, decode_simple_byte, parse_simple_encoding,
 };
 use crate::font::std14::StandardFont;
+use pdf_objects::limits::{Limit, charge};
 use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
 
 /// A dictionary entry, resolved through the file when it is an indirect
@@ -97,6 +98,7 @@ pub(crate) fn load_single_font(file: &PdfFile, font_dict: &PdfDictionary) -> Pdf
     let name = resolved_entry(file, font_dict, "BaseFont")
         .and_then(PdfValue::as_name)
         .unwrap_or("");
+    charge(Limit::FontEntries, name.len() / 32)?;
     read_font(file, font_dict, name).map_err(|error| name_the_font(name, error))
 }
 
@@ -120,6 +122,8 @@ fn read_font(file: &PdfFile, font_dict: &PdfDictionary, name: &str) -> PdfResult
         // A multiple master instance is a Type1 font in everything read
         // here (9.6.2.3).
         "Type1" | "MMType1" | "TrueType" => {
+            // Its table of widths, whatever `/Widths` holds.
+            charge(Limit::FontEntries, 256)?;
             let encoding = parse_simple_encoding(file, font_dict);
             let descriptor = font_descriptor(file, font_dict);
             let (widths, unknown_width) =
@@ -247,6 +251,7 @@ pub(crate) fn decode_font_glyphs(font: &LoadedFont, bytes: &[u8]) -> PdfResult<V
             .copied()
             .enumerate()
             .map(|(byte_index, byte)| {
+                pay_for_text(font.unicode_map.get(&u16::from(byte)))?;
                 let width_units = font.widths[usize::from(byte)].ok_or_else(|| {
                     let message = format!(
                         "text is shown whose advance width is not known: {}",
@@ -344,11 +349,6 @@ fn load_composite_font(
     })
 }
 
-/// How many widths the ranges and arrays of one `/W` may set. A complete `/W`
-/// sets 65,536; `0 65535 500` repeated sets as many again with every twelve
-/// bytes.
-const MAX_CID_WIDTHS: usize = 16 * 65_536;
-
 /// Reads `/W` (ISO 32000-1 9.7.4.3): `c [w1 w2 ...]` and `first last w`. Each
 /// element may be an indirect reference (7.3.10), the inner array and its
 /// elements too. An element that cannot be read is an error, never a default
@@ -369,13 +369,9 @@ fn parse_cid_widths(file: &PdfFile, value: &PdfValue) -> PdfResult<BTreeMap<u16,
     };
 
     let mut widths = BTreeMap::new();
-    let mut left = MAX_CID_WIDTHS;
+    // `0 65535 500` sets all the widths there are, and can be repeated.
     let mut set = |cid: i64, width: f64| {
-        left = left.checked_sub(1).ok_or_else(|| {
-            PdfError::Unsupported(format!(
-                "a /W array that sets more than {MAX_CID_WIDTHS} widths is not supported"
-            ))
-        })?;
+        charge(Limit::FontEntries, 1)?;
         if let Ok(cid) = u16::try_from(cid) {
             widths.insert(cid, width);
         }
@@ -425,21 +421,23 @@ fn decode_embedded_glyphs(
     let mut glyphs = Vec::new();
     let mut byte_start = 0usize;
     while byte_start < bytes.len() {
+        charge(Limit::Steps, code_map.lookup_steps())?;
         let (length, code, cid) = code_map.next_code(&bytes[byte_start..]).ok_or_else(|| {
             let message = "text is shown with a code its /Encoding CMap does not map";
             name_the_font(&font.name, PdfError::Unsupported(message.to_string()))
         })?;
-        let text = u16::try_from(code)
+        let mapped = u16::try_from(code)
             .ok()
             .filter(|_| length <= 2)
-            .and_then(|code| font.unicode_map.get(&code).cloned())
-            .unwrap_or_else(|| {
-                if u32::from(cid) == code {
-                    decode_fallback_cid(cid)
-                } else {
-                    '\u{FFFD}'.to_string()
-                }
-            });
+            .and_then(|code| font.unicode_map.get(&code));
+        pay_for_text(mapped)?;
+        let text = mapped.cloned().unwrap_or_else(|| {
+            if u32::from(cid) == code {
+                decode_fallback_cid(cid)
+            } else {
+                '\u{FFFD}'.to_string()
+            }
+        });
         glyphs.push(DecodedGlyph {
             text,
             width_units: font.widths.get(&cid).copied().unwrap_or(font.default_width),
@@ -472,6 +470,7 @@ fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<
         match font.encoding {
             CompositeEncoding::IdentityH | CompositeEncoding::Embedded(_) => {
                 let cid = u16::from_be_bytes([bytes[byte_index], bytes[byte_index + 1]]);
+                pay_for_text(font.unicode_map.get(&cid))?;
                 let text = font
                     .unicode_map
                     .get(&cid)
@@ -489,6 +488,7 @@ fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<
             }
             CompositeEncoding::Ucs2H => {
                 let code = u16::from_be_bytes([bytes[byte_index], bytes[byte_index + 1]]);
+                pay_for_text(font.unicode_map.get(&code))?;
                 // ToUnicode override (PDF 9.10.2) takes precedence when present.
                 let text = font.unicode_map.get(&code).cloned().unwrap_or_else(|| {
                     if (0xD800..=0xDFFF).contains(&code) {
@@ -511,6 +511,7 @@ fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<
             }
             CompositeEncoding::Utf16H => {
                 let code = u16::from_be_bytes([bytes[byte_index], bytes[byte_index + 1]]);
+                pay_for_text(font.unicode_map.get(&code))?;
                 if (0xD800..=0xDBFF).contains(&code) {
                     // High surrogate: must be followed by a low surrogate.
                     if byte_index + 4 > bytes.len() {
@@ -564,6 +565,15 @@ fn decode_composite_glyphs(font: &CompositeFont, bytes: &[u8]) -> PdfResult<Vec<
         }
     }
     Ok(glyphs)
+}
+
+/// Pays for the glyphs of one code before they are made: one for each
+/// character it stands for. A `/ToUnicode` can map a code to a text of any
+/// length, and each code shown repeats it.
+fn pay_for_text(mapped: Option<&String>) -> PdfResult<()> {
+    let characters = mapped.map_or(1, |text| text.chars().count().max(1));
+    charge(Limit::Glyphs, characters)?;
+    charge(Limit::Steps, characters)
 }
 
 fn decode_fallback_cid(cid: u16) -> String {
@@ -896,7 +906,7 @@ mod tests {
         };
         let file = PdfFile {
             version: "1.7".to_string(),
-            objects: BTreeMap::new(),
+            objects: Default::default(),
             trailer: BTreeMap::new(),
             max_object_number: 0,
             xref_form: XrefForm::Classic,
