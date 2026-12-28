@@ -15,7 +15,7 @@ A visible black rectangle is not a redaction unless the underlying content is re
 - Metadata and attachments can be stripped
 - Output is a single-revision PDF — no old content is accessible via a `Prev` chain
 - `FileAttachment` annotations are always removed regardless of their position
-- The output of every apply is checked before it is returned, by code that shares neither state nor geometry with the steps it checks: text that is left, its place, what lies under a target, the mark, references, originals left in the file, and copies of removed text. What is wrong fails the apply with `VerificationFailed` (see `09-redaction-pipeline.md` §9b)
+- The output of every apply is checked before it is returned, by a second walk over the page with a graphics state of its own. It shares the parser, the tokenizer, the font tables and the rule for which glyph a target takes with the steps it checks, and a fault there is not found. It looks at text that is left, its place, what lies under a target, the mark, references, originals left in the file, and copies of removed text. What is wrong fails the apply with `VerificationFailed` (see `09-redaction-pipeline.md` §9b)
 - A document carrying a digital signature that still protects bytes is refused before any mutation, so no apply silently emits a file whose signature markers survive a rewrite that destroyed what they cover
 - Under `allow_invalidating_signatures`, every structure listed in `ApplyReport.signatures_removed` is verified absent from `file.objects` before the apply returns. A signature the strip could not fully remove fails the apply naming the surviving object, rather than reporting a removal that did not happen
 

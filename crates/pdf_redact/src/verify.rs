@@ -136,6 +136,21 @@ pub(crate) fn verify_output(
             if let Some((reason, area)) = annotation::left_under(after.file, new, targets) {
                 return Err(at(area, failure(Some(index), EMPTINESS, reason)));
             }
+        } else {
+            let needles = &expected.needles;
+            let kept = annotation::kept_under(after.file, new, targets, needles);
+            if let Some(area) = kept.says_removed_text {
+                let reason = "removed text is still shown by an annotation on a target, which the \
+                              plan keeps";
+                return Err(at(area, failure(Some(index), RESIDUE, reason)));
+            }
+            if kept.count > 0 {
+                report.warnings.push(format!(
+                    "page {index}: {} annotation(s) that the plan keeps lie on a target and are \
+                     shown above the mark",
+                    kept.count
+                ));
+            }
         }
         all_needles.add(&expected.needles);
         touched.push(TouchedPage {
@@ -152,22 +167,32 @@ pub(crate) fn verify_output(
     if let Some((index, reason, area)) = left {
         return Err(at(area, failure(Some(index), RESIDUE, reason)));
     }
-    // `clean_navigation` has already said so about these two.
+    if !all_needles.is_empty() && residue::has_xfa(after.file) {
+        report.warnings.push(
+            "the XFA description of the form stays in the file and was not searched for removed \
+             text"
+                .to_string(),
+        );
+    }
+    // The report has already said so about these.
     let is_known = |kind: &str| {
-        let said = match kind {
-            "titles of the outline" => "removed text is still quoted",
-            "replacement text" => "replacement text of removed content is still",
+        let (said, what) = match kind {
+            "titles of the outline" => ("removed text is still quoted", "outline titles"),
+            "names of destinations, scripts and files" => {
+                ("removed text is still quoted", "destination names")
+            }
+            "replacement text" => ("replacement text of removed content is still", ""),
             _ => return false,
         };
         let mut warnings = report.warnings.iter();
-        warnings.any(|warning| warning.starts_with(said))
+        warnings.any(|warning| warning.starts_with(said) && warning.contains(what))
     };
-    let mut kinds = residue::anywhere(after.file, &all_needles);
+    let mut kinds = for_step(|| residue::anywhere(after.file, after.pages, &all_needles))?;
     kinds.retain(|kind| !is_known(kind));
     if !kinds.is_empty() {
         report.warnings.push(format!(
             "removed text is still said elsewhere in the document, in the {}",
-            kinds.join(" and the ")
+            kinds.join(", the ")
         ));
     }
     Ok(())

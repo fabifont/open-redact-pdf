@@ -83,6 +83,7 @@ pub(super) fn clean_structure(
         found: Vec::new(),
         visited: BTreeSet::new(),
         too_deep: false,
+        is_direct: false,
         detached,
     };
     for (index, page) in pages.iter().enumerate() {
@@ -112,14 +113,18 @@ pub(super) fn clean_structure(
         if !cleaner.visited.insert(element_ref) {
             continue;
         }
-        if let Some(PdfObject::Value(PdfValue::Dictionary(element))) =
-            file.objects.get_mut(&element_ref)
-        {
-            cleaner.silence(element);
-            if let Some(PdfValue::Reference(parent)) = element.get("P") {
-                queue.push(*parent);
+        let is_owner = cleaner.owners.contains(&element_ref);
+        let parent = file.change_outside(element_ref, |file, object| {
+            let PdfObject::Value(PdfValue::Dictionary(element)) = object else {
+                return None;
+            };
+            cleaner.silence(file, element, is_owner);
+            match element.get("P") {
+                Some(PdfValue::Reference(parent)) => Some(*parent),
+                _ => None,
             }
-        }
+        });
+        queue.extend(parent.flatten());
     }
 
     let (mut unreadable, mut unowned) = (cleaner.too_deep, false);
@@ -230,6 +235,8 @@ struct Cleaner<'a> {
     found: Vec<Vec<Found>>,
     visited: BTreeSet<ObjectRef>,
     too_deep: bool,
+    /// Changed content was met since the last element that holds any.
+    is_direct: bool,
     detached: &'a mut Vec<PdfValue>,
 }
 
@@ -318,7 +325,11 @@ impl Cleaner<'_> {
             return false;
         }
         match kid {
-            PdfValue::Integer(_) => as_mcid(kid).is_some_and(|mcid| self.page_owns(mcid, page)),
+            PdfValue::Integer(_) => {
+                let changed = as_mcid(kid).is_some_and(|mcid| self.page_owns(mcid, page));
+                self.is_direct |= changed;
+                changed
+            }
             PdfValue::Array(kids) => {
                 let mut changed = false;
                 kids.retain_mut(|kid| {
@@ -341,7 +352,7 @@ impl Cleaner<'_> {
                     if self.owners.contains(&object_ref) {
                         changed = true;
                         if let PdfValue::Dictionary(element) = value {
-                            self.silence(element);
+                            self.silence(file, element, true);
                         }
                     }
                     if *value == PdfValue::Null {
@@ -357,52 +368,71 @@ impl Cleaner<'_> {
                     _ => page,
                 };
                 if entry.contains_key("S") {
+                    let around = std::mem::take(&mut self.is_direct);
                     let changed = self.visit_kids(file, entry, page, depth + 1);
+                    let is_direct = std::mem::replace(&mut self.is_direct, around);
                     let page = page.and_then(|page| self.page_at.get(&page));
-                    let page = page.map(|index| self.pages[*index]);
-                    if changed || page.is_some_and(|page| page.needles.are_in_list(file, entry)) {
-                        self.silence(entry);
-                    }
-                    changed
-                } else if let Some(PdfValue::Reference(target)) = entry.get("Obj") {
-                    let target = *target;
-                    let places = self.forms(target, page);
-                    if let Some((index, form)) = places.first() {
-                        let copy = self.pages[*index].forms[*form].copy;
-                        entry.insert("Obj".to_string(), PdfValue::Reference(copy));
-                        let is_changed = |(index, form): &(usize, usize)| {
-                            self.pages[*index].forms[*form].stream.changed
-                        };
-                        return places.iter().any(is_changed);
-                    }
-                    let is_form = matches!(file.objects.get(&target), Some(PdfObject::Stream(_)));
-                    let left = page.and_then(|page| self.page_at.get(&page));
-                    let left = left.and_then(|index| self.pages[*index].annotations.as_ref());
-                    let gone = !is_form && left.is_some_and(|left| !left.contains(&target));
-                    if gone {
-                        *kid = PdfValue::Null;
-                    }
-                    gone
-                } else if let Some(mcid) = entry.get("MCID").and_then(as_mcid) {
-                    let Some(PdfValue::Reference(stream)) = entry.get("Stm") else {
-                        return self.page_owns(mcid, page);
-                    };
-                    let places = self.forms(*stream, page);
-                    if let Some((index, form)) = places.first() {
-                        let copy = self.pages[*index].forms[*form].copy;
-                        entry.insert("Stm".to_string(), PdfValue::Reference(copy));
-                    }
-                    let mut changed = false;
-                    for (index, form) in places {
-                        changed |= self.owns(index, form, mcid);
+                    let says = page.is_some_and(|index| {
+                        let needles = &self.pages[*index].needles;
+                        needles.are_in_list(file, entry) || needles.are_in(file, entry.get("T"))
+                    });
+                    if changed || says {
+                        self.silence(file, entry, is_direct || says);
                     }
                     changed
                 } else {
-                    false
+                    let (changed, is_gone) = self.visit_mark(file, entry, page);
+                    if is_gone {
+                        *kid = PdfValue::Null;
+                    }
+                    self.is_direct |= changed;
+                    changed
                 }
             }
             _ => false,
         }
+    }
+
+    /// Whether a reference to a mark or an object is one to changed content,
+    /// and whether the object it names is gone.
+    fn visit_mark(
+        &mut self,
+        file: &PdfFile,
+        entry: &mut PdfDictionary,
+        page: Option<ObjectRef>,
+    ) -> (bool, bool) {
+        if let Some(PdfValue::Reference(target)) = entry.get("Obj") {
+            let target = *target;
+            let places = self.forms(target, page);
+            if let Some((index, form)) = places.first() {
+                let copy = self.pages[*index].forms[*form].copy;
+                entry.insert("Obj".to_string(), PdfValue::Reference(copy));
+                let is_changed =
+                    |(index, form): &(usize, usize)| self.pages[*index].forms[*form].stream.changed;
+                return (places.iter().any(is_changed), false);
+            }
+            let is_form = matches!(file.objects.get(&target), Some(PdfObject::Stream(_)));
+            let left = page.and_then(|page| self.page_at.get(&page));
+            let left = left.and_then(|index| self.pages[*index].annotations.as_ref());
+            let is_gone = !is_form && left.is_some_and(|left| !left.contains(&target));
+            return (is_gone, is_gone);
+        }
+        let Some(mcid) = entry.get("MCID").and_then(as_mcid) else {
+            return (false, false);
+        };
+        let Some(PdfValue::Reference(stream)) = entry.get("Stm") else {
+            return (self.page_owns(mcid, page), false);
+        };
+        let places = self.forms(*stream, page);
+        if let Some((index, form)) = places.first() {
+            let copy = self.pages[*index].forms[*form].copy;
+            entry.insert("Stm".to_string(), PdfValue::Reference(copy));
+        }
+        let mut changed = false;
+        for (index, form) in places {
+            changed |= self.owns(index, form, mcid);
+        }
+        (changed, false)
     }
 
     /// The changed Forms with this original that `page` draws, or any page
@@ -454,14 +484,14 @@ impl Cleaner<'_> {
         changed
     }
 
-    /// `/T` is a title someone gave the element, often its text. It goes
-    /// only when it quotes what was removed.
-    fn silence(&mut self, element: &mut PdfDictionary) {
+    /// `/T` is a title someone gave the element, often its text. It goes when
+    /// the element itself holds changed content, and from the elements around
+    /// that one when it quotes what was removed.
+    fn silence(&mut self, file: &PdfFile, element: &mut PdfDictionary, is_owner: bool) {
         detach(element, REPLACEMENT_TEXT, self.detached);
-        if let Some(PdfValue::String(title)) = element.get("T") {
-            if self.removed_text.is_quoted_by_string(title) {
-                element.remove("T");
-            }
+        let quotes = |title: &PdfValue| self.removed_text.is_quoted_by_value(file, title);
+        if is_owner || element.get("T").is_some_and(quotes) {
+            detach(element, &["T"], self.detached);
         }
     }
 }

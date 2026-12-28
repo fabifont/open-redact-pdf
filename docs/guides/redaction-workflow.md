@@ -63,6 +63,7 @@ The `mode` field on `RedactionPlan` controls the visual and structural output:
 
 - an apply succeeds as a whole or changes nothing, and its result is checked before it is returned. `PdfError::VerificationFailed`, in the SDK `PdfVerificationError`, names the check and the page; the document is what it was. When the check is `residue` and the error has an `area`, a comment or form field there says the removed text or a part of it: add a target over it
 - the report says in `targets` what each target removed, the text included. Compare it with what your viewer shows under the box, and never log it. A target that removed nothing gets a warning
+- a name can be in the file in places that are not on a page. Comments and form fields of the page that say removed text refuse the apply; the outline, links, tooltips, scripts, metadata, other pages' comments and the like only give a warning with the kind of place. The [security model](../security-model.md#current-limitations) says what is searched and what is not. `stripMetadata`, `stripAttachments` and `stripNavigation` remove the most common ones
 - text glyphs a target touches are removed or replaced according to the selected mode; `minGlyphOverlap` spares letters of the rows above and below that a loose box only grazes, see the [target model](../reference/target-model.md#what-a-target-covers)
 - a target outside the visible page area is applied and reported in `warnings`; text that stays there on a touched page is reported too
 - paths are cut: what they paint under a target goes, what they paint beside it stays. A target over a letter drawn as an outline removes the whole letter
@@ -79,6 +80,6 @@ The `mode` field on `RedactionPlan` controls the visual and structural output:
 
 ## Save semantics
 
-The writer emits a new PDF with a full save. Rewritten content streams are FlateDecode-compressed. The output does not rely on hidden references back to the original file, and xref streams + object streams from the input are flattened into a single classic xref table with inline indirect objects.
+The writer emits a new PDF with a full save. Rewritten content streams are FlateDecode-compressed. The output does not rely on hidden references back to the original file, and all revisions of the input become one. A document that came with cross-reference streams is saved with one, and with new object streams; any other gets a classic table.
 
 Saving is what makes a digital signature unrecoverable, and it does so on its own: `open` then `save`, with no plan and no redaction, already relocates every byte a `/ByteRange` covers. `save()` / `savePdf` is permitted on a signed document rather than refused, because refusing would make the engine unable to round-trip one for inspection, but it returns bytes and no report, so nothing warns at that point. The pre-check above is the warning.

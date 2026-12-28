@@ -3,9 +3,13 @@
 //! Where it is comes from the file and not from what the step that removes
 //! annotations found out.
 
+use std::collections::BTreeSet;
+
 use super::paint::smaller;
+use crate::needles::Needles;
+use crate::other_text::glyphs_of_stream;
 use pdf_graphics::{Point, Quad, Rect};
-use pdf_objects::{PageInfo, PdfDictionary, PdfFile, PdfValue};
+use pdf_objects::{ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfValue};
 use pdf_targets::NormalizedPageTarget;
 
 /// ISO 32000-1 12.5.3: the annotation stays upright when the page is turned.
@@ -59,6 +63,74 @@ pub(super) fn left_under(
         let met = places.iter().find(|place| is_met(place));
         met.map(|place| (reason, Some(place.bounding_rect())))
     })
+}
+
+/// The annotations on targets of a plan that keeps annotations. Viewers paint
+/// them above the page, so above the mark.
+#[derive(Default)]
+pub(super) struct Kept {
+    /// Those with an appearance.
+    pub(super) count: usize,
+    /// Where the first is whose appearance says removed text.
+    pub(super) says_removed_text: Option<Option<Rect>>,
+}
+
+pub(super) fn kept_under(
+    file: &PdfFile,
+    page: &PageInfo,
+    targets: &[&NormalizedPageTarget],
+    needles: &Needles,
+) -> Kept {
+    let mut kept = Kept::default();
+    let quads = targets.iter().flat_map(|target| &target.quads);
+    let targets: Vec<Quad> = quads.map(smaller).collect();
+    for annotation in of_page(file, page) {
+        let places = places(file, page, annotation);
+        let is_met = |place: &Quad| targets.iter().any(|target| target.intersects_quad(place));
+        let is_on_one = places
+            .as_ref()
+            .is_none_or(|places| places.iter().any(is_met));
+        let appearance = annotation
+            .get("AP")
+            .filter(|_| is_on_one && !targets.is_empty());
+        let Some(appearance) = appearance else {
+            continue;
+        };
+        kept.count += 1;
+        let mut shown = BTreeSet::new();
+        // The states of a check box are a level further down.
+        let mut queue = vec![(appearance, 0)];
+        while let Some((value, depth)) = queue.pop() {
+            if let PdfValue::Reference(object_ref) = value {
+                if let Some(PdfObject::Stream(_)) = file.objects.get(object_ref) {
+                    shown.insert(*object_ref);
+                    continue;
+                }
+            }
+            if let Ok(entries) = file.resolve_dict(value) {
+                queue.extend(
+                    entries
+                        .values()
+                        .map(|entry| (entry, depth + 1))
+                        .filter(|e| e.1 < 3),
+                );
+            }
+        }
+        let says = |stream_ref: &ObjectRef| {
+            let Some(PdfObject::Stream(stream)) = file.objects.get(stream_ref) else {
+                return false;
+            };
+            let resources = stream.dict.get("Resources");
+            let resources = resources.and_then(|value| file.resolve_dict(value).ok());
+            let resources = resources.cloned().unwrap_or_default();
+            let glyphs = glyphs_of_stream(file, *stream_ref, resources);
+            glyphs.is_ok_and(|glyphs| needles.are_shown_by(&glyphs))
+        };
+        if kept.says_removed_text.is_none() && shown.iter().any(says) {
+            kept.says_removed_text = Some(places.map(|places| places[1].bounding_rect()));
+        }
+    }
+    kept
 }
 
 /// Where an annotation is on the page. One that stays upright is where the
