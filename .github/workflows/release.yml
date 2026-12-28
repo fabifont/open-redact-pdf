@@ -44,7 +44,7 @@ jobs:
       - name: Run release validation
         run: |
           cargo fmt --all --check
-          cargo test --workspace
+          cargo test --workspace --no-fail-fast
           cargo clippy --workspace --all-targets -- -D warnings
           node scripts/build-wasm.mjs
           node scripts/check-wasm-size.mjs

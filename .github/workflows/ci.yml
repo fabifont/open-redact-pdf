@@ -37,7 +37,7 @@ jobs:
       - name: Rust lint
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Rust tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: Build wasm package
         run: node scripts/build-wasm.mjs
       - name: Check wasm bundle size
