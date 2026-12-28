@@ -1,3 +1,14 @@
 [build]
 target-dir = "target"
 
+
+# The browser bundle only. Two passes of LLVM make the code shorter and the
+# download longer, because what they leave no longer repeats: one moves equal
+# instructions of two branches behind them, the other rewrites the address
+# arithmetic of loops. Together they cost 12 KB gzip. LLVM does not promise to
+# keep these names; a compiler that has dropped one stops the build.
+[target.wasm32-unknown-unknown]
+rustflags = [
+    "-Cllvm-args=--sink-common-insts=false",
+    "-Cllvm-args=--disable-lsr",
+]
