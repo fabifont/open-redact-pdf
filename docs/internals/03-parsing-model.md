@@ -321,7 +321,7 @@ The engine runs in a browser tab on files from anyone, and a panic or a failed a
 | `font_entries` | entries in the font tables of a page: widths, character maps, encodings | 2,097,152 | 8,539 | 245 |
 | `steps` | steps of work of one call | 100,000,000 | 12.7 million, a target on each of 477 pages | 7.9 |
 
-Fields "of a page" begin at zero for each walk over a page (`limits::page_scope`), and the Forms it draws count as often as they are drawn. The others hold for one call: opening, reading a page, or an apply with all its pages.
+Fields "of a page" begin at zero for each walk over a page (`limits::page_scope`), and the Forms it draws count as often as they are drawn. The others hold for one call: opening, reading a page, or an apply with all its pages. The four that count bytes are never more than half of what the platform can address, whatever a caller sets, because no buffer can be longer. In the browser that is 2 GiB.
 
 - **Passing one** is `PdfError::LimitExceeded`, which names the field. It stays passed: every later charge fails, and `within` returns that error even when a step in between took the failure for a font it cannot read and would have gone on without it.
 - **Raising one:** `PdfDocument::open_with_limits`, `openPdfWithLimits` in the browser, `--limits '{"glyphs": 2000000}'` of `orp-devtool`. `--usage` prints how much of each a document takes.

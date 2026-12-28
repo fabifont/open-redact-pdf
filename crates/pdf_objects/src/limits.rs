@@ -184,8 +184,8 @@ limits! {
     /// Entries of the tables of the fonts a page uses: widths, character maps
     /// and encodings.
     font_entries, FontEntries, "fontEntries", "entries in the font tables of a page", Page, 2 * VALUE_SIZE, 2 << 20;
-    /// Steps of work in one call, over all pages: about one for an operator
-    /// or a glyph, and one for each comparison where two lists of the file
+    /// Steps of work in one call: about one for an operator, a glyph or 32
+    /// decoded bytes, and one for each comparison where two lists of the file
     /// meet. This is what bounds the time.
     steps, Steps, "steps", "steps of work", Call, 0, 100_000_000;
 }
@@ -224,8 +224,20 @@ struct Session(Option<Meter>);
 impl Session {
     #[inline(never)]
     fn begin(limits: &ResourceLimits) -> Self {
+        let mut counts = Counts::from(*limits);
+        // No buffer can be longer than this, half of what a browser can
+        // address. Without it "no limit" would be more than a length can say.
+        for limit in [
+            Limit::Memory,
+            Limit::FileBytes,
+            Limit::DecodedBytes,
+            Limit::ImageBytes,
+        ] {
+            let count = &mut counts[limit as usize];
+            *count = (*count).min(isize::MAX as u64);
+        }
         let meter = Meter {
-            limits: (*limits).into(),
+            limits: counts,
             spent: [0; COUNT],
             most: [0; COUNT],
             exceeded: None,
@@ -399,6 +411,58 @@ fn pay(limit: Limit, amount: usize) -> bool {
         }
         meter.exceeded.is_none()
     })
+}
+
+/// What a filter makes. It takes no more than is left of a limit, and is
+/// refused by that limit before it holds a byte beyond.
+pub(crate) struct Output {
+    bytes: Vec<u8>,
+    limit: Limit,
+    allowed: usize,
+}
+
+impl Output {
+    /// Pays for nothing: that is for whoever knows how long it became.
+    pub(crate) fn new(limit: Limit) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            allowed: usize::try_from(left(limit)).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// Makes room for `more`. It grows by a quarter and not to the double: an
+    /// image can take most of the memory there is.
+    fn reserve(&mut self, more: usize) -> PdfResult<()> {
+        let length = self.bytes.len();
+        if more > self.allowed.saturating_sub(length) {
+            charge(self.limit, length.saturating_add(more))?;
+        }
+        if self.bytes.capacity() - length < more {
+            let room = (length / 4)
+                .max(1 << 10)
+                .min(self.allowed.saturating_sub(length));
+            self.bytes.reserve_exact(more.max(room));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> PdfResult<()> {
+        self.reserve(bytes.len())?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    pub(crate) fn repeat(&mut self, byte: u8, count: usize) -> PdfResult<()> {
+        self.reserve(count)?;
+        self.bytes.resize(self.bytes.len() + count, byte);
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        self.bytes.shrink_to_fit();
+        self.bytes
+    }
 }
 
 /// Makes room for `more` in a list whose length the file decides. A long one
@@ -608,6 +672,18 @@ mod tests {
             within(&ResourceLimits::default(), || charge(Limit::Glyphs, 11))
         });
         assert!(result.is_err());
+    }
+
+    /// A limit of `u64::MAX` for bytes became the longest `usize` in wasm, and
+    /// one more than that is none.
+    #[test]
+    fn no_limit_is_one_that_a_length_can_say() {
+        let none = ResourceLimits::from([u64::MAX; COUNT]);
+        let result = within(&none, || {
+            assert_eq!(left(Limit::Steps), u64::MAX);
+            Ok([Limit::Memory, Limit::DecodedBytes, Limit::ImageBytes].map(left))
+        });
+        assert_eq!(result, Ok([isize::MAX as u64; 3]));
     }
 
     #[test]

@@ -13,6 +13,7 @@ use common::{assert_redacted, fixture, rect};
 use open_redact_pdf::{
     PdfCredential, PdfDocument, PdfError, RedactionMode, RedactionPlan, ResourceLimits, limits,
 };
+use pdf_objects::{PdfStream, PdfValue, decode_samples, decode_stream};
 
 /// The bytes a thread holds, and the most it held.
 mod held {
@@ -635,4 +636,151 @@ fn what_an_apply_adds_to_the_document_is_paid_for() {
     let (result, most) = apply(pages);
     assert_eq!(limit_of(&result.expect_err("60 copies")), "memory");
     assert!(most < 16 * MB, "held {} MB", most / MB);
+}
+
+/// Codes of LZW (7.4.4.2), each the entry that the code before it has just
+/// made, so every string is longer by one byte: 3,838 codes come to seven
+/// megabytes.
+fn lzw_bomb(rounds: usize) -> Vec<u8> {
+    let mut codes = Vec::new();
+    for round in 0..rounds {
+        // The clearing code still has the width that was reached.
+        codes.extend([(256, if round == 0 { 9 } else { 12 }), (0, 9)]);
+        for code in 258..4_095u32 {
+            // The width grows one code early (Table 8, /EarlyChange).
+            let width = (code + 2).ilog2() + 1;
+            codes.push((code, width.clamp(9, 12)));
+        }
+    }
+    codes.push((257, 12));
+    pack_codes(&codes)
+}
+
+fn pack_codes(codes: &[(u32, u32)]) -> Vec<u8> {
+    let (mut held, mut count, mut bytes) = (0u64, 0, Vec::new());
+    for (code, width) in codes {
+        held = held << width | u64::from(*code);
+        count += width;
+        while count >= 8 {
+            count -= 8;
+            bytes.push((held >> count) as u8);
+        }
+        held &= (1 << count) - 1;
+    }
+    if count > 0 {
+        bytes.push((held << (8 - count)) as u8);
+    }
+    bytes
+}
+
+/// Each filter stops at the limit by itself, before it holds what is beyond.
+#[test]
+fn every_filter_stops_at_its_limit() {
+    let bombs = [
+        (
+            "FlateDecode",
+            pdf_objects::flate_encode(&vec![0; 64 * MB]).unwrap(),
+        ),
+        ("LZWDecode", lzw_bomb(10)),
+        ("RunLengthDecode", [129, 0].repeat(MB)),
+        ("ASCII85Decode", vec![b'z'; 16 * MB]),
+        ("ASCIIHexDecode", vec![b'0'; 32 * MB]),
+        // Group 4: a white row is the bit 1.
+        ("CCITTFaxDecode", vec![0xFF; 40 << 10]),
+    ];
+    let limits = ResourceLimits {
+        decoded_bytes: 8 * MB as u64,
+        image_bytes: 8 * MB as u64,
+        ..ResourceLimits::default()
+    };
+    for (filter, data) in bombs {
+        let parms = [
+            ("K", PdfValue::Integer(-1)),
+            ("EndOfBlock", PdfValue::Bool(false)),
+            ("Rows", PdfValue::Integer(40 << 13)),
+        ];
+        let dict = [
+            ("Filter", PdfValue::Name(filter.into())),
+            (
+                "DecodeParms",
+                PdfValue::Dictionary(parms.map(|(key, value)| (key.to_string(), value)).into()),
+            ),
+        ];
+        let stream = PdfStream {
+            dict: dict.map(|(key, value)| (key.to_string(), value)).into(),
+            data: data.into(),
+        };
+        for (name, decode) in [
+            ("decodedBytes", decode_stream as fn(&PdfStream) -> _),
+            ("imageBytes", decode_samples),
+        ] {
+            let (result, most) =
+                held::during(|| limits::within(&limits, || decode(&stream).map(|_| ())));
+            assert_eq!(limit_of(&result.expect_err(filter)), name, "{filter}");
+            // LZW has a table of 4,096 strings of up to as many bytes.
+            let table = if filter == "LZWDecode" { 16 } else { 0 };
+            assert!(most <= (11 + table) * MB, "{filter} held {most} bytes");
+        }
+        // Lifted, it decodes all of it: the 64 MB are really there. The size
+        // of the bomb for LZW is that of its strings, 1 + 2 + ... + 3,838.
+        let decoded = decode_samples(&stream).expect(filter).len();
+        match filter {
+            "LZWDecode" => assert_eq!(decoded, 10 * (3_838 * 3_839 / 2)),
+            "ASCIIHexDecode" => assert_eq!(decoded, 16 * MB),
+            "CCITTFaxDecode" => assert_eq!(decoded, (40 << 13) * 216),
+            _ => assert!(decoded >= 64 * MB, "{filter}: {decoded}"),
+        }
+    }
+}
+
+/// `z` is four bytes for one. The chain costs what both filters hold, which
+/// the memory of a tab has to have room for.
+#[test]
+fn a_chain_of_filters_is_refused_before_it_takes_the_memory() {
+    let data = pdf_objects::flate_encode(&vec![b'z'; 250 * MB]).unwrap();
+    let content = [
+        format!(
+            "<< /Filter [/FlateDecode /ASCII85Decode] /Length {} >>\nstream\n",
+            data.len()
+        )
+        .as_bytes(),
+        &data,
+        b"\nendstream",
+    ]
+    .concat();
+    let page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                  /Resources << >> >>";
+    let original = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        page.to_vec(),
+        content,
+    ]);
+    let (error, most) = refusal(original, ResourceLimits::default());
+    assert_eq!(limit_of(&error.expect("a gigabyte")), "decodedBytes");
+    assert!(most < 340 * MB, "held {} MB", most / MB);
+}
+
+/// A clearing code sets the table back (7.4.4.2). Making its 258 entries anew
+/// each time took a thousand times as long as reading the code.
+#[test]
+fn clearing_codes_cost_no_more_than_others() {
+    let stream = PdfStream {
+        dict: [("Filter".to_string(), PdfValue::Name("LZWDecode".into()))].into(),
+        data: pack_codes(&vec![(256, 9); 8_000_000]).into(),
+    };
+    let start = std::time::Instant::now();
+    assert_eq!(decode_stream(&stream), Ok(Vec::new()));
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+/// All of them lifted is how a caller says that there should be none.
+#[test]
+fn limits_at_their_highest_are_none() {
+    let mut limits = ResourceLimits::default();
+    for name in NAMES {
+        limits.set(name, u64::MAX);
+    }
+    let original = page_with(HELVETICA, "", LINE.as_bytes(), vec![]);
+    assert_eq!(refusal(original, limits).0, None);
 }

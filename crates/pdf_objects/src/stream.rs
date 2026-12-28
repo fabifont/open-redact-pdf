@@ -6,7 +6,7 @@ use flate2::write::ZlibEncoder;
 
 use crate::error::{PdfError, PdfResult};
 use crate::limits::{
-    Limit, ResourceLimits, charge, charge_decoded, for_page, left, part_of_page, within,
+    Limit, Output, ResourceLimits, charge_decoded, for_page, left, part_of_page, within,
 };
 use crate::types::{PdfStream, PdfValue};
 
@@ -79,7 +79,7 @@ fn decode_within(stream: &PdfStream, kind: Limit) -> PdfResult<Vec<u8>> {
                         "CCITTFaxDecode must terminate the filter chain".to_string(),
                     ));
                 }
-                crate::ccitt::ccitt_decode(data, decode_parms, &stream.dict, left(kind))?
+                crate::ccitt::ccitt_decode(data, decode_parms, &stream.dict, kind)?
             }
             _ => apply_filter(filter_name, data, kind)?,
         };
@@ -90,23 +90,6 @@ fn decode_within(stream: &PdfStream, kind: Limit) -> PdfResult<Vec<u8>> {
         decoded.unwrap_or_else(|| stream.data.to_vec()),
         decode_parms,
     )
-}
-
-/// The most one filter may still make. One byte more is an error, so a
-/// filter that stops there says what a longer one would.
-fn output_limit(kind: Limit) -> usize {
-    usize::try_from(left(kind))
-        .unwrap_or(usize::MAX)
-        .saturating_add(1)
-}
-
-/// Adds to what a filter makes, and stops at the limit before memory is
-/// asked for.
-fn check_length(kind: Limit, length: usize, limit: usize) -> PdfResult<()> {
-    if length >= limit {
-        charge(kind, length)?;
-    }
-    Ok(())
 }
 
 /// Return the /Filter entry as an ordered list of filter names, whether
@@ -140,8 +123,8 @@ fn normalize_filter_list(value: Option<&PdfValue>) -> PdfResult<Vec<String>> {
 fn apply_filter(filter: &str, data: &[u8], kind: Limit) -> PdfResult<Vec<u8>> {
     match filter {
         "FlateDecode" | "Fl" => inflate(data, kind),
-        "ASCII85Decode" | "A85" => ascii85_decode(data),
-        "ASCIIHexDecode" | "AHx" => ascii_hex_decode(data),
+        "ASCII85Decode" | "A85" => ascii85_decode(data, kind),
+        "ASCIIHexDecode" | "AHx" => ascii_hex_decode(data, kind),
         "LZWDecode" | "LZW" => lzw_decode(data, true, kind),
         "RunLengthDecode" | "RL" => run_length_decode(data, kind),
         other => Err(PdfError::Unsupported(format!(
@@ -184,7 +167,12 @@ fn lzw_early_change(decode_parms: Option<&PdfValue>) -> PdfResult<bool> {
 }
 
 fn inflate(data: &[u8], kind: Limit) -> PdfResult<Vec<u8>> {
-    let limit = output_limit(kind);
+    // One byte more than there may be, to hear whether there are more. The
+    // caller pays for what it gets, and then that byte is an error.
+    let limit = usize::try_from(left(kind))
+        .unwrap_or(usize::MAX)
+        .min(isize::MAX as usize - 1)
+        + 1;
     let mut decoder = ZlibDecoder::new(data).take(limit as u64);
     let mut output = Vec::new();
     // Grown by a quarter and not doubled: an image can take most of the
@@ -229,18 +217,12 @@ fn lzw_decode(data: &[u8], early_change: bool, kind: Limit) -> PdfResult<Vec<u8>
 
     let mut reader = BitReader::new(data);
     let mut dict: Vec<Vec<u8>> = Vec::with_capacity(1 << MAX_WIDTH);
-    let reset_dict = |dict: &mut Vec<Vec<u8>>| {
-        dict.clear();
-        for byte in 0u32..256 {
-            dict.push(vec![byte as u8]);
-        }
-        dict.push(Vec::new()); // 256 — placeholder for CLEAR
-        dict.push(Vec::new()); // 257 — placeholder for EOD
-    };
-    reset_dict(&mut dict);
+    dict.extend((0..=u8::MAX).map(|byte| vec![byte]));
+    dict.push(Vec::new()); // 256 — placeholder for CLEAR
+    dict.push(Vec::new()); // 257 — placeholder for EOD
+    let seeds = dict.len();
 
-    let limit = output_limit(kind);
-    let mut output: Vec<u8> = Vec::new();
+    let mut output = Output::new(kind);
     let mut code_width: u32 = 9;
     let mut previous: Option<Vec<u8>> = None;
     loop {
@@ -251,7 +233,7 @@ fn lzw_decode(data: &[u8], early_change: bool, kind: Limit) -> PdfResult<Vec<u8>
             break;
         }
         if code == CLEAR {
-            reset_dict(&mut dict);
+            dict.truncate(seeds);
             code_width = 9;
             previous = None;
             continue;
@@ -282,8 +264,7 @@ fn lzw_decode(data: &[u8], early_change: bool, kind: Limit) -> PdfResult<Vec<u8>
                 "LZW code {code} outside dictionary"
             )));
         };
-        check_length(kind, output.len() + entry.len(), limit)?;
-        output.extend_from_slice(&entry);
+        output.push(&entry)?;
         if let Some(prev_entry) = previous.take() {
             let mut new_entry = prev_entry;
             new_entry.push(entry[0]);
@@ -304,7 +285,7 @@ fn lzw_decode(data: &[u8], early_change: bool, kind: Limit) -> PdfResult<Vec<u8>
         }
         previous = Some(entry);
     }
-    Ok(output)
+    Ok(output.finish())
 }
 
 /// MSB-first bit reader used by the LZW decoder. The PDF spec § 7.4.4.2
@@ -361,8 +342,8 @@ impl<'a> BitReader<'a> {
 /// ignored, `z` expands to four zero bytes, and `~>` terminates the
 /// stream; a short final group is padded with `u` and the decoded
 /// tail is truncated accordingly.
-fn ascii85_decode(data: &[u8]) -> PdfResult<Vec<u8>> {
-    let mut output = Vec::with_capacity(data.len());
+fn ascii85_decode(data: &[u8], kind: Limit) -> PdfResult<Vec<u8>> {
+    let mut output = Output::new(kind);
     let mut group = [0u8; 5];
     let mut group_len = 0usize;
 
@@ -379,7 +360,7 @@ fn ascii85_decode(data: &[u8]) -> PdfResult<Vec<u8>> {
                     "ASCII85 'z' shortcut inside a partial group".to_string(),
                 ));
             }
-            output.extend_from_slice(&[0u8; 4]);
+            output.push(&[0u8; 4])?;
             continue;
         }
         if !(b'!'..=b'u').contains(&byte) {
@@ -400,7 +381,7 @@ fn ascii85_decode(data: &[u8]) -> PdfResult<Vec<u8>> {
                     "ASCII85 group value exceeds 32 bits".to_string(),
                 ));
             }
-            output.extend_from_slice(&(value as u32).to_be_bytes());
+            output.push(&(value as u32).to_be_bytes())?;
             group_len = 0;
         }
     }
@@ -421,17 +402,17 @@ fn ascii85_decode(data: &[u8]) -> PdfResult<Vec<u8>> {
             + (group[3] as u64) * 85
             + (group[4] as u64);
         let bytes = (value as u32).to_be_bytes();
-        output.extend_from_slice(&bytes[..group_len - 1]);
+        output.push(&bytes[..group_len - 1])?;
     }
 
-    Ok(output)
+    Ok(output.finish())
 }
 
 /// Decode an ASCIIHex-encoded byte run (PDF § 7.4.2). Whitespace is
 /// ignored, `>` terminates the stream, and a trailing odd nibble is
 /// treated as if followed by `0`.
-fn ascii_hex_decode(data: &[u8]) -> PdfResult<Vec<u8>> {
-    let mut output = Vec::with_capacity(data.len() / 2 + 1);
+fn ascii_hex_decode(data: &[u8], kind: Limit) -> PdfResult<Vec<u8>> {
+    let mut output = Output::new(kind);
     let mut high: Option<u8> = None;
     for &byte in data {
         if byte == b'>' {
@@ -452,13 +433,13 @@ fn ascii_hex_decode(data: &[u8]) -> PdfResult<Vec<u8>> {
         };
         match high.take() {
             None => high = Some(nibble),
-            Some(h) => output.push((h << 4) | nibble),
+            Some(h) => output.push(&[(h << 4) | nibble])?,
         }
     }
     if let Some(h) = high {
-        output.push(h << 4);
+        output.push(&[h << 4])?;
     }
-    Ok(output)
+    Ok(output.finish())
 }
 
 /// Decode a RunLengthDecode byte run (PDF § 7.4.5). Each control byte `L`
@@ -468,14 +449,13 @@ fn ascii_hex_decode(data: &[u8]) -> PdfResult<Vec<u8>> {
 /// marker is accepted — some producers omit it — but truncated literal
 /// or repeat runs are treated as corruption.
 fn run_length_decode(data: &[u8], kind: Limit) -> PdfResult<Vec<u8>> {
-    let limit = output_limit(kind);
-    let mut output: Vec<u8> = Vec::with_capacity(data.len().min(limit));
+    let mut output = Output::new(kind);
     let mut index = 0usize;
     while index < data.len() {
         let length_byte = data[index];
         index += 1;
         if length_byte == 128 {
-            return Ok(output);
+            return Ok(output.finish());
         }
         if length_byte < 128 {
             let run_len = usize::from(length_byte) + 1;
@@ -487,7 +467,7 @@ fn run_length_decode(data: &[u8], kind: Limit) -> PdfResult<Vec<u8>> {
                     "RunLengthDecode literal run runs past end of stream".to_string(),
                 ));
             }
-            output.extend_from_slice(&data[index..end]);
+            output.push(&data[index..end])?;
             index = end;
         } else {
             let repeat = 257usize - usize::from(length_byte);
@@ -498,11 +478,10 @@ fn run_length_decode(data: &[u8], kind: Limit) -> PdfResult<Vec<u8>> {
             }
             let byte = data[index];
             index += 1;
-            output.extend(std::iter::repeat_n(byte, repeat));
+            output.repeat(byte, repeat)?;
         }
-        check_length(kind, output.len(), limit)?;
     }
-    Ok(output)
+    Ok(output.finish())
 }
 
 fn apply_predictor(data: Vec<u8>, decode_parms: Option<&PdfValue>) -> PdfResult<Vec<u8>> {

@@ -12,7 +12,7 @@
 use hayro_ccitt::{DecodeSettings, Decoder, DecoderContext, EncodingMode};
 
 use crate::error::{PdfError, PdfResult};
-use crate::limits::grow;
+use crate::limits::{Limit, charge, grow, left};
 use crate::types::{PdfDictionary, PdfValue};
 
 /// `/Columns` default from ISO 32000-1 Table 11: the scanline width of a
@@ -32,12 +32,13 @@ const MAX_EAGER_ALLOCATION: usize = 1024 * 1024;
 /// dictionary announces when it has them. All failures are Unsupported,
 /// never Corrupt: a fax stream this module cannot decode into the image
 /// it belongs to must route into the image fallback policy, not abort
-/// the apply.
+/// the apply. The exception is an image larger than `limit`, which is refused
+/// like every other.
 pub(crate) fn ccitt_decode(
     data: &[u8],
     decode_parms: Option<&PdfValue>,
     stream_dict: &PdfDictionary,
-    limit: u64,
+    limit: Limit,
 ) -> PdfResult<Vec<u8>> {
     let parms = match decode_parms {
         None | Some(PdfValue::Null) => None,
@@ -125,10 +126,8 @@ pub(crate) fn ccitt_decode(
     // /Columns x /Height from asking for an allocation the browser cannot
     // serve, and the product below cannot wrap: both sides are u32.
     let expected_len = u64::from(columns.div_ceil(8)) * u64::from(rows);
-    if expected_len > limit {
-        return Err(PdfError::Unsupported(
-            "CCITTFaxDecode image exceeds the maximum allowed size".to_string(),
-        ));
+    if expected_len > left(limit) {
+        charge(limit, usize::try_from(expected_len).unwrap_or(usize::MAX))?;
     }
     // Fits usize on every target after the bound above.
     let expected_len = expected_len as usize;
@@ -354,7 +353,7 @@ mod tests {
             CCITT_G4_SQUARE,
             Some(&p),
             &PdfDictionary::default(),
-            u64::MAX,
+            Limit::DecodedBytes,
         )
         .unwrap();
         assert_eq!(out, EXPECTED_SQUARE);
@@ -372,7 +371,7 @@ mod tests {
             CCITT_G3_1D_SQUARE,
             Some(&p),
             &PdfDictionary::default(),
-            u64::MAX,
+            Limit::DecodedBytes,
         )
         .unwrap();
         assert_eq!(out, EXPECTED_SQUARE);
@@ -390,7 +389,7 @@ mod tests {
             CCITT_G3_2D_SQUARE,
             Some(&p),
             &PdfDictionary::default(),
-            u64::MAX,
+            Limit::DecodedBytes,
         )
         .unwrap();
         assert_eq!(out, EXPECTED_SQUARE);
@@ -404,7 +403,13 @@ mod tests {
             ("K", PdfValue::Integer(-1)),
             ("Columns", PdfValue::Integer(16)),
         ]);
-        let out = ccitt_decode(CCITT_G4_SQUARE, Some(&p), &dict_with_height(16), u64::MAX).unwrap();
+        let out = ccitt_decode(
+            CCITT_G4_SQUARE,
+            Some(&p),
+            &dict_with_height(16),
+            Limit::DecodedBytes,
+        )
+        .unwrap();
         assert_eq!(out, EXPECTED_SQUARE);
     }
 
@@ -420,7 +425,7 @@ mod tests {
             CCITT_G4_SQUARE,
             Some(&p),
             &PdfDictionary::default(),
-            u64::MAX,
+            Limit::DecodedBytes,
         )
         .unwrap();
         let inverted: Vec<u8> = EXPECTED_SQUARE.iter().map(|byte| !byte).collect();
@@ -440,7 +445,7 @@ mod tests {
             &CCITT_G4_SQUARE[..3],
             Some(&p),
             &PdfDictionary::default(),
-            u64::MAX,
+            Limit::DecodedBytes,
         )
         .unwrap_err();
         assert!(matches!(err, PdfError::Unsupported(_)), "{err:?}");
@@ -456,7 +461,7 @@ mod tests {
             CCITT_G4_SQUARE,
             Some(&p),
             &PdfDictionary::default(),
-            u64::MAX,
+            Limit::DecodedBytes,
         )
         .unwrap_err();
         assert!(matches!(err, PdfError::Unsupported(_)), "{err:?}");
@@ -467,7 +472,13 @@ mod tests {
         // The reconciliation below must not reject the ordinary case: a
         // stream whose /Columns and /Rows are the image's own geometry.
         let p = square_parms(16, 16);
-        let out = ccitt_decode(CCITT_G4_SQUARE, Some(&p), &image_dict(16, 16), u64::MAX).unwrap();
+        let out = ccitt_decode(
+            CCITT_G4_SQUARE,
+            Some(&p),
+            &image_dict(16, 16),
+            Limit::DecodedBytes,
+        )
+        .unwrap();
         assert_eq!(out, EXPECTED_SQUARE);
     }
 
@@ -479,8 +490,13 @@ mod tests {
         // row as the next row. Those are real pixels at the wrong
         // coordinates, so the redaction rect would land somewhere else.
         let p = square_parms(16, 16);
-        let err =
-            ccitt_decode(CCITT_G4_SQUARE, Some(&p), &image_dict(8, 16), u64::MAX).unwrap_err();
+        let err = ccitt_decode(
+            CCITT_G4_SQUARE,
+            Some(&p),
+            &image_dict(8, 16),
+            Limit::DecodedBytes,
+        )
+        .unwrap_err();
         match err {
             PdfError::Unsupported(message) => {
                 assert!(message.contains("/Columns 16"), "{message}");
@@ -496,8 +512,13 @@ mod tests {
         // mask path answers a short buffer with Corrupt, which aborts the
         // whole apply. Refusing here keeps it a per-image fallback.
         let p = square_parms(16, 16);
-        let err =
-            ccitt_decode(CCITT_G4_SQUARE, Some(&p), &image_dict(32, 16), u64::MAX).unwrap_err();
+        let err = ccitt_decode(
+            CCITT_G4_SQUARE,
+            Some(&p),
+            &image_dict(32, 16),
+            Limit::DecodedBytes,
+        )
+        .unwrap_err();
         match err {
             PdfError::Unsupported(message) => {
                 assert!(message.contains("/Columns 16"), "{message}");
@@ -510,8 +531,13 @@ mod tests {
     #[test]
     fn rows_disagreeing_with_the_image_height_is_unsupported() {
         let p = square_parms(16, 16);
-        let err =
-            ccitt_decode(CCITT_G4_SQUARE, Some(&p), &image_dict(16, 32), u64::MAX).unwrap_err();
+        let err = ccitt_decode(
+            CCITT_G4_SQUARE,
+            Some(&p),
+            &image_dict(16, 32),
+            Limit::DecodedBytes,
+        )
+        .unwrap_err();
         match err {
             PdfError::Unsupported(message) => {
                 assert!(message.contains("row count 16"), "{message}");
@@ -535,7 +561,7 @@ mod tests {
                 generation: 0,
             }),
         );
-        let err = ccitt_decode(CCITT_G4_SQUARE, Some(&p), &dict, u64::MAX).unwrap_err();
+        let err = ccitt_decode(CCITT_G4_SQUARE, Some(&p), &dict, Limit::DecodedBytes).unwrap_err();
         match err {
             PdfError::Unsupported(message) => assert!(message.contains("/Width"), "{message}"),
             other => panic!("expected Unsupported, got {other:?}"),
@@ -550,7 +576,7 @@ mod tests {
             CCITT_G4_SQUARE,
             Some(&PdfValue::Integer(5)),
             &image_dict(16, 16),
-            u64::MAX,
+            Limit::DecodedBytes,
         )
         .unwrap_err();
         match err {
@@ -570,7 +596,7 @@ mod tests {
             CCITT_G4_SQUARE,
             Some(&parms),
             &dict_with_height(16),
-            u64::MAX,
+            Limit::DecodedBytes,
         )
         .unwrap_err();
         match err {
