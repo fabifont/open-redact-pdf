@@ -202,6 +202,10 @@ const MAX_SAVED_STATES: usize = 1 << 16;
 /// name.
 const MOST_OPERANDS: usize = 64;
 
+/// What it takes to read an operator with its operands, to copy it and to let
+/// go of it.
+const OPERATOR_STEPS: usize = 3;
+
 /// What a walker keeps for a `q`, in sizes of a value. A Form has a stack of
 /// its own on top of those of its callers.
 const SAVED_STATE_COST: usize = 10;
@@ -254,7 +258,7 @@ fn parse_operations(bytes: &[u8], joints: &[usize], added: &[usize]) -> PdfResul
         // of the operands.
         pay(3 + usize::from(!operands.is_empty()))?;
         charge(Limit::Operators, 1)?;
-        charge(Limit::Steps, 1)?;
+        charge(Limit::Steps, OPERATOR_STEPS)?;
         match operator.as_str() {
             "m" | "l" | "c" | "v" | "y" | "h" => charge(Limit::PathSegments, 1)?,
             "re" => charge(Limit::PathSegments, 4)?,

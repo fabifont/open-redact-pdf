@@ -215,14 +215,13 @@ impl<'a> Drawing<'a> {
     /// The pages that are not in the page tree count with all they can reach.
     fn other_pages(&mut self, pages: &[PageInfo]) {
         let file = self.file;
+        let known: BTreeSet<ObjectRef> = pages.iter().map(|page| page.page_ref).collect();
         for (object_ref, object) in &file.objects {
             let PdfObject::Value(PdfValue::Dictionary(dict)) = object else {
                 continue;
             };
             let kind = dict.get("Type").and_then(PdfValue::as_name);
-            if !matches!(kind, Some("Page" | "Template"))
-                || pages.iter().any(|page| page.page_ref == *object_ref)
-            {
+            if !matches!(kind, Some("Page" | "Template")) || known.contains(object_ref) {
                 continue;
             }
             let parts = ["Contents", "Resources"].iter();
@@ -279,18 +278,18 @@ impl<'a> Drawing<'a> {
         let file = self.file;
         // Whether each open mark hides something.
         let mut open = Vec::new();
+        let mut hiding = 0usize;
         for (_, step) in &content.steps {
-            let is_covered = is_hidden || open.contains(&true);
+            let is_covered = is_hidden || hiding > 0;
             match step {
                 Step::Mark => open.push(false),
-                Step::End => {
-                    open.pop();
-                }
+                Step::End => hiding -= usize::from(open.pop() == Some(true)),
                 Step::Layer(name) => {
                     let list = self.layers.zip(self.resource(scopes, "Properties", name));
                     let hides = list.is_some_and(|(layers, list)| layers.hide(file, list));
                     let decides = list.is_some_and(|(layers, list)| layers.decide_on(file, list));
                     open.push(hides);
+                    hiding += usize::from(hides);
                     if decides && !is_covered {
                         self.marks.entry(place).or_default().insert(name.clone());
                     }

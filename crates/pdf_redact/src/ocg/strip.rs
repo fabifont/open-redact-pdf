@@ -12,6 +12,7 @@ use crate::objects::{Displaced, prune_unreachable_objects, unlink_objects};
 use crate::other_text::{StrippedForm, StrippedLayers, each_dictionary, glyphs_of_stream};
 use crate::text_ops::{GlyphByteRef, GlyphRemovalMap};
 use pdf_content::{parse_content_stream, parse_page_contents};
+use pdf_objects::limits::{Limit, allow_pages, charge, for_step, keep};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
     decode_stream, document::get_stream, serialize_value,
@@ -34,12 +35,14 @@ struct NewContent {
     origins: Vec<u32>,
 }
 
-impl From<Reduced> for NewContent {
-    fn from(reduced: Reduced) -> Self {
-        Self {
-            bytes: serialize_operations(&reduced.operations),
-            origins: reduced.origins,
-        }
+impl NewContent {
+    fn of(reduced: Reduced) -> PdfResult<Self> {
+        let bytes = serialize_operations(&reduced.operations);
+        let origins = reduced.origins;
+        // The numbers are there until the output is checked.
+        keep(origins.len() * size_of::<u32>());
+        charge(Limit::Memory, bytes.len())?;
+        Ok(Self { bytes, origins })
     }
 }
 
@@ -82,10 +85,41 @@ pub(crate) fn sanitize_hidden_optional_content(
     warnings: &mut Vec<String>,
 ) -> PdfResult<Stripped> {
     let layers = Layers::hidden_in(file);
-    let mut stripped = Stripped::default();
     if !layers.hide_something() {
-        return Ok(stripped);
+        return Ok(Stripped::default());
     }
+    // All pages are read, and not only those with targets. A long document has
+    // more of them, but also more content.
+    allow_pages(stored_content(file) / BYTES_PER_PAGE);
+    for_step(|| take_layers_out(file, pages, layers, displaced, warnings))
+}
+
+/// How many bytes of streams count as one more page that the plan has targets
+/// on, when all pages are read. The text of a book takes five steps for each
+/// byte of its compressed content, and this allows 38.
+const BYTES_PER_PAGE: usize = 1 << 20;
+
+/// The size of the streams as they are in the file, without the images.
+fn stored_content(file: &PdfFile) -> usize {
+    let sizes = file.objects.values().map(|object| match object {
+        PdfObject::Stream(stream)
+            if stream.dict.get("Subtype").and_then(PdfValue::as_name) != Some("Image") =>
+        {
+            stream.data.len()
+        }
+        _ => 0,
+    });
+    sizes.sum()
+}
+
+fn take_layers_out(
+    file: &mut PdfFile,
+    pages: &mut [PageInfo],
+    layers: Layers,
+    displaced: &mut Displaced,
+    warnings: &mut Vec<String>,
+) -> PdfResult<Stripped> {
+    let mut stripped = Stripped::default();
     // What an earlier revision left behind is no reason to refuse anything.
     prune_unreachable_objects(file, None);
 
@@ -179,7 +213,7 @@ pub(crate) fn sanitize_hidden_optional_content(
             note_codes(&mut work.codes, &hidden_glyphs(&glyphs, plan))?;
         }
         let codes = work.codes.take().unwrap_or_default();
-        work.content = Some(reduce(operations, &plan.fates, &codes)?.into());
+        work.content = Some(NewContent::of(reduce(operations, &plan.fates, &codes)?)?);
     }
     let mut pages_to_write = Vec::new();
     for (index, forms) in work {
@@ -195,7 +229,8 @@ pub(crate) fn sanitize_hidden_optional_content(
                 let text = analyze_page_text(file, index, page)?;
                 note_codes(&mut codes, &hidden_glyphs(&text.glyphs, plan))?;
             }
-            Some(reduce(operations, &plan.fates, &codes.unwrap_or_default())?.into())
+            let codes = codes.unwrap_or_default();
+            Some(NewContent::of(reduce(operations, &plan.fates, &codes)?)?)
         };
         let forms = forms.into_iter().map(|form| {
             let (changed, defined) = streams[&form].mcids.clone();

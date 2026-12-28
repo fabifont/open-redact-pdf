@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use pdf_content::{Operation, PaintOperator, parse_content_stream};
+use pdf_objects::limits::{Limit, charge};
 use pdf_objects::{
     ObjectRef, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue, decode_stream,
     document::get_stream,
@@ -199,7 +200,9 @@ impl<'a> Reader<'a> {
         }
         if let Some(known) = self.read.get(&stream_ref) {
             let steps = known.as_ref().map_or(0, |known| known.steps.len());
-            self.repeated += steps * (scopes + 1);
+            let steps = steps * (scopes + 1);
+            charge(Limit::Steps, steps)?;
+            self.repeated += steps;
             if self.repeated > MAX_REPEATED_STEPS {
                 return Err(too_much());
             }
@@ -210,8 +213,13 @@ impl<'a> Reader<'a> {
             Ok(data) => {
                 let left = self.bytes_left.checked_sub(data.len());
                 self.bytes_left = left.ok_or_else(too_much)?;
-                let content = parse_content_stream(&data);
-                content.map(|content| Rc::new(Steps::of(&content.operations)))
+                let steps = parse_content_stream(&data)
+                    .map(|content| Rc::new(Steps::of(&content.operations)));
+                if let Ok(steps) = &steps {
+                    let each = size_of::<(usize, Step)>();
+                    charge(Limit::Memory, steps.steps.len().saturating_mul(each))?;
+                }
+                steps
             }
             Err(error) => Err(error),
         };

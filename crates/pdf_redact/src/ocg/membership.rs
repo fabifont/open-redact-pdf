@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use super::{optional_content, resolved};
 use crate::objects::reach;
+use pdf_objects::limits::spend;
 use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfValue};
 
 /// How many steps a visibility expression may take. Its arrays can be shared,
@@ -146,6 +147,10 @@ fn shows(file: &PdfFile, dict: &PdfDictionary, off: &BTreeSet<ObjectRef>) -> boo
         (Some(group), Some(PdfValue::Dictionary(_))) => as_reference(group).into_iter().collect(),
         _ => Vec::new(),
     };
+    // Any number of marks can name a membership with any number of groups.
+    if !spend(groups.len()) {
+        return false;
+    }
     // Null, or gone from the file: the entry counts as if it were not there.
     let exists = |group: &ObjectRef| matches!(file.get_value(*group), Ok(PdfValue::Dictionary(_)));
     let mut are_on = groups
@@ -170,7 +175,7 @@ fn evaluate(
     steps: &mut usize,
 ) -> Option<bool> {
     *steps += 1;
-    if depth > MAX_DEPTH || *steps > MAX_STEPS {
+    if depth > MAX_DEPTH || *steps > MAX_STEPS || !spend(1) {
         return None;
     }
     let Ok(PdfValue::Array(items)) = file.resolve(value) else {

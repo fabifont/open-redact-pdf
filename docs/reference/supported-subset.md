@@ -99,7 +99,7 @@ A small file can ask for more memory or time than a browser tab has. A call that
 | `formDraws` | 100,000 on a page |
 | `fontEntries` | 2,097,152 in the tables of the fonts of a page |
 | `steps` | 60,000,000 for one call |
-| `pageSteps` | 40,000,000 on top of `steps` for each page an apply has targets on; a page scanned in colour at 300 dpi takes 2 to 4 million |
+| `pageSteps` | 40,000,000 on top of `steps` for each page an apply has targets on, and with `sanitizeHiddenOcgs` for each MiB of content; a page scanned in colour at 300 dpi takes 2 to 4 million |
 
 How they work is in [§9 of the parsing model](../internals/03-parsing-model.md#9-what-a-file-may-cost).
 

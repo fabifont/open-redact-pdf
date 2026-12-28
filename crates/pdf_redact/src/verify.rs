@@ -42,7 +42,7 @@ use crate::removed::{PageRemovals, RemovedContent};
 use crate::text_ops::GlyphRemovalMap;
 use paint::{Drawn, Places, is_masked, is_reached, path_meets, smaller, targets_near};
 use pdf_graphics::{Matrix, Point, Quad, Rect};
-use pdf_objects::limits::{Limit, charge, page_scope};
+use pdf_objects::limits::{Limit, charge, for_step, page_scope};
 use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
 use pdf_targets::{
     NormalizedPageTarget, NormalizedRedactionPlan, RedactionMode, targets_select_glyph,
@@ -89,7 +89,7 @@ pub(crate) fn verify_output(
     // First, because whatever draws a lost object draws nothing.
     check_objects(before.file, after)?;
     if layers.hide_something() {
-        layers::are_forgotten(before, after, &layers)?;
+        for_step(|| layers::are_forgotten(before, after, &layers))?;
     }
     let nothing = PageRemovals::default();
     let page_targets = group_targets(plan);

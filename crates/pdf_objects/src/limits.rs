@@ -184,12 +184,13 @@ limits! {
     /// Entries of the tables of the fonts a page uses: widths, character maps
     /// and encodings.
     font_entries, FontEntries, "fontEntries", "entries in the font tables of a page", Page, 2 * VALUE_SIZE, 2 << 20;
-    /// Steps of work in one call: about one for an operator, a glyph or 32
-    /// decoded bytes, and one for each comparison where two lists of the file
+    /// Steps of work in one call: three for an operator, about one for a glyph
+    /// or 32 decoded bytes, and one for each comparison where two lists of the file
     /// meet. This is what bounds the time.
     steps, Steps, "steps", "steps of work", Call, 0, 60_000_000;
     /// How many `steps` an apply gets on top for each page that the plan has
-    /// targets on. The work on a page of an ordinary document is the same
+    /// targets on, and for each MiB of content when hidden layers are taken
+    /// out of all pages. The work on a page of an ordinary document is the same
     /// however many of them there are, and the plan is the caller's and not
     /// the file's.
     page_steps, PageSteps, "pageSteps", "steps of work for a page", Call, 0, 40_000_000;
@@ -354,6 +355,22 @@ impl Drop for PageScope {
 pub fn for_page<T>(work: impl FnOnce() -> T) -> T {
     let _scope = page_scope();
     work()
+}
+
+/// Runs a step over the whole document that holds something of its own, such
+/// as what it found out about each stream. The memory it charged is given back
+/// at its end, but for what was kept.
+pub fn for_step<T>(work: impl FnOnce() -> T) -> T {
+    let memory = Limit::Memory as usize;
+    let before = with_meter(|meter| meter.map(|meter| (meter.spent[memory], meter.kept)));
+    let result = work();
+    with_meter(|meter| {
+        if let (Some(meter), Some((spent, kept))) = (meter, before) {
+            meter.most[memory] = meter.most[memory].max(meter.spent[memory]);
+            meter.spent[memory] = spent + (meter.kept - kept);
+        }
+    });
+    result
 }
 
 /// Runs a piece of work that is a part of a walk over a page when there is
@@ -668,6 +685,20 @@ mod tests {
             Ok(())
         });
         assert_eq!((result, most.memory), (Ok(()), 335));
+    }
+
+    #[test]
+    fn a_step_gives_back_what_it_does_not_keep() {
+        let (result, most) = measured(&ResourceLimits::default(), || {
+            for _ in 0..3 {
+                for_step(|| {
+                    assert!(keep(100));
+                    charge(Limit::Memory, 5)
+                })?;
+            }
+            Ok(())
+        });
+        assert_eq!((result, most.memory), (Ok(()), 305));
     }
 
     #[test]

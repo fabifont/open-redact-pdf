@@ -336,21 +336,25 @@ Fields "of a page" begin at zero for each walk over a page (`limits::page_scope`
 - the values, by the memory they take and not by their number. The nine bytes `<</A 0>>` take 700, because a node of a `BTreeMap` has room for eleven entries whatever it holds, while a number in an array takes 32. The unit is 32 bytes, half of that in wasm (`value_cost`, `ELEMENT_COST`, `entry_cost`): a number costs 1, a name or a string 2 and its length, each element of an array 1 more, a dictionary entry 1 with its key and 20 more for every sixth. An ordinary dictionary comes to about 30;
 - operators (3 units, and their operands), glyphs (11), font table entries (2), decoded bytes, the segments of a path that is cut.
 
-What a walk over a page took is given back when it ends. A document takes no second share while it is redacted: the copy an apply works on shares every object and every stream with it (`ObjectTable`, `StreamData`).
+What a walk over a page took is given back when it ends, and so is what a step over the whole document found out about its streams (`limits::for_step`). A document takes no second share while it is redacted: the copy an apply works on shares every object and every stream with it (`ObjectTable`, `StreamData`).
 
 The default is 896 MiB, natively and in wasm. Natively, no file we could build needs more than one gigabyte of address space. In wasm the structures take half, but the heap also holds the file as JavaScript passes it in and the one it gets back, and a list that grows is there twice while it is copied. So `memory` is an estimate of what the engine holds and not the size of the wasm memory, which never shrinks. The most we measured for an accepted document is 1,737 MB, for a file of 380 MB, 42% of the 4,096 a tab can have. For a small file it is 1,549 MB.
 
 ### Time
 
-`steps` bounds it: about one for an operator, a glyph or 32 decoded bytes, and one for each comparison where two lists of the file meet, such as the codes of a text and the ranges of a CMap, or the titles of an outline and the removed words. A list that is looked through for each element of another has to charge for it, or a file with both of them long takes hours.
+`steps` bounds it: three for an operator, about one for a glyph or 32 decoded bytes, and one for each comparison where two lists of the file meet, such as the codes of a text and the ranges of a CMap, or the titles of an outline and the removed words. A list that is looked through for each element of another has to charge for it, or a file with both of them long takes hours.
 
 A step is 50 to 150 ns of a desktop processor. Work that is dearer than its count charges for more than one: setting up a filter 192, a byte of a fax image, which is eight pixels, a quarter, a code of LZW, a name copied for a Form, a curve that is cut.
 
-An apply may take `steps` and `page_steps` for each page with targets, all in one sum. The work on a page of an ordinary document is the same however many pages there are, so a total for the call refused a scan of 31 pages. How many pages there are targets on is decided by the caller and not by the file. One page may take a hundred million steps, which is some ten seconds. What ordinary pages take, with one target on each:
+An apply may take `steps` and `page_steps` for each page with targets, all in one sum. The work on a page of an ordinary document is the same however many pages there are, so a total for the call refused a scan of 31 pages. How many pages there are targets on is decided by the caller and not by the file. One page may take a hundred million steps, which is some ten seconds.
+
+`sanitizeHiddenOcgs` reads every page, whether it has a target or not. So a document with hidden layers gets the steps of one more page for each MiB of its streams, images left out. The text of a book takes five steps for each byte of its compressed content, and that allows 38. A small file with thousands of pages that draw the same thing gets nothing on top.
+
+What ordinary pages take, with one target on each:
 
 | Page | Steps | Below `page_steps` |
 |---|---|---|
-| dense text | 23,000 | 1,700 times |
+| dense text | 47,000 | 850 times |
 | fax, A4 at 300 dpi | 345,000 | 116 times |
 | JPEG in colour, A4 at 150 dpi | 510,000 | 78 times |
 | JPEG in grey, A4 at 300 dpi | 690,000 | 58 times |

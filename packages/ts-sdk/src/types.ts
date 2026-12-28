@@ -436,6 +436,9 @@ export type ResourceLimits = {
   fontEntries: number;
   /** Steps of work, which bound the time. Default 60,000,000. */
   steps: number;
-  /** Steps that an apply gets on top for each page with targets. Default 40,000,000. */
+  /**
+   * Steps that an apply gets on top for each page with targets, and with
+   * `sanitizeHiddenOcgs` for each MiB of content. Default 40,000,000.
+   */
   pageSteps: number;
 };

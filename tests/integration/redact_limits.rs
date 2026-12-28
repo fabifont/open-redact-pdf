@@ -435,7 +435,7 @@ fn lists_that_meet_are_paid_for_in_steps() {
 #[test]
 fn lists_that_need_not_meet_do_not() {
     let steps = ResourceLimits {
-        steps: 2_000_000,
+        steps: 6_000_000,
         page_steps: 0,
         ..ResourceLimits::default()
     };
@@ -608,6 +608,142 @@ fn an_apply_that_runs_out_anywhere_changes_nothing() {
                 assert_eq!(page.annotation_refs, old.annotation_refs, "{what}");
             }
         }
+    }
+}
+
+/// A document of these pages, forms and layers in which the group 6 is hidden.
+/// Every page has the names of `resources`, and /H for the group.
+fn layered(resources: &str, contents: &[String], more: Vec<Vec<u8>>) -> Vec<u8> {
+    let first = 7 + more.len();
+    let kids: String = (0..contents.len())
+        .map(|page| format!("{} 0 R ", first + 2 * page))
+        .collect();
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties \
+          << /OCGs [6 0 R] /D << /OFF [6 0 R] >> >> >>"
+            .to_vec(),
+        format!(
+            "<< /Type /Pages /Count {} /Kids [{kids}] /MediaBox [0 0 612 792] /Resources 3 0 R >>",
+            contents.len()
+        )
+        .into_bytes(),
+        format!("<< /Font << /F1 4 0 R >> /Properties 5 0 R {resources} >>").into_bytes(),
+        HELVETICA.as_bytes().to_vec(),
+        b"<< /H 6 0 R /M 7 0 R >>".to_vec(),
+        b"<< /Type /OCG /Name (Hidden) >>".to_vec(),
+    ];
+    objects.extend(more);
+    for content in contents {
+        let page = objects.len() + 1;
+        objects.push(
+            format!("<< /Type /Page /Parent 2 0 R /Contents {} 0 R >>", page + 1).into_bytes(),
+        );
+        let stream = format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        );
+        objects.push(stream.into_bytes());
+    }
+    assemble(&objects)
+}
+
+const HIDDEN: &str = "/OC /H BDC BT /F1 9 Tf 72 700 Td (Hidden) Tj ET EMC\n";
+
+/// Takes the hidden layers out, with no target anywhere.
+fn sanitized(original: &[u8], limits: ResourceLimits) -> Result<(), PdfError> {
+    let credential = PdfCredential::Password(b"");
+    let mut document = PdfDocument::open_with_limits(original, credential, limits)?;
+    let plan = RedactionPlan {
+        sanitize_hidden_ocgs: Some(true),
+        ..Default::default()
+    };
+    document.apply_redactions(plan).map(|_| ())
+}
+
+/// What is found out about the streams of a document while its hidden layers
+/// are taken out is held, and paid for.
+#[test]
+fn the_search_for_hidden_layers_is_paid_for() {
+    let form = |index: usize| {
+        let content = format!("{}% {index}", "0 g 0 G ".repeat(50_000));
+        packed(
+            "/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources << /Properties 5 0 R >>",
+            content.as_bytes(),
+        )
+    };
+    let membership = |count: usize| {
+        format!(
+            "<< /Type /OCMD /P /AllOn /OCGs [{}] >>",
+            "8 0 R ".repeat(count)
+        )
+        .into_bytes()
+    };
+    let group = b"<< /Type /OCG /Name (Shown) >>".to_vec();
+    let mut forms = vec![membership(1), group.clone()];
+    forms.extend((0..12).map(form));
+    let names: String = (0..12)
+        .map(|at| format!("/X{at} {} 0 R ", 9 + at))
+        .collect();
+    let forms = layered(
+        &format!("/XObject << {names} >>"),
+        &[HIDDEN.to_string()],
+        forms,
+    );
+    let small = ResourceLimits {
+        memory: 40 << 20,
+        ..ResourceLimits::default()
+    };
+    let error = sanitized(&forms, small).expect_err("memory");
+    assert_eq!(limit_of(&error), "memory");
+    assert_eq!(sanitized(&forms, ResourceLimits::default()), Ok(()));
+
+    // Each mark asks each group of its membership dictionary.
+    let marks = format!("{HIDDEN}{}", "/OC /M BDC EMC ".repeat(3_000));
+    let marks = layered("", &[marks], vec![membership(3_000), group]);
+    let few = ResourceLimits {
+        steps: 3_000_000,
+        page_steps: 0,
+        ..ResourceLimits::default()
+    };
+    let error = sanitized(&marks, few).expect_err("steps");
+    assert_eq!(limit_of(&error), "steps");
+}
+
+/// Hidden layers are taken out of all pages, whatever the plan has targets on.
+/// A long document gets steps for them by the size of its content.
+#[test]
+fn hidden_layers_in_a_long_document_are_taken_out() {
+    let words = "Some words of an ordinary line that fills the page from left to right";
+    let page = |number: usize| {
+        let rows: String = (0..60)
+            .map(|row| {
+                format!(
+                    "BT /F1 9 Tf 40 {} Td ({words} {number} {row}) Tj ET\n",
+                    780 - row * 12
+                )
+            })
+            .collect();
+        format!("{HIDDEN}{rows}")
+    };
+    let group = b"<< /Type /OCG /Name (Shown) >>".to_vec();
+    let limits = ResourceLimits {
+        steps: 200_000,
+        ..ResourceLimits::default()
+    };
+    let document = |pages: usize| {
+        let pages: Vec<String> = (0..pages).map(page).collect();
+        layered("", &pages, vec![group.clone()])
+    };
+    // 1.3 MB, which counts as one page.
+    let long = document(200);
+    assert_eq!(sanitized(&long, limits), Ok(()));
+    let without = ResourceLimits {
+        page_steps: 0,
+        ..limits
+    };
+    for (original, limits) in [(&long, without), (&document(40), limits)] {
+        let error = sanitized(original, limits).expect_err("steps");
+        assert_eq!(limit_of(&error), "steps");
     }
 }
 
