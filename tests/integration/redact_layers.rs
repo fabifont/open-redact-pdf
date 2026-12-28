@@ -702,6 +702,14 @@ fn what_cannot_be_right_is_refused() {
             )],
             "clips",
         ),
+        // One number cannot take the place of two widths.
+        (
+            vec![
+                page("/F1 9 Tf /Fm Do 2 Tw /Fm Do"),
+                form("", "BT /OC /M BDC (a b) Tj EMC (c) Tj ET"),
+            ],
+            "different fonts or spacings",
+        ),
     ] {
         let mut objects = objects;
         // `/Outer` is not among the resources that `layered` writes.
