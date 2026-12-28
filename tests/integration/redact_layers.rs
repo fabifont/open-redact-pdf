@@ -468,6 +468,47 @@ fn what_something_visible_draws_as_well_stays() {
     assert!(String::from_utf8_lossy(&content).contains("Harbor") && !group.dict.contains_key("OC"));
 }
 
+/// A target takes the one visible place of a Form that a hidden section draws
+/// as well. The page still has a name for it, in a graphics state.
+#[test]
+fn a_target_can_take_what_a_hidden_layer_draws_too() {
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 400 300] /Group << /S /Transparency \
+                /CS /DeviceGray >>";
+    let original = layered(
+        OFF,
+        &[GROUP],
+        "20 0 R",
+        "",
+        &[(6, stream_body(form, "9 9 9 9 re f"))],
+    );
+    let mut parsed = parse_pdf(&original).expect("opens");
+    let page = parsed.pages[0].clone();
+    prepend(
+        &mut parsed.file,
+        page.content_refs[0],
+        "/Fm Do /OC /M BDC /Fm Do EMC ",
+    );
+    let entry = |key: &str, value| PdfValue::Dictionary([(key.to_string(), value)].into());
+    let mask = entry("G", PdfValue::Reference(ObjectRef::new(6, 0)));
+    if let Ok(PdfObject::Value(PdfValue::Dictionary(page))) =
+        parsed.file.get_object_mut(page.page_ref)
+        && let Some(PdfValue::Dictionary(resources)) = page.get_mut("Resources")
+    {
+        resources.insert("ExtGState".into(), entry("G", entry("SMask", mask)));
+    }
+    let mut document = PdfDocument::open(&serialize_pdf(&parsed.file)).expect("opens");
+    let report = document.apply_redactions(sanitizing(vec![rect(0, 0.0, 0.0, 30.0, 30.0)]));
+    let report = report.expect("applies");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("original Form object")),
+        "{:?}",
+        report.warnings
+    );
+}
+
 /// `count` Forms with a layer in the names of each, all of which draw object
 /// 6 with `inner`. The page draws none of them.
 fn forms_around(count: u32, inner: &str) -> Vec<u8> {

@@ -79,19 +79,13 @@ pub(super) fn is_left(before: Document<'_>, after: Document<'_>, layers: &Layers
     if left.is_empty() {
         return Ok(());
     }
-    let mut new = Drawing::new(after.file, None, old.hidden_xobjects);
-    for page in after.pages {
-        let mut near = BTreeSet::new();
-        reach(after.file, page.resources.values(), &mut near);
-        if !near.is_disjoint(&left) {
-            new.page(page)?;
-        }
-        for annotation in &page.annotation_refs {
-            new.annotation(*annotation)?;
-        }
-    }
+    let mut new = Drawing::new(after.file, None, old.hidden_xobjects.clone());
+    new.pages_near(after.pages, &left)?;
     new.other_pages(after.pages);
-    if !left.is_subset(&new.shown) {
+    left.retain(|left| !new.shown.contains(left));
+    // One that was visible as well can have lost that place to a target.
+    old.pages_near(before.pages, &left)?;
+    if !left.is_subset(&old.shown) {
         let reason = "what only a hidden layer drew is still in the file";
         return Err(failure(None, LAYERS, reason));
     }
@@ -156,6 +150,25 @@ impl<'a> Drawing<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// Looks at the pages that can lead to one of the `wanted`, and at all
+    /// annotations.
+    fn pages_near(&mut self, pages: &'a [PageInfo], wanted: &BTreeSet<ObjectRef>) -> PdfResult<()> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        for page in pages {
+            let mut near = BTreeSet::new();
+            reach(self.file, page.resources.values(), &mut near);
+            if !near.is_disjoint(wanted) {
+                self.page(page)?;
+            }
+            for annotation in &page.annotation_refs {
+                self.annotation(*annotation)?;
+            }
+        }
+        Ok(())
     }
 
     /// The appearances of an annotation. It is hidden by its own layer or by
