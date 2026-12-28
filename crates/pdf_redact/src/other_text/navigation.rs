@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use super::each_dictionary;
 use super::removed_text::RemovedText;
 use crate::objects::{DictLocation, catalog_ref, dict_at, dict_at_mut};
+use pdf_objects::limits::{Limit, charge, memory_of};
 use pdf_objects::{
     ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfString, PdfValue, decode_name,
 };
@@ -91,6 +92,7 @@ pub(super) fn remove_navigation(file: &mut PdfFile, detached: &mut Vec<PdfValue>
         let index = names.binary_search_by_key(object_ref, |(name_ref, _)| *name_ref);
         index.ok().map(|index| names[index].1.clone())
     };
+    let mut is_paid = Ok(());
     each_dictionary(file, &mut |dictionary| {
         let is_go_to = dictionary.get("S").and_then(PdfValue::as_name) == Some("GoTo");
         for key in ["Dest", "D"] {
@@ -105,12 +107,17 @@ pub(super) fn remove_navigation(file: &mut PdfFile, detached: &mut Vec<PdfValue>
             if let Some(name) = name {
                 detached.extend(dictionary.remove(key));
                 if let Some(destination @ PdfValue::Array(_)) = destinations.get(&name) {
-                    dictionary.insert(key.to_string(), destination.clone());
+                    // Any number of links can use one name.
+                    is_paid = charge(Limit::Steps, 1)
+                        .and_then(|()| charge(Limit::Memory, memory_of(destination)));
+                    if is_paid.is_ok() {
+                        dictionary.insert(key.to_string(), destination.clone());
+                    }
                 }
             }
         }
     });
-    Ok(())
+    is_paid
 }
 
 /// The name a destination is given by, when it is not given by itself.
@@ -123,8 +130,9 @@ fn destination_name(value: &PdfValue) -> Option<String> {
 }
 
 /// Every named destination, from the catalog's `/Dests` and from the name
-/// tree, with the array it stands for. A name whose destination cannot be
-/// read is listed with null.
+/// tree, with the array it stands for: a page, how it is shown, and at most
+/// four numbers (12.3.2.2). A name whose destination cannot be read, or is
+/// something else, is listed with null.
 fn named_destinations(file: &PdfFile, catalog: &PdfDictionary) -> PdfDictionary {
     let mut found: Vec<(String, &PdfValue)> = Vec::new();
     if let Some(Ok(old)) = catalog.get("Dests").map(|value| file.resolve_dict(value)) {
@@ -144,12 +152,29 @@ fn named_destinations(file: &PdfFile, catalog: &PdfDictionary) -> PdfDictionary 
             other => Some(other),
         };
         let destination = match destination {
-            Some(Ok(array @ PdfValue::Array(_))) => array.clone(),
+            Some(Ok(array @ PdfValue::Array(parts))) if is_destination(parts) => array.clone(),
             _ => PdfValue::Null,
         };
         destinations.insert(name, destination);
     }
     destinations
+}
+
+/// Whether an array can be a destination. A longer one, or one that has a
+/// dictionary with a name in it, would be copied into every link that uses it,
+/// and the names in the copies replaced again.
+fn is_destination(parts: &[PdfValue]) -> bool {
+    parts.len() <= 6
+        && parts.iter().all(|part| {
+            matches!(
+                part,
+                PdfValue::Reference(_)
+                    | PdfValue::Name(_)
+                    | PdfValue::Integer(_)
+                    | PdfValue::Number(_)
+                    | PdfValue::Null
+            )
+        })
 }
 
 /// Every item of the outline. An item has a parent and neighbours that point
