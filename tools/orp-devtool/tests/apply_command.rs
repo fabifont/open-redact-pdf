@@ -96,3 +96,40 @@ fn a_refusal_of_the_engine_is_typed() {
     assert_eq!(report["signatures_removed"][0]["field_name"], "Signature1");
     assert!(saved.is_some());
 }
+
+/// A misspelled `stripAttachments` would otherwise leave the files in without
+/// a word.
+#[test]
+fn a_name_the_plan_does_not_have_is_refused() {
+    let input = fixture("simple-text.pdf");
+    let target = |key: &str| {
+        let mut plan = over_first_line();
+        plan["targets"][0][key] = json!(1);
+        plan
+    };
+    let with = |key: &str, value: Value| {
+        let mut plan = over_first_line();
+        plan[key] = value;
+        plan
+    };
+    for (plan, name) in [
+        (with("stripAttachment", json!(true)), "stripAttachment"),
+        (with("strip_metadata", json!(true)), "strip_metadata"),
+        (
+            with("fillColor", json!({ "r": 0, "g": 0, "b": 0, "a": 0 })),
+            "fillColor.a",
+        ),
+        (target("lable"), "targets.0.lable"),
+    ] {
+        let (error, saved) = apply("names", &input, &plan, &[]);
+        assert_eq!(error["error"]["kind"], "plan_json", "{error}");
+        let message = error["error"]["message"].as_str().expect("a message");
+        assert!(message.contains(&format!("`{name}`")), "{message}");
+        assert!(saved.is_none());
+    }
+    // `null` says the same as leaving a known name out.
+    let mut plan = with("overlayText", Value::Null);
+    plan["targets"][0]["label"] = Value::Null;
+    let (_, saved) = apply("names", &input, &plan, &[]);
+    assert!(saved.is_some());
+}

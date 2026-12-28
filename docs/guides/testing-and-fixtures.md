@@ -111,7 +111,7 @@ orp-devtool search --page N --query TEXT FILE
 orp-devtool apply --plan PLAN.json --out OUT.pdf [options] FILE
 ```
 
-`--password` and `--pretty` work with all of them. `apply` takes every plan option as a flag as well, which wins over the plan file: `--mode`, `--fill-color 255,0,0`, `--overlay-text`, `--min-glyph-overlap 0.2`, `--unsupported-image-fallback remove`, `--keep-annotations`, `--strip-metadata`, `--strip-attachments`, `--strip-navigation`, `--sanitize-hidden-ocgs` and `--allow-invalidating-signatures`.
+`--password` and `--pretty` work with all of them. `apply` takes every plan option as a flag as well, which wins over the plan file: `--mode`, `--fill-color 255,0,0`, `--overlay-text`, `--min-glyph-overlap 0.2`, `--unsupported-image-fallback remove`, `--keep-annotations`, `--strip-metadata`, `--strip-attachments`, `--strip-navigation`, `--sanitize-hidden-ocgs` and `--allow-invalidating-signatures`. A value that begins with `--` is given as `--overlay-text=--x`. A name in the plan file that no plan has is refused.
 
 What `apply` prints is the [report](../reference/rust-api.md#applyreport). **Its `targets` have the removed text in them.** Treat the output of `apply`, like that of `extract` and `search`, as you treat the document: do not log it, do not attach it to an issue, and delete it when done. The harness keeps counts only.
 

@@ -150,7 +150,11 @@ impl FlagValue {
     fn read(self, name: &str, raw: Option<String>) -> Result<Value, CliError> {
         let raw = match (self, raw) {
             (Self::Switch(value), _) => return Ok(value.into()),
-            (_, None) => return Err(CliError::usage(format!("{name} requires a value"))),
+            (_, None) => {
+                return Err(CliError::usage(format!(
+                    "{name} requires a value; one that begins with -- is given as {name}=VALUE"
+                )));
+            }
             (_, Some(raw)) => raw,
         };
         match self {
@@ -257,16 +261,27 @@ fn parse_args(args: &[String]) -> Result<(Command, Globals), CliError> {
             }
             "--pretty" => globals.pretty = true,
             other if other.starts_with("--") => {
-                let (name, option, value) =
-                    PLAN_FLAGS
-                        .iter()
-                        .find(|(name, _, _)| *name == other)
-                        .ok_or_else(|| CliError::usage(format!("unknown flag {other}")))?;
-                let raw = match value {
-                    FlagValue::Switch(_) => None,
-                    _ => {
+                let (flag, attached) = match other.split_once('=') {
+                    Some((flag, value)) => (flag, Some(value.to_string())),
+                    None => (other, None),
+                };
+                let (name, option, value) = PLAN_FLAGS
+                    .iter()
+                    .find(|(name, _, _)| *name == flag)
+                    .ok_or_else(|| CliError::usage(format!("unknown flag {flag}")))?;
+                let raw = match (value, attached) {
+                    (FlagValue::Switch(_), Some(_)) => {
+                        return Err(CliError::usage(format!("{name} takes no value")));
+                    }
+                    (FlagValue::Switch(_), None) => None,
+                    (_, Some(attached)) => Some(attached).filter(|value| !value.is_empty()),
+                    // A flag here means that the value was forgotten, and a
+                    // switch must not vanish into a label.
+                    (_, None) => {
                         index += 1;
-                        args.get(index).cloned()
+                        args.get(index)
+                            .filter(|value| !value.starts_with("--"))
+                            .cloned()
                     }
                 };
                 options.insert((*option).to_string(), value.read(name, raw)?);
@@ -346,6 +361,28 @@ fn emit<T: Serialize>(value: &T, pretty: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+/// The path of a name in `given` that is not in `read`, which is what the
+/// engine made of it. Reading a plan passes over names it does not know, and a
+/// misspelled option would do nothing without a word.
+fn unknown_name(given: &Value, read: &Value) -> Option<String> {
+    let below = |name: String, given, read| match read {
+        // Some known names are left out of what is written when they are null.
+        None if given == &Value::Null => None,
+        None => Some(name),
+        Some(read) => unknown_name(given, read).map(|rest| format!("{name}.{rest}")),
+    };
+    match given {
+        Value::Object(fields) => fields
+            .iter()
+            .find_map(|(name, value)| below(name.clone(), value, read.get(name))),
+        Value::Array(entries) => entries
+            .iter()
+            .enumerate()
+            .find_map(|(index, value)| below(index.to_string(), value, read.get(index))),
+        _ => None,
+    }
+}
+
 fn run(command: Command, globals: &Globals) -> Result<(), CliError> {
     match command {
         Command::Info { path } => {
@@ -403,9 +440,15 @@ fn run(command: Command, globals: &Globals) -> Result<(), CliError> {
                 CliError::plan_json(format!("cannot parse plan {plan}: {error}"))
             };
             // Read as a plan first, for the line and column in the message.
-            serde_json::from_slice::<RedactionPlan>(&plan_bytes).map_err(not_a_plan)?;
+            let read = serde_json::from_slice::<RedactionPlan>(&plan_bytes).map_err(not_a_plan)?;
             let mut merged: Map<String, Value> =
                 serde_json::from_slice(&plan_bytes).map_err(not_a_plan)?;
+            let read = serde_json::to_value(read).map_err(CliError::output)?;
+            if let Some(name) = unknown_name(&Value::Object(merged.clone()), &read) {
+                return Err(CliError::plan_json(format!(
+                    "cannot use plan {plan}: it has no `{name}`"
+                )));
+            }
             merged.extend(options);
             let plan: RedactionPlan = serde_json::from_value(merged.into())
                 .map_err(|error| CliError::usage(format!("cannot use a plan option: {error}")))?;
@@ -593,6 +636,9 @@ mod tests {
             &["--fill-color", "1,2"],
             &["--fill-color", "1,2,256"],
             &["--mode"],
+            &["--overlay-text", "--strip-metadata"],
+            &["--strip-metadata=no"],
+            &["--mode="],
         ] {
             let mut values = vec!["apply", "--plan", "p", "--out", "o", "in.pdf"];
             values.extend(bad);
@@ -602,6 +648,24 @@ mod tests {
         let error = parse_args(&args(&["info", "--strip-metadata", "in.pdf"]))
             .expect_err("only apply takes plan options");
         assert_eq!(error.kind, "usage");
+    }
+
+    #[test]
+    fn a_text_that_looks_like_a_flag_is_given_with_an_equals_sign() {
+        let (command, _) = parse_args(&args(&[
+            "apply",
+            "--plan",
+            "p",
+            "--out",
+            "o",
+            "--overlay-text=--a=b",
+            "in.pdf",
+        ]))
+        .expect("should parse");
+        let Command::Apply { options, .. } = command else {
+            panic!("expected Apply, got {command:?}");
+        };
+        assert_eq!(options["overlayText"], "--a=b");
     }
 
     #[test]
