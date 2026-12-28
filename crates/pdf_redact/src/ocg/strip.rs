@@ -27,10 +27,26 @@ pub(crate) struct Stripped {
     pub(crate) origins: BTreeMap<ObjectRef, Vec<u32>>,
 }
 
+/// The new content of a stream: as bytes, because the operations of all pages
+/// at once would take several times as much.
+struct NewContent {
+    bytes: Vec<u8>,
+    origins: Vec<u32>,
+}
+
+impl From<Reduced> for NewContent {
+    fn from(reduced: Reduced) -> Self {
+        Self {
+            bytes: serialize_operations(&reduced.operations),
+            origins: reduced.origins,
+        }
+    }
+}
+
 /// A page with something to write.
 struct PageWork {
     index: usize,
-    content: Option<Reduced>,
+    content: Option<NewContent>,
     mcids: MarkedContent,
     forms: Vec<StrippedForm>,
 }
@@ -40,7 +56,7 @@ struct StreamWork {
     stream: ObjectRef,
     /// Its hidden codes, once a page that draws it was read.
     codes: Option<PdfResult<GlyphRemovalMap>>,
-    content: Option<Reduced>,
+    content: Option<NewContent>,
     mcids: MarkedContent,
 }
 
@@ -140,7 +156,7 @@ pub(crate) fn sanitize_hidden_optional_content(
             let glyphs = glyphs_of_stream(file, work.stream, resources.clone());
             codes_of(&glyphs, plan, None)
         });
-        work.content = Some(reduce(operations, &plan.fates, &codes)?);
+        work.content = Some(reduce(operations, &plan.fates, &codes)?.into());
     }
     let mut pages_to_write = Vec::new();
     for (index, codes, forms) in work {
@@ -151,7 +167,7 @@ pub(crate) fn sanitize_hidden_optional_content(
         let content = if plan.fates.is_empty() {
             None
         } else {
-            Some(reduce(operations, &plan.fates, &codes)?)
+            Some(reduce(operations, &plan.fates, &codes)?.into())
         };
         let forms = streams.iter().filter(|work| forms.contains(&work.stream));
         let forms = forms.map(|work| StrippedForm {
@@ -204,7 +220,7 @@ pub(crate) fn sanitize_hidden_optional_content(
         };
         stream.dict.remove("Length");
         stream.dict.remove("DecodeParms");
-        set_flate_data(stream, serialize_operations(&content.operations));
+        set_flate_data(stream, content.bytes);
         stripped.origins.insert(work.stream, content.origins);
     }
     for (index, hidden) in hidden_annotations.into_iter().enumerate() {
@@ -214,10 +230,9 @@ pub(crate) fn sanitize_hidden_optional_content(
         let index = page.index;
         if let Some(content) = page.content {
             // A new stream, because another page can draw the old ones.
-            let bytes = serialize_operations(&content.operations);
             let old = std::mem::take(&mut pages[index].content_refs);
             displaced.content_removals.extend(old);
-            write_page_contents_without_removal(file, pages, index, bytes)?;
+            write_page_contents_without_removal(file, pages, index, content.bytes)?;
             let page_ref = pages[index].page_ref;
             stripped.origins.insert(page_ref, content.origins);
         }
