@@ -21,6 +21,8 @@
 //! > Systems has no responsibility or obligation to support the use of the
 //! > AFM files.
 
+use std::sync::OnceLock;
+
 use crate::font::encoding::{
     SimpleEncoding, SimpleEncodingBase, glyph_name_to_char, mac_roman_byte_to_char,
     standard_byte_to_char, winansi_byte_to_char,
@@ -34,6 +36,10 @@ pub(crate) enum StandardFont {
     Symbol,
     ZapfDingbats,
 }
+
+/// The characters of `LATIN_CHARACTERS` in order, with their rows. Every page of
+/// a document can name a font without widths, and each asks for 256 of them.
+static LATIN_ROWS: OnceLock<Vec<(char, usize)>> = OnceLock::new();
 
 impl StandardFont {
     /// The standard font a `/BaseFont` name means: one of the 14 names or an
@@ -147,9 +153,16 @@ impl StandardFont {
             '\u{00AD}' => '-',
             other => other,
         };
-        let row = LATIN_CHARACTERS
-            .split('\n')
-            .position(|row| row.contains(character))?;
+        let rows = LATIN_ROWS.get_or_init(|| {
+            let rows = LATIN_CHARACTERS.split('\n').enumerate();
+            let mut rows: Vec<(char, usize)> = rows
+                .flat_map(|(at, row)| row.chars().map(move |character| (character, at)))
+                .collect();
+            rows.sort_unstable();
+            rows
+        });
+        let at = rows.binary_search_by_key(&character, |(character, _)| *character);
+        let (_, row) = rows[at.ok()?];
         match self {
             Self::Latin(column) => Some(LATIN_WIDTHS[row][column]),
             _ => Some(600),
