@@ -338,7 +338,7 @@ Fields "of a page" begin at zero for each walk over a page (`limits::page_scope`
 
 What a walk over a page took is given back when it ends, and so is what a step over the whole document found out about its streams (`limits::for_step`). A document takes no second share while it is redacted: the copy an apply works on shares every object and every stream with it (`ObjectTable`, `StreamData`).
 
-The default is 896 MiB, natively and in wasm. Natively, no file we could build needs more than one gigabyte of address space. In wasm the structures take half, but the heap also holds the file as JavaScript passes it in and the one it gets back, and a list that grows is there twice while it is copied. So `memory` is an estimate of what the engine holds and not the size of the wasm memory, which never shrinks. The most we measured for an accepted document is 1,737 MB, for a file of 380 MB, 42% of the 4,096 a tab can have. For a small file it is 1,549 MB.
+The default is 896 MiB, natively and in wasm. Natively, no file we could build needs more than one gigabyte of address space. In wasm the structures take half, but the heap also holds the file as JavaScript passes it in and the one it gets back, and a list that grows is there twice while it is copied. So `memory` is an estimate of what the engine holds and not the size of the wasm memory, which never shrinks. The most we measured for an accepted document is 1,488 MB, for a small file with much of everything, 36% of the 4,096 a tab can have. An ordinary file of 380 MB takes 1,142 MB: the saved file gets its room at once and does not grow into it.
 
 ### Time
 

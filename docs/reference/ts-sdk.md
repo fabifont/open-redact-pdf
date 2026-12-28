@@ -40,7 +40,7 @@ Opens a PDF under other limits on memory and work than the [defaults](supported-
 const handle = openPdfWithLimits(bytes, { glyphs: 2_000_000 });
 ```
 
-With the defaults the memory of the module was measured to grow to 1.75 GB, for a document of 380 MB, of the four a tab can have. `memory` is an estimate of what the engine holds and not the size of that memory, which can be twice as large, so lower it to less than half of what a device can spare. Limits for bytes above 2 GiB count as 2 GiB. Raise the limit a refusal names only for a document that is known to be that large: a tab that runs out of memory is gone, with everything in it.
+With the defaults the memory of the module was measured to grow to 1.5 GB at most, of the four a tab can have; a document of 380 MB took 1.1. `memory` is an estimate of what the engine holds and not the size of that memory, which can be twice as large, so lower it to less than half of what a device can spare. Limits for bytes above 2 GiB count as 2 GiB. Raise the limit a refusal names only for a document that is known to be that large: a tab that runs out of memory is gone, with everything in it.
 
 ### `getPageSize(handle: PdfHandle, pageIndex: number): PageSize`
 

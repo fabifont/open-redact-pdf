@@ -136,8 +136,8 @@ export function openPdfWithCertificate(
  * Opens a PDF under other limits than the defaults on the memory and work it
  * may take. Every later call on the handle keeps to them as well.
  *
- * With the defaults the wasm memory was measured to grow to 1.75 GB for a
- * document of 380 MB, of the four a tab can have. `memory` is an estimate of
+ * With the defaults the wasm memory was measured to grow to 1.5 GB at most, of
+ * the four a tab can have. `memory` is an estimate of
  * what the engine holds and not the size of that memory, which can be twice as
  * large.
  * Raise the limit a refusal names for a document that is known to be that
