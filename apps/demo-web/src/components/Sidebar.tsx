@@ -3,7 +3,9 @@ import type {
   QuadGroupTarget,
   RectTarget,
   RedactionMode,
+  TargetReport,
 } from "@fabifont/open-redact-pdf";
+import { inPlainWords, remedyLabels, stripNavigationLabel, type Refusal } from "../refusal";
 
 type UiTextMatch = {
   text: string;
@@ -26,12 +28,19 @@ type SidebarProps = {
   onRemoveUnsupportedImagesChange: (value: boolean) => void;
   allowInvalidatingSignatures: boolean;
   onAllowInvalidatingSignaturesChange: (value: boolean) => void;
+  stripNavigation: boolean;
+  onStripNavigationChange: (value: boolean) => void;
+  minGlyphOverlap: number;
+  onMinGlyphOverlapChange: (value: number) => void;
   onApply: () => void;
   onClear: () => void;
   onDownload: () => void;
   applyReport: ApplyReport | null;
+  /** The page of each target the report speaks of. */
+  reportPages: number[];
   downloadReady: boolean;
-  error: string | null;
+  refusal: Refusal | null;
+  onAddTarget: (target: RectTarget) => void;
   pageTexts: Array<{ text: string; error: string | null }>;
 };
 
@@ -51,12 +60,18 @@ export function Sidebar({
   onRemoveUnsupportedImagesChange,
   allowInvalidatingSignatures,
   onAllowInvalidatingSignaturesChange,
+  stripNavigation,
+  onStripNavigationChange,
+  minGlyphOverlap,
+  onMinGlyphOverlapChange,
   onApply,
   onClear,
   onDownload,
   applyReport,
+  reportPages,
   downloadReady,
-  error,
+  refusal,
+  onAddTarget,
   pageTexts,
 }: SidebarProps) {
   const targetCount = manualTargets.length + searchTargets.length;
@@ -65,7 +80,7 @@ export function Sidebar({
     <aside className="sidebar">
       {/* Search */}
       <div className="sidebar-section">
-        <div className="section-title">Search</div>
+        <h2 className="section-title">Search</h2>
         <div className="input-row">
           <input
             className="input"
@@ -75,6 +90,7 @@ export function Sidebar({
               if (event.key === "Enter") onSearch();
             }}
             placeholder="Text to redact..."
+            aria-label="Text to redact"
           />
           <button
             type="button"
@@ -89,7 +105,7 @@ export function Sidebar({
 
       {/* Plan */}
       <div className="sidebar-section">
-        <div className="section-title">Plan</div>
+        <h2 className="section-title">Plan</h2>
         <div className="stat-row">
           <span className="stat-pill">
             <strong>{manualTargets.length}</strong> rect
@@ -101,8 +117,8 @@ export function Sidebar({
             <strong>{targetCount}</strong> total
           </span>
         </div>
-        <div className="field">
-          <label className="field-label">Mode</label>
+        <label className="field">
+          <span className="field-label">Mode</span>
           <select
             className="select"
             value={redactionMode}
@@ -112,14 +128,26 @@ export function Sidebar({
             <option value="erase">Erase (blank space)</option>
             <option value="strip">Strip (remove bytes)</option>
           </select>
-        </div>
+        </label>
+        <label className="field">
+          <span className="field-label">Letters of the rows above and below a box</span>
+          <select
+            className="select"
+            value={minGlyphOverlap}
+            onChange={(event) => onMinGlyphOverlapChange(Number(event.target.value))}
+          >
+            <option value={0}>Remove if touched</option>
+            <option value={0.1}>Spare if under 10% hit</option>
+            <option value={0.2}>Spare if under 20% hit</option>
+          </select>
+        </label>
         <label className="field field-checkbox">
           <input
             type="checkbox"
             checked={sanitizeHiddenOcgs}
             onChange={(event) => onSanitizeHiddenOcgsChange(event.target.checked)}
           />
-          <span>Strip hidden Optional Content Groups</span>
+          <span>{remedyLabels.sanitizeHiddenOcgs}</span>
         </label>
         <label className="field field-checkbox">
           <input
@@ -127,7 +155,7 @@ export function Sidebar({
             checked={removeUnsupportedImages}
             onChange={(event) => onRemoveUnsupportedImagesChange(event.target.checked)}
           />
-          <span>Remove unsupported images instead of failing</span>
+          <span>{remedyLabels.unsupportedImageFallback}</span>
         </label>
         <label className="field field-checkbox">
           <input
@@ -135,7 +163,15 @@ export function Sidebar({
             checked={allowInvalidatingSignatures}
             onChange={(event) => onAllowInvalidatingSignaturesChange(event.target.checked)}
           />
-          <span>Allow invalidating signatures (removes them)</span>
+          <span>{remedyLabels.allowInvalidatingSignatures}</span>
+        </label>
+        <label className="field field-checkbox">
+          <input
+            type="checkbox"
+            checked={stripNavigation}
+            onChange={(event) => onStripNavigationChange(event.target.checked)}
+          />
+          <span>{stripNavigationLabel}</span>
         </label>
         <div className="button-row">
           <button
@@ -155,13 +191,32 @@ export function Sidebar({
             Clear
           </button>
         </div>
-        {error ? <div className="sidebar-error">{error}</div> : null}
+        {refusal ? (
+          <div className="sidebar-error" role="alert">
+            <p>{refusal.text}</p>
+            {refusal.place ? (
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => refusal.place && onAddTarget(refusal.place)}
+              >
+                Add a box there
+              </button>
+            ) : null}
+            {refusal.detail ? (
+              <details>
+                <summary>What the engine says</summary>
+                {refusal.detail}
+              </details>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       {/* Report */}
       {applyReport ? (
         <div className="sidebar-section">
-          <div className="section-title">Report</div>
+          <h2 className="section-title">Report</h2>
           <div className="report-row">
             <span className="report-label">Pages touched</span>
             <span className="report-value">{applyReport.pagesTouched}</span>
@@ -203,12 +258,30 @@ export function Sidebar({
               ))}
             </ul>
           ) : null}
+          <h3 className="report-heading">What each box removed</h3>
+          <p className="report-note">
+            Compare it with what you wanted gone before you use the file.
+          </p>
+          <ol className="report-targets">
+            {applyReport.targets.map((target) => (
+              <li key={target.planIndex}>
+                <div>
+                  Box {target.planIndex + 1}, page {(reportPages[target.planIndex] ?? 0) + 1}:{" "}
+                  {describeRemoved(target)}
+                </div>
+                {target.removedText ? <q>{target.removedText}</q> : null}
+              </li>
+            ))}
+          </ol>
           {applyReport.warnings.length > 0 ? (
-            <div className="report-warnings">
-              {applyReport.warnings.map((warning, index) => (
-                <div key={index}>{warning}</div>
-              ))}
-            </div>
+            <>
+              <h3 className="report-heading">Check before you use the file</h3>
+              <ul className="report-warnings">
+                {applyReport.warnings.map((warning, index) => (
+                  <li key={index}>{inPlainWords(warning)}</li>
+                ))}
+              </ul>
+            </>
           ) : null}
           {downloadReady ? (
             <div className="button-row">
@@ -223,7 +296,7 @@ export function Sidebar({
       {/* Search matches */}
       {searchMatches.length > 0 ? (
         <div className="sidebar-section">
-          <div className="section-title">Matches ({searchMatches.length})</div>
+          <h2 className="section-title">Matches ({searchMatches.length})</h2>
           <ul className="match-list">
             {searchMatches.map((match, index) => (
               <li key={index} className="match-item">
@@ -238,7 +311,7 @@ export function Sidebar({
       {/* Extracted text */}
       {pageTexts.length > 0 ? (
         <div className="sidebar-section">
-          <div className="section-title">Extracted Text</div>
+          <h2 className="section-title">Extracted Text</h2>
           {pageTexts.map((entry, index) => (
             <details key={index} className="text-panel">
               <summary>Page {index + 1}</summary>
@@ -253,4 +326,17 @@ export function Sidebar({
       ) : null}
     </aside>
   );
+}
+
+function describeRemoved(target: TargetReport): string {
+  const parts = [
+    [target.glyphsRemoved, "character"],
+    [target.pathsRemoved, "drawing"],
+    [target.imagesRemoved, "image"],
+    [target.annotationsRemoved, "annotation"],
+  ] as const;
+  const removed = parts
+    .filter(([count]) => count > 0)
+    .map(([count, noun]) => `${count} ${noun}${count === 1 ? "" : "s"}`);
+  return removed.length > 0 ? removed.join(", ") : "nothing";
 }

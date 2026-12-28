@@ -20,6 +20,8 @@ A browser-first PDF redaction engine built in Rust and compiled to WebAssembly. 
 - Unredacted text stays searchable and selectable where the supported subset allows
 - Unsupported features return an explicit error rather than silently corrupting output
 - Every apply checks its own result before returning it, and one that fails, for whatever reason, leaves the document unchanged
+- The report says what each target removed, the text included, so a person can check it before the file is used; refusals are typed, and name the option that lifts them or the place on the page that is still in the way
+- `minGlyphOverlap` keeps a loosely drawn box from taking letters of the rows beside it
 - Deterministic full-document rewrite on every save
 - The wasm bundle ships under an enforced gzip budget, checked in CI, in the demo deploy, and in the release build
 
@@ -39,7 +41,7 @@ A literal query folds case on both sides and collapses whitespace on both sides,
 
 ## Bundle size
 
-The browser bundle is measured as gzipped bytes and gated by `scripts/wasm-size-budget.json`. Adding the regex engine cost 133,648 gzip bytes and the CCITT fax decoder 4,394; a size-tuned `[profile.release]` landed before either and saved more than both, so the current bundle is **4.6% smaller gzipped than the 0.8.0 release** (572,096 against 599,414) despite carrying a search engine, a fax codec, and signature awareness that 0.8.0 did not have. The budget is a blocking step in CI, in the demo deploy, and in the release build immediately before the npm publish, so it cannot drift unnoticed. Check it locally with:
+The browser bundle is measured as gzipped bytes and gated by `scripts/wasm-size-budget.json`. Adding the regex engine cost 133,648 gzip bytes and the CCITT fax decoder 4,394; a size-tuned `[profile.release]` landed before either and saved more than both, which brought 0.11.0 to 572,096 against the 599,414 of 0.8.0. The redaction fixes and the check of every result in 0.12 cost about 162,000 more, for about 734,000 in all. The budget is a blocking step in CI, in the demo deploy, and in the release build immediately before the npm publish, so it cannot drift unnoticed. Check it locally with:
 
 ```bash
 just check-wasm-size
@@ -48,6 +50,61 @@ just check-wasm-size
 Raising the budget is a deliberate act: the new measurement and the reason for the growth belong in the same commit.
 
 ## Quick start
+
+```bash
+npm install @fabifont/open-redact-pdf
+npm install --save-dev vite-plugin-wasm
+```
+
+The package imports its `.wasm` file as a module, which Vite cannot do without a plugin:
+
+```js
+// vite.config.js
+import { defineConfig } from "vite";
+import wasm from "vite-plugin-wasm";
+
+export default defineConfig({
+  plugins: [wasm()],
+  build: { target: "esnext" }, // for the top-level await below, before Vite 7
+});
+```
+
+[Other bundlers, workers and Node](https://fabifont.github.io/open-redact-pdf/guides/browser-integration/#loading-the-module) need a setting too, or none.
+
+```ts
+import {
+  applyRedactions,
+  freePdf,
+  initWasm,
+  openPdf,
+  savePdf,
+  searchText,
+} from "@fabifont/open-redact-pdf";
+
+await initWasm();
+const handle = openPdf(inputBytes); // a Uint8Array
+
+const report = applyRedactions(handle, {
+  targets: searchText(handle, 0, "account").map((match) => ({
+    kind: "quadGroup",
+    pageIndex: match.pageIndex,
+    quads: match.quads,
+    label: "[ACCOUNT]",
+  })),
+  stripMetadata: true,
+  stripAttachments: true,
+});
+const output = savePdf(handle);
+freePdf(handle);
+
+// For the person to look at before the file is used. Never log the first.
+const removed = report.targets.map((target) => target.removedText);
+const warnings = report.warnings;
+```
+
+`applyRedactions` succeeds as a whole or throws a typed `PdfError` and changes nothing. The [getting started guide](https://fabifont.github.io/open-redact-pdf/getting-started/) goes on from here, and [migrating to 0.12](https://fabifont.github.io/open-redact-pdf/guides/migrating-to-0.12/) is for applications on an older version.
+
+## Working on the engine
 
 ```bash
 # Install JS dependencies
@@ -66,7 +123,7 @@ just dev
 just check-wasm-size
 ```
 
-See the [getting started guide](https://fabifont.github.io/open-redact-pdf/getting-started/) for prerequisites and a full walkthrough.
+See the [getting started guide](https://fabifont.github.io/open-redact-pdf/getting-started/) for prerequisites.
 
 ## Packages
 

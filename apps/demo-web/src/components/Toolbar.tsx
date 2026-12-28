@@ -22,6 +22,8 @@ export function Toolbar({ onFileChange, status, error, zoom, onZoomChange }: Too
         ref={fileInputRef}
         type="file"
         accept="application/pdf"
+        aria-label="PDF file"
+        tabIndex={-1}
         className="file-input-hidden"
         onChange={onFileChange}
       />
@@ -29,6 +31,7 @@ export function Toolbar({ onFileChange, status, error, zoom, onZoomChange }: Too
         <button
           type="button"
           className="btn btn-icon"
+          aria-label="Zoom out"
           disabled={zoom <= ZOOM_LEVELS[0]}
           onClick={() => {
             const previous = ZOOM_LEVELS.filter((level) => level < zoom);
@@ -41,6 +44,7 @@ export function Toolbar({ onFileChange, status, error, zoom, onZoomChange }: Too
         <button
           type="button"
           className="btn btn-icon"
+          aria-label="Zoom in"
           disabled={zoom >= ZOOM_LEVELS[ZOOM_LEVELS.length - 1]}
           onClick={() => {
             const next = ZOOM_LEVELS.filter((level) => level > zoom);
@@ -52,9 +56,13 @@ export function Toolbar({ onFileChange, status, error, zoom, onZoomChange }: Too
       </div>
       <div className="toolbar-spacer" />
       {error ? (
-        <span className="toolbar-error">{error}</span>
+        <span className="toolbar-error" role="alert">
+          {error}
+        </span>
       ) : (
-        <span className="toolbar-status">{status}</span>
+        <span className="toolbar-status" role="status">
+          {status}
+        </span>
       )}
     </div>
   );

@@ -20,7 +20,7 @@ Methods:
 
 - `PdfDocument::open(bytes: &[u8]) -> PdfResult<PdfDocument>` — opens an unencrypted PDF, or an encrypted PDF whose user password is empty
 - `PdfDocument::open_with_password(bytes: &[u8], password: &[u8]) -> PdfResult<PdfDocument>` — opens an encrypted PDF using the supplied password. The password is tried first as the user password, then as the owner password. Returns `PdfError::InvalidPassword` if neither authenticates.
-- `PdfDocument::open_with_certificate(bytes: &[u8], cert_der: &[u8], private_key_der: &[u8]) -> PdfResult<PdfDocument>`: opens an Adobe.PubSec-encrypted PDF with the recipient's DER-encoded X.509 certificate and PKCS#8 RSA private key. Returns `PdfError::InvalidPassword` when no recipient blob unwraps with the key, and `PdfError::Unsupported` for password-encrypted or unencrypted documents.
+- `PdfDocument::open_with_certificate(bytes: &[u8], cert_der: &[u8], private_key_der: &[u8]) -> PdfResult<PdfDocument>`: opens an Adobe.PubSec-encrypted PDF with the recipient's DER-encoded X.509 certificate and PKCS#8 RSA private key. Returns `PdfError::InvalidPassword` when no recipient blob unwraps with the key, and `PdfError::Unsupported` for password-encrypted documents. An unencrypted document opens, and the certificate is ignored.
 - `PdfDocument::open_with_limits(bytes: &[u8], credential: PdfCredential<'_>, limits: ResourceLimits) -> PdfResult<PdfDocument>`: opens a PDF under other limits on memory and work than the defaults ([list](supported-subset.md#limits)), which every later call on the document keeps to as well. `credential` is `PdfCredential::Password(b"")` for a document that is not encrypted
 - `PdfDocument::limits(&self) -> &ResourceLimits`
 - `PdfDocument::page_count(&self) -> usize`
@@ -295,11 +295,11 @@ pub enum RedactionMode {
 
 ### `RedactionPlan`
 
-Re-exported from `pdf_targets`.
+Re-exported from `pdf_targets`. Reading one with serde passes over names it does not know: a caller that takes plans from outside should refuse those itself, as `orp-devtool` and the TypeScript SDK do.
 
 Important fields:
 
-- `targets`
+- `targets`: a target without an extent, or with a coordinate that is no number or beyond ±10^12, is refused with `UnsupportedOption`
 - `mode` — controls visual output (see `RedactionMode`)
 - `fill_color`
 - `overlay_text`: label stamped on every target that carries no `label` of its own
@@ -377,7 +377,7 @@ A second opinion on every box: show the user `removed_text`, or compare it with 
 - `paths_removed` counts painted paths that lost all or part of their paint to this target, `images_removed` the draws of images it removed or masked, inline images not among them because those refuse the apply.
 - `annotations_removed` counts the annotations it touches, and a pop-up or note that goes along with one of them. File attachments and annotations without a `/Rect` are removed whatever the targets are and count for none.
 
-What lies under two targets counts for both, so the sums can be larger than the totals of the report. In JSON the names are those of the fields, in snake case. The TypeScript SDK does not pass this list on yet.
+What lies under two targets counts for both, so the sums can be larger than the totals of the report. In JSON the names are those of the fields, in snake case.
 
 ### `OverlayLabelClip`
 
@@ -439,9 +439,13 @@ Typical categories in the MVP:
 - parse or corruption errors
 - unsupported PDF features
 - unsupported options
-- a failed verification: `VerificationFailed { check, page_index, reason, area }`. The engine checks the result of every apply and found it wrong. `check` is one of `ledger`, `stillness`, `emptiness`, `mark`, `references`, `residue` and `layers` ([what they ask](../internals/09-redaction-pipeline.md#9b-the-check-of-the-output)), `page_index` is `None` when it is not about one page, `reason` is a fixed sentence that never has content of the document in it, and `area` is the place of the annotation it is about, as left, lower, right and upper edge in page space. The document is unchanged. For `residue` with an `area` the caller can help: a comment or form field there says the removed text or a part of it, and a target over it completes the plan
+- a failed verification: `VerificationFailed { check, page_index, reason, area }`. The engine checks the result of every apply and found it wrong. `check` is one of `ledger`, `stillness`, `emptiness`, `mark`, `references`, `residue` and `layers` ([what they ask](../internals/09-redaction-pipeline.md#9b-the-check-of-the-output)), `page_index` is `None` when it is not about one page, `reason` is a fixed sentence that never has content of the document in it, and `area` is the place of the annotation it is about, as left, lower, right and upper edge in page space, which are equal for an annotation without an extent; `PdfErrorDetails` turns it into a rectangle that can be a target. The document is unchanged. For `residue` with an `area` the caller can help: a comment or form field there says the removed text or a part of it, and a target over it completes the plan
 - a limit passed: `LimitExceeded { limit, noun, allowed }`. The document asks for more memory or work than `ResourceLimits` allows. `limit` is the name of the field in camel case, such as `glyphs`, `noun` says what it counts and `allowed` how many there may be. The document is unchanged. `open_with_limits` raises it
 - invalid password — the supplied password does not authenticate as the user or owner password on an encrypted document
+
+### `PdfErrorDetails`
+
+`PdfErrorDetails::from(&error)` is a `PdfError` as plain data with serde, for callers on the other side of JSON or wasm. The TypeScript SDK throws it, `orp-devtool` prints it, and its fields are described in the [SDK reference](ts-sdk.md#errors). It has a stable `kind` in camel case, the `message`, and the parts of the error in fields of their own. `Unsupported` has `remedy: Option<Remedy>`, the plan option that lifts the refusal, and `VerificationFailed` has its `area` as a `Rect` at least 1 wide and high, so that it can be a target. `InvalidInput` is for layers that read plans from outside; no `PdfError` becomes it.
 
 ## Example
 

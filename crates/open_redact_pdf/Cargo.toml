@@ -87,3 +87,7 @@ path = "../../tests/integration/redact_limits.rs"
 [[test]]
 name = "redact_layers"
 path = "../../tests/integration/redact_layers.rs"
+
+[[test]]
+name = "sdk_types"
+path = "../../tests/integration/sdk_types.rs"

@@ -34,6 +34,7 @@ Open Redact PDF is a browser-first PDF redaction engine implemented in Rust and 
 
 - [Redaction workflow](guides/redaction-workflow.md)
 - [Browser integration](guides/browser-integration.md)
+- [Migrating to 0.12](guides/migrating-to-0.12.md)
 - [Encrypted PDFs](guides/encrypted-pdfs.md)
 - [Testing and fixtures](guides/testing-and-fixtures.md)
 - [Releasing](guides/releasing.md)

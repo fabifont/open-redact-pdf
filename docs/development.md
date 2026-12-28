@@ -17,7 +17,8 @@ The repository is a Rust workspace plus a `pnpm` workspace:
 1. Run the Rust checks: `cargo test --workspace`
 2. Rebuild wasm when browser-facing behavior changes: `pnpm wasm:build`
 3. Rebuild the TS SDK if its source or generated wasm changed: `pnpm --filter @fabifont/open-redact-pdf build`
-4. Typecheck and build the demo: `pnpm --filter open-redact-pdf-demo-web build`
+4. Test the SDK against the built bundle: `pnpm --filter @fabifont/open-redact-pdf test`. When a type that crosses the wasm boundary changed, first write its samples again: `UPDATE_SDK_TYPES=1 cargo test -p open-redact-pdf --test sdk_types`
+5. Typecheck and build the demo: `pnpm --filter open-redact-pdf-demo-web build`
 
 ## When to update docs
 

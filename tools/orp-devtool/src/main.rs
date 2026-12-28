@@ -1,14 +1,20 @@
 //! Dev-only JSON wrapper around the engine, used by the differential
 //! harness in tests/differential. Never published; see Cargo.toml.
+//!
+//! What `extract`, `search` and `apply` print is content of the document. The
+//! report of an apply has in `targets` the text each target removed, which is
+//! the very text that was to disappear: do not log it or keep it.
 
 use std::process::ExitCode;
 
 use std::cell::RefCell;
 
 use open_redact_pdf::{
-    DocumentSignatures, PdfCredential, PdfDocument, PdfError, RedactionPlan, ResourceLimits, limits,
+    DocumentSignatures, PdfCredential, PdfDocument, PdfError, PdfErrorDetails, RedactionPlan,
+    ResourceLimits, limits,
 };
 use serde::Serialize;
+use serde_json::{Map, Value, json};
 
 /// Error carried out of every fallible path in this tool.
 ///
@@ -19,6 +25,8 @@ use serde::Serialize;
 struct CliError {
     kind: &'static str,
     message: String,
+    /// What the engine refused and why, when it was the engine.
+    details: Option<Box<PdfErrorDetails>>,
 }
 
 impl CliError {
@@ -27,6 +35,7 @@ impl CliError {
         Self {
             kind: "usage",
             message: message.into(),
+            details: None,
         }
     }
 
@@ -35,6 +44,7 @@ impl CliError {
         Self {
             kind: "io",
             message: message.into(),
+            details: None,
         }
     }
 
@@ -43,15 +53,28 @@ impl CliError {
         Self {
             kind: "plan_json",
             message: message.into(),
+            details: None,
         }
     }
 
-    /// Any failure reported by the engine facade, plus the (practically
-    /// unreachable) case of engine-produced values that cannot be serialized.
-    fn engine(message: impl Into<String>) -> Self {
+    /// Engine-produced values that cannot be serialized, which is practically
+    /// unreachable.
+    fn output(error: serde_json::Error) -> Self {
         Self {
             kind: "engine",
-            message: message.into(),
+            message: format!("cannot serialize result: {error}"),
+            details: None,
+        }
+    }
+}
+
+/// Any failure reported by the engine facade.
+impl From<PdfError> for CliError {
+    fn from(error: PdfError) -> Self {
+        Self {
+            kind: "engine",
+            message: error.to_string(),
+            details: Some(Box::new(PdfErrorDetails::from(&error))),
         }
     }
 }
@@ -72,9 +95,92 @@ enum Command {
     },
     Apply {
         plan: String,
+        /// Plan options given as flags. They win over those of the file.
+        options: Map<String, Value>,
         out: String,
         path: String,
     },
+}
+
+/// The plan option a flag of `apply` sets, and the value it takes: none for a
+/// switch. `every_option_of_a_plan_has_a_flag` keeps this complete.
+const PLAN_FLAGS: [(&str, &str, FlagValue); 11] = [
+    ("--mode", "mode", FlagValue::Word),
+    ("--fill-color", "fillColor", FlagValue::Color),
+    ("--overlay-text", "overlayText", FlagValue::Word),
+    ("--min-glyph-overlap", "minGlyphOverlap", FlagValue::Number),
+    (
+        "--unsupported-image-fallback",
+        "unsupportedImageFallback",
+        FlagValue::Word,
+    ),
+    (
+        "--keep-annotations",
+        "removeIntersectingAnnotations",
+        FlagValue::Switch(false),
+    ),
+    ("--strip-metadata", "stripMetadata", FlagValue::Switch(true)),
+    (
+        "--strip-attachments",
+        "stripAttachments",
+        FlagValue::Switch(true),
+    ),
+    (
+        "--strip-navigation",
+        "stripNavigation",
+        FlagValue::Switch(true),
+    ),
+    (
+        "--sanitize-hidden-ocgs",
+        "sanitizeHiddenOcgs",
+        FlagValue::Switch(true),
+    ),
+    (
+        "--allow-invalidating-signatures",
+        "allowInvalidatingSignatures",
+        FlagValue::Switch(true),
+    ),
+];
+
+#[derive(Clone, Copy)]
+enum FlagValue {
+    Switch(bool),
+    Word,
+    Number,
+    /// Three numbers from 0 to 255: `255,0,0`.
+    Color,
+}
+
+impl FlagValue {
+    fn read(self, name: &str, raw: Option<String>) -> Result<Value, CliError> {
+        let raw = match (self, raw) {
+            (Self::Switch(value), _) => return Ok(value.into()),
+            (_, None) => {
+                return Err(CliError::usage(format!(
+                    "{name} requires a value; one that begins with -- is given as {name}=VALUE"
+                )));
+            }
+            (_, Some(raw)) => raw,
+        };
+        match self {
+            Self::Switch(_) | Self::Word => Ok(raw.into()),
+            Self::Number => raw
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .ok_or_else(|| CliError::usage(format!("{name} expects a number, got {raw}"))),
+            Self::Color => {
+                let channels: Result<Vec<u8>, _> = raw.split(',').map(str::parse).collect();
+                match channels.as_deref() {
+                    Ok([r, g, b]) => Ok(json!({ "r": r, "g": g, "b": b })),
+                    _ => Err(CliError::usage(format!(
+                        "{name} expects three numbers from 0 to 255 like 255,0,0, got {raw}"
+                    ))),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -93,7 +199,7 @@ impl Globals {
         let (result, used) = limits::measured(&self.limits, work);
         let mut most = self.used.borrow_mut();
         *most = Some(most.map_or(used, |most| most.max(used)));
-        result.map_err(|error| CliError::engine(format!("{error}")))
+        result.map_err(CliError::from)
     }
 }
 
@@ -119,6 +225,8 @@ struct InfoOutput {
 struct ErrorBody {
     kind: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Box<PdfErrorDetails>>,
 }
 
 #[derive(Serialize)]
@@ -145,6 +253,7 @@ fn parse_args(args: &[String]) -> Result<(Command, Globals), CliError> {
     let mut query: Option<String> = None;
     let mut plan: Option<String> = None;
     let mut out: Option<String> = None;
+    let mut options = Map::new();
 
     let mut index = 0;
     while index < args.len() {
@@ -177,7 +286,30 @@ fn parse_args(args: &[String]) -> Result<(Command, Globals), CliError> {
             "--usage" => globals.usage = true,
             "--pretty" => globals.pretty = true,
             other if other.starts_with("--") => {
-                return Err(CliError::usage(format!("unknown flag {other}")));
+                let (flag, attached) = match other.split_once('=') {
+                    Some((flag, value)) => (flag, Some(value.to_string())),
+                    None => (other, None),
+                };
+                let (name, option, value) = PLAN_FLAGS
+                    .iter()
+                    .find(|(name, _, _)| *name == flag)
+                    .ok_or_else(|| CliError::usage(format!("unknown flag {flag}")))?;
+                let raw = match (value, attached) {
+                    (FlagValue::Switch(_), Some(_)) => {
+                        return Err(CliError::usage(format!("{name} takes no value")));
+                    }
+                    (FlagValue::Switch(_), None) => None,
+                    (_, Some(attached)) => Some(attached).filter(|value| !value.is_empty()),
+                    // A flag here means that the value was forgotten, and a
+                    // switch must not vanish into a label.
+                    (_, None) => {
+                        index += 1;
+                        args.get(index)
+                            .filter(|value| !value.starts_with("--"))
+                            .cloned()
+                    }
+                };
+                options.insert((*option).to_string(), value.read(name, raw)?);
             }
             _ => rest.push(&args[index]),
         }
@@ -196,6 +328,10 @@ fn parse_args(args: &[String]) -> Result<(Command, Globals), CliError> {
         return Err(CliError::usage(format!(
             "unexpected extra argument {extra}"
         )));
+    }
+
+    if subcommand != "apply" && !options.is_empty() {
+        return Err(CliError::usage("plan options go with apply only"));
     }
 
     let command = match subcommand {
@@ -219,6 +355,7 @@ fn parse_args(args: &[String]) -> Result<(Command, Globals), CliError> {
         },
         "apply" => Command::Apply {
             plan: plan.ok_or_else(|| CliError::usage("apply requires --plan"))?,
+            options,
             out: out.ok_or_else(|| CliError::usage("apply requires --out"))?,
             path,
         },
@@ -242,9 +379,31 @@ fn emit<T: Serialize>(value: &T, pretty: bool) -> Result<(), CliError> {
     } else {
         serde_json::to_string(value)
     }
-    .map_err(|error| CliError::engine(format!("cannot serialize result: {error}")))?;
+    .map_err(CliError::output)?;
     println!("{rendered}");
     Ok(())
+}
+
+/// The path of a name in `given` that is not in `read`, which is what the
+/// engine made of it. Reading a plan passes over names it does not know, and a
+/// misspelled option would do nothing without a word.
+fn unknown_name(given: &Value, read: &Value) -> Option<String> {
+    let below = |name: String, given, read| match read {
+        // Some known names are left out of what is written when they are null.
+        None if given == &Value::Null => None,
+        None => Some(name),
+        Some(read) => unknown_name(given, read).map(|rest| format!("{name}.{rest}")),
+    };
+    match given {
+        Value::Object(fields) => fields
+            .iter()
+            .find_map(|(name, value)| below(name.clone(), value, read.get(name))),
+        Value::Array(entries) => entries
+            .iter()
+            .enumerate()
+            .find_map(|(index, value)| below(index.to_string(), value, read.get(index))),
+        _ => None,
+    }
 }
 
 fn run(command: Command, globals: &Globals) -> Result<(), CliError> {
@@ -253,9 +412,7 @@ fn run(command: Command, globals: &Globals) -> Result<(), CliError> {
             let document = open(&path, globals)?;
             let mut pages = Vec::new();
             for index in 0..document.page_count() {
-                let size = document
-                    .page_size(index)
-                    .map_err(|e| CliError::engine(format!("{e}")))?;
+                let size = document.page_size(index)?;
                 pages.push(PageSummary {
                     index,
                     width: size.width,
@@ -293,13 +450,31 @@ fn run(command: Command, globals: &Globals) -> Result<(), CliError> {
             let matches = globals.call(|| document.search_text(page, &query))?;
             emit(&matches, globals.pretty)
         }
-        Command::Apply { plan, out, path } => {
+        Command::Apply {
+            plan,
+            options,
+            out,
+            path,
+        } => {
             let mut document = open(&path, globals)?;
             let plan_bytes = std::fs::read(&plan)
                 .map_err(|error| CliError::io(format!("cannot read {plan}: {error}")))?;
-            let plan: RedactionPlan = serde_json::from_slice(&plan_bytes).map_err(|error| {
+            let not_a_plan = |error: serde_json::Error| {
                 CliError::plan_json(format!("cannot parse plan {plan}: {error}"))
-            })?;
+            };
+            // Read as a plan first, for the line and column in the message.
+            let read = serde_json::from_slice::<RedactionPlan>(&plan_bytes).map_err(not_a_plan)?;
+            let mut merged: Map<String, Value> =
+                serde_json::from_slice(&plan_bytes).map_err(not_a_plan)?;
+            let read = serde_json::to_value(read).map_err(CliError::output)?;
+            if let Some(name) = unknown_name(&Value::Object(merged.clone()), &read) {
+                return Err(CliError::plan_json(format!(
+                    "cannot use plan {plan}: it has no `{name}`"
+                )));
+            }
+            merged.extend(options);
+            let plan: RedactionPlan = serde_json::from_value(merged.into())
+                .map_err(|error| CliError::usage(format!("cannot use a plan option: {error}")))?;
             let report = globals.call(|| document.apply_redactions(plan))?;
             let saved = globals.call(|| document.save())?;
             std::fs::write(&out, saved)
@@ -320,9 +495,17 @@ fn main() -> ExitCode {
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(CliError { kind, message }) => {
+        Err(CliError {
+            kind,
+            message,
+            details,
+        }) => {
             let body = ErrorOutput {
-                error: ErrorBody { kind, message },
+                error: ErrorBody {
+                    kind,
+                    message,
+                    details,
+                },
             };
             println!(
                 "{}",
@@ -335,7 +518,9 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Globals, parse_args, run};
+    use super::{Command, Globals, PLAN_FLAGS, parse_args, run};
+    use open_redact_pdf::RedactionPlan;
+    use serde_json::json;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
@@ -418,6 +603,98 @@ mod tests {
             !globals.pretty,
             "--pretty consumed as a query value must not enable pretty printing"
         );
+    }
+
+    /// One of each option in a plan, as the engine writes it out.
+    #[test]
+    fn every_option_of_a_plan_has_a_flag() {
+        let plan = serde_json::to_value(RedactionPlan::default()).expect("serializes");
+        let mut options: Vec<&str> = plan
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "targets")
+            .collect();
+        let mut flags: Vec<&str> = PLAN_FLAGS.iter().map(|(_, option, _)| *option).collect();
+        options.sort_unstable();
+        flags.sort_unstable();
+        assert_eq!(flags, options);
+    }
+
+    #[test]
+    fn plan_flags_carry_their_values() {
+        let (command, _) = parse_args(&args(&[
+            "apply",
+            "--plan",
+            "p.json",
+            "--out",
+            "o.pdf",
+            "--min-glyph-overlap",
+            "0.2",
+            "--strip-navigation",
+            "--keep-annotations",
+            "--fill-color",
+            "1,2,3",
+            "--mode",
+            "redact",
+            "in.pdf",
+        ]))
+        .expect("should parse");
+        let Command::Apply { options, path, .. } = command else {
+            panic!("expected Apply, got {command:?}");
+        };
+        assert_eq!(path, "in.pdf");
+        assert_eq!(
+            serde_json::Value::Object(options),
+            json!({
+                "minGlyphOverlap": 0.2,
+                "stripNavigation": true,
+                "removeIntersectingAnnotations": false,
+                "fillColor": { "r": 1, "g": 2, "b": 3 },
+                "mode": "redact",
+            })
+        );
+    }
+
+    #[test]
+    fn a_plan_flag_that_makes_no_sense_is_a_usage_error() {
+        for bad in [
+            &["--min-glyph-overlap", "much"][..],
+            &["--min-glyph-overlap", "nan"],
+            &["--fill-color", "1,2"],
+            &["--fill-color", "1,2,256"],
+            &["--mode"],
+            &["--overlay-text", "--strip-metadata"],
+            &["--strip-metadata=no"],
+            &["--mode="],
+        ] {
+            let mut values = vec!["apply", "--plan", "p", "--out", "o", "in.pdf"];
+            values.extend(bad);
+            let error = parse_args(&args(&values)).expect_err("must fail");
+            assert_eq!(error.kind, "usage", "{bad:?}");
+        }
+        let error = parse_args(&args(&["info", "--strip-metadata", "in.pdf"]))
+            .expect_err("only apply takes plan options");
+        assert_eq!(error.kind, "usage");
+    }
+
+    #[test]
+    fn a_text_that_looks_like_a_flag_is_given_with_an_equals_sign() {
+        let (command, _) = parse_args(&args(&[
+            "apply",
+            "--plan",
+            "p",
+            "--out",
+            "o",
+            "--overlay-text=--a=b",
+            "in.pdf",
+        ]))
+        .expect("should parse");
+        let Command::Apply { options, .. } = command else {
+            panic!("expected Apply, got {command:?}");
+        };
+        assert_eq!(options["overlayText"], "--a=b");
     }
 
     #[test]

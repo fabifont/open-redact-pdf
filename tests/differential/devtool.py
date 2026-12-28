@@ -4,7 +4,9 @@ The tool prints exactly one JSON document to stdout. On success it exits
 zero and the document is the result. On a failure it anticipated it exits
 non-zero and the document is {"error": {"kind", "message"}}, where kind is
 one of ERROR_KINDS; kind is the only field a caller may branch on, since
-message is human-facing prose that may embed a path or an engine string.
+message is human-facing prose that may embed a path or an engine string. For
+kind "engine" there is a "details" too, which this wrapper does not read: its
+strings may embed the same.
 
 A panic or a broken pipe also exits non-zero but leaves stdout unparseable,
 so that case is raised as DevtoolCrash rather than mistaken for a missing

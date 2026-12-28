@@ -9,7 +9,7 @@ title: Getting Started
 - Rust stable
 - `wasm32-unknown-unknown`: `rustup target add wasm32-unknown-unknown`
 - `wasm-pack`
-- Node.js 22+
+- Node.js 22.19+ or 24.5+
 - `pnpm` 10+
 
 ## Install dependencies
@@ -62,27 +62,53 @@ let report = document.apply_redactions(RedactionPlan {
 
 let sanitized = document.save()?;
 std::fs::write("sanitized.pdf", sanitized)?;
-println!("{report:?}");
+for target in &report.targets {
+    // `target.removed_text` is the sensitive text: show it, never log it.
+    println!("target {}: {} glyphs", target.plan_index, target.glyphs_removed);
+}
+for warning in &report.warnings {
+    println!("{warning}");
+}
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 ## Minimal TypeScript example
 
+```bash
+npm install @fabifont/open-redact-pdf
+npm install --save-dev vite-plugin-wasm
+```
+
+The package imports its `.wasm` file as a module, which Vite cannot do without a plugin:
+
+```js
+// vite.config.js
+import { defineConfig } from "vite";
+import wasm from "vite-plugin-wasm";
+
+export default defineConfig({
+  plugins: [wasm()],
+  build: { target: "esnext" }, // for the top-level await below, before Vite 7
+});
+```
+
+[Other bundlers, workers and Node](guides/browser-integration.md#loading-the-module) need a setting too, or none.
+
 ```ts
 import {
+  applyRedactions,
+  freePdf,
   initWasm,
   openPdf,
-  searchText,
-  applyRedactions,
   savePdf,
+  searchText,
 } from "@fabifont/open-redact-pdf";
 
 await initWasm();
-const handle = openPdf(inputBytes);
+const handle = openPdf(inputBytes); // a Uint8Array
 
-const matches = searchText(handle, 0, "account");
-applyRedactions(handle, {
-  targets: matches.map((match) => ({
+const report = applyRedactions(handle, {
+  targets: searchText(handle, 0, "account").map((match) => ({
     kind: "quadGroup",
     pageIndex: match.pageIndex,
     quads: match.quads,
@@ -91,9 +117,15 @@ applyRedactions(handle, {
   stripMetadata: true,
   stripAttachments: true,
 });
-
 const output = savePdf(handle);
+freePdf(handle);
+
+// For the person to look at before the file is used. Never log the first.
+const removed = report.targets.map((target) => target.removedText);
+const warnings = report.warnings;
 ```
+
+When the engine refuses, `applyRedactions` throws a subclass of `PdfError` and the document is unchanged. See [errors](reference/ts-sdk.md#errors) for the classes and what to offer for each.
 
 `searchText` matches a literal query, case-insensitively and across line breaks: the page's whitespace runs and the query's both collapse to a single space, and a word the page hyphenated across a break is joined back together before matching, so `overflow` finds a page that prints `Over-` then `flow`. Ligatures, separate accents, quotes and dashes match their plain spelling. Two ways to narrow or widen that:
 
@@ -112,3 +144,4 @@ searchRegex(handle, 0, "[A-Z]{2}\\d{2}[ ]?[0-9A-Z]{4}");
 - [Rust API](reference/rust-api.md)
 - [TypeScript and WASM API](reference/ts-sdk.md)
 - [Browser integration](guides/browser-integration.md)
+- [Migrating to 0.12](guides/migrating-to-0.12.md)

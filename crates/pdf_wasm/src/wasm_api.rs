@@ -1,6 +1,11 @@
 use std::cell::RefCell;
 
-use open_redact_pdf::{PdfCredential, PdfDocument, RedactionPlan, ResourceLimits, SearchOptions};
+use open_redact_pdf::{
+    PdfCredential, PdfDocument, PdfError, PdfErrorDetails, RedactionPlan, ResourceLimits,
+    SearchOptions,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -53,8 +58,7 @@ pub fn open_pdf_with_limits(
     cert_der: Option<Vec<u8>>,
     private_key_der: Option<Vec<u8>>,
 ) -> Result<PdfHandle, JsValue> {
-    let limits: ResourceLimits = serde_wasm_bindgen::from_value(limits)
-        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    let limits: ResourceLimits = from_js(limits)?;
     let credential = match (&cert_der, &private_key_der) {
         (Some(cert_der), Some(private_key_der)) => PdfCredential::Certificate {
             cert_der,
@@ -62,7 +66,7 @@ pub fn open_pdf_with_limits(
         },
         (None, None) => PdfCredential::Password(password.as_deref().unwrap_or("").as_bytes()),
         _ => {
-            return Err(JsValue::from_str(
+            return Err(invalid_input(
                 "a certificate and its private key are needed together",
             ));
         }
@@ -86,7 +90,7 @@ pub fn get_page_size(handle: &PdfHandle, page_index: usize) -> Result<JsValue, J
         .borrow()
         .page_size(page_index)
         .map_err(to_js_error)?;
-    serde_wasm_bindgen::to_value(&page_size).map_err(|error| JsValue::from_str(&error.to_string()))
+    to_js(&page_size)
 }
 
 #[wasm_bindgen(js_name = extractText)]
@@ -96,7 +100,7 @@ pub fn extract_text(handle: &PdfHandle, page_index: usize) -> Result<JsValue, Js
         .borrow()
         .extract_text(page_index)
         .map_err(to_js_error)?;
-    serde_wasm_bindgen::to_value(&page_text).map_err(|error| JsValue::from_str(&error.to_string()))
+    to_js(&page_text)
 }
 
 #[wasm_bindgen(js_name = getPageGlyphs)]
@@ -106,7 +110,7 @@ pub fn get_page_glyphs(handle: &PdfHandle, page_index: usize) -> Result<JsValue,
         .borrow()
         .page_glyphs(page_index)
         .map_err(to_js_error)?;
-    serde_wasm_bindgen::to_value(&glyphs).map_err(|error| JsValue::from_str(&error.to_string()))
+    to_js(&glyphs)
 }
 
 /// Reports the document's digital signatures.
@@ -116,7 +120,7 @@ pub fn get_page_glyphs(handle: &PdfHandle, page_index: usize) -> Result<JsValue,
 #[wasm_bindgen(js_name = getSignatures)]
 pub fn get_signatures(handle: &PdfHandle) -> Result<JsValue, JsValue> {
     let signatures = handle.document.borrow().signatures().map_err(to_js_error)?;
-    serde_wasm_bindgen::to_value(&signatures).map_err(|error| JsValue::from_str(&error.to_string()))
+    to_js(&signatures)
 }
 
 /// Searches a page, optionally under `SearchOptions`.
@@ -132,18 +136,13 @@ pub fn search_text(
     query: String,
     options: JsValue,
 ) -> Result<JsValue, JsValue> {
-    let options: SearchOptions = if options.is_undefined() || options.is_null() {
-        SearchOptions::default()
-    } else {
-        serde_wasm_bindgen::from_value(options)
-            .map_err(|error| JsValue::from_str(&error.to_string()))?
-    };
+    let options = read_search_options(options)?;
     let matches = handle
         .document
         .borrow()
         .search_text_with_options(page_index, &query, &options)
         .map_err(to_js_error)?;
-    serde_wasm_bindgen::to_value(&matches).map_err(|error| JsValue::from_str(&error.to_string()))
+    to_js(&matches)
 }
 
 /// Searches a page with a regular expression, optionally under
@@ -172,30 +171,24 @@ pub fn search_regex(
     pattern: String,
     options: JsValue,
 ) -> Result<JsValue, JsValue> {
-    let options: SearchOptions = if options.is_undefined() || options.is_null() {
-        SearchOptions::default()
-    } else {
-        serde_wasm_bindgen::from_value(options)
-            .map_err(|error| JsValue::from_str(&error.to_string()))?
-    };
+    let options = read_search_options(options)?;
     let matches = handle
         .document
         .borrow()
         .search_regex(page_index, &pattern, &options)
         .map_err(to_js_error)?;
-    serde_wasm_bindgen::to_value(&matches).map_err(|error| JsValue::from_str(&error.to_string()))
+    to_js(&matches)
 }
 
 #[wasm_bindgen(js_name = applyRedactions)]
 pub fn apply_redactions(handle: &PdfHandle, plan: JsValue) -> Result<JsValue, JsValue> {
-    let plan: RedactionPlan = serde_wasm_bindgen::from_value(plan)
-        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    let plan: RedactionPlan = from_js(plan)?;
     let report = handle
         .document
         .borrow_mut()
         .apply_redactions(plan)
         .map_err(to_js_error)?;
-    serde_wasm_bindgen::to_value(&report).map_err(|error| JsValue::from_str(&error.to_string()))
+    to_js(&report)
 }
 
 #[wasm_bindgen(js_name = savePdf)]
@@ -203,6 +196,34 @@ pub fn save_pdf(handle: &PdfHandle) -> Result<Vec<u8>, JsValue> {
     handle.document.borrow().save().map_err(to_js_error)
 }
 
-fn to_js_error(error: open_redact_pdf::PdfError) -> JsValue {
-    JsValue::from_str(&error.to_string())
+fn read_search_options(options: JsValue) -> Result<SearchOptions, JsValue> {
+    if options.is_undefined() || options.is_null() {
+        Ok(SearchOptions::default())
+    } else {
+        from_js(options)
+    }
+}
+
+fn from_js<T: DeserializeOwned>(value: JsValue) -> Result<T, JsValue> {
+    serde_wasm_bindgen::from_value(value).map_err(|error| invalid_input(&error.to_string()))
+}
+
+fn invalid_input(reason: &str) -> JsValue {
+    throwable(&PdfErrorDetails::InvalidInput {
+        message: format!("invalid input: {reason}"),
+    })
+}
+
+fn to_js(value: &impl Serialize) -> Result<JsValue, JsValue> {
+    serde_wasm_bindgen::to_value(value).map_err(JsValue::from)
+}
+
+/// Everything this module throws is a [`PdfErrorDetails`] as a plain object.
+/// The SDK makes an `Error` of it.
+fn to_js_error(error: PdfError) -> JsValue {
+    throwable(&PdfErrorDetails::from(&error))
+}
+
+fn throwable(details: &PdfErrorDetails) -> JsValue {
+    to_js(details).unwrap_or_else(|error| error)
 }
