@@ -265,9 +265,7 @@ fn outside_page_says(file: &PdfFile, pages: &[PageInfo], needles: &Needles) -> P
             continue;
         };
         let kind = entries.get("Type").and_then(PdfValue::as_name);
-        if !matches!(kind, Some("Page" | "Template"))
-            || in_tree.contains(object_ref)
-        {
+        if !matches!(kind, Some("Page" | "Template")) || in_tree.contains(object_ref) {
             continue;
         }
         let resources = entries.get("Resources");
