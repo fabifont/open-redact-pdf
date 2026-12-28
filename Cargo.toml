@@ -32,7 +32,9 @@ getrandom = "0.2"
 # `no_std` and `forbid(unsafe_code)`, so it adds one decoder and nothing
 # else to the browser bundle.
 hayro-ccitt = "0.3.0"
-jpeg-decoder = "0.3"
+# Without `rayon`, which starts a thread for each processor. The browser has
+# none, and natively their stacks and heaps ask for more than a scan does.
+jpeg-decoder = { version = "0.3", default-features = false }
 jpeg-encoder = "0.6"
 js-sys = "0.3"
 md-5 = "0.10"

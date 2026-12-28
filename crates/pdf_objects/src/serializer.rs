@@ -54,8 +54,19 @@ fn has_numbers_for_streams(file: &PdfFile) -> bool {
     file.max_object_number as usize + added <= MAX_OBJECT_NUMBER as usize
 }
 
+/// Room for the whole file. The streams can be most of the memory there is, and
+/// a list that doubles as it grows would ask for three times as much.
+fn output_for(file: &PdfFile) -> Vec<u8> {
+    const BYTES_PER_OBJECT: usize = 256;
+    let lengths = file.objects.values().map(|object| match object {
+        PdfObject::Stream(stream) => stream.data.len(),
+        PdfObject::Value(_) => 0,
+    });
+    Vec::with_capacity(lengths.sum::<usize>() + file.objects.len() * BYTES_PER_OBJECT)
+}
+
 fn serialize_classic(file: &PdfFile) -> Vec<u8> {
-    let mut output = Vec::new();
+    let mut output = output_for(file);
     output.extend_from_slice(
         format!("%PDF-{}\n%\u{00FF}\u{00FF}\u{00FF}\u{00FF}\n", file.version).as_bytes(),
     );
@@ -211,7 +222,7 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
 
     // 4. Emit header + direct objects + ObjStm containers, capturing
     //    each object's byte offset.
-    let mut output = Vec::new();
+    let mut output = output_for(file);
     output.extend_from_slice(
         format!("%PDF-{}\n%\u{00FF}\u{00FF}\u{00FF}\u{00FF}\n", file.version).as_bytes(),
     );
