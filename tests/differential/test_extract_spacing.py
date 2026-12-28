@@ -62,6 +62,9 @@ _NO_CHARACTER = (
 #   fixture               gate A   gate C recall/jaccard   gate D   gate G
 #   ocg-base-state-off    1.0455   1.0000 / 0.5000         2.0909   2.0000
 #   ocg-hidden-content    1.0455   1.0000 / 0.5000         2.0909   2.0000
+#   layers-*              one hidden word of six letters on most pages, and
+#                         two on pages 0 and 5 of layers-divided: gate A is 1.2
+#                         and 1.5 there, gate D 1.46 or 1.92
 #   sub-pt-dense-layout   1.0889   1.0000 / 1.0000         1.4000   1.2857
 #   type0-utf16-h         2.0000   0.0000 / 0.0000         2.0000   1.0000
 #   ultra-dense-layout    0.9722   1.0000 / 1.0000         1.0938   1.1250
@@ -136,6 +139,10 @@ ORACLE_DIVERGENT = {
         GATE_D: _BREAK,
         GATE_G: _BREAK,
     },
+    "layers-divided.pdf": {GATE_A: _OCG, GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
+    "layers-drawn.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
+    "layers-membership.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
+    "layers-state.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "ocg-base-state-off.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "ocg-hidden-content.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "sub-pt-dense-layout.pdf": {GATE_D: _DENSE, GATE_G: _DENSE},
