@@ -10,7 +10,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, matchesGlob } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
@@ -63,6 +63,17 @@ test("the quick start builds with Vite", async () => {
 
 test("it needs the plugin the documentation names", async () => {
   await assert.rejects(built({ "src/main.ts": example }), /vite-plugin-wasm/);
+});
+
+// Vite 8 believes `sideEffects` to the letter: with `false` it dropped the
+// statements that start the module, and every call failed after a build
+// without an error. The Vite of this workspace is older and shows nothing.
+test("the package says that loading its wasm glue has an effect", () => {
+  const { sideEffects } = JSON.parse(read("packages/ts-sdk/package.json"));
+  const glue = "vendor/pdf-wasm/pdf_wasm.js";
+  assert.match(read(`packages/ts-sdk/${glue}`), /^wasm\.__wbindgen_start\(\);$/m);
+  assert.ok(Array.isArray(sideEffects), `${sideEffects}`);
+  assert.ok(sideEffects.some((pattern) => matchesGlob(glue, pattern.replace("./", ""))));
 });
 
 test("the set-up for a worker builds", async () => {

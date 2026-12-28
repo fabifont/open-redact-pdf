@@ -167,6 +167,12 @@ logger.info("redacted", counts)
 
 In Rust, `println!("{report:?}")` does the same.
 
+## Loading
+
+With Vite 8 an application built without an error, and then every call failed with `Cannot read properties of undefined (reading '__wbindgen_malloc')`: the package said that its modules have no side effects, and Vite left out the statements that start the wasm module. This is fixed.
+
+**Do:** remove a workaround of yours, such as an alias to glue code of your own. See [Loading the module](browser-integration.md#loading-the-module) for the set-up.
+
 ## Saving
 
 Files are written without objects nothing refers to, and without linearization ("fast web view"). `stripMetadata` also removes the XMP of pages, images, Forms and fonts. In Rust, `pdf_writer::save_document` returns a `Result`.

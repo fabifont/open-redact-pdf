@@ -33,7 +33,7 @@ The package is an ES module that imports its `.wasm` file ([ESM integration](htt
 | webpack 5 | `experiments: { asyncWebAssembly: true }`, on by itself since 5.109 |
 | Node | 22.19, 24.5 or newer; it warns that such imports are experimental |
 
-The Vite set-up is tested here, webpack's is taken from its documentation. For Vite, a module worker needs the plugin a second time:
+The Vite set-up is tested here with Vite 7 and was tried in a browser with 7.3 and 8.1; webpack's is taken from its documentation. For Vite, a module worker needs the plugin a second time:
 
 ```js
 // vite.config.js
