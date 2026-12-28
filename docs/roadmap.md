@@ -38,9 +38,10 @@ title: Roadmap
 - Targets are cut out of filled and stroked paths, curves included, so table rows, frames and covers beside a target stay
 - A check of every result before it is returned (`verify.rs`): text, positions, what lies under a target, the mark, references, originals left in the file, and copies of removed text in descriptions, comments, fields and titles. It has a state walker of its own, so a fault has to be made twice to stay hidden
 - Applies that succeed as a whole or change nothing
-- A report of what each target removed (`ApplyReport.targets`), the text included, for a caller to compare with its own viewer. Not in the TypeScript SDK yet
+- A report of what each target removed (`ApplyReport.targets`), the text included, for a caller to compare with its own viewer.
 - Deterministic full-save rewrite with FlateDecode-compressed content streams
 - WASM bindings and a browser demo
+- Typed errors across the wasm boundary, with the plan option that lifts a refusal or the place on the page that is still in the way, and a test that keeps the SDK's types equal to the engine's
 - Demo UI with zoom controls, collapsible pages, search-driven redaction, Form-rewrite count in the report, and in-app error reporting
 - Direction-aware match coalescing: matched glyphs are grouped by the visual line they joined and each run becomes one tight quad in that line's own frame, so a quarter-turn line highlights as a single rotated box instead of one box per glyph and a diagonal line covers 64.8 x 14.4 pt along its baseline instead of a 56.0 x 56.0 pt box across its diagonal. Runs still split on a wide along-baseline gap, and upright output is byte-identical
 - `cargo-release` workspace configuration (`release.toml`) bumps every crate's version, rewrites the inter-crate `path + version` pins and both `package.json` files, tags and pushes — all in a single command; `scripts/check-release-version.mjs` retains its defence-in-depth verification of the same invariants in CI

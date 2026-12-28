@@ -536,14 +536,15 @@ const targets = matches.map((match) => ({
   label: "[ACCOUNT]",
 }))
 
-applyRedactions(handle, {
+const report = applyRedactions(handle, {
   targets,
   mode: "redact",
   stripMetadata: true,
   stripAttachments: true,
 })
 
-const sanitized = savePdf(handle)
+const output = savePdf(handle)
+freePdf(handle)
 ```
 
 ## Related docs

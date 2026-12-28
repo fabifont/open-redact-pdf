@@ -62,7 +62,13 @@ let report = document.apply_redactions(RedactionPlan {
 
 let sanitized = document.save()?;
 std::fs::write("sanitized.pdf", sanitized)?;
-println!("{report:?}");
+for target in &report.targets {
+    // `target.removed_text` is the sensitive text: show it, never log it.
+    println!("target {}: {} glyphs", target.plan_index, target.glyphs_removed);
+}
+for warning in &report.warnings {
+    println!("{warning}");
+}
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -70,19 +76,19 @@ println!("{report:?}");
 
 ```ts
 import {
+  applyRedactions,
+  freePdf,
   initWasm,
   openPdf,
-  searchText,
-  applyRedactions,
   savePdf,
+  searchText,
 } from "@fabifont/open-redact-pdf";
 
 await initWasm();
-const handle = openPdf(inputBytes);
+const handle = openPdf(inputBytes); // a Uint8Array
 
-const matches = searchText(handle, 0, "account");
-applyRedactions(handle, {
-  targets: matches.map((match) => ({
+const report = applyRedactions(handle, {
+  targets: searchText(handle, 0, "account").map((match) => ({
     kind: "quadGroup",
     pageIndex: match.pageIndex,
     quads: match.quads,
@@ -91,9 +97,15 @@ applyRedactions(handle, {
   stripMetadata: true,
   stripAttachments: true,
 });
-
 const output = savePdf(handle);
+freePdf(handle);
+
+// For the person to look at before the file is used. Never log the first.
+const removed = report.targets.map((target) => target.removedText);
+const warnings = report.warnings;
 ```
+
+When the engine refuses, `applyRedactions` throws a subclass of `PdfError` and the document is unchanged. See [errors](reference/ts-sdk.md#errors) for the classes and what to offer for each.
 
 `searchText` matches a literal query, case-insensitively and across line breaks: the page's whitespace runs and the query's both collapse to a single space, and a word the page hyphenated across a break is joined back together before matching, so `overflow` finds a page that prints `Over-` then `flow`. Ligatures, separate accents, quotes and dashes match their plain spelling. Two ways to narrow or widen that:
 
@@ -112,3 +124,4 @@ searchRegex(handle, 0, "[A-Z]{2}\\d{2}[ ]?[0-9A-Z]{4}");
 - [Rust API](reference/rust-api.md)
 - [TypeScript and WASM API](reference/ts-sdk.md)
 - [Browser integration](guides/browser-integration.md)
+- [Migrating to 0.12](guides/migrating-to-0.12.md)
