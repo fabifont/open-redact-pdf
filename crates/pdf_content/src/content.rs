@@ -169,6 +169,10 @@ fn page_bytes(file: &PdfFile, page: &PageInfo) -> PdfResult<Vec<u8>> {
 /// of its `q`.
 const MAX_SAVED_STATES: usize = 1 << 16;
 
+/// More than any operator takes: `scn` has one for each of 32 colorants and a
+/// name.
+const MOST_OPERANDS: usize = 64;
+
 /// What a walker keeps for a `q`, in sizes of a value. A Form has a stack of
 /// its own on top of those of its callers.
 const SAVED_STATE_COST: usize = 10;
@@ -192,6 +196,11 @@ fn parse_operations(bytes: &[u8]) -> PdfResult<Vec<Operation>> {
             break;
         }
         if let Some(value) = parser.try_parse_operand()? {
+            // No operator takes this many, and a list of them doubles as it
+            // grows.
+            if operands.len() >= MOST_OPERANDS {
+                pay(ELEMENT_COST)?;
+            }
             grow(&mut operands, 1);
             operands.push(value);
             continue;

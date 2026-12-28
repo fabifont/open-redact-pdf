@@ -291,6 +291,10 @@ impl WordIndex {
             index.text.push('\n');
         }
         let mut starts = std::mem::take(&mut index.starts);
+        // Words that are all alike are compared far into the text.
+        if !spend(starts.len() * 8) {
+            return index;
+        }
         starts.sort_unstable_by(|a, b| {
             let (a, b) = (index.at(*a), index.at(*b));
             a.take(LONGEST_PIECE).cmp(b.take(LONGEST_PIECE))

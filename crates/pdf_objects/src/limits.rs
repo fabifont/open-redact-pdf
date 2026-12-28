@@ -14,8 +14,10 @@
 //! when a step in between took the failure for an unreadable font.
 
 use std::cell::RefCell;
+use std::fmt::Formatter;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{PdfError, PdfResult};
 use crate::types::{PdfDictionary, PdfValue};
@@ -25,7 +27,7 @@ use crate::types::{PdfDictionary, PdfValue};
 const VALUE_SIZE: usize = size_of::<PdfValue>();
 
 /// How long what a limit counts is there.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Span {
     /// For the whole call.
     Call,
@@ -35,7 +37,17 @@ enum Span {
     /// around the walk.
     Held,
 }
-use Span::{Call, Held, Page};
+
+/// One limit as the meter knows it.
+struct Entry {
+    /// The field, as JSON and JavaScript spell it.
+    name: &'static str,
+    /// What is counted.
+    noun: &'static str,
+    span: Span,
+    /// The memory that one takes.
+    bytes: usize,
+}
 
 macro_rules! limits {
     ($($(#[$doc:meta])* $field:ident, $name:ident, $wire:literal, $noun:literal, $span:ident, $bytes:expr, $default:expr;)*) => {
@@ -47,8 +59,8 @@ macro_rules! limits {
         /// over a page, the Forms it draws included as often as they are
         /// drawn. The others hold for one call: opening, reading a page, or
         /// an apply with all its pages.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+        #[serde(rename_all = "camelCase")]
         pub struct ResourceLimits {
             $($(#[$doc])* pub $field: u64,)*
         }
@@ -65,55 +77,82 @@ macro_rules! limits {
             $($name,)*
         }
 
-        impl Limit {
-            /// The name of the field, as JSON and JavaScript spell it.
-            pub fn name(self) -> &'static str {
-                match self { $(Self::$name => $wire,)* }
-            }
+        const COUNT: usize = [$(Limit::$name),*].len();
 
-            /// What is counted.
-            pub fn noun(self) -> &'static str {
-                match self { $(Self::$name => $noun,)* }
-            }
+        /// By [`Limit`].
+        static ENTRIES: [Entry; COUNT] = [$(Entry {
+            name: $wire,
+            noun: $noun,
+            span: Span::$span,
+            bytes: $bytes,
+        }),*];
 
-            /// The memory that one takes.
-            fn bytes(self) -> usize {
-                match self { $(Self::$name => $bytes,)* }
-            }
+        /// A number for each limit.
+        type Counts = [u64; COUNT];
 
-            fn of(self, limits: &mut ResourceLimits) -> &mut u64 {
-                match self { $(Self::$name => &mut limits.$field,)* }
+        impl From<Counts> for ResourceLimits {
+            fn from([$($field),*]: Counts) -> Self {
+                Self { $($field),* }
             }
         }
 
-        const NOTHING: ResourceLimits = ResourceLimits { $($field: 0,)* };
-
-        impl ResourceLimits {
-            /// Sets the field that JSON calls `name`. Says whether there is one.
-            pub fn set(&mut self, name: &str, value: u64) -> bool {
-                match name {
-                    $($wire => self.$field = value,)*
-                    _ => return false,
-                }
-                true
-            }
-
-            /// What a new walk over a page begins with.
-            fn for_new_page(self) -> Self {
-                Self { $($field: if $span == Page { 0 } else { self.$field },)* }
-            }
-
-            /// What counts after a walk that began at `before`.
-            fn after_page(self, before: &Self) -> Self {
-                Self { $($field: if $span == Call { self.$field } else { before.$field },)* }
-            }
-
-            /// The larger of the two, field by field.
-            pub fn max(self, other: Self) -> Self {
-                Self { $($field: self.$field.max(other.$field),)* }
+        impl From<ResourceLimits> for Counts {
+            fn from(limits: ResourceLimits) -> Self {
+                [$(limits.$field),*]
             }
         }
     };
+}
+
+impl ResourceLimits {
+    /// Sets the field that JSON calls `name`. Says whether there is one.
+    pub fn set(&mut self, name: &str, value: u64) -> bool {
+        let Some(at) = ENTRIES.iter().position(|entry| entry.name == name) else {
+            return false;
+        };
+        let mut counts = Counts::from(*self);
+        counts[at] = value;
+        *self = counts.into();
+        true
+    }
+
+    /// The larger of the two, field by field.
+    pub fn max(self, other: Self) -> Self {
+        larger(self.into(), &other.into()).into()
+    }
+}
+
+/// Not derived: a derived one asks a JavaScript object for the fields it knows
+/// and never hears of a misspelled one.
+impl<'de> Deserialize<'de> for ResourceLimits {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = ResourceLimits;
+
+            fn expecting(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object with limits")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut limits = ResourceLimits::default();
+                while let Some((name, value)) = map.next_entry::<String, u64>()? {
+                    if !limits.set(&name, value) {
+                        return Err(A::Error::custom(format_args!("there is no limit {name}")));
+                    }
+                }
+                Ok(limits)
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
+
+fn larger(mut one: Counts, other: &Counts) -> Counts {
+    for (one, other) in one.iter_mut().zip(other) {
+        *one = (*one).max(*other);
+    }
+    one
 }
 
 limits! {
@@ -159,11 +198,11 @@ pub const GLYPH_BYTES: usize = 11 * VALUE_SIZE;
 const DECODED_BYTES_PER_STEP: usize = 32;
 
 struct Meter {
-    limits: ResourceLimits,
-    spent: ResourceLimits,
-    /// The most that was spent in each field, over all pages.
-    most: ResourceLimits,
-    exceeded: Option<PdfError>,
+    limits: Counts,
+    spent: Counts,
+    /// The most that was spent of each, over all pages.
+    most: Counts,
+    exceeded: Option<Limit>,
     /// Whether the counts of a page belong to a walk that [`page_scope`] began.
     in_page: bool,
 }
@@ -176,13 +215,41 @@ fn with_meter<T>(work: impl FnOnce(Option<&mut Meter>) -> T) -> T {
     METER.with(|meter| work(meter.borrow_mut().as_mut()))
 }
 
+/// A meter of its own for one call, and what to put back when it ends, also
+/// when that is by a panic.
+struct Session(Option<Meter>);
+
+impl Session {
+    #[inline(never)]
+    fn begin(limits: &ResourceLimits) -> Self {
+        let meter = Meter {
+            limits: (*limits).into(),
+            spent: [0; COUNT],
+            most: [0; COUNT],
+            exceeded: None,
+            in_page: false,
+        };
+        Self(METER.with(|current| current.borrow_mut().replace(meter)))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        METER.with(|meter| *meter.borrow_mut() = before);
+    }
+}
+
 /// Runs `work` under `limits`. Inside another call of this function it runs
 /// under the limits of that one, whose counts go on.
 pub fn within<T>(limits: &ResourceLimits, work: impl FnOnce() -> PdfResult<T>) -> PdfResult<T> {
-    if with_meter(|meter| meter.is_some()) {
-        return work();
+    let is_inside = with_meter(|meter| meter.is_some());
+    let _session = (!is_inside).then(|| Session::begin(limits));
+    let result = work();
+    if is_inside {
+        return result;
     }
-    measured(limits, work).0
+    exceeded().map_or(result, Err)
 }
 
 /// [`within`], and how much of each limit was used. It is what to compare
@@ -191,43 +258,43 @@ pub fn measured<T>(
     limits: &ResourceLimits,
     work: impl FnOnce() -> PdfResult<T>,
 ) -> (PdfResult<T>, ResourceLimits) {
-    /// Puts back the meter that was there, also when `work` panics.
-    struct Restore(Option<Meter>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let before = self.0.take();
-            METER.with(|meter| *meter.borrow_mut() = before);
-        }
-    }
-
-    let meter = Meter {
-        limits: *limits,
-        spent: NOTHING,
-        most: NOTHING,
-        exceeded: None,
-        in_page: false,
-    };
-    let _restore = Restore(METER.with(|current| current.borrow_mut().replace(meter)));
+    let _session = Session::begin(limits);
     let result = work();
-    let (exceeded, most) = with_meter(|meter| {
-        meter.map_or((None, NOTHING), |meter| {
-            (meter.exceeded.take(), meter.most.max(meter.spent))
+    let result = exceeded().map_or(result, Err);
+    let most = with_meter(|meter| meter.map(|meter| larger(meter.most, &meter.spent)));
+    (result, most.unwrap_or_default().into())
+}
+
+/// The error of the limit that was passed.
+#[inline(never)]
+fn exceeded() -> Option<PdfError> {
+    with_meter(|meter| {
+        let meter = meter?;
+        let at = meter.exceeded? as usize;
+        Some(PdfError::LimitExceeded {
+            limit: ENTRIES[at].name,
+            noun: ENTRIES[at].noun,
+            allowed: meter.limits[at],
         })
-    });
-    (exceeded.map_or(result, Err), most)
+    })
 }
 
 /// While this is there, the counts of a page begin at zero. When it is
 /// dropped they are what they were, and so is the memory.
 #[must_use]
-pub struct PageScope(Option<(ResourceLimits, bool)>);
+pub struct PageScope(Option<(Counts, bool)>);
 
 /// Begins one walk over a page.
+#[inline(never)]
 pub fn page_scope() -> PageScope {
     PageScope(with_meter(|meter| {
         meter.map(|meter| {
             let before = (meter.spent, meter.in_page);
-            meter.spent = meter.spent.for_new_page();
+            for (spent, entry) in meter.spent.iter_mut().zip(&ENTRIES) {
+                if entry.span == Span::Page {
+                    *spent = 0;
+                }
+            }
             meter.in_page = true;
             before
         })
@@ -235,11 +302,16 @@ pub fn page_scope() -> PageScope {
 }
 
 impl Drop for PageScope {
+    #[inline(never)]
     fn drop(&mut self) {
         with_meter(|meter| {
-            if let (Some(meter), Some((spent, in_page))) = (meter, self.0.take()) {
-                meter.most = meter.most.max(meter.spent);
-                meter.spent = meter.spent.after_page(&spent);
+            if let (Some(meter), Some((before, in_page))) = (meter, self.0.take()) {
+                meter.most = larger(meter.most, &meter.spent);
+                for (at, entry) in ENTRIES.iter().enumerate() {
+                    if entry.span != Span::Call {
+                        meter.spent[at] = before[at];
+                    }
+                }
                 meter.in_page = in_page;
             }
         });
@@ -258,11 +330,9 @@ pub fn for_page<T>(work: impl FnOnce() -> T) -> T {
 /// as one.
 pub fn part_of_page<T>(work: impl FnOnce() -> PdfResult<T>) -> PdfResult<T> {
     within(&ResourceLimits::default(), || {
-        if with_meter(|meter| meter.is_some_and(|meter| meter.in_page)) {
-            work()
-        } else {
-            for_page(work)
-        }
+        let is_part = with_meter(|meter| meter.is_some_and(|meter| meter.in_page));
+        let _scope = (!is_part).then(page_scope);
+        work()
     })
 }
 
@@ -274,42 +344,34 @@ pub fn charge_decoded(limit: Limit, length: usize) -> PdfResult<()> {
 
 /// Pays for `amount` of what `limit` counts, and for the memory it takes,
 /// before it is made.
+#[inline(never)]
 pub fn charge(limit: Limit, amount: usize) -> PdfResult<()> {
-    with_meter(|meter| {
-        let Some(meter) = meter else { return Ok(()) };
-        meter.charge(limit, amount)?;
-        match amount.saturating_mul(limit.bytes()) {
-            0 => Ok(()),
-            bytes => meter.charge(Limit::Memory, bytes),
-        }
-    })
-}
-
-impl Meter {
-    fn charge(&mut self, limit: Limit, amount: usize) -> PdfResult<()> {
-        if let Some(error) = &self.exceeded {
-            return Err(error.clone());
-        }
-        let spent = limit.of(&mut self.spent);
-        *spent = spent.saturating_add(amount as u64);
-        let allowed = *limit.of(&mut self.limits);
-        if *spent <= allowed {
-            return Ok(());
-        }
-        let error = PdfError::LimitExceeded {
-            limit: limit.name(),
-            noun: limit.noun(),
-            allowed,
-        };
-        self.exceeded = Some(error.clone());
-        Err(error)
+    if pay(limit, amount) {
+        return Ok(());
     }
+    exceeded().map_or(Ok(()), Err)
 }
 
 /// Pays for steps where no error can be returned. The call fails all the same
 /// once they are used up, so whoever hears `false` may stop with any answer.
 pub fn spend(steps: usize) -> bool {
-    charge(Limit::Steps, steps).is_ok()
+    pay(Limit::Steps, steps)
+}
+
+#[inline(never)]
+fn pay(limit: Limit, amount: usize) -> bool {
+    with_meter(|meter| {
+        let Some(meter) = meter else { return true };
+        let memory = amount.saturating_mul(ENTRIES[limit as usize].bytes);
+        for (limit, amount) in [(limit, amount), (Limit::Memory, memory)] {
+            let at = limit as usize;
+            meter.spent[at] = meter.spent[at].saturating_add(amount as u64);
+            if meter.spent[at] > meter.limits[at] && meter.exceeded.is_none() {
+                meter.exceeded = Some(limit);
+            }
+        }
+        meter.exceeded.is_none()
+    })
 }
 
 /// Makes room for `more` in a list whose length the file decides. A long one
@@ -350,15 +412,13 @@ pub fn memory_of(value: &PdfValue) -> usize {
 /// How much more of `limit` there is.
 pub fn left(limit: Limit) -> u64 {
     let of = |limit: Limit| {
+        let at = limit as usize;
         with_meter(|meter| match meter {
-            Some(meter) => {
-                let spent = *limit.of(&mut meter.spent);
-                limit.of(&mut meter.limits).saturating_sub(spent)
-            }
-            None => *limit.of(&mut ResourceLimits::default()),
+            Some(meter) => meter.limits[at].saturating_sub(meter.spent[at]),
+            None => Counts::from(ResourceLimits::default())[at],
         })
     };
-    match limit.bytes() as u64 {
+    match ENTRIES[limit as usize].bytes as u64 {
         0 => of(limit),
         bytes => of(limit).min(of(Limit::Memory) / bytes),
     }

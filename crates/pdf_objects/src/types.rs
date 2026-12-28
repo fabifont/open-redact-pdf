@@ -5,6 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PdfError, PdfResult};
+use crate::limits::{Limit, charge, dictionary_cost, memory_of, page_scope};
 
 pub type PdfDictionary = BTreeMap<String, PdfValue>;
 
@@ -204,8 +205,14 @@ impl ObjectTable {
         self.0.get(object_ref).map(Arc::as_ref)
     }
 
+    /// `None` also when the object is shared and a copy of it would pass the
+    /// limit on memory, which the call then fails with.
     pub fn get_mut(&mut self, object_ref: &ObjectRef) -> Option<&mut PdfObject> {
-        self.0.get_mut(object_ref).map(Arc::make_mut)
+        let object = self.0.get_mut(object_ref)?;
+        if Arc::get_mut(object).is_none() && !may_copy(object) {
+            return None;
+        }
+        Some(Arc::make_mut(object))
     }
 
     pub fn insert(&mut self, object_ref: ObjectRef, object: PdfObject) {
@@ -236,6 +243,11 @@ impl ObjectTable {
                 change(*object_ref, own);
                 continue;
             }
+            // One object at a time, but one can be most of the document.
+            let _scope = page_scope();
+            if !may_copy(object) {
+                return;
+            }
             let mut copy = PdfObject::clone(object);
             change(*object_ref, &mut copy);
             if copy != **object {
@@ -261,6 +273,15 @@ impl<'a> IntoIterator for &'a ObjectTable {
             .iter()
             .map(|(object_ref, object)| (object_ref, object.as_ref()))
     }
+}
+
+/// Pays for a copy of `object`.
+fn may_copy(object: &PdfObject) -> bool {
+    let memory = match object {
+        PdfObject::Value(value) => memory_of(value),
+        PdfObject::Stream(stream) => dictionary_cost(&stream.dict) * size_of::<PdfValue>(),
+    };
+    charge(Limit::Memory, memory).is_ok()
 }
 
 impl Index<&ObjectRef> for ObjectTable {
@@ -390,6 +411,10 @@ impl PdfFile {
         object_ref: ObjectRef,
         change: impl FnOnce(&mut Self, &mut PdfObject) -> T,
     ) -> Option<T> {
+        let shared = self.objects.0.get(&object_ref)?;
+        if Arc::strong_count(shared) > 1 && !may_copy(shared) {
+            return None;
+        }
         let shared = self.objects.0.remove(&object_ref)?;
         let (mut object, shared) = match Arc::try_unwrap(shared) {
             Ok(own) => (own, None),

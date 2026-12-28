@@ -7,7 +7,7 @@ mod paint_source;
 mod removed_text;
 mod structure;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::content::serialize_operations;
 use crate::needles::{Needles, REPLACEMENT_TEXT};
@@ -494,7 +494,8 @@ fn clean_annotations(
 /// annotations is compared with those near it and not with all that a page
 /// lost.
 struct GlyphMap<'a> {
-    squares: BTreeMap<(i32, i32), Vec<&'a Glyph>>,
+    /// Several squares share a list: [`GlyphMap::list_of`].
+    lists: Vec<Vec<&'a Glyph>>,
     /// Those in too many squares.
     large: Vec<&'a Glyph>,
     all: Vec<&'a Glyph>,
@@ -504,10 +505,16 @@ impl<'a> GlyphMap<'a> {
     /// The side of a square, in points.
     const SIDE: f64 = 16.0;
     const MOST_SQUARES: i64 = 64;
+    const LISTS: usize = 4096;
+
+    fn list_of((x, y): (i32, i32)) -> usize {
+        // 64 squares each way are more than a page of A3 has.
+        ((x & 63) * 64 + (y & 63)) as usize
+    }
 
     fn new(glyphs: impl Iterator<Item = &'a Glyph>) -> Self {
         let mut map = Self {
-            squares: BTreeMap::new(),
+            lists: vec![Vec::new(); Self::LISTS],
             large: Vec::new(),
             all: glyphs.collect(),
         };
@@ -515,7 +522,7 @@ impl<'a> GlyphMap<'a> {
             match Self::squares_of(&glyph.selection.bounding_rect()) {
                 Some(squares) => {
                     for square in squares {
-                        map.squares.entry(square).or_default().push(glyph);
+                        map.lists[Self::list_of(square)].push(glyph);
                     }
                 }
                 None => map.large.push(glyph),
@@ -547,10 +554,7 @@ impl<'a> GlyphMap<'a> {
         match Self::squares_of(&area.normalize()) {
             Some(mut squares) => {
                 self.large.iter().any(meets)
-                    || squares.any(|square| {
-                        let near = self.squares.get(&square);
-                        near.is_some_and(|near| near.iter().any(meets))
-                    })
+                    || squares.any(|square| self.lists[Self::list_of(square)].iter().any(meets))
             }
             None => self.all.iter().any(meets),
         }

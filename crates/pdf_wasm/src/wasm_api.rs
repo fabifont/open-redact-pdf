@@ -1,9 +1,6 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 
-use open_redact_pdf::{
-    PdfCredential, PdfDocument, PdfError, RedactionPlan, ResourceLimits, SearchOptions,
-};
+use open_redact_pdf::{PdfCredential, PdfDocument, RedactionPlan, ResourceLimits, SearchOptions};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -55,17 +52,8 @@ pub fn open_pdf_with_limits(
     cert_der: Option<Vec<u8>>,
     private_key_der: Option<Vec<u8>>,
 ) -> Result<PdfHandle, JsValue> {
-    // Through a map, because a struct is only asked for the fields it has: a
-    // misspelled one would be ignored without a word.
-    let fields: BTreeMap<String, u64> = serde_wasm_bindgen::from_value(limits)
+    let limits: ResourceLimits = serde_wasm_bindgen::from_value(limits)
         .map_err(|error| JsValue::from_str(&error.to_string()))?;
-    let mut limits = ResourceLimits::default();
-    for (name, value) in fields {
-        if !limits.set(&name, value) {
-            let error = PdfError::UnsupportedOption(format!("there is no limit {name}"));
-            return Err(to_js_error(error));
-        }
-    }
     let credential = match (&cert_der, &private_key_der) {
         (Some(cert_der), Some(private_key_der)) => PdfCredential::Certificate {
             cert_der,
@@ -209,6 +197,6 @@ pub fn save_pdf(handle: &PdfHandle) -> Result<Vec<u8>, JsValue> {
     handle.document.borrow().save().map_err(to_js_error)
 }
 
-fn to_js_error(error: PdfError) -> JsValue {
+fn to_js_error(error: open_redact_pdf::PdfError) -> JsValue {
     JsValue::from_str(&error.to_string())
 }

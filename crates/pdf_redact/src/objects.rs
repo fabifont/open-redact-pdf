@@ -73,11 +73,15 @@ impl Displaced {
         pages: &mut [PageInfo],
         warnings: &mut Vec<String>,
     ) -> PdfResult<()> {
-        let taken: BTreeSet<_> = self.annotations.iter().copied().collect();
-        for page in &mut *pages {
-            let page_ref = page.page_ref;
-            page.annotation_refs
-                .retain(|listed| !taken.contains(&(page_ref, *listed)));
+        // Those of one page follow each other.
+        for taken in self.annotations.chunk_by(|a, b| a.0 == b.0) {
+            let of_page: BTreeSet<ObjectRef> = taken.iter().map(|(_, taken)| *taken).collect();
+            for page in &mut *pages {
+                if page.page_ref == taken[0].0 {
+                    page.annotation_refs
+                        .retain(|listed| !of_page.contains(listed));
+                }
+            }
         }
         if self.form_values {
             remove_xfa(file, warnings)?;
@@ -110,11 +114,11 @@ impl Displaced {
                     .to_string(),
             );
         }
+        let left = self.annotations.iter();
+        let left = left.filter(|(_, annotation)| file.objects.contains_key(annotation));
+        let left: BTreeSet<ObjectRef> = left.map(|(page_ref, _)| *page_ref).collect();
         for (page_index, page) in pages.iter().enumerate() {
-            let last = ObjectRef::new(u32::MAX, u16::MAX);
-            let of_page = (page.page_ref, ObjectRef::new(0, 0))..=(page.page_ref, last);
-            let mut of_page = taken.range(of_page);
-            if of_page.any(|(_, annotation)| file.objects.contains_key(annotation)) {
+            if left.contains(&page.page_ref) {
                 warnings.push(format!(
                     "page {page_index}: a removed annotation is also shown on another page and \
                      is not removed from the file"
@@ -230,7 +234,7 @@ impl<'a> DrawnObjects<'a> {
     fn of(file: &'a PdfFile, pages: &'a [PageInfo], candidates: &[ObjectRef]) -> Self {
         let mut found = Self::none(file);
         // Thousands of pages can share the resources of the whole document.
-        let mut read: BTreeMap<*const PdfDictionary, PageResources> = BTreeMap::new();
+        let mut read: Vec<(*const PdfDictionary, PageResources)> = Vec::new();
         for page in pages {
             found.drawn.extend(&page.content_refs);
             for annotation in &page.annotation_refs {
@@ -241,9 +245,14 @@ impl<'a> DrawnObjects<'a> {
             }
             // Most pages cannot reach a candidate at all, and their content
             // need not be read.
-            let resources = read
-                .entry(std::ptr::from_ref(&*page.resources))
-                .or_insert_with(|| PageResources::of(file, &page.resources, candidates));
+            let key = std::ptr::from_ref::<PdfDictionary>(&page.resources);
+            let at = read.binary_search_by_key(&key, |(key, _)| *key);
+            let at = at.unwrap_or_else(|at| {
+                let found = PageResources::of(file, &page.resources, candidates);
+                read.insert(at, (key, found));
+                at
+            });
+            let resources = &mut read[at].1;
             if !resources.lead_to_a_candidate {
                 continue;
             }
@@ -464,19 +473,21 @@ fn unlink_objects(
     unlink_in(&mut file.trailer, &dead, originals);
     // Pages that shared one dictionary go on sharing it: with thousands of
     // pages and images, a copy for each page takes gigabytes.
-    let mut unlinked: BTreeMap<*const PdfDictionary, (SharedDictionary, SharedDictionary)> =
-        BTreeMap::new();
+    let mut unlinked: Vec<(SharedDictionary, SharedDictionary)> = Vec::new();
     for page in pages {
         let old = page.resources.clone();
-        let (_, new) = unlinked
-            .entry(std::ptr::from_ref(&*old))
-            .or_insert_with(|| {
+        let at = |(known, _): &(SharedDictionary, _)| std::ptr::from_ref::<PdfDictionary>(known);
+        let key = std::ptr::from_ref::<PdfDictionary>(&old);
+        let index = unlinked
+            .binary_search_by_key(&key, at)
+            .unwrap_or_else(|index| {
                 let mut new = PdfDictionary::clone(&old);
                 unlink_in(&mut new, &dead, originals);
                 let new = if new == *old { old.clone() } else { new.into() };
-                (old, new)
+                unlinked.insert(index, (old, new));
+                index
             });
-        page.resources = new.clone();
+        page.resources = unlinked[index].1.clone();
     }
 }
 

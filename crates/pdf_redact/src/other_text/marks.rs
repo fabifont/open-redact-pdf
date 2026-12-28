@@ -193,17 +193,18 @@ pub(super) fn drop_unused_lists(
 ) -> PdfDictionary {
     let mut kept = named_lists(file, resources);
     let mut dropped = PdfDictionary::new();
-    let mut used = BTreeSet::new();
+    let mut used: BTreeSet<String> = BTreeSet::new();
     for operation in operations {
         if matches!(operation.operator.as_str(), "BDC" | "DP") {
-            used.extend(operation.operands.get(1).and_then(PdfValue::as_name));
+            let name = operation.operands.get(1).and_then(PdfValue::as_name);
+            used.extend(name.map(str::to_string));
         }
     }
     for (name, value) in &kept {
         let speaks = file
             .resolve_dict(value)
             .is_ok_and(|list| REPLACEMENT_TEXT.iter().any(|key| list.contains_key(*key)));
-        if speaks && !used.contains(name.as_str()) {
+        if speaks && !used.contains(name) {
             dropped.insert(name.clone(), value.clone());
         }
     }

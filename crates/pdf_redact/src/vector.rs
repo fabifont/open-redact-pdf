@@ -7,6 +7,7 @@ mod cut;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use crate::content::{matrix_from_operands, operand_number};
 use crate::other_text::pattern_shows_text;
@@ -15,7 +16,7 @@ use crate::target_report::credit;
 use cut::{Blade, Pen, Segment, Stroke, bounds};
 use pdf_content::{Operation, operations_memory};
 use pdf_graphics::{Matrix, Point, Quad, Rect, StateStack};
-use pdf_objects::limits::{Limit, charge, memory_of, page_scope, spend};
+use pdf_objects::limits::{Limit, charge, charge_values, page_scope, spend};
 use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
 use pdf_targets::NormalizedPageTarget;
 
@@ -137,11 +138,13 @@ pub(crate) fn neutralize_vector_operations<'a>(
 
 /// Where a pattern comes from: its name, and the resources to look the name
 /// up in, which inside a Form can be those of a caller.
-type Source<'a> = Option<(&'a PdfDictionary, String)>;
+type Source<'a> = Option<(&'a PdfDictionary, Rc<str>)>;
 
 /// The graphics state a path is painted in, as far as it decides what the
 /// paint covers. A Form starts with the state at its `Do` (ISO 32000-1
 /// 8.10.1).
+///
+/// A page can save it 65,536 times, so what has a length is shared.
 #[derive(Debug, Clone)]
 pub(crate) struct PaintState<'a> {
     pub(crate) ctm: Matrix,
@@ -150,7 +153,7 @@ pub(crate) struct PaintState<'a> {
     has_miter_joins: bool,
     miter_limit: f64,
     /// The dash array and phase, unless the line is solid.
-    dash: Option<(Vec<PdfValue>, f64)>,
+    dash: Option<(Rc<[PdfValue]>, f64)>,
     fill_pattern: Source<'a>,
     stroke_pattern: Source<'a>,
 }
@@ -177,7 +180,7 @@ impl PaintState<'_> {
             .iter()
             .any(|length| length.as_number().is_some_and(|length| length > 0.0));
         let phase = phase.and_then(PdfValue::as_number).unwrap_or(0.0);
-        self.dash = is_dashed.then(|| (array.to_vec(), phase));
+        self.dash = is_dashed.then(|| (Rc::from(array), phase));
     }
 }
 
@@ -211,7 +214,7 @@ impl<'a> PaintWalk<'a> {
             let defines =
                 |scope: &&&PdfDictionary| named_resource(file, scope, category, name).is_some();
             let scope = scopes.iter().rev().find(defines).or(scopes.last())?;
-            Some((*scope, name.to_string()))
+            Some((*scope, Rc::from(name)))
         };
         match operation.operator.as_str() {
             "q" => self.saved.push(state.clone()),
@@ -732,7 +735,7 @@ impl PaintJob<'_> {
             let Some((resources, name)) = pattern.as_ref().filter(|_| met) else {
                 continue;
             };
-            let key = (std::ptr::from_ref(*resources), name.clone());
+            let key = (std::ptr::from_ref(*resources), name.to_string());
             if self.textless.borrow().contains(&key) {
                 continue;
             }
@@ -943,7 +946,7 @@ impl Outcome {
         mut kept: Vec<Subpath>,
         pieces: Vec<Stroke>,
         grid: f64,
-        dash: Option<&(Vec<PdfValue>, f64)>,
+        dash: Option<&(Rc<[PdfValue]>, f64)>,
     ) {
         let mut own = Vec::new();
         let mut square = Vec::new();
@@ -967,9 +970,9 @@ impl Outcome {
             self.operations.push(operation("Q", &[]));
         }
         // Each piece writes the whole array again.
-        let array_memory = dash.map_or(0, |(array, _)| array.iter().map(memory_of).sum());
+        let elements = dash.map_or(0, |(array, _)| 2 * array.len());
         for piece in own {
-            if charge(Limit::Memory, array_memory).is_err() {
+            if charge_values(elements).is_err() {
                 return;
             }
             self.operations.push(operation("q", &[]));
@@ -984,7 +987,7 @@ impl Outcome {
             if let Some((array, phase)) = dash {
                 let phase = ((phase + piece.offset) * grid).round() / grid;
                 let mut dash = operation("d", &[phase]);
-                dash.operands.insert(0, PdfValue::Array(array.clone()));
+                dash.operands.insert(0, PdfValue::Array(array.to_vec()));
                 self.operations.push(dash);
             }
             self.write_path(
