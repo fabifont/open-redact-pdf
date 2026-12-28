@@ -315,7 +315,7 @@ impl Needles {
 /// allows it. The string is read as text and once more in lower case, and any
 /// byte can take three. The call fails when that is too much, whatever this
 /// says.
-fn paid(length: usize, work: impl FnOnce() -> bool) -> bool {
+pub(crate) fn paid(length: usize, work: impl FnOnce() -> bool) -> bool {
     /// An ordinary string is not worth the question.
     const LONG: usize = 1 << 12;
     if length < LONG {

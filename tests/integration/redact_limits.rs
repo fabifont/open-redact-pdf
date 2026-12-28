@@ -1141,7 +1141,7 @@ fn one_long_value_takes_no_more_than_the_limit() {
     let cases: [(&str, File, Run, bool); 10] = [
         ("a short string", &in_file, string(0, 1), true),
         ("a string", &in_file, string(0, 7), false),
-        ("a string of text", &in_file, string(b'a', 6), true),
+        ("a string of text", &in_file, string(b'a', 2), true),
         ("a name", &in_file, ("/", 0xFF, 6, ""), false),
         ("a number", &in_file, ("", b'7', 6, ""), false),
         ("an operator", &on_page, ("", 0xFF, 8, ""), false),
@@ -1214,6 +1214,24 @@ fn document_with(catalog: &str, annotations: &str, more: Vec<Vec<u8>>) -> Vec<u8
     ];
     objects.extend(more);
     assemble(&objects)
+}
+
+/// Every string object can be the name of a destination.
+#[test]
+fn a_long_string_is_no_name_of_a_destination() {
+    let string = [vec![b'('], vec![0xFF; 40 * MB], vec![b')']].concat();
+    let link = "<< /Subtype /Link /Rect [0 0 9 9] /Dest 6 0 R >>";
+    let original = document_with("/Dests << /a [3 0 R /Fit] >>", link, vec![string]);
+    let mut document = PdfDocument::open(&original).expect("opens");
+    let plan = RedactionPlan {
+        strip_navigation: Some(true),
+        targets: vec![],
+        ..secret()
+    };
+    let (report, most) = held::during(|| document.apply_redactions(plan));
+    report.expect("applies");
+    assert!(most < 100 * MB, "held {} MB", most / MB);
+    assert!(document.save().expect("saves").len() < MB);
 }
 
 /// A name that stands for a destination is replaced by it. A destination that

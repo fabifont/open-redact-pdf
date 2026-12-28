@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::needles::paid;
 use crate::removed::PageRemovals;
 use pdf_graphics::Point;
 use pdf_objects::limits::spend;
@@ -106,7 +107,7 @@ impl RemovedText {
     }
 
     pub(super) fn is_quoted_by_string(&self, string: &PdfString) -> bool {
-        self.is_quoted_by(&text_string(string))
+        paid(string.0.len(), || self.is_quoted_by(&text_string(string)))
     }
 
     /// The same for a value that can be a reference to a string.

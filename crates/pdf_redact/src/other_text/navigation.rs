@@ -120,11 +120,16 @@ pub(super) fn remove_navigation(file: &mut PdfFile, detached: &mut Vec<PdfValue>
     is_paid
 }
 
-/// The name a destination is given by, when it is not given by itself.
+/// The name a destination is given by, when it is not given by itself. Of one
+/// longer than any name the beginning will do: it is there to be compared, and
+/// each byte takes four.
 fn destination_name(value: &PdfValue) -> Option<String> {
     match value {
         PdfValue::Name(name) => Some(name.clone()),
-        PdfValue::String(PdfString(bytes)) => Some(decode_name(bytes)),
+        PdfValue::String(PdfString(bytes)) => {
+            const LONGEST: usize = 1 << 16;
+            Some(decode_name(&bytes[..bytes.len().min(LONGEST)]))
+        }
         _ => None,
     }
 }
