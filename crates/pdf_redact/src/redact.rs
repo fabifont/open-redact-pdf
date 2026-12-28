@@ -202,6 +202,9 @@ fn apply_within(
         pages: &new_pages,
     };
     verify_output(before, after, plan, &removed, &stripped, &mut report)?;
+    // Some steps cannot return an error when a limit is passed, and `within`
+    // tells the caller only at its end. The document must not have changed then.
+    charge(Limit::Steps, 0)?;
     *file = new_file;
     for (page, new_page) in pages.iter_mut().zip(new_pages) {
         *page = new_page;

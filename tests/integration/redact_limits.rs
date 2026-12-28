@@ -13,7 +13,8 @@ use common::{assert_redacted, fixture, rect};
 use open_redact_pdf::{
     PdfCredential, PdfDocument, PdfError, RedactionMode, RedactionPlan, ResourceLimits, limits,
 };
-use pdf_objects::{PdfStream, PdfValue, decode_samples, decode_stream};
+use pdf_objects::{PdfStream, PdfValue, decode_samples, decode_stream, parse_pdf, serialize_pdf};
+use pdf_targets::normalize_plan;
 
 /// The bytes a thread holds, and the most it held.
 mod held {
@@ -555,6 +556,59 @@ fn the_limits_are_the_callers_to_set() {
     assert_eq!(strict.apply_redactions(secret()).expect_err("apply"), error);
     assert_eq!(strict.save().unwrap(), before);
     assert_eq!(open(12).extract_text(0).unwrap().text, "Secret Alpha");
+}
+
+/// Wherever an apply runs out of steps, in the pass over the hidden layers, on
+/// a page or in the check of the result, the document is what it was. Some
+/// steps cannot return an error; the limit they passed is found at the end.
+#[test]
+fn an_apply_that_runs_out_anywhere_changes_nothing() {
+    for (name, sanitizes) in [
+        ("form-xobject-nested.pdf", false),
+        ("layers-divided.pdf", true),
+        ("layers-drawn.pdf", true),
+        ("layers-listed.pdf", true),
+    ] {
+        let parsed = parse_pdf(&fixture(name)).expect("opens");
+        let before = serialize_pdf(&parsed.file);
+        let plan = RedactionPlan {
+            targets: vec![rect(0, 0.0, 0.0, 612.0, 792.0)],
+            sanitize_hidden_ocgs: Some(sanitizes),
+            ..Default::default()
+        };
+        let sizes: Vec<_> = parsed
+            .pages
+            .iter()
+            .map(|page| page.page_box.size())
+            .collect();
+        let plan = normalize_plan(plan, &sizes).expect("a plan");
+        let run = |steps: u64| {
+            let limits = ResourceLimits {
+                steps,
+                page_steps: 0,
+                ..ResourceLimits::default()
+            };
+            let (mut file, mut pages) = (parsed.file.clone(), parsed.pages.clone());
+            let (result, used) = limits::measured(&limits, || {
+                pdf_redact::apply_redactions(&mut file, &mut pages, &plan)
+            });
+            (result, used.steps, file, pages)
+        };
+        let (result, used, ..) = run(u64::MAX);
+        result.expect(name);
+        assert!(run(used).0.is_ok(), "{name}");
+        let last = used.saturating_sub(40)..used;
+        for steps in (0..60).map(|part| used * part / 60).chain(last) {
+            let (result, _, file, pages) = run(steps);
+            assert_eq!(limit_of(&result.expect_err(name)), "steps");
+            let what = format!("{name} with {steps} of {used}");
+            assert!(serialize_pdf(&file) == before, "{what}: the file changed");
+            for (page, old) in pages.iter().zip(&parsed.pages) {
+                assert_eq!(page.content_refs, old.content_refs, "{what}");
+                assert_eq!(page.annotation_refs, old.annotation_refs, "{what}");
+            }
+        }
+    }
 }
 
 /// Each `/OBJR` stands for the next one, and the last for an annotation under
