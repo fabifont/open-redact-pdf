@@ -10,7 +10,7 @@ use crate::content::{
 use crate::forms::{load_xobjects, partition_glyphs, redact_page_forms};
 use crate::images::{preflight_image_support, redact_page_images};
 use crate::objects::Displaced;
-use crate::ocg::{reject_hidden_optional_content, sanitize_hidden_optional_content};
+use crate::ocg::{Stripped, reject_hidden_optional_content, sanitize_hidden_optional_content};
 use crate::other_text::{clean_navigation, clean_page, strip_attachments, strip_metadata};
 use crate::overlay::{compose_page_content, validate_overlay_labels};
 use crate::removed::{PageRemovals, RemovedContent};
@@ -193,14 +193,15 @@ fn apply_within(
 ) -> PdfResult<ApplyReport> {
     let mut new_file = file.clone();
     let mut new_pages = pages.to_vec();
-    let (mut report, removed) = rewrite_document(&mut new_file, &mut new_pages, rewritten_for)?;
+    let (mut report, removed, stripped) =
+        rewrite_document(&mut new_file, &mut new_pages, rewritten_for)?;
     fault(&mut new_file, &mut new_pages);
     let before = Document { file, pages };
     let after = Document {
         file: &new_file,
         pages: &new_pages,
     };
-    verify_output(before, after, plan, &removed, &mut report)?;
+    verify_output(before, after, plan, &removed, &stripped, &mut report)?;
     *file = new_file;
     for (page, new_page) in pages.iter_mut().zip(new_pages) {
         *page = new_page;
@@ -212,7 +213,7 @@ fn rewrite_document(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
     plan: &NormalizedRedactionPlan,
-) -> PdfResult<(ApplyReport, RemovedContent)> {
+) -> PdfResult<(ApplyReport, RemovedContent, Stripped)> {
     // The cheap questions first: labels that cannot be encoded.
     validate_overlay_labels(plan)?;
 
@@ -247,8 +248,11 @@ fn rewrite_document(
         preflight_image_support(file, pages, &page_targets)?;
     }
 
+    let mut displaced = Displaced::default();
+    let mut stripped = Stripped::default();
     if plan.sanitize_hidden_ocgs {
-        sanitize_hidden_optional_content(file, pages, &mut report.warnings)?;
+        stripped =
+            sanitize_hidden_optional_content(file, pages, &mut displaced, &mut report.warnings)?;
     } else {
         reject_hidden_optional_content(file)?;
     }
@@ -267,7 +271,6 @@ fn rewrite_document(
         strip_attachments(file)?;
     }
 
-    let mut displaced = Displaced::default();
     let mut removed = RemovedContent::new();
 
     // Allocated lazily on the first page that actually needs to stamp an
@@ -439,7 +442,7 @@ fn rewrite_document(
 
     clean_navigation(file, plan.strip_navigation, &removed, &mut report.warnings)?;
     displaced.sweep(file, pages, &mut report.warnings)?;
-    Ok((report, removed))
+    Ok((report, removed, stripped))
 }
 
 pub(crate) fn group_targets(

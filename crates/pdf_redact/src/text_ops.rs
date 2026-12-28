@@ -21,6 +21,31 @@ pub(crate) struct GlyphByteRef {
     pub(crate) advance_units: f64,
 }
 
+impl GlyphByteRef {
+    pub(crate) fn of(glyph: &Glyph) -> Self {
+        let (operand_index, element_index, byte_start, byte_end) = match glyph.location {
+            GlyphLocation::Direct {
+                operand_index,
+                byte_start,
+                byte_end,
+            } => (operand_index, None, byte_start, byte_end),
+            GlyphLocation::Array {
+                operand_index,
+                element_index,
+                byte_start,
+                byte_end,
+            } => (operand_index, Some(element_index), byte_start, byte_end),
+        };
+        Self {
+            operand_index,
+            element_index,
+            byte_start,
+            byte_end,
+            advance_units: glyph.advance_units,
+        }
+    }
+}
+
 /// Which of one content stream's glyphs the targets remove.
 pub(crate) fn collect_glyph_removals(
     glyphs: &[Glyph],
@@ -38,31 +63,7 @@ pub(crate) fn collect_glyph_removals(
         ) {
             removed.push(glyph.clone());
             let entry = output.entry(glyph.operation_index).or_default();
-            match glyph.location {
-                GlyphLocation::Direct {
-                    operand_index,
-                    byte_start,
-                    byte_end,
-                } => entry.push(GlyphByteRef {
-                    operand_index,
-                    element_index: None,
-                    byte_start,
-                    byte_end,
-                    advance_units: glyph.advance_units,
-                }),
-                GlyphLocation::Array {
-                    operand_index,
-                    element_index,
-                    byte_start,
-                    byte_end,
-                } => entry.push(GlyphByteRef {
-                    operand_index,
-                    element_index: Some(element_index),
-                    byte_start,
-                    byte_end,
-                    advance_units: glyph.advance_units,
-                }),
-            }
+            entry.push(GlyphByteRef::of(glyph));
         }
     }
     StreamRemovals {
@@ -73,7 +74,7 @@ pub(crate) fn collect_glyph_removals(
 
 /// One removed code: where its bytes end and how far it moved the pen.
 #[derive(Debug, Clone, Copy)]
-struct RemovedCode {
+pub(crate) struct RemovedCode {
     byte_end: usize,
     advance_units: f64,
 }
@@ -81,7 +82,21 @@ struct RemovedCode {
 /// The removed codes of one string, by the index of their first byte. A
 /// code that shows several characters, or is drawn in two places, is here
 /// once.
-type RemovedCodes = BTreeMap<usize, RemovedCode>;
+pub(crate) type RemovedCodes = BTreeMap<usize, RemovedCode>;
+
+pub(crate) fn by_element(refs: &[GlyphByteRef]) -> BTreeMap<Option<usize>, RemovedCodes> {
+    let mut codes = BTreeMap::<Option<usize>, RemovedCodes>::new();
+    for entry in refs {
+        codes.entry(entry.element_index).or_default().insert(
+            entry.byte_start,
+            RemovedCode {
+                byte_end: entry.byte_end,
+                advance_units: entry.advance_units,
+            },
+        );
+    }
+    codes
+}
 
 /// Removes the bytes `removals` names and returns how many went. The keys
 /// index `operations` as extraction walked them, so this has to be the
@@ -104,16 +119,7 @@ pub(crate) fn rewrite_text_operations(
             operations.push(operation);
             continue;
         };
-        let mut codes = BTreeMap::<Option<usize>, RemovedCodes>::new();
-        for entry in refs {
-            codes.entry(entry.element_index).or_default().insert(
-                entry.byte_start,
-                RemovedCode {
-                    byte_end: entry.byte_end,
-                    advance_units: entry.advance_units,
-                },
-            );
-        }
+        let codes = by_element(refs);
         removed += codes
             .values()
             .flatten()
@@ -141,7 +147,7 @@ pub(crate) fn rewrite_text_operations(
 /// `operation` without `codes`, as operators that leave the text state and
 /// the pen as it did. `'` is `T*` and `Tj`, and `"` sets both spacings
 /// before that (ISO 32000-1 9.4.3).
-fn replacement_operations(
+pub(crate) fn replacement_operations(
     operation: &Operation,
     shown: Option<&PdfValue>,
     codes: &BTreeMap<Option<usize>, RemovedCodes>,

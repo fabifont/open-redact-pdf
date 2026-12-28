@@ -25,11 +25,11 @@ use pdf_objects::{
     decode_stream, document::get_stream, flate_encode,
 };
 use pdf_targets::NormalizedPageTarget;
-use pdf_text::{Glyph, analyze_page_text};
+use pdf_text::Glyph;
 use removed_text::RemovedText;
 use structure::{ChangedForm, clean_structure};
 
-pub(crate) use paint_source::{pattern_shows_text, refuse_text_behind_paint};
+pub(crate) use paint_source::{glyphs_of_stream, pattern_shows_text, refuse_text_behind_paint};
 pub(crate) use removed_text::{fold, text_string};
 pub(crate) use structure::PageChanges;
 
@@ -187,83 +187,74 @@ fn drop_page_extras(
 /// target is looked at, so [`clean_page`] does not see the difference.
 #[derive(Default)]
 pub(crate) struct StrippedLayers {
-    /// The `/MCID`s of the marks each content stream lost something from.
-    /// Two pages can share a stream, which is stripped only once.
-    mcids: Vec<(ObjectRef, BTreeSet<usize>)>,
     pages: Vec<PageChanges>,
     text: RemovedText,
     detached: Vec<PdfValue>,
 }
 
+/// A Form that lost hidden content, with the `/MCID`s of the marks it lost it
+/// from and all it uses.
+pub(crate) struct StrippedForm {
+    pub(crate) form: ObjectRef,
+    pub(crate) changed: BTreeSet<usize>,
+    pub(crate) defined: BTreeSet<usize>,
+}
+
 impl StrippedLayers {
-    /// Notes what `page` shows in its hidden layers, before they go.
-    /// `is_hidden` answers for an operation of the whole page.
-    pub(crate) fn note_text(
-        &mut self,
-        file: &PdfFile,
-        page: &PageInfo,
-        is_hidden: &dyn Fn(&[Operation]) -> Vec<bool>,
-    ) {
-        // The page need not have a target, so one that cannot be read is no
-        // reason to refuse the apply.
-        let Ok(content) = parse_page_contents(file, page) else {
-            return;
-        };
-        let hidden = is_hidden(&content.operations);
-        let Ok(text) = analyze_page_text(file, 0, page) else {
-            return;
-        };
-        self.text.add(text.glyphs.iter().filter(|glyph| {
-            let drawn_by = glyph.invocation.first().unwrap_or(&glyph.operation_index);
-            hidden.get(*drawn_by).copied().unwrap_or(false)
-        }));
+    /// Notes the hidden text of a page. Called for all pages before the first
+    /// mark is cleaned.
+    pub(crate) fn note_text<'a>(&mut self, glyphs: impl IntoIterator<Item = &'a Glyph>) {
+        self.text.add(glyphs);
     }
 
-    /// Cleans the marks of one content stream of `page`, whose `dropped`
-    /// operations are about to go.
-    pub(crate) fn clean_stream(
+    /// Cleans the marks of a content stream whose `dropped` operations are
+    /// about to go. Returns the `/MCID`s of those that lose something, and of
+    /// all.
+    pub(crate) fn clean_marks(
         &mut self,
         file: &PdfFile,
-        page: &PageInfo,
-        content_ref: ObjectRef,
         operations: &mut [Operation],
         dropped: &[bool],
-    ) {
-        let mcids = marks::clean_dropped(
+        resources: &PdfDictionary,
+    ) -> (BTreeSet<usize>, BTreeSet<usize>) {
+        marks::clean_dropped(
             file,
             operations,
             dropped,
-            &page.resources,
+            resources,
             &self.text,
             &mut self.detached,
-        );
-        self.mcids.push((content_ref, mcids));
+        )
     }
 
-    /// Called when the streams of `page` are written.
-    pub(crate) fn finish_page(&mut self, file: &mut PdfFile, page: &mut PageInfo) -> PdfResult<()> {
-        let mcids = self.mcids.iter();
-        let mcids: Vec<_> = mcids
-            .filter(|(content_ref, _)| page.content_refs.contains(content_ref))
-            .map(|(_, mcids)| mcids)
-            .collect();
-        if mcids.is_empty() {
-            return Ok(());
-        }
-        let page_changes = PageChanges {
+    /// Called when the content of `page` and of its Forms is written.
+    pub(crate) fn finish_page(
+        &mut self,
+        file: &mut PdfFile,
+        page: &mut PageInfo,
+        (mcids, defined): (BTreeSet<usize>, BTreeSet<usize>),
+        forms: Vec<StrippedForm>,
+    ) -> PdfResult<()> {
+        let stream = |mcids, defined| ChangedStream {
+            changed: true,
+            mcids,
+            defined,
+            dropped_lists: PdfDictionary::new(),
+        };
+        let forms = forms.into_iter().map(|form| ChangedForm {
+            original: form.form,
+            copy: form.form,
+            stream: stream(form.changed, form.defined),
+        });
+        self.pages.push(PageChanges {
             page_ref: page.page_ref,
-            page: ChangedStream {
-                changed: true,
-                mcids: mcids.into_iter().flatten().copied().collect(),
-                ..ChangedStream::default()
-            },
-            forms: Vec::new(),
+            page: stream(mcids, defined),
+            forms: forms.collect(),
             annotations: None,
             detached: Vec::new(),
             needles: Needles::default(),
             text: RemovedText::default(),
-        };
-        self.pages.push(page_changes);
+        });
         let left = parse_page_contents(file, page)?.operations;
         let detached = &mut self.detached;
         let dropped = marks::drop_unused_lists(file, &left, &mut page.resources, detached);
@@ -712,7 +703,7 @@ fn remove_name_tree(
 }
 
 /// Every dictionary of the file, nested ones and those of streams included.
-fn each_dictionary(file: &mut PdfFile, visit: &mut dyn FnMut(&mut PdfDictionary)) {
+pub(crate) fn each_dictionary(file: &mut PdfFile, visit: &mut dyn FnMut(&mut PdfDictionary)) {
     fn walk(value: &mut PdfValue, visit: &mut dyn FnMut(&mut PdfDictionary)) {
         match value {
             PdfValue::Array(items) => items.iter_mut().for_each(|item| walk(item, visit)),

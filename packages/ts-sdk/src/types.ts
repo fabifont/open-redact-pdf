@@ -82,13 +82,12 @@ export type RedactionPlan = {
    */
   stripNavigation?: boolean;
   /**
-   * When `true`, opt in to stripping Optional Content Group content that is
-   * off in the default configuration. By default, documents whose catalog
-   * declares hidden-by-default OCGs are rejected because hidden layers may
-   * carry content the user never saw and cannot safely target. With this
-   * flag set, content stream runs gated by `BDC /OC /<name> ... EMC` are
-   * stripped before redaction runs, and the catalog's hidden state is
-   * cleared on save.
+   * When `true`, opt in to taking out what the document's hidden layers
+   * cover. By default, documents that hide Optional Content are rejected,
+   * because hidden layers may carry content the user never saw and cannot
+   * safely target. With this flag set, the content of layers that are off,
+   * or not shown on the screen, leaves pages, Forms, patterns, masks and
+   * annotations before redaction runs, and all layers are shown after it.
    */
   sanitizeHiddenOcgs?: boolean;
   /**

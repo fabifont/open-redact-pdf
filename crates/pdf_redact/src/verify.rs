@@ -1,6 +1,6 @@
 //! The engine's check of its own output, run before an apply returns.
 //!
-//! Six questions, each about a way in which a rewrite can go wrong that the
+//! Seven questions, each about a way in which a rewrite can go wrong that the
 //! rewrite itself would not notice:
 //!
 //! 1. *ledger*: are the codes a page shows those it showed before, without
@@ -14,6 +14,9 @@
 //! 6. *residue*: does the document say removed text in another place, or
 //!    does the file still hold what was replaced?
 //!
+//! 7. *layers*: is content that a hidden layer covered gone where the plan asks
+//!    for it, and does nothing name such a layer any more?
+//!
 //! The page before and after goes through a state walker of its own
 //! (`walk.rs`). What it cannot find is a wrong advance width: the font says
 //! the same wrong thing on both sides.
@@ -22,6 +25,8 @@
 //! `PdfError::VerificationFailed` sees to that.
 
 mod annotation;
+mod drawing;
+mod layers;
 mod paint;
 mod residue;
 mod walk;
@@ -30,19 +35,19 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use crate::needles::{Needles, Prose};
-use crate::ocg::collect_hidden_ocg_refs;
+use crate::ocg::{Layers, Stripped};
 use crate::overlay_label::encode_overlay_label;
 use crate::redact::{ApplyReport, group_targets};
 use crate::removed::{PageRemovals, RemovedContent};
 use crate::text_ops::GlyphRemovalMap;
-use paint::{Drawn, is_masked, is_reached, path_meets, smaller, targets_near};
+use paint::{Drawn, Places, is_masked, is_reached, path_meets, smaller, targets_near};
 use pdf_graphics::{Matrix, Point, Quad, Rect};
 use pdf_objects::limits::{Limit, charge, page_scope};
 use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
 use pdf_targets::{
     NormalizedPageTarget, NormalizedRedactionPlan, RedactionMode, targets_select_glyph,
 };
-use walk::{Event, PageView, Path, Text};
+use walk::{Event, HiddenLayers, PageView, Path, Text};
 
 /// How far a code may move, in points.
 const TOLERANCE: f64 = 0.05;
@@ -57,6 +62,7 @@ const EMPTINESS: &str = "emptiness";
 const MARK: &str = "mark";
 const REFERENCES: &str = "references";
 const RESIDUE: &str = "residue";
+const LAYERS: &str = "layers";
 
 /// A document, before the apply or after it.
 #[derive(Clone, Copy)]
@@ -72,22 +78,27 @@ pub(crate) fn verify_output(
     after: Document<'_>,
     plan: &NormalizedRedactionPlan,
     removed: &RemovedContent,
+    stripped: &Stripped,
     report: &mut ApplyReport,
 ) -> PdfResult<()> {
-    let hidden = if plan.sanitize_hidden_ocgs {
-        collect_hidden_ocg_refs(before.file)?
+    let layers = if plan.sanitize_hidden_ocgs {
+        Layers::hidden_in(before.file)
     } else {
-        BTreeSet::new()
+        Layers::default()
     };
     // First, because whatever draws a lost object draws nothing.
     check_objects(before.file, after)?;
+    if layers.hide_something() {
+        layers::are_forgotten(before, after, &layers)?;
+    }
     let nothing = PageRemovals::default();
     let page_targets = group_targets(plan);
     let mut touched = Vec::new();
     let mut all_needles = Needles::default();
     for (index, (old, new)) in before.pages.iter().zip(after.pages).enumerate() {
         let targets = page_targets.get(&index).map_or(&[][..], Vec::as_slice);
-        if targets.is_empty() && !names_a_layer(before.file, old, &hidden) {
+        let has_layer = layers.are_reached_from(before.file, old.resources.values());
+        if targets.is_empty() && !has_layer {
             continue;
         }
         let check = PageCheck {
@@ -95,7 +106,11 @@ pub(crate) fn verify_output(
             plan,
             targets,
             removed: removed.get(&index).unwrap_or(&nothing),
-            hidden: &hidden,
+            hidden: has_layer.then_some(HiddenLayers {
+                layers: &layers,
+                stripped,
+                page: old.page_ref,
+            }),
         };
         // What is known of the page before is held while it is read again.
         let _scope = page_scope();
@@ -104,7 +119,7 @@ pub(crate) fn verify_output(
             // Nothing says that a page without a target can be read.
             Err(_) if targets.is_empty() => {
                 report.warnings.push(format!(
-                    "page {index}: a hidden layer was removed from this page, and what is left \
+                    "page {index}: this page names a hidden layer, and what is left of the page \
                      could not be checked, because its text cannot be read"
                 ));
                 continue;
@@ -190,15 +205,6 @@ struct TouchedPage<'a> {
     needles: Needles,
     /// The same by single words.
     words: Needles,
-}
-
-/// Whether the resources of a page name one of the hidden layers.
-fn names_a_layer(file: &PdfFile, page: &PageInfo, hidden: &BTreeSet<ObjectRef>) -> bool {
-    let lists = page.resources.get("Properties");
-    let lists = lists.and_then(|lists| file.resolve_dict(lists).ok());
-    lists.into_iter().flatten().any(|(_, list)| {
-        matches!(list, PdfValue::Reference(list) if !hidden.is_empty() && hidden.contains(list))
-    })
 }
 
 /// Nothing may lead nowhere that led somewhere before, and nothing may be in
@@ -358,6 +364,8 @@ struct Expected {
     codes: Vec<Seen>,
     /// The paths and images that no target comes near.
     drawn: Vec<Drawn>,
+    /// What a hidden layer painted, at places where nothing else does.
+    hidden: Places,
     /// The images under targets, as the document had them.
     images: BTreeSet<ObjectRef>,
     needles: Needles,
@@ -375,7 +383,8 @@ struct PageCheck<'a> {
     plan: &'a NormalizedRedactionPlan,
     targets: &'a [&'a NormalizedPageTarget],
     removed: &'a PageRemovals,
-    hidden: &'a BTreeSet<ObjectRef>,
+    /// Set on a page that a hidden layer covers something of.
+    hidden: Option<HiddenLayers<'a>>,
 }
 
 impl PageCheck<'_> {
@@ -398,6 +407,7 @@ impl PageCheck<'_> {
         let quads = self.targets.iter().flat_map(|target| &target.quads);
         let targets: Vec<Quad> = quads.map(smaller).collect();
         let (mut drawn, mut images) = (Vec::new(), BTreeSet::new());
+        let (mut hidden, mut shown_beside) = (Vec::new(), Vec::new());
         let mut shown = 0;
         let mut found = 0;
         // Strip mode closes the gaps, which the second walk does as well. A
@@ -407,16 +417,27 @@ impl PageCheck<'_> {
                 break;
             }
             codes.clear();
-            let wants_paint = !closes_gaps && !targets.is_empty();
+            let wants_paint = !closes_gaps && self.wants_paint();
             page.walk(self.hidden, wants_paint, &mut |event| {
                 let text = match event {
                     Event::Text(text) => text,
+                    Event::Path(path) if path.hidden => {
+                        hidden.extend(Drawn::path(&path));
+                        return Ok(true);
+                    }
                     Event::Path(path) => {
-                        drawn.extend(Drawn::path(&path).filter(|path| path.is_far(&targets)));
+                        let place = Drawn::path(&path);
+                        shown_beside.extend(place.filter(|_| self.hidden.is_some()));
+                        drawn.extend(place.filter(|path| path.is_far(&targets)));
                         return Ok(true);
                     }
                     Event::Image(image) => {
                         let place = Drawn::image(image.to_page);
+                        if image.hidden {
+                            hidden.push(place);
+                            return Ok(true);
+                        }
+                        shown_beside.extend(self.hidden.map(|_| place));
                         if place.is_far(&targets) {
                             drawn.push(place);
                         } else if image.is_under(&targets).next().is_some() {
@@ -458,9 +479,26 @@ impl PageCheck<'_> {
         Ok(Expected {
             codes,
             drawn,
+            hidden: Places::new(hidden).without(&Places::new(shown_beside)),
             images,
             needles: Needles::new(&gone, by_target, &left),
         })
+    }
+
+    /// Whether paths and images matter: under a target, and where a layer may
+    /// have left some.
+    fn wants_paint(&self) -> bool {
+        !self.targets.is_empty() || self.hidden.is_some()
+    }
+
+    /// Fails for paint that is not `expected` and that a hidden layer had.
+    /// Without a target nothing is cut, so there every other paint is wrong.
+    fn is_not_of_a_layer(&self, place: Option<Drawn>, expected: &Expected) -> PdfResult<()> {
+        let is_of_one = |place: Drawn| self.targets.is_empty() || expected.hidden.has(&place);
+        if self.hidden.is_some() && place.is_some_and(is_of_one) {
+            return self.fail(LAYERS, "something a hidden layer painted is still there");
+        }
+        Ok(())
     }
 
     /// Gives a removed code, the `shown`th on the page, to each target that
@@ -512,7 +550,7 @@ impl PageCheck<'_> {
         // on their unit square.
         let mut images: Vec<(ObjectRef, Quad)> = Vec::new();
         let mut failed = None;
-        let walked = view.walk(&BTreeSet::new(), !self.targets.is_empty(), &mut |event| {
+        let walked = view.walk(None, self.wants_paint(), &mut |event| {
             let outcome = match event {
                 Event::Text(text) => match codes.next() {
                     Some(code) => {
@@ -533,7 +571,9 @@ impl PageCheck<'_> {
                 Event::Path(path) => {
                     // The pieces of a path that was cut come in between.
                     let place = Drawn::path(&path);
-                    drawn.next_if(|next| place.is_some_and(|place| place.is_same(next)));
+                    let known = drawn.next_if(|next| place.is_some_and(|p| p.is_same(next)));
+                    let known =
+                        known.map_or_else(|| self.is_not_of_a_layer(place, expected), |_| Ok(()));
                     let meets =
                         |target: &Quad| is_reached(target, path.scene) && path_meets(&path, target);
                     let mark = marks.take_quad(&path);
@@ -546,17 +586,19 @@ impl PageCheck<'_> {
                     } else if marks.are_begun() && path.operator != "n" {
                         self.fail(MARK, "the page is painted over the mark")
                     } else {
-                        Ok(())
+                        known
                     }
                 }
                 Event::Image(image) => {
                     let place = Drawn::image(image.to_page);
-                    drawn.next_if(|next| place.is_same(next));
+                    let known = drawn
+                        .next_if(|next| place.is_same(next))
+                        .map_or_else(|| self.is_not_of_a_layer(Some(place), expected), |_| Ok(()));
                     let met: Vec<&Quad> = image.is_under(&targets).collect();
                     if marks.are_begun() {
                         self.fail(MARK, "the page is painted over the mark")
                     } else if met.is_empty() {
-                        Ok(())
+                        known
                     } else {
                         // Only a copy the apply made can be masked.
                         let copy = image.object.filter(|_| !image.scene.in_form);

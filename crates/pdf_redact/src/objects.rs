@@ -459,7 +459,7 @@ pub(crate) fn drawn_objects<'o>(
 ///
 /// A structure element that names a dead Form of `originals` as the stream
 /// its content is in (`/Stm`, 14.7.4.3) is pointed at the redacted copy.
-fn unlink_objects(
+pub(crate) fn unlink_objects(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
     mut dead: BTreeSet<ObjectRef>,
@@ -734,7 +734,7 @@ pub(crate) fn prune_unreachable_objects(
 
 /// Adds to `reached` every object `values` lead to. What is in `reached`
 /// already is not followed again.
-fn reach<'v>(
+pub(crate) fn reach<'v>(
     file: &PdfFile,
     values: impl Iterator<Item = &'v PdfValue>,
     reached: &mut BTreeSet<ObjectRef>,

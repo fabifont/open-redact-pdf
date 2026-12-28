@@ -27,8 +27,8 @@ pub enum PdfError {
     /// right. The reason is one of a fixed set of sentences, so it cannot
     /// have any content of the document in it.
     VerificationFailed {
-        /// One of `ledger`, `stillness`, `emptiness`, `mark`, `references`
-        /// and `residue`.
+        /// One of `ledger`, `stillness`, `emptiness`, `mark`, `references`,
+        /// `residue` and `layers`.
         check: &'static str,
         /// `None` when it is not about one page.
         page_index: Option<usize>,

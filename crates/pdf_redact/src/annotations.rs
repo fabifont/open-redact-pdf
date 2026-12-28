@@ -112,21 +112,7 @@ pub(crate) fn remove_annotations(
     }
 
     if !removed.is_empty() {
-        let retained: Vec<PdfValue> = page
-            .annotation_refs
-            .iter()
-            .filter(|annotation| !removed.contains(annotation))
-            .map(|annotation| PdfValue::Reference(*annotation))
-            .collect();
-        if let PdfObject::Value(PdfValue::Dictionary(dictionary)) =
-            file.get_object_mut(page.page_ref)?
-        {
-            if retained.is_empty() {
-                dictionary.remove("Annots");
-            } else {
-                dictionary.insert("Annots".to_string(), PdfValue::Array(retained));
-            }
-        }
+        unlist_annotations(file, page, &removed)?;
     }
     let count = removed.len();
     displaced.annotations.extend(
@@ -135,6 +121,30 @@ pub(crate) fn remove_annotations(
             .map(|annotation| (page.page_ref, annotation)),
     );
     Ok((count, took_hidden))
+}
+
+/// Writes the `/Annots` of a page without `removed`.
+pub(crate) fn unlist_annotations(
+    file: &mut PdfFile,
+    page: &PageInfo,
+    removed: &BTreeSet<ObjectRef>,
+) -> PdfResult<()> {
+    let retained: Vec<PdfValue> = page
+        .annotation_refs
+        .iter()
+        .filter(|annotation| !removed.contains(annotation))
+        .map(|annotation| PdfValue::Reference(*annotation))
+        .collect();
+    if let PdfObject::Value(PdfValue::Dictionary(dictionary)) =
+        file.get_object_mut(page.page_ref)?
+    {
+        if retained.is_empty() {
+            dictionary.remove("Annots");
+        } else {
+            dictionary.insert("Annots".to_string(), PdfValue::Array(retained));
+        }
+    }
+    Ok(())
 }
 
 /// Whether no viewer shows an annotation, on the screen or on paper: it is

@@ -6,9 +6,9 @@
 //! the image step each have a walker of their own, and a fault in one of
 //! them must not be a fault here.
 
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use crate::ocg::{Layers, Stripped};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::{Matrix, Point, Quad, Rect};
 use pdf_objects::limits::{Limit, charge, for_page};
@@ -58,6 +58,8 @@ pub(super) struct Path<'e> {
     pub(super) to_page: Matrix,
     pub(super) look: Look,
     pub(super) scene: Scene<'e>,
+    /// Of a layer that the document hides.
+    pub(super) hidden: bool,
 }
 
 pub(super) struct Image<'e> {
@@ -65,6 +67,18 @@ pub(super) struct Image<'e> {
     pub(super) object: Option<ObjectRef>,
     pub(super) to_page: Matrix,
     pub(super) scene: Scene<'e>,
+    pub(super) hidden: bool,
+}
+
+/// The layers a document hid before they were taken out, for the walk through
+/// the original.
+#[derive(Clone, Copy)]
+pub(super) struct HiddenLayers<'h> {
+    pub(super) layers: &'h Layers,
+    /// Where the operations that are left were in the original. Nothing is
+    /// known from it about what had to go.
+    pub(super) stripped: &'h Stripped,
+    pub(super) page: ObjectRef,
 }
 
 /// Where in the page a paint is.
@@ -218,15 +232,15 @@ impl<'a> PageView<'a> {
 
     /// Calls `visit` for everything the page draws.
     ///
-    /// `hidden` are the layers that the document hides and that are to be
-    /// left out: what belongs to them is neither shown nor counted among the
-    /// operations. Those inside Forms count as shown, as they do for the
-    /// step that takes the layers out.
+    /// What belongs to one of the `hidden` layers counts as not shown: its
+    /// text only moves the pen, and its paint says that it is hidden. The
+    /// operations beside it have the numbers they got when the layers were
+    /// taken out.
     ///
     /// Returns whether every `Q`, in the page and its Forms, has a `q`.
     pub(super) fn walk(
         &self,
-        hidden: &BTreeSet<ObjectRef>,
+        hidden: Option<HiddenLayers<'_>>,
         wants_paint: bool,
         visit: Visit<'_>,
     ) -> PdfResult<bool> {
@@ -235,7 +249,7 @@ impl<'a> PageView<'a> {
 
     fn walk_page(
         &self,
-        hidden: &BTreeSet<ObjectRef>,
+        hidden: Option<HiddenLayers<'_>>,
         wants_paint: bool,
         visit: Visit<'_>,
     ) -> PdfResult<bool> {
@@ -274,6 +288,7 @@ impl<'a> PageView<'a> {
             boxes: Vec::new(),
             is_balanced: true,
             hidden,
+            concealed: false,
             wants_paint,
             visit,
         };
@@ -304,7 +319,9 @@ struct Walker<'a, 'v> {
     drawing: Vec<ObjectRef>,
     boxes: Vec<Quad>,
     is_balanced: bool,
-    hidden: &'v BTreeSet<ObjectRef>,
+    hidden: Option<HiddenLayers<'v>>,
+    /// A hidden Form is being drawn.
+    concealed: bool,
     wants_paint: bool,
     visit: Visit<'v>,
 }
@@ -326,6 +343,27 @@ impl<'a> Walker<'a, '_> {
             };
             is_there.then_some(value)
         })
+    }
+
+    /// The number an operation of the stream being drawn has in the content
+    /// without its hidden layers.
+    fn number(&self, index: usize) -> usize {
+        let stripped = self.hidden.and_then(|hidden| {
+            let stream = self.drawing.last().unwrap_or(&hidden.page);
+            hidden.stripped.origins.get(stream)
+        });
+        let Some(origins) = stripped else {
+            return index;
+        };
+        let at = u32::try_from(index).ok();
+        let at = at.and_then(|index| origins.binary_search(&index).ok());
+        at.unwrap_or(usize::MAX)
+    }
+
+    fn is_hidden(&self, layer: Option<&PdfValue>) -> bool {
+        self.hidden
+            .zip(layer)
+            .is_some_and(|(hidden, layer)| hidden.layers.hide(self.file, layer))
     }
 
     fn font(&mut self, value: Option<&'a PdfValue>) -> Option<Font> {
@@ -358,12 +396,11 @@ impl<'a> Walker<'a, '_> {
         let mut marks: Vec<bool> = Vec::new();
         // How many of them do.
         let mut hidden_marks = 0usize;
-        let mut index = 0;
-        for operation in operations {
+        for (index, operation) in operations.into_iter().enumerate() {
             let operands = operation.operands.as_slice();
             let number = |at: usize| number(operands, at);
             let name = |at: usize| operands.get(at).and_then(PdfValue::as_name);
-            let was_hidden = hidden_marks > 0;
+            let was_hidden = self.concealed || hidden_marks > 0;
             match operation.operator.as_str() {
                 "q" => saved.push(state.clone()),
                 "Q" => match saved.pop() {
@@ -418,6 +455,8 @@ impl<'a> Walker<'a, '_> {
                     state.next_line(number(0)?, number(1)?);
                 }
                 "T*" => state.next_line(0.0, -state.leading),
+                // Its text object ends with it.
+                "Tj" | "TJ" | "'" | "\"" if self.concealed => {}
                 operator @ ("Tj" | "TJ" | "'" | "\"") => {
                     if operator == "\"" {
                         state.word_spacing = number(0)?;
@@ -429,7 +468,7 @@ impl<'a> Walker<'a, '_> {
                     let at = if was_hidden {
                         None
                     } else {
-                        Some((placement, index))
+                        Some((placement, self.number(index)))
                     };
                     self.show(operands.last(), at, &mut state)?;
                 }
@@ -439,7 +478,7 @@ impl<'a> Walker<'a, '_> {
                 }
                 "W" | "W*" => clips = true,
                 "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
-                    if self.wants_paint && !was_hidden {
+                    if self.wants_paint {
                         (self.visit)(Event::Path(Path {
                             subpaths: &subpaths,
                             operator: &operation.operator,
@@ -448,23 +487,28 @@ impl<'a> Walker<'a, '_> {
                             to_page: state.ctm.multiply(self.to_page),
                             look: state.look,
                             scene: Scene::of(&self.drawing, &self.boxes, &marks),
+                            hidden: was_hidden,
                         }))?;
                     }
                     state.look.altered |= clips;
                     clips = false;
                     subpaths.clear();
                 }
-                "BI" if self.wants_paint && !was_hidden => {
+                "BI" if self.wants_paint => {
                     (self.visit)(Event::Image(Image {
                         object: None,
                         to_page: state.ctm.multiply(self.to_page),
                         scene: Scene::of(&self.drawing, &self.boxes, &marks),
+                        hidden: was_hidden,
                     }))?;
                 }
-                "Do" if !was_hidden => {
+                // Hidden Forms and images matter for their paint only.
+                "Do" if !was_hidden || self.wants_paint => {
                     let drawn = name(0).and_then(|name| self.resource("XObject", name));
                     if let Some(PdfValue::Reference(drawn)) = drawn {
+                        let concealed = std::mem::replace(&mut self.concealed, was_hidden);
                         self.draw(*drawn, index, &state, &marks)?;
+                        self.concealed = concealed;
                     }
                 }
 
@@ -473,10 +517,7 @@ impl<'a> Walker<'a, '_> {
                     let list = operands.get(1);
                     let named = name(1).and_then(|name| self.resource("Properties", name));
                     if operation.operator == "BDC" {
-                        let hides = name(0) == Some("OC")
-                            && self.drawing.is_empty()
-                            && matches!(named, Some(PdfValue::Reference(layer))
-                                if self.hidden.contains(layer));
+                        let hides = name(0) == Some("OC") && self.is_hidden(named);
                         marks.push(hides);
                         hidden_marks += usize::from(hides);
                     }
@@ -488,7 +529,6 @@ impl<'a> Walker<'a, '_> {
                 "EMC" => hidden_marks -= usize::from(marks.pop() == Some(true)),
                 _ => {}
             }
-            index += usize::from(!was_hidden && hidden_marks == 0);
         }
         Ok(())
     }
@@ -598,6 +638,7 @@ impl<'a> Walker<'a, '_> {
         let PdfObject::Stream(stream) = file.get_object(object_ref)? else {
             return Ok(());
         };
+        self.concealed |= self.is_hidden(stream.dict.get("OC"));
         let entry = |key: &str| file.resolve(stream.dict.get(key)?).ok();
         if entry("Subtype").and_then(PdfValue::as_name) != Some("Form") {
             if self.wants_paint {
@@ -605,6 +646,7 @@ impl<'a> Walker<'a, '_> {
                     object: Some(object_ref),
                     to_page: state.ctm.multiply(self.to_page),
                     scene: Scene::of(&self.drawing, &self.boxes, marks),
+                    hidden: self.concealed,
                 }))?;
             }
             return Ok(());
@@ -637,9 +679,10 @@ impl<'a> Walker<'a, '_> {
             _ => None,
         };
 
-        self.placements += 1;
+        // A hidden one is not among those of the output.
+        self.placements += u32::from(!self.concealed);
         let placement = self.placements;
-        self.path.push(index);
+        self.path.push(self.number(index));
         self.drawing.push(object_ref);
         self.scopes.extend(own);
         if let Some(area) = area {
