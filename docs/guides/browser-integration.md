@@ -23,6 +23,32 @@ title: Browser Integration
 9. Call `savePdf`
 10. Offer the returned bytes as a download
 
+## Loading the module
+
+The package is an ES module that imports its `.wasm` file ([ESM integration](https://github.com/WebAssembly/esm-integration)). What has to run it:
+
+| | needs |
+|---|---|
+| Vite | [`vite-plugin-wasm`](https://github.com/Menci/vite-plugin-wasm); without it the build fails with `"ESM integration proposal for Wasm" is not supported` |
+| webpack 5 | `experiments: { asyncWebAssembly: true }`, on by itself since 5.109 |
+| Node | 22.19, 24.5 or newer; it warns that such imports are experimental |
+
+The Vite set-up is tested here, webpack's is taken from its documentation. For Vite, a module worker needs the plugin a second time:
+
+```js
+// vite.config.js
+import { defineConfig } from "vite";
+import wasm from "vite-plugin-wasm";
+
+export default defineConfig({
+  plugins: [wasm()],
+  build: { target: "esnext" },
+  worker: { format: "es", plugins: () => [wasm()] },
+});
+```
+
+`target` is for a top-level `await initWasm()`, which the default of Vite before 7 does not take.
+
 ## Before the file leaves the browser
 
 `applyRedactions` returns, for every target, the text it removed. Show it next to the box. It is the one check the engine cannot make by itself: it reads positions from the font, and a font that lies about them makes a box remove other letters than the ones under it.
@@ -50,6 +76,7 @@ A refused apply has changed nothing, so the person can add a box or tick an opti
 | `PdfVerificationError` with an `area` | mark the place and offer to redact it as well: a comment or form field there says the removed text |
 | `PdfVerificationError` without one | other boxes may work; ask for a report of the file |
 | `PdfPasswordError` | ask for the password |
+| `PdfOptionError`, `PdfInputError` | a fault of the application, or a value a person typed, such as a label or a pattern. The document is fine |
 
 Never fall back to the original file, and never draw a rectangle over it instead.
 
@@ -61,7 +88,7 @@ A box has a margin, and on tight lines it touches the letters above and below, w
 
 ## In a worker
 
-An apply can take seconds, and every call is synchronous. In a worker, post `error.toJSON()` to the page: an `Error` loses its class and fields on the way.
+An apply can take seconds, and every call is synchronous. In a worker, which needs [a setting](#loading-the-module), post `error.toJSON()` to the page: an `Error` loses its class and fields on the way.
 
 ## Signed documents
 

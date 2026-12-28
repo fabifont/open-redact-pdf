@@ -33,6 +33,10 @@ apps/demo-web/
 
 Every fallible export throws a plain object: `PdfErrorDetails` of the facade, serialized like any result. It has a stable `kind`, the `message`, and the parts of the error in fields of their own. A plan or options object that serde cannot read is `invalidInput`, which has no `PdfError` behind it.
 
+serde passes over names it does not know, so a misspelled option would do nothing in silence. The SDK refuses such names, and page indexes that are not whole numbers, before the call (`packages/ts-sdk/src/input.ts`); its lists of names are typed as complete. `orp-devtool` does the same for a plan file.
+
+A target that cannot be used is `unsupportedOption`. `pdf_targets` calls it `Parse`, which would blame the document, so `PdfDocument::apply_redactions` renames it.
+
 The SDK makes an `Error` subclass of it (`packages/ts-sdk/src/errors.ts`), one per `kind`. It passes on whatever else was thrown, such as wasm-bindgen's own errors for a freed handle and traps.
 
 `PdfError::Unsupported` holds only a sentence, so the plan option that lifts a refusal (`remedy`) is told by how the sentence begins. That is in one function, `remedy_for`, and a test applies each remedy to a real file.
@@ -66,6 +70,7 @@ They cannot drift from the engine unnoticed. `tests/integration/sdk_types.rs` bu
 - a new field or variant in Rust does not compile in the test until it has a sample
 - a changed sample fails `cargo test` until the file is written again with `UPDATE_SDK_TYPES=1`
 - the file fails `tsc` in the SDK's `test` script when a name is missing, too many or of another type on the TypeScript side
+- `test/types.ts` compares the names of each `Raw*` type with those of the public type, so a field cannot be on the wire and missing from what a caller gets
 
 An earlier `packages/ts-sdk/src/vendor.d.ts` tried to declare the vendored module by its relative path; TypeScript rejects that (TS2436, an ambient module declaration cannot name a relative module), and `skipLibCheck` hid the error while the file typed nothing. It has been deleted. Regenerating the bundle rewrites `packages/ts-sdk/vendor/pdf-wasm/pdf_wasm.d.ts` from the Rust signatures, so when the name or arguments of an export change, `wire.ts` is the one file to update by hand.
 
@@ -85,7 +90,7 @@ In TypeScript: `type PdfHandle = { readonly __brand: "PdfHandle" }`. Callers can
 
 ## 9. Why it was coded this way
 
-- **Bundler target** (not `web`/`nodejs`): works with Vite, Webpack, and Rollup without extra configuration
+- **Bundler target** (not `web`/`nodejs`): one package for bundlers and Node. Vite needs `vite-plugin-wasm` and webpack `asyncWebAssembly`, see [Loading the module](../guides/browser-integration.md#loading-the-module). `apps/demo-web/test/quickstart.test.mjs` builds the documented set-up from a copy of the package
 - **`Mutex<HashMap>` cache**: picks up `Send + Sync` cheaply for native callers that might wrap a document in a background task, and has no practical cost in the single-threaded browser where lock contention does not exist
 - **Branded type**: type safety at the TS layer without any runtime cost
 - **Cache invalidated on `apply_redactions`**: correctness comes first — stale extractions would mis-locate text that has just been removed

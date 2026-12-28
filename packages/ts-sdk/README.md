@@ -6,7 +6,23 @@ Typed TypeScript and WebAssembly SDK for `open-redact-pdf`.
 
 ```bash
 npm install @fabifont/open-redact-pdf
+npm install --save-dev vite-plugin-wasm
 ```
+
+The package imports its `.wasm` file as a module, which Vite cannot do without a plugin:
+
+```js
+// vite.config.js
+import { defineConfig } from "vite";
+import wasm from "vite-plugin-wasm";
+
+export default defineConfig({
+  plugins: [wasm()],
+  build: { target: "esnext" }, // for the top-level await below, before Vite 7
+});
+```
+
+[Other bundlers, workers and Node](https://fabifont.github.io/open-redact-pdf/guides/browser-integration/#loading-the-module) need a setting too, or none.
 
 ## Basic usage
 

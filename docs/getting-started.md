@@ -9,7 +9,7 @@ title: Getting Started
 - Rust stable
 - `wasm32-unknown-unknown`: `rustup target add wasm32-unknown-unknown`
 - `wasm-pack`
-- Node.js 22+
+- Node.js 22.19+ or 24.5+
 - `pnpm` 10+
 
 ## Install dependencies
@@ -73,6 +73,26 @@ for warning in &report.warnings {
 ```
 
 ## Minimal TypeScript example
+
+```bash
+npm install @fabifont/open-redact-pdf
+npm install --save-dev vite-plugin-wasm
+```
+
+The package imports its `.wasm` file as a module, which Vite cannot do without a plugin:
+
+```js
+// vite.config.js
+import { defineConfig } from "vite";
+import wasm from "vite-plugin-wasm";
+
+export default defineConfig({
+  plugins: [wasm()],
+  build: { target: "esnext" }, // for the top-level await below, before Vite 7
+});
+```
+
+[Other bundlers, workers and Node](guides/browser-integration.md#loading-the-module) need a setting too, or none.
 
 ```ts
 import {
