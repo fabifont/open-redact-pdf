@@ -74,7 +74,7 @@ function run(args, env) {
 }
 
 function normalizeWasmOutput() {
-  optimizeWasm(join(outDir, "pdf_wasm_bg.wasm"), cacheRoot);
+  optimizeWasm(join(outDir, "pdf_wasm_bg.wasm"));
   for (const relativePath of [".gitignore", "package.json"]) {
     const path = join(outDir, relativePath);
     if (existsSync(path)) {

@@ -12,6 +12,7 @@
 // the name section, as a number before each name, and wasm-opt sorts by it.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 const SHINGLE = 6;
@@ -44,8 +45,8 @@ const PANICS = new RegExp(
 const TRAP = Buffer.from([0x00, 0x00, 0x0b]);
 
 /** Optimises the bundle at `wasmPath` in place. It needs its function names. */
-export function optimizeWasm(wasmPath, wasmPackCache) {
-  const wasmOpt = findWasmOpt(wasmPackCache);
+export function optimizeWasm(wasmPath) {
+  const wasmOpt = findWasmOpt();
   if (!wasmOpt) {
     console.warn("wasm-opt not found: the bundle is not optimised and much too large");
     return;
@@ -67,14 +68,22 @@ function run(wasmOpt, args) {
   }
 }
 
-function findWasmOpt(cache) {
+/** The one on the path, as wasm-pack does, or the one that wasm-pack fetched. */
+function findWasmOpt() {
   if (spawnSync("wasm-opt", ["--version"]).status === 0) {
     return "wasm-opt";
   }
-  const entries = existsSync(cache) ? readdirSync(cache) : [];
-  return entries
-    .filter((name) => name.startsWith("wasm-opt-"))
-    .map((name) => join(cache, name, "bin", "wasm-opt"))
+  const caches = [
+    process.env.WASM_PACK_CACHE,
+    process.env.XDG_CACHE_HOME && join(process.env.XDG_CACHE_HOME, ".wasm-pack"),
+    join(homedir(), ".cache", ".wasm-pack"),
+    join(homedir(), "Library", "Caches", ".wasm-pack"),
+  ];
+  return caches
+    .filter((cache) => cache && existsSync(cache))
+    .flatMap((cache) => readdirSync(cache).map((name) => join(cache, name)))
+    .filter((path) => path.includes("wasm-opt-"))
+    .map((path) => join(path, "bin", "wasm-opt"))
     .find((path) => existsSync(path));
 }
 
