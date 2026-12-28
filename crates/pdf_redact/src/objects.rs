@@ -682,7 +682,7 @@ pub(crate) fn prune_unreachable_objects(
 
 /// Adds to `reached` every object `values` lead to. What is in `reached`
 /// already is not followed again.
-fn reach<'v>(
+pub(crate) fn reach<'v>(
     file: &PdfFile,
     values: impl Iterator<Item = &'v PdfValue>,
     reached: &mut BTreeSet<ObjectRef>,

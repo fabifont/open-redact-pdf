@@ -123,9 +123,10 @@ export default function ({ writeFixture }) {
   );
 
   // What a page draws can be unbalanced too, and pdf.js and Ghostscript let
-  // it reach the page: a layer that is not closed hides the mark, and a Q
-  // too many undoes a state of the page. The layer, /Layer, is off: its
-  // membership shows it only while object 20 is off, and that one is on.
+  // it reach the page: a layer that is not closed takes the mark in, which
+  // is hidden with it when somebody turns the layer off, and a Q too many
+  // undoes a state of the page. The layer, /Layer, is on. One that is off is
+  // refused before any of this, see layers.mjs.
   // The text is where it is above, and nothing follows the fault.
   const layer = { Properties: { Layer: ref(21) } };
   const group = { Group: { S: "/Transparency", CS: "/DeviceGray" } };
@@ -190,7 +191,7 @@ export default function ({ writeFixture }) {
         }),
         form(17, `EMC\n${opens}`, [0, 0, 9, 9], { Resources: layer, ...group }),
         { id: 20, value: { Type: "/OCG", Name: "(Layer)" } },
-        { id: 21, value: { Type: "/OCMD", OCGs: ref(20), P: "/AllOff" } },
+        { id: 21, value: { Type: "/OCMD", OCGs: ref(20), P: "/AllOn" } },
       ],
     },
   );

@@ -90,9 +90,9 @@ pub(super) fn clean_stream(
 }
 
 /// The marked content of `operations` with a dropped operation in it, before
-/// they are dropped: returns the `/MCID`s, and takes the replacement text out
-/// of the property lists. `dropped` has one entry for each operation. The
-/// stream can be one of several of a page, so named lists stay.
+/// they are dropped: takes the replacement text out of the property lists, and
+/// returns the `/MCID`s of this marked content and of all. `dropped` has one
+/// entry for each operation, or none. Named lists stay in the resources.
 pub(super) fn clean_dropped(
     file: &PdfFile,
     operations: &mut [Operation],
@@ -100,14 +100,15 @@ pub(super) fn clean_dropped(
     resources: &PdfDictionary,
     removed_text: &RemovedText,
     detached: &mut Vec<PdfValue>,
-) -> BTreeSet<usize> {
+) -> (BTreeSet<usize>, BTreeSet<usize>) {
+    let dropped = |index: usize| dropped.get(index).copied().unwrap_or(false);
     let mut open: Vec<(usize, bool)> = Vec::new();
     let mut found = Vec::new();
     for (index, operation) in operations.iter().enumerate() {
         match operation.operator.as_str() {
-            "BMC" | "BDC" => open.push((index, dropped[index])),
+            "BMC" | "BDC" => open.push((index, dropped(index))),
             "EMC" => close(&mut open, &mut found),
-            _ if dropped[index] => {
+            _ if dropped(index) => {
                 if let Some((_, inner)) = open.last_mut() {
                     *inner = true;
                 }
@@ -119,14 +120,19 @@ pub(super) fn clean_dropped(
         close(&mut open, &mut found);
     }
     let lists = named_lists(file, resources);
-    let mcids = found.iter().filter_map(|index| {
-        let list = property_list(file, &lists, &operations[*index])?;
+    let mcid = |operation: &Operation| {
+        let list = property_list(file, &lists, operation)?;
         as_mcid(file.resolve(list.get("MCID")?).ok()?)
-    });
-    let mcids = mcids.collect();
+    };
+    let mcids = found
+        .iter()
+        .filter_map(|index| mcid(&operations[*index]))
+        .collect();
+    let marks = operations.iter().filter(|mark| mark.operator == "BDC");
+    let defined = marks.filter_map(mcid).collect();
     let found = found.into_iter().collect();
     silence_marks(file, operations, found, resources, removed_text, detached);
-    mcids
+    (mcids, defined)
 }
 
 fn named_lists(file: &PdfFile, resources: &PdfDictionary) -> PdfDictionary {

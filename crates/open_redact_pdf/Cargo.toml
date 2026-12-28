@@ -79,3 +79,7 @@ path = "../../tests/integration/redact_serializer.rs"
 [[test]]
 name = "redact_verify"
 path = "../../tests/integration/redact_verify.rs"
+
+[[test]]
+name = "redact_layers"
+path = "../../tests/integration/redact_layers.rs"

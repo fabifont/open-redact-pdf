@@ -71,7 +71,7 @@ Deep technical documentation covering PDF spec concepts, implementation decision
 - Three redaction modes: `strip`, `redact` (default), and `erase`, with optional labels in `redact` mode set per target or via the plan-level `overlayText` fallback
 - Image redaction with pixel-wise masking for partial overlaps across the scanned-document raster subset: raw and packed-filter chains at 1, 2, 4, or 8 bits per component in the device, `CalGray` / `CalRGB`, `ICCBased`, and `Indexed` colour spaces, `CCITTFaxDecode` at 1 bit per component in a gray device space, and `DCTDecode` at 8 bits per component as the sole filter, honouring `/Decode`, with `/SMask` and stencil `/Mask` alpha rewritten over the same region
 - An image the masker cannot rewrite is governed by `unsupportedImageFallback`: the default refuses the apply up front rather than costing the caller an image, and `"remove"` drops the invocation with a warning
-- Hidden-by-default Optional Content Groups are refused by default; callers can opt in via `sanitizeHiddenOcgs: true` to strip `BDC /OC /<name> ... EMC` content gated by hidden layers before redaction
+- Hidden-by-default Optional Content Groups are refused by default; callers can opt in via `sanitizeHiddenOcgs: true` to take what the hidden layers cover out of the document before redaction
 - Digitally signed documents are detected and refused before anything is modified; `allowInvalidatingSignatures: true` removes the signature structures instead, and `getSignatures` reports what a document carries without applying anything. No signature is preserved by any path, because a full-save rewrite moves every byte its `/ByteRange` covers, and none is cryptographically validated
 
 !!! warning "Fail-explicit design"

@@ -128,6 +128,32 @@ impl Drawn {
     }
 }
 
+/// A set of paths and images, by their left edge.
+pub(super) struct Places(Vec<Drawn>);
+
+impl Places {
+    pub(super) fn new(mut places: Vec<Drawn>) -> Self {
+        places.sort_unstable_by(|a, b| a.numbers[0].total_cmp(&b.numbers[0]));
+        places.dedup_by(|a, b| a.is_same(b));
+        Self(places)
+    }
+
+    pub(super) fn has(&self, place: &Drawn) -> bool {
+        let left = place.numbers[0];
+        let reach = 0.05 + 2e-5 * left.abs();
+        let first = self.0.partition_point(|at| at.numbers[0] < left - reach);
+        let near = self.0[first..].iter();
+        near.take_while(|at| at.numbers[0] <= left + reach)
+            .any(|at| at.is_same(place))
+    }
+
+    /// Without those that `others` have as well.
+    pub(super) fn without(mut self, others: &Self) -> Self {
+        self.0.retain(|place| !others.has(place));
+        self
+    }
+}
+
 /// Whether an edge of what the path fills, or a part of the line it draws,
 /// lies in `target`.
 ///

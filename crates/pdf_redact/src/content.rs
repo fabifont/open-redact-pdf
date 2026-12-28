@@ -252,7 +252,7 @@ fn collect_unbalanced_streams<'a>(
 
 /// The content stream that `operation` draws: a Form, the group of the soft
 /// mask it sets, or the tiling pattern it selects.
-fn drawn_stream(
+pub(crate) fn drawn_stream(
     file: &PdfFile,
     operation: &Operation,
     scopes: &[&PdfDictionary],
@@ -287,7 +287,7 @@ fn drawn_stream(
 
 /// Makes `bytes` the data of `stream`, compressed so that the saved file
 /// does not bloat, or as they are if that fails.
-fn set_flate_data(stream: &mut PdfStream, bytes: Vec<u8>) {
+pub(crate) fn set_flate_data(stream: &mut PdfStream, bytes: Vec<u8>) {
     stream.data = match flate_encode(&bytes) {
         Ok(compressed) => {
             let filter = PdfValue::Name("FlateDecode".into());
