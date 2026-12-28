@@ -111,6 +111,11 @@ fn build_within(mut file: PdfFile) -> PdfResult<ParsedDocument> {
 
     for page in &mut pages {
         page.annotation_refs = annotation_refs(&mut file, page.page_ref)?;
+        // An apply takes annotations out of the file, so what the document is
+        // made of is none, whatever a page lists.
+        let is_structure =
+            |annotation: &ObjectRef| *annotation == root_ref || visited.contains(annotation);
+        page.annotation_refs.retain(|entry| !is_structure(entry));
     }
 
     Ok(ParsedDocument {
@@ -275,6 +280,43 @@ fn collect_pages(
         }
     }
     Ok(())
+}
+
+/// The pages of the page tree in their order. What is no page and no node of
+/// the tree counts for nothing here.
+pub fn page_refs(file: &PdfFile) -> Vec<ObjectRef> {
+    let root = file.trailer.get("Root");
+    let catalog = root.and_then(|root| file.resolve_dict(root).ok());
+    let mut queue: Vec<&PdfValue> = catalog
+        .and_then(|entries| entries.get("Pages"))
+        .into_iter()
+        .collect();
+    let mut visited = BTreeSet::new();
+    let mut pages = Vec::new();
+    while let Some(node) = queue.pop() {
+        let PdfValue::Reference(node_ref) = node else {
+            continue;
+        };
+        let Ok(entries) = file.get_dictionary(*node_ref) else {
+            continue;
+        };
+        if !visited.insert(*node_ref) {
+            continue;
+        }
+        match entries.get("Type").and_then(PdfValue::as_name) {
+            Some("Page") => pages.push(*node_ref),
+            _ => {
+                let kids = entries.get("Kids").and_then(|kids| file.resolve(kids).ok());
+                queue.extend(
+                    kids.and_then(PdfValue::as_array)
+                        .into_iter()
+                        .flatten()
+                        .rev(),
+                );
+            }
+        }
+    }
+    pages
 }
 
 fn parse_rotation(value: &PdfValue) -> PdfResult<i32> {

@@ -19,9 +19,15 @@ pub(super) fn of_page<'a>(
     let listed = file.get_dictionary(page.page_ref).ok();
     let listed = listed.and_then(|page| file.resolve(page.get("Annots")?).ok());
     let listed = listed.and_then(PdfValue::as_array).unwrap_or(&[]);
-    listed
-        .iter()
-        .filter_map(|item| file.resolve_dict(item).ok())
+    // A page can list anything. What the document is made of is no annotation,
+    // and opening it does not count it as one either.
+    let is_annotation = |entries: &&PdfDictionary| {
+        let kind = entries.get("Type").and_then(PdfValue::as_name);
+        !matches!(kind, Some("Page" | "Pages" | "Catalog"))
+    };
+    let listed = listed.iter();
+    let listed = listed.filter_map(|item| file.resolve_dict(item).ok());
+    listed.filter(is_annotation)
 }
 
 /// The first annotation the apply should have taken off the page, with where

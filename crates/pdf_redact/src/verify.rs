@@ -42,6 +42,7 @@ use crate::removed::{PageRemovals, RemovedContent};
 use crate::text_ops::GlyphRemovalMap;
 use paint::{Drawn, Places, is_masked, is_reached, path_meets, smaller, targets_near};
 use pdf_graphics::{Matrix, Point, Quad, Rect};
+use pdf_objects::document::page_refs;
 use pdf_objects::limits::{Limit, charge, for_step, page_scope};
 use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
 use pdf_targets::{
@@ -264,6 +265,10 @@ fn check_objects(before: &PdfFile, after: Document<'_>) -> PdfResult<()> {
             let reason = "the page is not in the document any more";
             return Err(failure(Some(index), REFERENCES, reason));
         }
+    }
+    if page_refs(after.file) != page_refs(before) {
+        let reason = "the pages of the document are not those it had";
+        return Err(failure(None, REFERENCES, reason));
     }
     let mut objects = after.file.objects.keys();
     if objects.any(|object_ref| !used.contains(object_ref)) {
