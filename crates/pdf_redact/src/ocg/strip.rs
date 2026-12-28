@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::membership::{Layers, as_reference};
-use super::reduce::{Reduced, reduce};
+use super::reduce::{Reduced, needs_codes, reduce};
 use super::survey::{Plan, Survey};
 use super::{resolved, show_all_layers};
 use crate::annotations::unlist_annotations;
 use crate::content::{serialize_operations, set_flate_data, write_page_contents_without_removal};
-use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, prune_unreachable_objects};
+use crate::objects::{Displaced, prune_unreachable_objects, unlink_objects};
 use crate::other_text::{StrippedForm, StrippedLayers, each_dictionary, glyphs_of_stream};
 use crate::text_ops::{GlyphByteRef, GlyphRemovalMap};
 use pdf_content::{parse_content_stream, parse_page_contents};
@@ -51,11 +51,14 @@ struct PageWork {
     forms: Vec<StrippedForm>,
 }
 
-/// The same for a stream that pages draw.
+/// The same for a stream that something draws.
+#[derive(Default)]
 struct StreamWork {
-    stream: ObjectRef,
-    /// The pages that draw it.
-    pages: Vec<usize>,
+    /// Whether some page draws it by a `Do`, itself or through other Forms.
+    is_on_a_page: bool,
+    /// Whether the codes of its hidden text matter, and what they are.
+    needs_codes: bool,
+    codes: Option<GlyphRemovalMap>,
     content: Option<NewContent>,
     mcids: MarkedContent,
 }
@@ -85,14 +88,13 @@ pub(crate) fn sanitize_hidden_optional_content(
     }
     // What an earlier revision left behind is no reason to refuse anything.
     prune_unreachable_objects(file, None);
-    refuse_layers_in_glyphs(file)?;
-    refuse_layers_in_other_pages(file, pages, &layers)?;
 
     let mut survey = Survey::new(file, &layers);
     let mut plans = Vec::new();
     let mut hidden_annotations = Vec::new();
-    for (index, page) in pages.iter().enumerate() {
-        plans.push(survey.page(index, page)?);
+    look_at_other_pages(file, pages, &layers, &mut survey)?;
+    for page in &*pages {
+        plans.push(survey.page(page)?);
         let mut hidden = BTreeSet::new();
         for annotation in &page.annotation_refs {
             if let Ok(dict) = file.get_dictionary(*annotation) {
@@ -107,58 +109,77 @@ pub(crate) fn sanitize_hidden_optional_content(
 
     let mut texts = StrippedLayers::default();
     let mut work = Vec::new();
-    // In the order of their numbers.
+    // By their numbers.
     let changed = survey.streams.iter();
     let changed = changed.filter(|(_, plan)| !plan.fates.is_empty());
-    let mut streams: Vec<StreamWork> = changed
-        .map(|(stream, _)| StreamWork {
-            stream: *stream,
-            pages: Vec::new(),
-            content: None,
-            mcids: Default::default(),
-        })
-        .collect();
+    let mut streams: BTreeMap<ObjectRef, StreamWork> = BTreeMap::new();
+    for (stream, plan) in changed {
+        let content = parse_content_stream(&decode_stream(get_stream(file, *stream)?)?)?;
+        let needs_codes = needs_codes(&content.operations, &plan.fates)?;
+        streams.insert(
+            *stream,
+            StreamWork {
+                needs_codes,
+                ..StreamWork::default()
+            },
+        );
+    }
     for (index, (page, plan)) in pages.iter().zip(&plans).enumerate() {
         let forms = survey.changed_forms(plan);
         if plan.fates.is_empty() && forms.is_empty() {
             continue;
         }
+        let reads = |form: &ObjectRef| streams.get(form).is_some_and(|work| work.needs_codes);
         // The page need not have a target, so text that cannot be read is no
         // reason to refuse the apply unless its width is needed.
-        if let Ok(text) = analyze_page_text(file, index, page) {
-            let glyphs = text.glyphs.iter();
-            texts.note_text(glyphs.filter(|glyph| survey.hides_glyph(plan, glyph)));
+        match analyze_page_text(file, index, page) {
+            Ok(text) => {
+                let glyphs = text.glyphs.iter();
+                texts.note_text(glyphs.filter(|glyph| survey.hides_glyph(plan, glyph)));
+                // Once for all Forms: many pages can draw as many of them.
+                let mut hidden: BTreeMap<ObjectRef, Vec<&Glyph>> = BTreeMap::new();
+                for glyph in &text.glyphs {
+                    let form = glyph.source_form.filter(reads);
+                    let form = form.filter(|form| {
+                        let plan = &survey.streams[form];
+                        plan.hides(glyph.operation_index)
+                    });
+                    if let Some(form) = form {
+                        hidden.entry(form).or_default().push(glyph);
+                    }
+                }
+                for (form, glyphs) in hidden {
+                    if let Some(work) = streams.get_mut(&form) {
+                        note_codes(&mut work.codes, &glyphs)?;
+                    }
+                }
+            }
+            Err(error) if forms.iter().any(reads) => return Err(error),
+            Err(_) => {}
         }
-        for form in &mut streams {
-            if forms.contains(&form.stream) {
-                form.pages.push(index);
+        for form in &forms {
+            if let Some(work) = streams.get_mut(form) {
+                work.is_on_a_page = true;
             }
         }
         work.push((index, forms));
     }
 
-    for work in &mut streams {
-        let plan = &survey.streams[&work.stream];
-        let stream = get_stream(file, work.stream)?;
-        let mut operations = parse_content_stream(&decode_stream(stream)?)?.operations;
-        let nothing = PdfDictionary::new();
+    let nothing = PdfDictionary::new();
+    for (stream, work) in &mut streams {
+        let plan = &survey.streams[stream];
+        let content = decode_stream(get_stream(file, *stream)?)?;
+        let mut operations = parse_content_stream(&content)?.operations;
         let resources = plan.resources.unwrap_or(&nothing);
         let dropped = hidden_flags(plan);
         work.mcids = texts.clean_marks(file, &mut operations, &dropped, resources);
-        let read = || {
-            let mut codes = None;
-            for index in &work.pages {
-                let text = analyze_page_text(file, *index, &pages[*index])?;
-                note_codes(&mut codes, &text.glyphs, plan, Some(work.stream))?;
-            }
-            // One that no page draws by a `Do` is read by itself.
-            if work.pages.is_empty() {
-                let glyphs = glyphs_of_stream(file, work.stream, resources.clone())?;
-                note_codes(&mut codes, &glyphs, plan, None)?;
-            }
-            Ok(codes.unwrap_or_default())
-        };
-        work.content = Some(reduce(operations, &plan.fates, &read)?.into());
+        // One that no page draws by a `Do` is read by itself.
+        if work.needs_codes && !work.is_on_a_page {
+            let glyphs = glyphs_of_stream(file, *stream, resources.clone())?;
+            note_codes(&mut work.codes, &hidden_glyphs(&glyphs, plan))?;
+        }
+        let codes = work.codes.take().unwrap_or_default();
+        work.content = Some(reduce(operations, &plan.fates, &codes)?.into());
     }
     let mut pages_to_write = Vec::new();
     for (index, forms) in work {
@@ -169,19 +190,20 @@ pub(crate) fn sanitize_hidden_optional_content(
         let content = if plan.fates.is_empty() {
             None
         } else {
-            let read = || {
+            let mut codes = None;
+            if needs_codes(&operations, &plan.fates)? {
                 let text = analyze_page_text(file, index, page)?;
-                let mut codes = None;
-                note_codes(&mut codes, &text.glyphs, plan, None)?;
-                Ok(codes.unwrap_or_default())
-            };
-            Some(reduce(operations, &plan.fates, &read)?.into())
+                note_codes(&mut codes, &hidden_glyphs(&text.glyphs, plan))?;
+            }
+            Some(reduce(operations, &plan.fates, &codes.unwrap_or_default())?.into())
         };
-        let forms = streams.iter().filter(|work| forms.contains(&work.stream));
-        let forms = forms.map(|work| StrippedForm {
-            form: work.stream,
-            changed: work.mcids.0.clone(),
-            defined: work.mcids.1.clone(),
+        let forms = forms.into_iter().map(|form| {
+            let (changed, defined) = streams[&form].mcids.clone();
+            StrippedForm {
+                form,
+                changed,
+                defined,
+            }
         });
         pages_to_write.push(PageWork {
             index,
@@ -191,45 +213,26 @@ pub(crate) fn sanitize_hidden_optional_content(
         });
     }
 
-    // Only what nothing else draws has to leave the file.
-    let Survey {
-        hidden_draws,
-        shown_draws,
-        ..
-    } = survey;
-    for (object_ref, page_index, names) in hidden_draws {
-        if shown_draws.contains(&object_ref) {
-            continue;
-        }
-        let subtype = file.get_object(object_ref).ok().and_then(|object| {
-            let PdfObject::Stream(stream) = object else {
-                return None;
-            };
-            resolved(file, &stream.dict, "Subtype")?.as_name()
-        });
-        let kind = match subtype {
-            Some("Form") => DisplacedKind::Form,
-            _ => DisplacedKind::Image,
-        };
-        displaced.originals.push(DisplacedOriginal {
-            page_index,
-            names,
-            original_ref: object_ref,
-            kind,
-            copy_ref: None,
-        });
+    let (gone, is_some_kept) = survey.only_hidden();
+    let hidden_looks = std::mem::take(&mut survey.hidden_looks);
+    if is_some_kept {
+        warnings.push(
+            "something only a hidden layer draws stays in the file, because a page that cannot be \
+             read, or one outside the page tree, has a name for it"
+                .to_string(),
+        );
     }
 
-    for work in streams {
+    for (stream_ref, work) in streams {
         let (PdfObject::Stream(stream), Some(content)) =
-            (file.get_object_mut(work.stream)?, work.content)
+            (file.get_object_mut(stream_ref)?, work.content)
         else {
             continue;
         };
         stream.dict.remove("Length");
         stream.dict.remove("DecodeParms");
         set_flate_data(stream, content.bytes);
-        stripped.origins.insert(work.stream, content.origins);
+        stripped.origins.insert(stream_ref, content.origins);
     }
     for (index, hidden) in hidden_annotations.into_iter().enumerate() {
         take_annotations(file, &mut pages[index], hidden, displaced)?;
@@ -247,6 +250,8 @@ pub(crate) fn sanitize_hidden_optional_content(
         texts.finish_page(file, &mut pages[index], page.mcids, page.forms)?;
     }
     texts.finish(file, warnings);
+    empty_appearances(file, &hidden_looks);
+    unlink_objects(file, pages, gone, &[]);
     forget_layers(file, pages, &layers);
     show_all_layers(file, &layers)?;
     stripped.layers = layers;
@@ -259,32 +264,29 @@ fn hidden_flags(plan: &Plan<'_>) -> Vec<bool> {
         .collect()
 }
 
-/// Finds the hidden codes of one stream, at each place that draws it.
+fn hidden_glyphs<'g>(glyphs: &'g [Glyph], plan: &Plan<'_>) -> Vec<&'g Glyph> {
+    let glyphs = glyphs.iter().filter(|glyph| glyph.source_form.is_none());
+    let hidden = glyphs.filter(|glyph| plan.hides(glyph.operation_index));
+    hidden.collect()
+}
+
+/// Notes the codes of the hidden `glyphs` of one stream, at each place that
+/// draws it.
 ///
 /// A Form takes font and spacings from its caller, so they can be of another
 /// width at another place. The number that takes their place in the Form is
 /// the same everywhere, and cannot be right then.
-fn note_codes(
-    known: &mut Option<GlyphRemovalMap>,
-    glyphs: &[Glyph],
-    plan: &Plan<'_>,
-    form: Option<ObjectRef>,
-) -> PdfResult<()> {
-    let hidden = glyphs
-        .iter()
-        .filter(|glyph| glyph.source_form == form && plan.hides(glyph.operation_index));
-    let hidden: Vec<&Glyph> = hidden.collect();
-    for place in hidden.chunk_by(|a, b| a.invocation == b.invocation) {
+fn note_codes(known: &mut Option<GlyphRemovalMap>, glyphs: &[&Glyph]) -> PdfResult<()> {
+    for place in glyphs.chunk_by(|a, b| a.invocation == b.invocation) {
         let mut codes = GlyphRemovalMap::new();
         for glyph in place {
             let codes = codes.entry(glyph.operation_index).or_default();
             codes.push(GlyphByteRef::of(glyph));
         }
-        let is_like = |known: &GlyphRemovalMap| {
-            let mut pairs = known.values().flatten().zip(codes.values().flatten());
-            pairs.all(|(old, new)| (old.advance_units - new.advance_units).abs() <= 1e-3)
-        };
-        if known.as_ref().is_some_and(|known| !is_like(known)) {
+        if known
+            .as_ref()
+            .is_some_and(|known| !are_as_wide(known, &codes))
+        {
             return Err(PdfError::Unsupported(
                 "text goes on after the text of a hidden layer in a Form that is drawn with \
                  different fonts or spacings"
@@ -296,48 +298,41 @@ fn note_codes(
     Ok(())
 }
 
-/// The glyphs of a Type3 font are content streams with resources as well.
-/// Nothing here rewrites them, and nothing reads their text.
-fn refuse_layers_in_glyphs(file: &PdfFile) -> PdfResult<()> {
-    for object in file.objects.values() {
-        let PdfObject::Value(PdfValue::Dictionary(font)) = object else {
-            continue;
-        };
-        if resolved(file, font, "Subtype").and_then(PdfValue::as_name) != Some("Type3") {
-            continue;
-        }
-        let glyphs = resolved(file, font, "CharProcs").and_then(PdfValue::as_dictionary);
-        for glyph in glyphs.into_iter().flat_map(|glyphs| glyphs.values()) {
-            let Some(Ok(PdfObject::Stream(stream))) =
-                as_reference(glyph).map(|glyph| file.get_object(glyph))
-            else {
-                continue;
-            };
-            let content = decode_stream(stream).and_then(|data| parse_content_stream(&data));
-            let has_layer = content.is_ok_and(|content| {
-                content.operations.iter().any(|operation| {
-                    operation.operator == "BDC"
-                        && operation.operands.first().and_then(PdfValue::as_name) == Some("OC")
+/// Whether each operation shows as many codes, each as wide. Another font can
+/// make two codes of the same four bytes, or four.
+fn are_as_wide(known: &GlyphRemovalMap, codes: &GlyphRemovalMap) -> bool {
+    let is_like =
+        |((at, old), (new_at, new)): ((&usize, &Vec<GlyphByteRef>), (&usize, &Vec<_>))| {
+            let mut pairs = old.iter().zip(new);
+            at == new_at
+                && old.len() == new.len()
+                && pairs.all(|(old, new): (_, &GlyphByteRef)| {
+                    (old.advance_units - new.advance_units).abs() <= 1e-3
                 })
-            });
-            if has_layer {
-                return Err(PdfError::Unsupported(
-                    "a Type3 font with Optional Content in its glyphs, in a document with \
-                     hidden layers"
-                        .to_string(),
-                ));
-            }
+        };
+    known.len() == codes.len() && known.iter().zip(codes).all(is_like)
+}
+
+/// An appearance that belongs to a hidden layer, of an annotation that does not
+/// show it now, is an empty one from now on. The annotation still names it: a
+/// check box has its states from there.
+fn empty_appearances(file: &mut PdfFile, streams: &BTreeSet<ObjectRef>) {
+    for stream in streams {
+        if let Some(PdfObject::Stream(stream)) = file.objects.get_mut(stream) {
+            let is_kept = |key: &str| matches!(key, "Type" | "Subtype" | "BBox" | "Matrix");
+            stream.dict.retain(|key, _| is_kept(key));
+            stream.data = Vec::new();
         }
     }
-    Ok(())
 }
 
 /// A page outside the page tree, such as the template of a form (12.7.6), is
 /// not among `pages`, so nothing would take its hidden content out.
-fn refuse_layers_in_other_pages(
+fn look_at_other_pages(
     file: &PdfFile,
     pages: &[PageInfo],
     layers: &Layers,
+    survey: &mut Survey<'_>,
 ) -> PdfResult<()> {
     let known: BTreeSet<ObjectRef> = pages.iter().map(|page| page.page_ref).collect();
     for (object_ref, object) in &file.objects {
@@ -345,10 +340,11 @@ fn refuse_layers_in_other_pages(
             continue;
         };
         let kind = page.get("Type").and_then(PdfValue::as_name);
-        if matches!(kind, Some("Page" | "Template"))
-            && !known.contains(object_ref)
-            && layers.are_reached_from(file, page.get("Resources").into_iter())
-        {
+        if !matches!(kind, Some("Page" | "Template")) || known.contains(object_ref) {
+            continue;
+        }
+        survey.other_page(page);
+        if layers.are_reached_from(file, page.get("Resources").into_iter()) {
             return Err(PdfError::Unsupported(
                 "a page outside the page tree, such as a template, has a hidden layer".to_string(),
             ));

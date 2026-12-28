@@ -141,6 +141,7 @@ ORACLE_DIVERGENT = {
     },
     "layers-divided.pdf": {GATE_A: _OCG, GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "layers-drawn.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
+    "layers-listed.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "layers-membership.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "layers-state.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},
     "ocg-base-state-off.pdf": {GATE_C: _OCG, GATE_D: _OCG, GATE_G: _OCG},

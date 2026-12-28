@@ -311,6 +311,94 @@ export default function ({ writeFixture }) {
     },
   );
 
+  // What only a hidden layer draws, through something else that it draws, in
+  // objects that the page lists among its resources as well. Nothing visible
+  // draws any of it.
+  const nested = (inner, more = {}) => ({ XObject: { Fm: ref(inner), In: ref(50) }, ...more });
+  const textTile = (id) => ({
+    ...pattern(id, word),
+    stream: {
+      dict: { ...pattern(id, word).stream.dict, Resources: { Font: font } },
+      data: word,
+    },
+  });
+  const tiled = "/Pattern cs\n/Tile scn\n40 190 100 30 re\nf\n";
+  const masked = "/Mask gs\n40 190 100 30 re\nf\n";
+  const fonts = { Resources: { Font: font } };
+  pages(
+    "layers-listed.pdf",
+    [
+      // 0, 1: a hidden Form that draws another, by a name of its own and by
+      // that of the page.
+      { parts: [`${first}${hide("/Fm Do\n")}`, last], resources: nested(51) },
+      { parts: [`${first}${hide("/Fm Do\n")}`, last], resources: nested(52) },
+      // 2: the same Form in a hidden layer of its own.
+      { parts: [`${first}/Fm Do\n`, last], resources: nested(53) },
+      // 3, 4: a pattern that shows text, and one whose colour nothing takes
+      // back before the next text, which has a colour of its own.
+      drawn(hide(`q\n${tiled}Q\n`), {}, { Pattern: { Tile: ref(54) } }),
+      drawn(`${hide(tiled)}0 g\n`, {}, { Pattern: { Tile: ref(54) } }),
+      // 5: the pattern in a Form.
+      drawn("/Fm Do\n", { Fm: ref(55) }, { Pattern: { Tile: ref(54) } }),
+      // 6: the group of a soft mask that shows text.
+      drawn(
+        hide(`q\n${masked}Q\n`),
+        {},
+        { ExtGState: { Mask: { SMask: { S: "/Luminosity", G: ref(56) } } } },
+      ),
+      // 7: the mask of a hidden image.
+      drawn(hide("q\n60 0 0 15 40 200 cm\n/Im Do\nQ\n"), { Im: ref(57), Mask: ref(58) }),
+      // 8: an annotation that draws the Form in a hidden section.
+      { parts: [first, last], page: { Annots: [ref(59)] }, resources: nested(51) },
+      // 9: a stamp of which only the pressed look is in the hidden layer.
+      { parts: [first, last], page: { Annots: [ref(60)] } },
+    ],
+    {
+      objects: [
+        form(50, word, fonts),
+        form(51, "/In Do\n", { Resources: { XObject: { In: ref(50) } } }),
+        form(52, "/In Do\n"),
+        form(53, "/In Do\n", { OC: OFF, Resources: { XObject: { In: ref(50) } } }),
+        textTile(54),
+        form(55, hide(`q\n${tiled}Q\n`), {
+          Resources: { Properties: names, Pattern: { Tile: ref(54) } },
+        }),
+        form(56, `1 g\n${word}`, {
+          Group: { S: "/Transparency", CS: "/DeviceGray" },
+          ...fonts,
+        }),
+        image(57, { SMask: ref(58) }),
+        image(58),
+        {
+          id: 59,
+          value: {
+            Type: "/Annot",
+            Subtype: "/Stamp",
+            Rect: [40, 190, 140, 220],
+            F: 4,
+            AP: { N: ref(63) },
+          },
+        },
+        {
+          id: 60,
+          value: {
+            Type: "/Annot",
+            Subtype: "/Stamp",
+            Rect: [200, 40, 240, 80],
+            F: 4,
+            AP: { N: ref(61), D: ref(62) },
+          },
+        },
+        form(63, hide("/Fm Do\n"), {
+          BBox: [40, 190, 140, 220],
+          Resources: { XObject: { Fm: ref(51) }, Properties: names },
+        }),
+        form(61, "200 40 40 40 re\nf\n", { BBox: [200, 40, 240, 80] }),
+        form(62, word, { ...own, OC: OFF }),
+      ],
+    },
+  );
+
   // Membership dictionaries (8.11.2.2), as objects and written out. The first
   // group of pages hides "Harbor"; the second shows "Dock", which would be
   // hidden if /Off were turned on. poppler ignores /P next to a single group

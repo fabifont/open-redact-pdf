@@ -413,7 +413,7 @@ pub(crate) fn drawn_objects<'o>(
 ///
 /// A structure element that names a dead Form of `originals` as the stream
 /// its content is in (`/Stm`, 14.7.4.3) is pointed at the redacted copy.
-fn unlink_objects(
+pub(crate) fn unlink_objects(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
     mut dead: BTreeSet<ObjectRef>,

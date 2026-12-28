@@ -58,7 +58,7 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 - **incremental-update.pdf** — incremental update chain (later revision replaces earlier content)
 - **xref-object-stream.pdf** — PDF 1.5+ xref stream + object streams
 - **ocg-hidden-layer.pdf** / **ocg-hidden-content.pdf** / **ocg-base-state-off.pdf** — Optional Content Group handling (rejection and `sanitizeHiddenOcgs` opt-in)
-- **contents-divided.pdf**, **layers-divided.pdf**, **layers-state.pdf**, **layers-drawn.pdf**, **layers-membership.pdf**: page content divided over several streams at places where one construct goes on in the next, and hidden layers that do so, that set state for visible content, that are in Forms, patterns, masks, images and annotations, and that membership dictionaries hide. Described in `tests/fixtures/specs/layers.mjs`, tested in `tests/integration/redact_layers.rs`
+- **contents-divided.pdf**, **layers-divided.pdf**, **layers-state.pdf**, **layers-drawn.pdf**, **layers-listed.pdf**, **layers-membership.pdf**: page content divided over several streams at places where one construct goes on in the next, and hidden layers that do so, that set state for visible content, that are in Forms, patterns, masks, images and annotations, that draw objects the page lists as well, and that membership dictionaries hide. Described in `tests/fixtures/specs/layers.mjs`, tested in `tests/integration/redact_layers.rs`
 - **lzw-content.pdf** — `/Filter /LZWDecode` content stream with default `/EarlyChange 1`
 - **run-length-content.pdf** — `/Filter /RunLengthDecode` content stream
 - **bx-ex-compat.pdf** — BX/EX compatibility section enclosing an unrecognized operator

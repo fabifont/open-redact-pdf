@@ -2,9 +2,9 @@
 //!
 //! What a page and its Forms show is compared code by code and path by path
 //! elsewhere. This looks at what no walk goes through: patterns, the groups
-//! of masks, and the appearances of annotations.
+//! of masks, the appearances of annotations and the glyphs of Type3 fonts.
 
-use super::{Document, LAYERS, failure};
+use super::{Document, LAYERS, drawing, failure};
 use crate::ocg::Layers;
 use pdf_content::parse_content_stream;
 use pdf_objects::{PdfDictionary, PdfFile, PdfObject, PdfResult, PdfValue, decode_stream};
@@ -13,10 +13,12 @@ use pdf_objects::{PdfDictionary, PdfFile, PdfObject, PdfResult, PdfValue, decode
 /// shown now, because the output shows all layers. So would the content of a
 /// mark whose name was taken away.
 pub(super) fn are_forgotten(
-    before: &PdfFile,
+    original: Document<'_>,
     after: Document<'_>,
     layers: &Layers,
 ) -> PdfResult<()> {
+    drawing::is_left(original, after, layers)?;
+    let before = original.file;
     for (object_ref, object) in &after.file.objects {
         let names_one = match object {
             PdfObject::Value(value) => names_layer_in(before, after.file, layers, value),

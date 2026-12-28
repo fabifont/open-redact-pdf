@@ -33,27 +33,42 @@ enum Action {
     Leading,
 }
 
-/// `read_codes` finds those of the hidden text. It is asked, once, only when
-/// visible text goes on after some of it.
-pub(super) fn reduce(
-    operations: Vec<Operation>,
-    fates: &[Fate],
-    read_codes: &dyn Fn() -> PdfResult<GlyphRemovalMap>,
-) -> PdfResult<Reduced> {
-    let mut codes = None;
+/// Whether visible text goes on after some of the hidden text, so that
+/// [`reduce`] needs the codes of it.
+pub(super) fn needs_codes(operations: &[Operation], fates: &[Fate]) -> PdfResult<bool> {
+    let actions = plan(operations, fates)?;
+    let mut actions = actions.iter();
+    Ok(actions.any(|action| *action == Action::Text { moves_on: true }))
+}
+
+fn plan(operations: &[Operation], fates: &[Fate]) -> PdfResult<Vec<Action>> {
     let mut actions = vec![Action::Keep; operations.len()];
     for (index, fate) in fates.iter().enumerate() {
-        if *fate == Fate::Unbound || *fate == Fate::Hidden && !is_state(&operations[index]) {
+        let goes = match fate {
+            Fate::Stays => false,
+            Fate::Hidden => !is_state(&operations[index]),
+            Fate::Unused | Fate::Unbound => true,
+        };
+        if goes {
             actions[index] = Action::Drop;
         }
     }
-    let hidden = |index: usize| fates[index] == Fate::Hidden;
-    plan_text(&operations, &hidden, &mut actions);
-    plan_paths(&operations, &hidden, &mut actions);
-    drop_closed_blocks(&operations, &hidden, &mut actions);
-    refuse_clipping_text(&operations, &actions)?;
-    find_moves(&operations, &mut actions);
+    let hidden = |index: usize| fates[index].is_hidden();
+    plan_text(operations, &hidden, &mut actions);
+    plan_paths(operations, &hidden, &mut actions);
+    drop_closed_blocks(operations, &hidden, &mut actions);
+    refuse_clipping_text(operations, &actions)?;
+    find_moves(operations, &mut actions);
+    Ok(actions)
+}
 
+/// `codes` are those of the hidden text, when [`needs_codes`] says so.
+pub(super) fn reduce(
+    operations: Vec<Operation>,
+    fates: &[Fate],
+    codes: &GlyphRemovalMap,
+) -> PdfResult<Reduced> {
+    let actions = plan(&operations, fates)?;
     let mut reduced = Reduced {
         operations: Vec::with_capacity(operations.len()),
         origins: Vec::with_capacity(operations.len()),
@@ -77,11 +92,7 @@ pub(super) fn reduce(
                 reduced.operations.extend(spacings);
             }
             Action::Text { moves_on } => {
-                if moves_on && codes.is_none() {
-                    codes = Some(read_codes()?);
-                }
-                let shown = codes.as_ref().filter(|_| moves_on);
-                let operations = text_moves(&operation, index, shown)?;
+                let operations = text_moves(&operation, index, moves_on.then_some(codes))?;
                 reduced.operations.extend(operations);
             }
         }
@@ -361,7 +372,7 @@ mod tests {
         let Reduced {
             operations,
             origins,
-        } = reduce(operations, &fates, &|| Ok(codes.clone())).map_err(|error| error.to_string())?;
+        } = reduce(operations, &fates, &codes).map_err(|error| error.to_string())?;
         assert_eq!(origins.len(), operations.len());
         let write = |operation: &Operation| {
             let bytes = crate::content::serialize_operations(std::slice::from_ref(operation));

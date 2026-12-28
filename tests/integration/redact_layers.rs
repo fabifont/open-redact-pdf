@@ -378,6 +378,182 @@ fn layers_go_from_whatever_a_page_draws() {
     }
 }
 
+/// What a hidden layer draws through something else, though the page lists it
+/// among its resources too.
+#[test]
+fn what_only_hidden_content_draws_leaves_the_file() {
+    let saved = assert_layers_go("layers-listed.pdf", 10);
+    let parsed = parse_pdf(&saved).expect("opens");
+    let is_there = |number| {
+        let object_ref = ObjectRef::new(number, 0);
+        parsed.file.objects.contains_key(&object_ref)
+    };
+    // The Form and the stamp around a hidden section, and the stamp with both
+    // its looks.
+    let left: Vec<u32> = (50..=63).filter(|number| is_there(*number)).collect();
+    assert_eq!(left, [55, 59, 60, 61, 62, 63]);
+    let Ok(PdfObject::Stream(pressed)) = parsed.file.get_object(ObjectRef::new(62, 0)) else {
+        panic!("the pressed look is a stream");
+    };
+    assert!(pressed.data.is_empty() && !pressed.dict.contains_key("Resources"));
+    // The colour that a hidden section sets goes when nothing needs it.
+    assert_eq!(painted(&saved, 4), [""; 0]);
+}
+
+/// What the page above does not draw is not the business of the pass, and
+/// what it draws elsewhere stays.
+#[test]
+fn what_something_visible_draws_as_well_stays() {
+    let original = fixture("layers-listed.pdf");
+    let mut parsed = parse_pdf(&original).expect("opens");
+    // The last page draws the inner Form, the pattern, the mask and the image.
+    let page = parsed.pages[9].clone();
+    let resources = numbered_pdf(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [] /Count 0 >>".into()),
+        (
+            3,
+            "<< /Font << /F1 3 0 R >> /XObject << /In 50 0 R /Im 57 0 R >> /Pattern << /Tile \
+             54 0 R >> /ExtGState << /Mask << /SMask << /S /Luminosity /G 56 0 R >> >> >> >>"
+                .into(),
+        ),
+        (4, "<< /Keep 3 0 R >>".into()),
+    ]);
+    let resources = parse_pdf(&resources).expect("opens");
+    let resources = resources.file.get_object(ObjectRef::new(3, 0));
+    let resources = match resources.expect("is there") {
+        PdfObject::Value(value) => value.clone(),
+        PdfObject::Stream(_) => panic!("a dictionary"),
+    };
+    if let Ok(PdfObject::Value(PdfValue::Dictionary(page))) =
+        parsed.file.get_object_mut(page.page_ref)
+    {
+        page.insert("Resources".into(), resources);
+    }
+    let content = "/In Do q 60 0 0 15 200 100 cm /Im Do Q /Pattern cs /Tile scn /Mask gs \
+                   40 190 100 30 re f";
+    prepend(&mut parsed.file, page.content_refs[0], content);
+    // The /OC of an XObject is about its `Do` (8.11.3.3), and poppler and
+    // Ghostscript draw the group of a mask whatever it says.
+    if let Ok(PdfObject::Stream(group)) = parsed.file.get_object_mut(ObjectRef::new(56, 0)) {
+        let layer = PdfValue::Reference(ObjectRef::new(20, 0));
+        group.dict.insert("OC".into(), layer);
+    }
+    let mut document = PdfDocument::open(&serialize_pdf(&parsed.file)).expect("opens");
+    let report = document.apply_redactions(sanitizing(vec![]));
+    assert!(report.expect("applies").warnings.is_empty());
+    let after = parse_pdf(&document.save().expect("saves")).expect("opens");
+    for (number, stays) in [
+        (50, true),
+        (51, false),
+        (52, false),
+        (53, false),
+        (54, true),
+        (56, true),
+        (57, true),
+        (58, true),
+    ] {
+        let object_ref = ObjectRef::new(number, 0);
+        assert_eq!(
+            after.file.objects.contains_key(&object_ref),
+            stays,
+            "{number}"
+        );
+    }
+    assert!(text(&shown(&document, 9)).contains("Harbor"));
+    let Ok(PdfObject::Stream(group)) = after.file.get_object(ObjectRef::new(56, 0)) else {
+        panic!("the group is a stream");
+    };
+    let content = decode_stream(group).expect("decodes");
+    assert!(String::from_utf8_lossy(&content).contains("Harbor") && !group.dict.contains_key("OC"));
+}
+
+/// `count` Forms with a layer in the names of each, all of which draw object
+/// 6 with `inner`. The page draws none of them.
+fn forms_around(count: u32, inner: &str) -> Vec<u8> {
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 9 9]";
+    let outer =
+        format!("{form} /Resources << /XObject << /B 6 0 R >> /Properties << /M 20 0 R >> >>");
+    let mut extra = vec![(6, stream_body(form, inner))];
+    extra.extend((0..count).map(|index| (100 + index, stream_body(&outer, "/B Do"))));
+    let all: Vec<_> = (0..count)
+        .map(|index| format!("{} 0 R", 100 + index))
+        .collect();
+    let page = format!("/Others [{}]", all.join(" "));
+    layered(OFF, &[GROUP], "20 0 R", &page, &extra)
+}
+
+/// A stream is read once, however many sets of names it is drawn with: each
+/// time costs seconds here in a debug build.
+#[test]
+fn a_stream_with_many_callers_is_read_once() {
+    let started = std::time::Instant::now();
+    let original = forms_around(400, &"q Q ".repeat(50_000));
+    let mut document = PdfDocument::open(&original).expect("opens");
+    document
+        .apply_redactions(sanitizing(vec![]))
+        .expect("applies");
+
+    // Here every caller could mean something else.
+    let original = forms_around(400, &"/N Do ".repeat(20_000));
+    let mut document = PdfDocument::open(&original).expect("opens");
+    let error = document.apply_redactions(sanitizing(vec![]));
+    let error = error.expect_err("takes too long");
+    assert!(error.to_string().contains("too often"), "{error}");
+    assert!(started.elapsed().as_secs() < 40, "{:?}", started.elapsed());
+}
+
+/// Headers and stamps with a layer, shared by all pages of a report.
+#[test]
+fn pages_that_share_many_forms_are_read_once() {
+    let (forms, pages) = (30, 200);
+    let started = std::time::Instant::now();
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 400 300] /Resources << /Font << /F1 5 0 R \
+                >> /Properties << /M 20 0 R >> >>";
+    let mut objects = vec![
+        (
+            1,
+            format!("<< /Type /Catalog /Pages 2 0 R /OCProperties << {OFF} >> >>"),
+        ),
+        (5, FONT.to_string()),
+        (20, GROUP.to_string()),
+    ];
+    let numbers =
+        |from: u32, count: u32| (from..from + count).map(|number| format!("{number} 0 R"));
+    let kids: Vec<_> = numbers(1000, pages).collect();
+    let kids = kids.join(" ");
+    objects.push((
+        2,
+        format!("<< /Type /Pages /Count {pages} /Kids [{kids}] >>"),
+    ));
+    let names = numbers(100, forms).enumerate();
+    let names: String = names.map(|(at, form)| format!("/X{at} {form} ")).collect();
+    let draws: String = (0..forms).map(|at| format!("/X{at} Do ")).collect();
+    objects.push((8, stream_body("", &draws)));
+    for at in 0..forms {
+        let content = format!(
+            "BT /F1 9 Tf 20 {} Td /OC /M BDC (Harbor ) Tj EMC (Lane) Tj ET",
+            10 + at * 8
+        );
+        objects.push((100 + at, stream_body(form, &content)));
+    }
+    for at in 0..pages {
+        let page = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 8 0 R /Resources << \
+             /XObject << {names} >> >> >>"
+        );
+        objects.push((1000 + at, page));
+    }
+    objects.sort();
+    let mut document = PdfDocument::open(&numbered_pdf(&objects)).expect("opens");
+    document
+        .apply_redactions(sanitizing(vec![]))
+        .expect("applies");
+    assert_begins(&shown(&document, 199), "Lane", 20.0 + 9.0 * 3.334);
+    // It is some 6000 readings of a page if each Form asks for its own.
+    assert!(started.elapsed().as_secs() < 40, "{:?}", started.elapsed());
+}
+
 #[test]
 fn a_membership_dictionary_hides_and_shows() {
     let saved = assert_layers_go("layers-membership.pdf", 8);
@@ -595,8 +771,19 @@ fn a_hidden_annotation_goes_with_what_it_says() {
     let extra = [
         (
             30,
-            annotation("/Subtype /Text /OC 20 0 R /Popup 31 0 R /Contents (Harbor)"),
+            annotation(
+                "/Subtype /Text /OC 20 0 R /Popup 31 0 R /Contents (Harbor) /AP << /N 40 0 R >>",
+            ),
         ),
+        // Its look draws a Form that the page lists as well.
+        (
+            40,
+            stream_body(
+                &format!("{appearance} /Resources << /XObject << /In 6 0 R >> >>"),
+                "/In Do",
+            ),
+        ),
+        (6, stream_body(appearance, "BT (Harbor) Tj ET")),
         (31, annotation("/Subtype /Popup /Parent 30 0 R")),
         (
             32,
@@ -609,19 +796,38 @@ fn a_hidden_annotation_goes_with_what_it_says() {
         ),
         (34, stream_body(&format!("{appearance} /OC 20 0 R"), "")),
         (35, annotation("/Subtype /Text /Contents (Otto)")),
+        // Two that show something else than the look which is hidden.
+        (
+            36,
+            annotation(
+                "/Subtype /Widget /FT /Tx /T (other) /V (Otto) /AP << /N 37 0 R /D 38 0 R >>",
+            ),
+        ),
+        (37, stream_body(appearance, "0 0 5 5 re f")),
+        (
+            38,
+            stream_body(&format!("{appearance} /OC 20 0 R"), "(Harbor) Tj"),
+        ),
+        (
+            39,
+            annotation(
+                "/Subtype /Widget /FT /Btn /T (box) /V /Off /AS /Off /AP << /N << /Off 37 0 R \
+                 /Yes 38 0 R >> >>",
+            ),
+        ),
     ];
     let mut original = layered(
         OFF,
         &[GROUP],
         "20 0 R",
-        "/Annots [30 0 R 31 0 R 32 0 R 33 0 R 35 0 R]",
+        "/Annots [30 0 R 31 0 R 32 0 R 33 0 R 35 0 R 36 0 R 39 0 R]",
         &extra,
     );
     let mut parsed = parse_pdf(&original).expect("opens");
     let form = parse_pdf(&numbered_pdf(&[
         (
             1,
-            "<< /Type /Catalog /Pages 2 0 R /F << /Fields [32 0 R] >> >>".into(),
+            "<< /Type /Catalog /Pages 2 0 R /F << /Fields [32 0 R 36 0 R 39 0 R] >> >>".into(),
         ),
         (2, "<< /Type /Pages /Kids [] /Count 0 >>".into()),
     ]))
@@ -646,8 +852,18 @@ fn a_hidden_annotation_goes_with_what_it_says() {
         assert_absent_from_bytes(&saved, "Harbor");
         let saved = parse_pdf(&saved).expect("opens");
         let page = saved.file.get_dictionary(saved.pages[0].page_ref).unwrap();
-        let left = PdfValue::Reference(ObjectRef::new(35, 0));
-        assert_eq!(page.get("Annots"), Some(&PdfValue::Array(vec![left])));
+        let left = [35, 36, 39].map(|number| PdfValue::Reference(ObjectRef::new(number, 0)));
+        assert_eq!(page.get("Annots"), Some(&PdfValue::Array(left.into())));
+        let field = saved.file.get_dictionary(ObjectRef::new(36, 0)).unwrap();
+        assert_eq!(
+            field["V"],
+            PdfValue::String(pdf_objects::PdfString(b"Otto".to_vec()))
+        );
+        let states = saved.file.get_dictionary(ObjectRef::new(39, 0)).unwrap()["AP"].clone();
+        let states = states.as_dictionary().unwrap()["N"]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(states.keys().collect::<Vec<_>>(), ["Off", "Yes"]);
     }
 }
 
@@ -688,6 +904,43 @@ fn what_cannot_be_right_is_refused() {
             vec![(7, stream_body("", layer)), (8, type3.to_string())],
             "Type3",
         ),
+        // The same font written out where the page names it, one whose glyph
+        // draws a Form that has its names from the font, and one that cannot
+        // be read.
+        (
+            vec![
+                (7, stream_body("", layer)),
+                (8, format!("<< /Font << /T {type3} >> >>")),
+            ],
+            "Type3",
+        ),
+        (
+            vec![
+                (7, stream_body("", "/Fm Do")),
+                form("", layer),
+                (
+                    8,
+                    type3.replace(
+                        "/Resources << >>",
+                        "/Resources << /XObject << /Fm 6 0 R >> /Properties << /M 20 0 R >> >>",
+                    ),
+                ),
+            ],
+            "Type3",
+        ),
+        (
+            vec![(7, stream_body("", "(")), (8, type3.to_string())],
+            "Type3",
+        ),
+        // A Form may be drawn with the pattern, or paint in its own colour.
+        (
+            vec![
+                page("/OC /M BDC /Pattern cs /P scn EMC /Fm Do"),
+                form("", "0 0 5 5 re f"),
+                (7, stream_body("/PatternType 1", "0 0 5 5 re f")),
+            ],
+            "cannot be told",
+        ),
         (
             vec![(
                 9,
@@ -707,6 +960,35 @@ fn what_cannot_be_right_is_refused() {
             vec![
                 page("/F1 9 Tf /Fm Do 2 Tw /Fm Do"),
                 form("", "BT /OC /M BDC (a b) Tj EMC (c) Tj ET"),
+            ],
+            "different fonts or spacings",
+        ),
+        // Four codes of one byte and two of two bytes, each 500 wide.
+        (
+            vec![
+                page("/F1 9 Tf /Fm Do /F2 9 Tf /Fm Do"),
+                form("", "BT /OC /M BDC (aaaa) Tj EMC (cc) Tj ET"),
+                (
+                    5,
+                    FONT.replace(
+                        "/BaseFont /Helvetica",
+                        "/BaseFont /Other /FirstChar 0 /LastChar \
+                     255 /Widths 10 0 R",
+                    ),
+                ),
+                (10, format!("[{}]", "500 ".repeat(256))),
+                (
+                    11,
+                    "<< /Type /Font /Subtype /Type0 /BaseFont /Wide /Encoding /Identity-H \
+                      /DescendantFonts [12 0 R] >>"
+                        .to_string(),
+                ),
+                (
+                    12,
+                    "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Wide /CIDSystemInfo << \
+                      /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 500 >>"
+                        .to_string(),
+                ),
             ],
             "different fonts or spacings",
         ),
@@ -734,6 +1016,14 @@ fn what_cannot_be_right_is_refused() {
                 panic!("names");
             };
             names.insert("Outer".into(), PdfValue::Reference(ObjectRef::new(8, 0)));
+            let entry = |name: &str, number| {
+                let entry = PdfValue::Reference(ObjectRef::new(number, 0));
+                PdfValue::Dictionary([(name.to_string(), entry)].into())
+            };
+            resources.insert("Pattern".into(), entry("P", 7));
+            if let Some(PdfValue::Dictionary(fonts)) = resources.get_mut("Font") {
+                fonts.insert("F2".into(), PdfValue::Reference(ObjectRef::new(11, 0)));
+            }
             // The document has to lead to them.
             let others = [7, 8, 9].map(|number| PdfValue::Reference(ObjectRef::new(number, 0)));
             page.insert("Others".into(), PdfValue::Array(others.into()));
@@ -843,6 +1133,22 @@ fn a_hidden_layer_that_was_left_is_noticed() {
             let marked = "/OC /Off BDC 240 40 40 40 re f EMC ";
             let fault = in_stream(number, marked);
             assert_noticed("layers-drawn.pdf", targets.clone(), "layers", fault);
+        }
+
+        // What only a layer drew, with a name that nothing uses.
+        let original = parse_pdf(&fixture("layers-listed.pdf")).expect("opens");
+        for number in [50, 54, 56, 58] {
+            let at = ObjectRef::new(number, 0);
+            let object = original.file.get_object(at).expect("is there").clone();
+            let fault = move |file: &mut PdfFile, pages: &mut [PageInfo]| {
+                file.insert_object(at, object);
+                let page = file.get_object_mut(pages[2].page_ref);
+                let Ok(PdfObject::Value(PdfValue::Dictionary(page))) = page else {
+                    panic!("a page");
+                };
+                page.insert("Old".into(), PdfValue::Reference(at));
+            };
+            assert_noticed("layers-listed.pdf", targets.clone(), "layers", fault);
         }
 
         // Whatever still names a layer would be shown now.

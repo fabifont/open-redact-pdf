@@ -25,6 +25,7 @@
 //! `PdfError::VerificationFailed` sees to that.
 
 mod annotation;
+mod drawing;
 mod layers;
 mod paint;
 mod residue;
@@ -87,7 +88,7 @@ pub(crate) fn verify_output(
     // First, because whatever draws a lost object draws nothing.
     check_objects(before.file, after)?;
     if layers.hide_something() {
-        layers::are_forgotten(before.file, after, &layers)?;
+        layers::are_forgotten(before, after, &layers)?;
     }
     let nothing = PageRemovals::default();
     let page_targets = group_targets(plan);
