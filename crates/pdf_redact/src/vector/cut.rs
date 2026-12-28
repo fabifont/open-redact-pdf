@@ -5,6 +5,7 @@
 //! the file has. Targets come in as convex polygons mapped into that space.
 
 use pdf_graphics::{Matrix, Point, Quad, Rect};
+use pdf_objects::limits::spend;
 
 /// How far beyond the target a cut reaches, in points, so that rounding
 /// cannot leave an edge of the cut on the inner side of the target's.
@@ -453,11 +454,15 @@ impl Blade {
         hits: &mut Vec<(f64, f64)>,
     ) {
         let part = curve.between(from, to);
-        if !self.is_near(&part, reach) {
+        if !spend(16) || !self.is_near(&part, reach) {
             return;
         }
         if depth == 0 || part.points.iter().all(|point| self.holds(*point)) {
-            hits.push((from, to));
+            // The halves of one stretch are one hit: a curve can have 512.
+            match hits.last_mut() {
+                Some(last) if last.1 == from && from > 0.0 => last.1 = to,
+                _ => hits.push((from, to)),
+            }
             return;
         }
         let middle = 0.5 * (from + to);

@@ -9,6 +9,7 @@ use std::rc::Rc;
 use crate::content::matrix_from_operands;
 use pdf_content::{Operation, parse_content_stream};
 use pdf_graphics::{Matrix, PageBox, Point, Quad, Rect, StateStack};
+use pdf_objects::limits::{Limit, charge, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue, decode_stream,
@@ -312,6 +313,7 @@ impl<'a> PaintWalk<'a, '_> {
             read.scopes.len() == scopes.len()
                 && pairs.into_iter().all(|(a, b)| std::ptr::eq(*a, *b))
         };
+        let _ = spend(known.len() / 4);
         let index = known.iter().position(same).unwrap_or(known.len());
         if index == known.len() {
             known.push(ReadInScope {
@@ -345,6 +347,10 @@ impl<'a> PaintWalk<'a, '_> {
         let is_here = |(path, operation): &(InvocationPath, usize)| {
             *operation == index && **path == *self.path
         };
+        charge(
+            Limit::Steps,
+            self.removed.as_ref().map_or(0, |places| places.len()) / 8,
+        )?;
         Ok(self
             .removed
             .as_ref()

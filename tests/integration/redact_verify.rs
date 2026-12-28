@@ -249,7 +249,7 @@ fn edit(file: &mut PdfFile, stream: ObjectRef, from: &str, to: &str) {
     };
     let content = String::from_utf8(decode_stream(stream).expect("decodes")).expect("ASCII");
     assert!(content.contains(from), "{from:?} is not in {content}");
-    stream.data = content.replacen(from, to, 1).into_bytes();
+    stream.data = content.replacen(from, to, 1).into_bytes().into();
     stream.dict.remove("Filter");
 }
 
@@ -541,7 +541,7 @@ fn emptiness_the_samples_of_an_image_are_back() {
         let Ok(PdfObject::Stream(copy)) = file.get_object_mut(copy) else {
             panic!("not a stream");
         };
-        copy.data = (0..32).map(|value| value * 8).collect();
+        copy.data = (0..32).map(|value| value * 8).collect::<Vec<u8>>().into();
         copy.dict.remove("Filter");
     });
     assert_eq!(reason, "an image is not masked under a target");
@@ -574,7 +574,7 @@ fn mark_missing_moved_or_not_the_last_thing_painted() {
             };
             let mut data = decode_stream(stream).expect("decodes");
             data.extend_from_slice(paint.as_bytes());
-            stream.data = data;
+            stream.data = data.into();
             stream.dict.remove("Filter");
         }
     };
@@ -1218,7 +1218,7 @@ fn residue_a_part_of_a_longer_run() {
         };
         let mut data = decode_stream(stream).expect("decodes");
         data.extend_from_slice(mark.as_bytes());
-        stream.data = data;
+        stream.data = data.into();
         stream.dict.remove("Filter");
     });
 }
@@ -1457,7 +1457,7 @@ fn emptiness_the_original_jpeg_or_soft_mask_is_back() {
                 stream
                     .dict
                     .extend(entries.map(|(key, value)| (key.to_string(), value)));
-                stream.data = striped_jpeg(components);
+                stream.data = striped_jpeg(components).into();
             };
             // The document with the JPEG in it.
             let mut document = parse_pdf(&case.original).expect("opens");
@@ -1494,7 +1494,7 @@ fn emptiness_the_original_jpeg_or_soft_mask_is_back() {
         let Ok(PdfObject::Stream(copy)) = file.get_object_mut(copy) else {
             panic!("not a stream");
         };
-        copy.data = (0..32).map(|value| value * 8).collect();
+        copy.data = (0..32).map(|value| value * 8).collect::<Vec<u8>>().into();
         copy.dict.remove("Filter");
     });
 }

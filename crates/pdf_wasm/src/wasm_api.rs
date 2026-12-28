@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use open_redact_pdf::{PdfDocument, RedactionPlan, SearchOptions};
+use open_redact_pdf::{PdfCredential, PdfDocument, RedactionPlan, ResourceLimits, SearchOptions};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -33,6 +33,42 @@ pub fn open_pdf_with_certificate(
 ) -> Result<PdfHandle, JsValue> {
     let document = PdfDocument::open_with_certificate(&input, &cert_der, &private_key_der)
         .map_err(to_js_error)?;
+    Ok(PdfHandle {
+        document: RefCell::new(document),
+    })
+}
+
+/// Opens a PDF under limits of the caller's choice on the memory and work it
+/// may take. `limits` is an object with some of the fields of
+/// `ResourceLimits` in camel case; those left out keep their defaults.
+///
+/// The certificate counts when there is one, and the password otherwise. One
+/// without its key is an error. A document that is not encrypted needs
+/// neither.
+#[wasm_bindgen(js_name = openPdfWithLimits)]
+pub fn open_pdf_with_limits(
+    input: Vec<u8>,
+    limits: JsValue,
+    password: Option<String>,
+    cert_der: Option<Vec<u8>>,
+    private_key_der: Option<Vec<u8>>,
+) -> Result<PdfHandle, JsValue> {
+    let limits: ResourceLimits = serde_wasm_bindgen::from_value(limits)
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    let credential = match (&cert_der, &private_key_der) {
+        (Some(cert_der), Some(private_key_der)) => PdfCredential::Certificate {
+            cert_der,
+            private_key_der,
+        },
+        (None, None) => PdfCredential::Password(password.as_deref().unwrap_or("").as_bytes()),
+        _ => {
+            return Err(JsValue::from_str(
+                "a certificate and its private key are needed together",
+            ));
+        }
+    };
+    let document =
+        PdfDocument::open_with_limits(&input, credential, limits).map_err(to_js_error)?;
     Ok(PdfHandle {
         document: RefCell::new(document),
     })

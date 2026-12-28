@@ -61,7 +61,7 @@ fn serialize_classic(file: &PdfFile) -> Vec<u8> {
     );
 
     let mut rows = BTreeMap::new();
-    for (object_ref, object) in &file.objects {
+    for (object_ref, object) in file.objects.iter() {
         let row = XrefRow::Direct {
             offset: output.len(),
             generation: object_ref.generation,
@@ -186,7 +186,7 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
     //    any signature-shaped value (see `must_stay_direct`).
     let mut direct: Vec<(ObjectRef, &PdfObject)> = Vec::new();
     let mut compressible: Vec<(ObjectRef, &PdfValue)> = Vec::new();
-    for (object_ref, object) in &file.objects {
+    for (object_ref, object) in file.objects.iter() {
         match object {
             PdfObject::Value(value) if object_ref.generation == 0 && !must_stay_direct(value) => {
                 compressible.push((*object_ref, value));
@@ -754,7 +754,7 @@ mod tests {
             .unwrap_or(0);
         PdfFile {
             version: "1.7".to_string(),
-            objects,
+            objects: objects.into(),
             trailer: PdfDictionary::new(),
             max_object_number,
             xref_form: XrefForm::Stream,
@@ -1089,7 +1089,7 @@ mod tests {
                         "Length".to_string(),
                         PdfValue::Integer(data.len() as i64),
                     )]),
-                    data,
+                    data: data.into(),
                 })
             });
         let object = prop_oneof![3 => any_value().prop_map(PdfObject::Value), 1 => stream];

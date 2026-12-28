@@ -11,13 +11,28 @@ use crate::text::{ExtractedPageText, Glyph, GlyphLocation, InvocationPath};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::{Matrix, Point, Quad, Rect, StateStack};
 use pdf_objects::document::get_stream;
+use pdf_objects::limits::{Limit, ResourceLimits, charge, for_page, grow, within};
 use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfResult, PdfValue, decode_stream};
 
 /// Maximum Form XObject recursion depth. Prevents pathological or adversarial
 /// PDFs from driving the interpreter into unbounded recursion.
 const MAX_FORM_XOBJECT_DEPTH: usize = 16;
 
+/// What drawing a Form costs before its first operator, in steps: finding,
+/// decoding and entering it.
+const FORM_DRAW_STEPS: usize = 32;
+
 pub fn analyze_page_text(
+    file: &PdfFile,
+    page_index: usize,
+    page: &PageInfo,
+) -> PdfResult<ExtractedPageText> {
+    within(&ResourceLimits::default(), || {
+        for_page(|| interpret_page(file, page_index, page))
+    })
+}
+
+fn interpret_page(
     file: &PdfFile,
     page_index: usize,
     page: &PageInfo,
@@ -256,6 +271,8 @@ fn enter_form_xobject<'a>(
             )));
         }
 
+        charge(Limit::FormDraws, 1)?;
+        charge(Limit::Steps, FORM_DRAW_STEPS)?;
         let form_matrix = form_matrix(file, &stream.dict)?;
         let decoded = decode_stream(stream)?;
         let form_operations = parse_content_stream(&decoded)?.operations;
@@ -813,6 +830,7 @@ fn show_text(
         // text it stays out of display and search, and a target on either
         // place removes the bytes.
         if let Some(elsewhere) = &elsewhere {
+            grow(&mut context.glyphs, 1);
             context
                 .glyphs
                 .push(glyph(char::REPLACEMENT_CHARACTER, elsewhere, false));
@@ -822,6 +840,7 @@ fn show_text(
             .chars()
             .chain((!has_text).then_some(char::REPLACEMENT_CHARACTER));
         for character in characters {
+            grow(&mut context.glyphs, 1);
             context.glyphs.push(glyph(character, &boxes, has_text));
             if visible && has_text {
                 context.text.push(character);

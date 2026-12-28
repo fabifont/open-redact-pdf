@@ -54,11 +54,11 @@ A PDF string is a raw byte sequence — not UTF-8, not Latin-1, not any specific
 ```rust
 pub struct PdfStream {
     pub dict: BTreeMap<String, PdfValue>,
-    pub data: Vec<u8>,
+    pub data: StreamData,
 }
 ```
 
-`data` contains the raw, still-encoded bytes as read from the file. Filters listed in the stream dictionary (e.g., `FlateDecode`) have not been applied. Decoding is done on demand via `decode_stream` (section 3).
+`data` contains the raw, still-encoded bytes as read from the file. `StreamData` reads like a `[u8]` and is made from a `Vec<u8>`; its clones share the bytes. Filters listed in the stream dictionary (e.g., `FlateDecode`) have not been applied. Decoding is done on demand via `decode_stream` (section 3).
 
 ### `PdfObject`
 
@@ -76,13 +76,13 @@ Every indirect object in the PDF file is either a plain value or a stream. This 
 ```rust
 pub struct PdfFile {
     pub version: String,
-    pub objects: BTreeMap<ObjectRef, PdfObject>,
+    pub objects: ObjectTable,
     pub trailer: BTreeMap<String, PdfValue>,
     pub max_object_number: u32,
 }
 ```
 
-The top-level document container. `objects` is the flat merged object table (all revisions collapsed), with at most one generation of an object number. `trailer` is the newest trailer dictionary (note: `Prev` and `XRefStm` keys are retained in memory but stripped at serialization time by `serialize_pdf` — see `10-writer.md`). `max_object_number` tracks the highest object number allocated so far, used by `allocate_object_ref`.
+The top-level document container. `objects` is the flat merged object table (all revisions collapsed), with at most one generation of an object number. An `ObjectTable` is a `BTreeMap` whose clones share the objects: `get_mut` copies the one object that is changed. It has no iterator over mutable objects, because that would copy all of them. `change_each` hands out each object and keeps those shared that come back equal. `trailer` is the newest trailer dictionary (note: `Prev` and `XRefStm` keys are retained in memory but stripped at serialization time by `serialize_pdf` — see `10-writer.md`). `max_object_number` tracks the highest object number allocated so far, used by `allocate_object_ref`.
 
 ---
 
@@ -147,19 +147,9 @@ Any other filter, `JBIG2Decode` and `JPXDecode` in particular, causes `decode_st
 
 ### Decompression bomb protection
 
-```rust
-const MAX_DECOMPRESSED_SIZE: u64 = 256 * 1024 * 1024; // 256 MiB
-```
+What each filter of a chain makes is paid for from `ResourceLimits` (`decoded_bytes`, and `image_bytes` for the samples of an image, which `decode_samples` reads), see [§9 of the parsing model](03-parsing-model.md#9-what-a-file-may-cost). A filter reads at most one byte more than is left. If it makes that many, the stream passes the limit and the error comes before the full expansion is allocated, so a stream that expands to gigabytes takes no more than one at the limit.
 
-Decompression uses:
-
-```rust
-ZlibDecoder::new(data)
-    .take(MAX_DECOMPRESSED_SIZE + 1)
-    .read_to_end(&mut buf)
-```
-
-The `.take(limit + 1)` pattern reads at most `limit + 1` bytes. If the result is exactly `limit + 1` bytes, the decompressed stream exceeds the limit and an error is returned before the full expansion is allocated. This stops decompression bomb attacks — adversarial input that compresses to a small size but expands to gigabytes — without requiring a two-pass decompression.
+The buffer grows by a quarter and predictors are undone in place, because an image can take most of the memory there is.
 
 ---
 
@@ -326,7 +316,7 @@ A `/Perms` signature and a field's `/V` routinely name the same object (that is 
 | Remove `Prev` from the serialized trailer | No immediate failure, but readers following the stale `Prev` offset will land in the middle of an unrelated object; some readers reject the document |
 | Remove `XRefStm` from the serialized trailer | Readers may attempt to locate a compressed xref stream that does not exist in the rewritten file |
 | Make `resolve` follow reference chains recursively | Infinite loop on any PDF where object A's value is `Reference(B)` and object B's value is `Reference(A)` — forbidden by spec, easily constructed by an adversary |
-| Remove `MAX_DECOMPRESSED_SIZE` | A single compressed stream in a malicious PDF can allocate gigabytes of memory, causing OOM or process termination in the browser tab |
+| Decode without a charge to `ResourceLimits` | A single compressed stream in a malicious PDF can allocate gigabytes of memory, causing OOM or process termination in the browser tab |
 | Change `take(limit + 1)` to `take(limit)` | A stream of exactly `limit` bytes returns without error even if the decompressor has more data to produce; the cap becomes silent truncation rather than an error |
 | Not updating `Length` before serializing streams | The serialized `Length` value may be stale (e.g., after redaction shrinks a content stream); readers that trust `Length` exactly will misparse subsequent objects |
 | Eager resolution in `resolve` (follow chains) | Breaks on any compliant PDF where the spec would require a direct reference (e.g., `Length` must resolve to an integer, not to a reference to an integer); also enables infinite loop on adversarial input |

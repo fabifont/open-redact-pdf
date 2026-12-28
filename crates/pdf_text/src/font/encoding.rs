@@ -6,6 +6,7 @@ use crate::cff_encoding;
 use crate::font::std14::{dingbat_glyph_code, symbol_glyph_code};
 use crate::font::{SimpleFont, resolved_entry};
 use pdf_objects::document::get_stream;
+use pdf_objects::limits::{Limit, charge};
 use pdf_objects::{PdfFile, PdfValue, decode_stream};
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -875,6 +876,10 @@ fn parse_differences_array(file: &PdfFile, entries: &[PdfValue]) -> BTreeMap<u8,
     let mut output = BTreeMap::new();
     let mut code: u16 = 0;
     let mut have_code = false;
+    if charge(Limit::FontEntries, entries.len()).is_err() {
+        // The whole call fails with it.
+        return output;
+    }
     for entry in entries {
         let entry = file.resolve(entry).unwrap_or(&PdfValue::Null);
         match entry {
@@ -938,7 +943,7 @@ mod tests {
                     "Subtype".to_string(),
                     PdfValue::Reference(ObjectRef::new(2, 0)),
                 )]),
-                data: b"cff-program".to_vec(),
+                data: b"cff-program".to_vec().into(),
             }),
         );
         objects.insert(
@@ -947,7 +952,7 @@ mod tests {
         );
         let file = PdfFile {
             version: "1.7".to_string(),
-            objects,
+            objects: objects.into(),
             trailer: BTreeMap::new(),
             max_object_number: 2,
             xref_form: XrefForm::Classic,

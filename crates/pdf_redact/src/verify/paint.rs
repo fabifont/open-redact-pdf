@@ -2,11 +2,12 @@
 //! target.
 
 use super::walk::{Image, Path, Pen, Scene, Subpath};
-use crate::image_mask::{jpeg_samples, packed_row_stride};
+use crate::image_mask::{PixelSpan, jpeg_samples, packed_row_stride};
 use crate::image_spec::{MaskPath, classify_mask_path, resolve_alpha_spec, resolve_image_spec};
 use pdf_graphics::{Matrix, Point, Quad, Rect};
+use pdf_objects::limits::{Limit, charge};
 use pdf_objects::{
-    ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfStream, PdfValue, decode_stream,
+    ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfStream, PdfValue, decode_samples,
 };
 
 /// How many chords stand for a curve.
@@ -407,7 +408,7 @@ impl Grid {
             let (samples, components) = jpeg_samples(stream)?;
             (samples, components, JPEG)
         } else {
-            (decode_stream(stream)?, self.components, RAW)
+            (decode_samples(stream)?, self.components, RAW)
         };
         let (width, height) = (f64::from(self.width), f64::from(self.height));
         // Row 0 of the samples is the top of the unit square.
@@ -422,24 +423,14 @@ impl Grid {
             })
             .collect();
         let stride = packed_row_stride(self.width, components, self.bits);
-        let pixel_bits = usize::from(components) * usize::from(self.bits);
-        let pixel = |x: usize, y: usize| {
-            let start = y * stride * 8 + x * pixel_bits;
-            (0..pixel_bits.div_ceil(8)).map({
-                let samples = &samples;
-                move |byte| {
-                    let at = start + 8 * byte;
-                    let count = (pixel_bits - 8 * byte).min(8);
-                    let value = |index: usize| samples.get(index).copied().unwrap_or(0);
-                    let pair = u16::from_be_bytes([value(at / 8), value(at / 8 + 1)]);
-                    ((pair >> (16 - at % 8 - count)) & ((1 << count) - 1)) as u8
-                }
-            })
-        };
+        let pixel_bits = u64::from(components) * u64::from(self.bits);
         // One colour fills all the parts, so each pixel is looked at once,
         // however many of them it is in.
         for (depth, noise) in depths {
-            let mut first: Option<Vec<u8>> = None;
+            let rows = (self.height as usize).saturating_mul(1 + parts.len());
+            charge(Limit::Steps, rows / 2)?;
+            // A row in which every pixel is the first one looked at.
+            let mut expected: Option<Vec<u8>> = None;
             let mut spans: Vec<(usize, usize)> = Vec::new();
             for y in 0..self.height {
                 let middle = f64::from(y) + 0.5;
@@ -453,13 +444,33 @@ impl Grid {
                     let to = (right - 0.5).ceil().clamp(0.0, width);
                     (from < to).then_some((from as usize, to as usize))
                 }));
+                if spans.is_empty() {
+                    continue;
+                }
                 spans.sort_unstable();
                 let mut done = 0;
+                let start = y as usize * stride;
+                let Some(line) = samples.get(start..start.saturating_add(stride)) else {
+                    return Ok(false);
+                };
                 for (from, to) in &spans {
-                    for x in done.max(*from)..*to {
-                        let first = first.get_or_insert_with(|| pixel(x, y as usize).collect());
-                        let pairs = pixel(x, y as usize).zip(first);
-                        if !pairs.into_iter().all(|(a, b)| a.abs_diff(*b) <= *noise) {
+                    let from = done.max(*from);
+                    if from < *to {
+                        let expected = expected.get_or_insert_with(|| {
+                            repeated_pixel(line, from, self.width, pixel_bits)
+                        });
+                        let span = PixelSpan::new(from as u32, *to as u32, pixel_bits);
+                        let is_near = |at: usize, mask: u8| {
+                            (line[at] & mask).abs_diff(expected[at] & mask) <= *noise
+                        };
+                        let whole = span.whole.clone();
+                        let is_even = if *noise == 0 {
+                            line[whole.clone()] == expected[whole]
+                        } else {
+                            whole.into_iter().all(|at| is_near(at, 0xFF))
+                        };
+                        let mut edges = span.edges.iter().filter(|(_, mask)| *mask != 0);
+                        if !is_even || !edges.all(|(at, mask)| is_near(*at, *mask)) {
                             return Ok(false);
                         }
                     }
@@ -469,6 +480,24 @@ impl Grid {
         }
         Ok(true)
     }
+}
+
+/// A row of `width` pixels that are all what the pixel `at` of `row` is.
+fn repeated_pixel(row: &[u8], at: usize, width: u32, pixel_bits: u64) -> Vec<u8> {
+    let bit = |index: u64| (row[(index / 8) as usize] >> (7 - index % 8)) & 1;
+    let start = at as u64 * pixel_bits;
+    let mut expected = vec![0; row.len()];
+    if pixel_bits % 8 == 0 {
+        let pixel = (start / 8) as usize..((start + pixel_bits) / 8) as usize;
+        for copy in expected.chunks_exact_mut(pixel.len()) {
+            copy.copy_from_slice(&row[pixel.clone()]);
+        }
+        return expected;
+    }
+    for index in 0..u64::from(width) * pixel_bits {
+        expected[(index / 8) as usize] |= bit(start + index % pixel_bits) << (7 - index % 8);
+    }
+    expected
 }
 
 /// Where the line at height `y` enters and leaves a convex quad with its

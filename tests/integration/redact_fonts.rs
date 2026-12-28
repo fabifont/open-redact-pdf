@@ -351,6 +351,7 @@ fn refusal(original: &[u8]) -> String {
     assert_eq!(extract, apply);
     match extract {
         PdfError::Unsupported(message) => message,
+        limit @ PdfError::LimitExceeded { .. } => limit.to_string(),
         other => panic!("expected an Unsupported error, got {other:?}"),
     }
 }
@@ -552,10 +553,7 @@ fn a_tounicode_cmap_that_expands_without_bound_is_refused() {
         sections,
     ] {
         let message = refusal(&page(&cmap));
-        assert!(
-            message.contains("font Helvetica") && message.contains("/ToUnicode"),
-            "{message}"
-        );
+        assert!(message.contains("(fontEntries)"), "{message}");
     }
     // Every code twice, and a long text for one code, are read.
     let whole = "1 beginbfrange <0000> <FFFF> <0000> endbfrange ".repeat(2);

@@ -238,7 +238,7 @@ fn mask_alpha_stream(
     }
     Ok(PdfStream {
         dict: masked.new_dict,
-        data: masked.new_data,
+        data: masked.new_data.into(),
     })
 }
 
@@ -333,8 +333,7 @@ fn mask_image(
         };
         drop_retellings(&mut alpha_stream.dict);
         let alpha_ref = file.allocate_object_ref();
-        file.objects
-            .insert(alpha_ref, PdfObject::Stream(alpha_stream));
+        file.insert_object(alpha_ref, PdfObject::Stream(alpha_stream));
         masked
             .new_dict
             .insert(key.to_string(), PdfValue::Reference(alpha_ref));
@@ -342,10 +341,10 @@ fn mask_image(
     drop_retellings(&mut masked.new_dict);
     let new_stream = PdfStream {
         dict: masked.new_dict,
-        data: masked.new_data,
+        data: masked.new_data.into(),
     };
     let new_ref = file.allocate_object_ref();
-    file.objects.insert(new_ref, PdfObject::Stream(new_stream));
+    file.insert_object(new_ref, PdfObject::Stream(new_stream));
     Ok(new_ref)
 }
 
@@ -1480,7 +1479,7 @@ mod tests {
             let image = ObjectRef::new(1, 0);
             let stream = PdfStream {
                 dict: dict.clone(),
-                data: Vec::new(),
+                data: Vec::new().into(),
             };
             let file = PdfFile {
                 version: "1.7".to_string(),

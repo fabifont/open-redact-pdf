@@ -1,9 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pdf_graphics::{PageBox, Rect};
 
 use crate::error::{PdfError, PdfResult};
-use crate::parser::{MAX_DOCUMENT_COST, dictionary_cost};
+use crate::limits::{
+    ELEMENT_COST, OBJECT_COST, ResourceLimits, charge_values, dictionary_cost, whole_cost, within,
+};
 use crate::types::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfValue, SharedDictionary};
 
 #[derive(Debug, Clone)]
@@ -29,13 +31,38 @@ pub struct ParsedDocument {
     pub pages: Vec<PageInfo>,
 }
 
-pub fn build_document(file: PdfFile) -> PdfResult<ParsedDocument> {
-    build_document_within(file, MAX_DOCUMENT_COST)
+impl ParsedDocument {
+    /// The memory the document takes, as [`Limit::Memory`] counts it. What
+    /// works on the document holds this much before it begins.
+    pub fn memory(&self) -> usize {
+        let value = |value: &PdfValue| ELEMENT_COST + whole_cost(value);
+        let objects = self.file.objects.values().map(|object| match object {
+            PdfObject::Value(object) => OBJECT_COST + value(object),
+            PdfObject::Stream(stream) => {
+                OBJECT_COST
+                    + dictionary_cost(&stream.dict)
+                    + stream.data.len() / size_of::<PdfValue>()
+            }
+        });
+        let mut resources = BTreeSet::new();
+        let pages = self.pages.iter().map(|page| {
+            let is_new = resources.insert(std::ptr::from_ref(&*page.resources));
+            let shared = if is_new {
+                dictionary_cost(&page.resources)
+            } else {
+                0
+            };
+            PAGE_COST + shared
+        });
+        (objects.sum::<usize>() + pages.sum::<usize>()) * size_of::<PdfValue>()
+    }
 }
 
-/// `left` is what the pages may take for their copies, in the units of
-/// [`MAX_DOCUMENT_COST`].
-pub(crate) fn build_document_within(mut file: PdfFile, left: usize) -> PdfResult<ParsedDocument> {
+pub fn build_document(file: PdfFile) -> PdfResult<ParsedDocument> {
+    within(&ResourceLimits::default(), || build_within(file))
+}
+
+fn build_within(mut file: PdfFile) -> PdfResult<ParsedDocument> {
     // Encrypted PDFs are decrypted in-place earlier in the pipeline
     // (parser::decrypt_document_if_encrypted removes the /Encrypt entry from
     // the trailer on success). A trailer that still contains /Encrypt by the
@@ -71,10 +98,7 @@ pub(crate) fn build_document_within(mut file: PdfFile, left: usize) -> PdfResult
 
     let mut pages = Vec::new();
     let mut visited = std::collections::BTreeSet::new();
-    let mut copies = Copies {
-        left,
-        resources: BTreeMap::new(),
-    };
+    let mut copies = Copies::default();
     collect_pages(
         &file,
         pages_ref,
@@ -86,7 +110,7 @@ pub(crate) fn build_document_within(mut file: PdfFile, left: usize) -> PdfResult
     )?;
 
     for page in &mut pages {
-        page.annotation_refs = annotation_refs(&mut file, page.page_ref, &mut copies)?;
+        page.annotation_refs = annotation_refs(&mut file, page.page_ref)?;
     }
 
     Ok(ParsedDocument {
@@ -98,34 +122,30 @@ pub(crate) fn build_document_within(mut file: PdfFile, left: usize) -> PdfResult
 
 const MAX_PAGE_TREE_DEPTH: usize = 64;
 
-/// What the pages copy out of the file, and how much more they may. Each page
+/// A [`PageInfo`] in its list, which doubles as it grows, and the number of
+/// its page in the set of those visited, in sizes of a value.
+const PAGE_COST: usize = 16;
+
+/// What the pages copy out of the file, paid for as the file's own values
+/// are. Each page
 /// has lists of its own, also where thousands of pages share one array, so
 /// the size of the lists is that array's times the number of pages. Resources
 /// are copied once for all the pages that share them: a generator that gives
 /// every page one dictionary with all the images of the document would
 /// otherwise make the size of the copies grow with the square of the pages.
+#[derive(Default)]
 struct Copies {
-    left: usize,
     /// The copies, by the address of the dictionary in the file. The file is
     /// borrowed while the pages are collected, so nothing there moves.
     resources: BTreeMap<*const PdfDictionary, SharedDictionary>,
 }
 
 impl Copies {
-    fn take(&mut self, values: usize) -> PdfResult<()> {
-        self.left = self.left.checked_sub(values).ok_or_else(|| {
-            PdfError::Unsupported(
-                "the pages share lists or resources too large to copy".to_string(),
-            )
-        })?;
-        Ok(())
-    }
-
     fn resources(&mut self, dictionary: &PdfDictionary) -> PdfResult<SharedDictionary> {
         if let Some(copy) = self.resources.get(&std::ptr::from_ref(dictionary)) {
             return Ok(copy.clone());
         }
-        self.take(dictionary_cost(dictionary))?;
+        charge_values(dictionary_cost(dictionary))?;
         let copy = SharedDictionary::from(dictionary.clone());
         self.resources
             .insert(std::ptr::from_ref(dictionary), copy.clone());
@@ -221,6 +241,7 @@ fn collect_pages(
                 .resources
                 .ok_or_else(|| PdfError::Corrupt("page is missing Resources".to_string()))?;
             let resources = copies.resources(resources)?;
+            charge_values(PAGE_COST)?;
             let media_box = attributes
                 .media_box
                 .ok_or_else(|| PdfError::Corrupt("page is missing MediaBox".to_string()))?;
@@ -233,7 +254,7 @@ fn collect_pages(
                 .and_then(PdfValue::as_number)
                 .filter(|unit| unit.is_finite() && *unit > 0.0)
                 .unwrap_or(1.0);
-            let content_refs = parse_contents_refs(file, dictionary, copies)?;
+            let content_refs = parse_contents_refs(file, dictionary)?;
             output.push(PageInfo {
                 page_ref: node_ref,
                 resources,
@@ -296,11 +317,7 @@ fn parse_rect(file: &PdfFile, value: &PdfValue) -> PdfResult<Rect> {
 ///
 /// Null entries, references to null or to nothing (7.3.10), and plain values
 /// of another type are passed over: no viewer shows an annotation for them.
-fn annotation_refs(
-    file: &mut PdfFile,
-    page_ref: ObjectRef,
-    copies: &mut Copies,
-) -> PdfResult<Vec<ObjectRef>> {
+fn annotation_refs(file: &mut PdfFile, page_ref: ObjectRef) -> PdfResult<Vec<ObjectRef>> {
     let (array_ref, entries) = match file.get_dictionary(page_ref)?.get("Annots") {
         Some(PdfValue::Array(entries)) => (None, entries),
         Some(PdfValue::Reference(array_ref)) => match file.get_value(*array_ref) {
@@ -309,7 +326,7 @@ fn annotation_refs(
         },
         _ => return Ok(Vec::new()),
     };
-    copies.take(entries.len())?;
+    charge_values(entries.len())?;
     let mut entries = entries.clone();
 
     let mut refs = Vec::with_capacity(entries.len());
@@ -351,11 +368,7 @@ fn annotation_refs(
 
 /// The content streams of a page, whose `/Contents` may also be a reference
 /// to an array of them.
-fn parse_contents_refs(
-    file: &PdfFile,
-    page: &PdfDictionary,
-    copies: &mut Copies,
-) -> PdfResult<Vec<ObjectRef>> {
+fn parse_contents_refs(file: &PdfFile, page: &PdfDictionary) -> PdfResult<Vec<ObjectRef>> {
     let contents = match page.get("Contents") {
         Some(PdfValue::Reference(array_ref)) => match file.objects.get(array_ref) {
             Some(PdfObject::Value(array @ PdfValue::Array(_))) => Some(array),
@@ -366,7 +379,7 @@ fn parse_contents_refs(
     match contents {
         Some(PdfValue::Reference(object_ref)) => Ok(vec![*object_ref]),
         Some(PdfValue::Array(entries)) => {
-            copies.take(entries.len())?;
+            charge_values(entries.len())?;
             entries
                 .iter()
                 .map(|entry| match entry {
@@ -399,8 +412,10 @@ pub fn get_stream(file: &PdfFile, object_ref: ObjectRef) -> PdfResult<&crate::ty
 
 #[cfg(test)]
 mod tests {
-    use super::{Copies, InheritedAttributes, collect_pages};
+    use super::{Copies, InheritedAttributes, PAGE_COST, collect_pages};
+    use crate::limits::{ResourceLimits, within};
     use crate::parser::parse_pdf;
+    use crate::types::PdfValue;
 
     /// Two pages that share one `/Resources` share one copy of it.
     #[test]
@@ -429,22 +444,26 @@ mod tests {
         );
         let document = parse_pdf(&bytes).expect("parses");
         // The first key with a node of the tree and its value, the second key
-        // with an array and two numbers in it, and the three streams of
-        // the second page.
-        let cost = (20 + 1 + 1) + (1 + 1 + 2 * (1 + 1)) + 3;
+        // with an array and two numbers in it, the three streams of the
+        // second page, and the pages themselves.
+        let pages = 2 * PAGE_COST;
+        let cost = pages + (20 + 1 + 1) + (1 + 1 + 2 * (1 + 1)) + 3;
         for (left, accepted) in [(cost, true), (cost - 1, false)] {
-            let result = collect_pages(
-                &document.file,
-                document.catalog.pages_ref,
-                &mut Vec::new(),
-                InheritedAttributes::default(),
-                0,
-                &mut Default::default(),
-                &mut Copies {
-                    left,
-                    resources: Default::default(),
-                },
-            );
+            let limits = ResourceLimits {
+                memory: (left * size_of::<PdfValue>()) as u64,
+                ..ResourceLimits::default()
+            };
+            let result = within(&limits, || {
+                collect_pages(
+                    &document.file,
+                    document.catalog.pages_ref,
+                    &mut Vec::new(),
+                    InheritedAttributes::default(),
+                    0,
+                    &mut Default::default(),
+                    &mut Copies::default(),
+                )
+            });
             assert_eq!(result.is_ok(), accepted, "{left}");
         }
     }

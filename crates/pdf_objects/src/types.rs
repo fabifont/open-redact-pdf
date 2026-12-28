@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Index};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PdfError, PdfResult};
+use crate::limits::{Limit, charge, dictionary_cost, keep, memory_of, page_scope};
 
 pub type PdfDictionary = BTreeMap<String, PdfValue>;
 
@@ -116,16 +117,199 @@ impl PdfValue {
     }
 }
 
+/// The bytes of a stream as the file has them. A clone shares them, so a
+/// copy of a document, and a copy of a stream with another dictionary, costs
+/// nothing for its data.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct StreamData(Arc<Vec<u8>>);
+
+impl From<Vec<u8>> for StreamData {
+    fn from(data: Vec<u8>) -> Self {
+        Self(Arc::new(data))
+    }
+}
+
+impl Deref for StreamData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl PartialEq<Vec<u8>> for StreamData {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl std::fmt::Debug for StreamData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Serialize for StreamData {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for StreamData {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::deserialize(deserializer).map(Self::from)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PdfStream {
     pub dict: PdfDictionary,
-    pub data: Vec<u8>,
+    pub data: StreamData,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PdfObject {
     Value(PdfValue),
     Stream(PdfStream),
+}
+
+/// The objects of a file by reference.
+///
+/// A clone shares every object with the table it was made from, and a change
+/// copies the one object it is about. An apply works on a clone of the
+/// document, so the document is not in memory twice while it runs.
+///
+/// There is no iterator over mutable objects, because it would copy all of
+/// them: [`ObjectTable::change_each`] keeps what does not change shared.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ObjectTable(BTreeMap<ObjectRef, Arc<PdfObject>>);
+
+impl ObjectTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains_key(&self, object_ref: &ObjectRef) -> bool {
+        self.0.contains_key(object_ref)
+    }
+
+    pub fn get(&self, object_ref: &ObjectRef) -> Option<&PdfObject> {
+        self.0.get(object_ref).map(Arc::as_ref)
+    }
+
+    /// `None` also when the object is shared and a copy of it would pass the
+    /// limit on memory, which the call then fails with.
+    pub fn get_mut(&mut self, object_ref: &ObjectRef) -> Option<&mut PdfObject> {
+        let object = self.0.get_mut(object_ref)?;
+        if Arc::get_mut(object).is_none() && !keep(copy_memory(object)) {
+            return None;
+        }
+        Some(Arc::make_mut(object))
+    }
+
+    pub fn insert(&mut self, object_ref: ObjectRef, object: PdfObject) {
+        self.0.insert(object_ref, Arc::new(object));
+    }
+
+    pub fn remove(&mut self, object_ref: &ObjectRef) {
+        self.0.remove(object_ref);
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &ObjectRef> {
+        self.0.keys()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &PdfObject> {
+        self.0.values().map(Arc::as_ref)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&ObjectRef, &PdfObject)> {
+        self.into_iter()
+    }
+
+    /// Lets `change` change every object. One that it leaves equal to what it
+    /// was stays shared with the clones of this table.
+    pub fn change_each(&mut self, mut change: impl FnMut(ObjectRef, &mut PdfObject)) {
+        for (object_ref, object) in &mut self.0 {
+            if let Some(own) = Arc::get_mut(object) {
+                change(*object_ref, own);
+                continue;
+            }
+            // One object at a time, but one can be most of the document.
+            let memory = copy_memory(object);
+            let _scope = page_scope();
+            if charge(Limit::Memory, memory).is_err() {
+                return;
+            }
+            let mut copy = PdfObject::clone(object);
+            change(*object_ref, &mut copy);
+            if copy != **object {
+                keep(memory);
+                *object = Arc::new(copy);
+            }
+        }
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&ObjectRef, &PdfObject) -> bool) {
+        self.0.retain(|object_ref, object| keep(object_ref, object));
+    }
+}
+
+impl<'a> IntoIterator for &'a ObjectTable {
+    type Item = (&'a ObjectRef, &'a PdfObject);
+    type IntoIter = std::iter::Map<
+        std::collections::btree_map::Iter<'a, ObjectRef, Arc<PdfObject>>,
+        fn((&'a ObjectRef, &'a Arc<PdfObject>)) -> Self::Item,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0
+            .iter()
+            .map(|(object_ref, object)| (object_ref, object.as_ref()))
+    }
+}
+
+/// What a copy of `object` takes, which shares the data of a stream.
+fn copy_memory(object: &PdfObject) -> usize {
+    match object {
+        PdfObject::Value(value) => memory_of(value),
+        PdfObject::Stream(stream) => dictionary_cost(&stream.dict) * size_of::<PdfValue>(),
+    }
+}
+
+impl Index<&ObjectRef> for ObjectTable {
+    type Output = PdfObject;
+
+    fn index(&self, object_ref: &ObjectRef) -> &PdfObject {
+        &self.0[object_ref]
+    }
+}
+
+impl FromIterator<(ObjectRef, PdfObject)> for ObjectTable {
+    fn from_iter<I: IntoIterator<Item = (ObjectRef, PdfObject)>>(objects: I) -> Self {
+        let shared = |(object_ref, object)| (object_ref, Arc::new(object));
+        Self(objects.into_iter().map(shared).collect())
+    }
+}
+
+impl From<BTreeMap<ObjectRef, PdfObject>> for ObjectTable {
+    fn from(objects: BTreeMap<ObjectRef, PdfObject>) -> Self {
+        objects.into_iter().collect()
+    }
+}
+
+impl<const N: usize> From<[(ObjectRef, PdfObject); N]> for ObjectTable {
+    fn from(objects: [(ObjectRef, PdfObject); N]) -> Self {
+        objects.into_iter().collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -157,7 +341,7 @@ pub struct PdfFile {
     /// At most one generation of an object number: a file has one
     /// cross-reference entry for a number, and the parser keeps the object
     /// the newest revision names.
-    pub objects: BTreeMap<ObjectRef, PdfObject>,
+    pub objects: ObjectTable,
     pub trailer: PdfDictionary,
     pub max_object_number: u32,
     pub xref_form: XrefForm,
@@ -220,7 +404,42 @@ impl PdfFile {
         ObjectRef::new(self.max_object_number, 0)
     }
 
+    /// Lets `change` change one object while it is out of the file, so that it
+    /// can change others too. An object that stays what it was stays shared.
+    /// `None` when there is no such object.
+    pub fn change_outside<T>(
+        &mut self,
+        object_ref: ObjectRef,
+        change: impl FnOnce(&mut Self, &mut PdfObject) -> T,
+    ) -> Option<T> {
+        let shared = self.objects.0.get(&object_ref)?;
+        if Arc::strong_count(shared) > 1 && !keep(copy_memory(shared)) {
+            return None;
+        }
+        let shared = self.objects.0.remove(&object_ref)?;
+        let (mut object, shared) = match Arc::try_unwrap(shared) {
+            Ok(own) => (own, None),
+            Err(shared) => (PdfObject::clone(&shared), Some(shared)),
+        };
+        let result = change(self, &mut object);
+        let object = match shared {
+            Some(shared) if object == *shared => shared,
+            _ => Arc::new(object),
+        };
+        self.objects.0.insert(object_ref, object);
+        Some(result)
+    }
+
+    /// Makes `object` a part of the file. A call that has no memory left for
+    /// it fails, see [`crate::limits`].
     pub fn insert_object(&mut self, object_ref: ObjectRef, object: PdfObject) {
+        let data = match &object {
+            PdfObject::Stream(stream) => stream.data.len(),
+            PdfObject::Value(_) => 0,
+        };
+        if !keep(copy_memory(&object) + data) {
+            return;
+        }
         self.max_object_number = self.max_object_number.max(object_ref.object_number);
         self.objects.insert(object_ref, object);
     }

@@ -1,0 +1,897 @@
+//! What a small file may make the engine do: for each field of
+//! `ResourceLimits`, a file of a few kilobytes that passes it, and how much
+//! memory that took.
+//!
+//! The memory is measured by the allocator of this test binary, and not by
+//! what the engine says it charged.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{assert_redacted, fixture, rect};
+use open_redact_pdf::{
+    PdfCredential, PdfDocument, PdfError, RedactionMode, RedactionPlan, ResourceLimits, limits,
+};
+use pdf_objects::{PdfStream, PdfValue, decode_samples, decode_stream};
+
+/// The bytes a thread holds, and the most it held.
+mod held {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<isize> = const { Cell::new(0) };
+        static MOST: Cell<isize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    fn count(change: isize) {
+        let _ = NOW.try_with(|now| {
+            now.set(now.get() + change);
+            let _ = MOST.try_with(|most| most.set(most.get().max(now.get())));
+        });
+    }
+
+    /// One thread may hold this much. A file that has lost its limit fails
+    /// here and does not take the memory of the machine.
+    const HARD_LIMIT: isize = 1 << 30;
+
+    fn is_too_much(more: usize) -> bool {
+        NOW.try_with(|now| now.get() + more as isize > HARD_LIMIT)
+            .unwrap_or(false)
+    }
+
+    // SAFETY: every call goes to `System` unchanged, or fails as an
+    // allocation may.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if is_too_much(layout.size()) {
+                return std::ptr::null_mut();
+            }
+            count(layout.size() as isize);
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            count(-(layout.size() as isize));
+            unsafe { System.dealloc(pointer, layout) }
+        }
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            if is_too_much(size.saturating_sub(layout.size())) {
+                return std::ptr::null_mut();
+            }
+            count(size as isize - layout.size() as isize);
+            unsafe { System.realloc(pointer, layout, size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// The most `work` holds at any time on top of what is there already.
+    pub fn during<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        let before = NOW.get();
+        MOST.set(before);
+        let result = work();
+        (result, (MOST.get() - before) as usize)
+    }
+}
+
+/// The classic file of these objects, numbered from 1. The bodies need not be
+/// text.
+fn assemble(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut output = b"%PDF-1.7\n".to_vec();
+    let mut rows = String::new();
+    for (index, body) in objects.iter().enumerate() {
+        rows.push_str(&format!("{:010} 00000 n \n", output.len()));
+        output.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        output.extend_from_slice(body);
+        output.extend_from_slice(b"\nendobj\n");
+    }
+    let start = output.len();
+    let size = objects.len() + 1;
+    output.extend_from_slice(
+        format!(
+            "xref\n0 {size}\n0000000000 65535 f \n{rows}trailer\n<< /Size {size} /Root 1 0 R >>\n\
+             startxref\n{start}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    output
+}
+
+fn packed(entries: &str, data: &[u8]) -> Vec<u8> {
+    let data = pdf_objects::flate_encode(data).expect("compresses");
+    let mut output = format!(
+        "<< {entries} /Filter /FlateDecode /Length {} >>\nstream\n",
+        data.len()
+    )
+    .into_bytes();
+    output.extend_from_slice(&data);
+    output.extend_from_slice(b"\nendstream");
+    output
+}
+
+const HELVETICA: &str =
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+
+/// A page whose content is object 4 and whose font /F1 is object 5. `more`
+/// are the objects from 6 on.
+fn page_with(font: &str, resources: &str, content: &[u8], more: Vec<Vec<u8>>) -> Vec<u8> {
+    let page = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> {resources} >> >>"
+    );
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        page.into_bytes(),
+        packed("", content),
+        font.as_bytes().to_vec(),
+    ];
+    objects.extend(more);
+    assemble(&objects)
+}
+
+const LINE: &str = "BT /F1 24 Tf 72 600 Td (Secret Alpha) Tj ET\n";
+
+fn secret() -> RedactionPlan {
+    // "Secret" in the AFM advances of Helvetica at 24 pt: 667 + 556 + 500 +
+    // 333 + 556 + 278 = 2890, 69.36 pt.
+    RedactionPlan {
+        targets: vec![rect(0, 73.0, 601.0, 67.36, 12.0)],
+        mode: Some(RedactionMode::Erase),
+        ..Default::default()
+    }
+}
+
+/// Opens the document, reads its page and redacts it, on a thread of its own,
+/// and says what refused it and how much memory was held.
+fn refusal(original: Vec<u8>, limits: ResourceLimits) -> (Option<PdfError>, usize) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let run = || {
+            let credential = PdfCredential::Password(b"");
+            let mut document = PdfDocument::open_with_limits(&original, credential, limits)?;
+            document.extract_text(0)?;
+            document.apply_redactions(secret())?;
+            document.save()
+        };
+        let (result, most) = held::during(run);
+        let _ = sender.send((result.err(), most));
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(300))
+        .expect("the engine panicked or did not end")
+}
+
+fn limit_of(error: &PdfError) -> &'static str {
+    match error {
+        PdfError::LimitExceeded { limit, .. } => limit,
+        other => panic!("refused for another reason: {other}"),
+    }
+}
+
+const MB: usize = 1 << 20;
+
+/// Each file is small and asks for more than one field allows by default.
+#[test]
+fn a_small_file_that_asks_for_too_much_is_refused_by_name() {
+    let form = |entries: &str, content: &str| {
+        packed(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 612 792] {entries}"),
+            content.as_bytes(),
+        )
+    };
+    let type0 = |cmap: Vec<u8>, content: &str| {
+        page_with(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Demo /Encoding /Identity-H \
+             /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Demo /DW 500 >>] \
+             /ToUnicode 6 0 R >>",
+            "",
+            content.as_bytes(),
+            vec![cmap],
+        )
+    };
+    let image = |entries: &str, data: Vec<u8>| {
+        let entries = format!(
+            "<< /Type /XObject /Subtype /Image /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+             {entries} /Length {} >>\nstream\n",
+            data.len()
+        );
+        let stream = [entries.as_bytes(), &data, b"\nendstream"].concat();
+        page_with(
+            HELVETICA,
+            "/XObject << /X 6 0 R >>",
+            b"q 200 0 0 200 60 500 cm /X Do Q",
+            vec![stream],
+        )
+    };
+    // Twelve Forms that each draw the next eight times.
+    let bomb = (0..12)
+        .map(|level| {
+            let next = format!("/Resources << /XObject << /X {} 0 R >> >>", level + 7);
+            match level {
+                11 => form(
+                    "/Resources << /Font << /F1 5 0 R >> >>",
+                    "BT /F1 9 Tf (a) Tj ET",
+                ),
+                _ => form(&next, &"/X Do\n".repeat(8)),
+            }
+        })
+        .collect();
+    // The header of a JPEG with nothing behind it.
+    let jpeg = [
+        &b"\xff\xd8\xff\xc0\x00\x11\x08\xff\xff\xff\xff\x03\x01\x11\x00\x02\x11\x00\x03\x11\x00"[..],
+        b"\xff\xda\x00\x0c\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00\x00\xff\xd9",
+    ]
+    .concat();
+
+    let cases: Vec<(&str, Vec<u8>, usize)> = vec![
+        (
+            "formDraws",
+            page_with(HELVETICA, "/XObject << /X 6 0 R >>", b"/X Do", bomb),
+            100,
+        ),
+        (
+            "memory",
+            page_with(
+                HELVETICA,
+                "",
+                format!("[{}]", "<</A 0>>".repeat(2_000_000)).as_bytes(),
+                vec![],
+            ),
+            950,
+        ),
+        (
+            "decodedBytes",
+            page_with(HELVETICA, "", &vec![b' '; 257 * MB], vec![]),
+            // What the test itself makes is not in it.
+            300,
+        ),
+        (
+            "imageBytes",
+            image("/Width 65535 /Height 65535 /Filter /DCTDecode", jpeg),
+            1,
+        ),
+        (
+            "operators",
+            page_with(HELVETICA, "", &b"q Q ".repeat(500_001), vec![]),
+            400,
+        ),
+        (
+            "pathSegments",
+            page_with(HELVETICA, "", &b"1 1 1 1 re ".repeat(500_001), vec![]),
+            400,
+        ),
+        (
+            "glyphs",
+            page_with(
+                HELVETICA,
+                "",
+                format!("BT /F1 1 Tf ({}) Tj ET", "A".repeat(500_001)).as_bytes(),
+                vec![],
+            ),
+            100,
+        ),
+        (
+            // One code that stands for 2,000 letters, shown a thousand times.
+            "glyphs",
+            type0(
+                packed(
+                    "",
+                    format!("1 beginbfchar <0001> <{}> endbfchar", "0041".repeat(2_000)).as_bytes(),
+                ),
+                &format!("BT /F1 1 Tf <{}> Tj ET", "0001".repeat(1_000)),
+            ),
+            100,
+        ),
+        (
+            "fontEntries",
+            type0(
+                packed(
+                    "",
+                    &b"1 beginbfchar "
+                        .iter()
+                        .copied()
+                        .chain(b"a ".repeat(3_000_000))
+                        .collect::<Vec<u8>>(),
+                ),
+                "BT /F1 1 Tf <0001> Tj ET",
+            ),
+            200,
+        ),
+    ];
+    for (name, original, megabytes) in cases {
+        let length = original.len();
+        assert!(length < 1_200_000, "{name}: {length} bytes are not small");
+        let (error, most) = refusal(original, ResourceLimits::default());
+        let error = error.unwrap_or_else(|| panic!("{name}: accepted"));
+        assert_eq!(limit_of(&error), name, "{error}");
+        assert!(most <= megabytes * MB, "{name}: held {} MB", most / MB);
+    }
+}
+
+/// Every field, set to one less than what the document uses, refuses it and
+/// is named; set to exactly that, it does not.
+#[test]
+fn every_limit_is_kept_to_the_unit() {
+    let original = fixture("form-xobject-nested.pdf");
+    let plan = || RedactionPlan {
+        targets: vec![rect(0, 0.0, 0.0, 612.0, 792.0)],
+        mode: Some(RedactionMode::Erase),
+        ..Default::default()
+    };
+    let run = |limits: &ResourceLimits| {
+        let mut most = ResourceLimits::default();
+        for name in NAMES {
+            assert!(most.set(name, 0), "{name}");
+        }
+        let (document, used) = limits::measured(limits, || {
+            PdfDocument::open_with_limits(&original, PdfCredential::Password(b""), *limits)
+        });
+        most = most.max(used);
+        let result = document.and_then(|mut document| {
+            let (result, used) = limits::measured(limits, || document.apply_redactions(plan()));
+            most = most.max(used);
+            result.map(|_| ())
+        });
+        (result, most)
+    };
+    let (result, used) = run(&ResourceLimits::default());
+    assert_eq!(result, Ok(()));
+    let used = serde_json::to_value(used).expect("serializes");
+    let mut checked = 0;
+    for name in NAMES {
+        let count = used[name].as_u64().expect("a number");
+        if count == 0 {
+            continue;
+        }
+        checked += 1;
+        // What the pages bring on top is no limit of its own.
+        let mut limits = ResourceLimits {
+            page_steps: 0,
+            ..ResourceLimits::default()
+        };
+        limits.set(name, count);
+        assert_eq!(run(&limits).0, Ok(()), "{name} at {count}");
+        limits.set(name, count - 1);
+        let error = run(&limits).0.expect_err(name);
+        assert_eq!(limit_of(&error), name);
+    }
+    // This document has no path and no image, and what the pages bring is
+    // not counted by itself.
+    assert_eq!(checked, NAMES.len() - 3, "{used}");
+}
+
+const NAMES: [&str; 13] = [
+    "memory",
+    "fileBytes",
+    "objects",
+    "xrefRows",
+    "decodedBytes",
+    "imageBytes",
+    "operators",
+    "pathSegments",
+    "glyphs",
+    "formDraws",
+    "fontEntries",
+    "steps",
+    "pageSteps",
+];
+
+/// Work between two lists of the file. Each of these took minutes, or would
+/// at the size the counts alone allow.
+#[test]
+fn lists_that_meet_are_paid_for_in_steps() {
+    let few = ResourceLimits {
+        steps: 3_000_000,
+        page_steps: 0,
+        ..ResourceLimits::default()
+    };
+    // Each glyph is written along another direction, so none can share a row.
+    let turned: String = (0..4_000)
+        .map(|index| {
+            let (sine, cosine) = (f64::from(index) * 1e-3).sin_cos();
+            let (x, y) = (index * 37 % 600, index * 53 % 780);
+            format!(
+                "{cosine:.6} {sine:.6} {:.6} {cosine:.6} {x} {y} Tm (a) Tj\n",
+                -sine
+            )
+        })
+        .collect();
+    let turned = format!("BT /F1 5 Tf\n{turned}ET");
+    // A CMap with 20,000 ranges and as many codes to look up in it.
+    let ranges: String = (0..20_000)
+        .map(|code| format!("<{code:04X}> <{code:04X}> {code}\n"))
+        .collect();
+    let cmap = format!(
+        "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidrange {ranges} endcidrange"
+    );
+    let embedded = page_with(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /Demo /Encoding 6 0 R \
+         /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Demo /DW 500 >>] >>",
+        "",
+        format!("BT /F1 1 Tf <{}> Tj ET", "0001".repeat(20_000)).as_bytes(),
+        vec![packed("/Type /CMap", cmap.as_bytes())],
+    );
+    for (name, original) in [
+        (
+            "directions",
+            page_with(HELVETICA, "", turned.as_bytes(), vec![]),
+        ),
+        ("ranges", embedded),
+    ] {
+        let (error, _) = refusal(original, few);
+        let error = error.unwrap_or_else(|| panic!("{name}: accepted"));
+        assert_eq!(limit_of(&error), "steps", "{name}");
+    }
+}
+
+/// These had a cost that grew with the square of the file, and have none now:
+/// an ordinary number of steps is enough.
+#[test]
+fn lists_that_need_not_meet_do_not() {
+    let steps = ResourceLimits {
+        steps: 2_000_000,
+        page_steps: 0,
+        ..ResourceLimits::default()
+    };
+    let nested = format!(
+        "{}{LINE}{}",
+        "/A BMC ".repeat(20_000),
+        "EMC ".repeat(20_000)
+    );
+    let rows: String = (0..20_000)
+        .map(|row| {
+            format!(
+                "1 0 0 1 72 {:.3} Tm (ab) Tj\n",
+                500.0 - f64::from(row) * 0.02
+            )
+        })
+        .collect();
+    let rows = format!("{LINE}BT /F1 0.01 Tf\n{rows}ET");
+    for (name, content) in [("nested marks", nested), ("rows", rows)] {
+        let original = page_with(HELVETICA, "", content.as_bytes(), vec![]);
+        let (error, _) = refusal(original, steps);
+        assert_eq!(error, None, "{name}");
+    }
+}
+
+/// The copy an apply works on shares what it does not change: a document with
+/// 60 MB of images is not in memory twice.
+#[test]
+fn an_apply_does_not_copy_the_document() {
+    // Noise does not compress, so the streams of the file are as large.
+    let mut state = 1u32;
+    let mut noise = || {
+        (0..20 * MB)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (state >> 16) as u8
+            })
+            .collect::<Vec<u8>>()
+    };
+    let images = (0..3)
+        .map(|_| {
+            let head = format!(
+                "<< /Type /XObject /Subtype /Image /Width 5120 /Height 4096 /BitsPerComponent 8 \
+                 /ColorSpace /DeviceGray /Length {} >>\nstream\n",
+                20 * MB
+            );
+            [head.as_bytes(), &noise(), b"\nendstream"].concat()
+        })
+        .collect();
+    let original = page_with(
+        HELVETICA,
+        "/XObject << /A 6 0 R /B 7 0 R /C 8 0 R >>",
+        format!("{LINE}q 9 0 0 9 0 0 cm /A Do /B Do /C Do Q").as_bytes(),
+        images,
+    );
+    let mut document = PdfDocument::open(&original).expect("opens");
+    let (report, most) = held::during(|| document.apply_redactions(secret()));
+    report.expect("applies");
+    assert!(most < 4 * MB, "the apply held {most} bytes");
+    let redacted = assert_redacted(&original, secret(), "Secret", &["Alpha"]);
+    assert!(redacted.saved.len() > 60 * MB);
+}
+
+/// Text on many pages is not kept for all of them at once.
+#[test]
+fn the_pages_that_were_read_are_not_all_kept() {
+    let count = 40;
+    let kids: String = (0..count)
+        .map(|page| format!("{} 0 R ", 5 + page))
+        .collect();
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!(
+            "<< /Type /Pages /Count {count} /Kids [{kids}] /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F1 4 0 R >> >> >>"
+        )
+        .into_bytes(),
+        packed(
+            "",
+            format!("BT /F1 1 Tf ({}) Tj ET", "A".repeat(50_000)).as_bytes(),
+        ),
+        HELVETICA.as_bytes().to_vec(),
+    ];
+    for _ in 0..count {
+        objects.push(b"<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>".to_vec());
+    }
+    let original = assemble(&objects);
+    let limits = ResourceLimits {
+        glyphs: 100_000,
+        ..ResourceLimits::default()
+    };
+    let document =
+        PdfDocument::open_with_limits(&original, PdfCredential::Password(b""), limits).unwrap();
+    let ((), most) = held::during(|| {
+        for page in 0..count {
+            assert_eq!(document.extract_text(page).unwrap().text.len(), 50_000);
+        }
+    });
+    // Three pages of 50,000 glyphs, and not 40.
+    assert!(most < 80 * MB, "held {} MB", most / MB);
+}
+
+/// A caller can lower a limit, and raise one that refuses its document.
+#[test]
+fn the_limits_are_the_callers_to_set() {
+    let original = page_with(HELVETICA, "", LINE.as_bytes(), vec![]);
+    let open = |glyphs: u64| {
+        let limits = ResourceLimits {
+            glyphs,
+            ..ResourceLimits::default()
+        };
+        PdfDocument::open_with_limits(&original, PdfCredential::Password(b""), limits).unwrap()
+    };
+    let mut strict = open(11);
+    let error = strict.extract_text(0).expect_err("twelve glyphs");
+    assert_eq!(limit_of(&error), "glyphs");
+    // After a refusal the document is what it was.
+    let before = strict.save().unwrap();
+    assert_eq!(strict.apply_redactions(secret()).expect_err("apply"), error);
+    assert_eq!(strict.save().unwrap(), before);
+    assert_eq!(open(12).extract_text(0).unwrap().text, "Secret Alpha");
+}
+
+/// Each `/OBJR` stands for the next one, and the last for an annotation under
+/// the target (ISO 32000-1 14.7.4.3). Taking the annotation out empties them
+/// one after the other, and each time every object was looked at.
+#[test]
+fn a_chain_of_objects_that_empty_each_other_is_paid_for() {
+    let chain = |length: usize| {
+        let mut objects = vec![
+            format!(
+                "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot {} 0 R >>",
+                6 + length
+            )
+            .into_bytes(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [6 0 R] \
+              /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_vec(),
+            packed("", LINE.as_bytes()),
+            HELVETICA.as_bytes().to_vec(),
+        ];
+        objects.push(b"<< /Type /Annot /Subtype /Text /Rect [73 601 100 612] >>".to_vec());
+        for index in 0..length {
+            objects.push(format!("<< /Type /OBJR /Obj {} 0 R >>", 6 + index).into_bytes());
+        }
+        assemble(&objects)
+    };
+    let steps = ResourceLimits {
+        steps: 1_000_000,
+        page_steps: 0,
+        ..ResourceLimits::default()
+    };
+    assert_eq!(refusal(chain(20), steps).0, None);
+    let (error, _) = refusal(chain(2_000), steps);
+    assert_eq!(limit_of(&error.expect("2,000 rounds")), "steps");
+}
+
+/// Each redacted placement of a Form is an object of its own, with the
+/// resources of the original written out in it. They stay when the page is
+/// done, so each page has less memory left than the one before.
+#[test]
+fn what_an_apply_adds_to_the_document_is_paid_for() {
+    let names: String = (0..2_000).map(|name| format!("/N{name} 6 0 R ")).collect();
+    let form = packed(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+             /Resources << /XObject << {names} >> >>"
+        ),
+        b"100 602 9 9 re f",
+    );
+    let pages = 60;
+    let kids: String = (0..pages)
+        .map(|page| format!("{} 0 R ", 7 + page))
+        .collect();
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!(
+            "<< /Type /Pages /Count {pages} /Kids [{kids}] /MediaBox [0 0 612 792] \
+             /Resources << /XObject << /X 6 0 R >> >> >>"
+        )
+        .into_bytes(),
+        b"null".to_vec(),
+        packed("", b"/X Do"),
+        b"null".to_vec(),
+        form,
+    ];
+    for _ in 0..pages {
+        objects.push(b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec());
+    }
+    let original = assemble(&objects);
+    let limits = ResourceLimits {
+        memory: 10 * MB as u64,
+        ..ResourceLimits::default()
+    };
+    let plan = |pages: usize| RedactionPlan {
+        targets: (0..pages)
+            .map(|page| rect(page, 98.0, 600.0, 20.0, 20.0))
+            .collect(),
+        mode: Some(RedactionMode::Erase),
+        ..Default::default()
+    };
+    let apply = |pages: usize| {
+        let credential = PdfCredential::Password(b"");
+        let mut document = PdfDocument::open_with_limits(&original, credential, limits).unwrap();
+        held::during(|| document.apply_redactions(plan(pages)).map(|_| ()))
+    };
+    assert_eq!(apply(5).0, Ok(()));
+    let (result, most) = apply(pages);
+    assert_eq!(limit_of(&result.expect_err("60 copies")), "memory");
+    assert!(most < 16 * MB, "held {} MB", most / MB);
+}
+
+/// Codes of LZW (7.4.4.2), each the entry that the code before it has just
+/// made, so every string is longer by one byte: 3,838 codes come to seven
+/// megabytes.
+fn lzw_bomb(rounds: usize) -> Vec<u8> {
+    let mut codes = Vec::new();
+    for round in 0..rounds {
+        // The clearing code still has the width that was reached.
+        codes.extend([(256, if round == 0 { 9 } else { 12 }), (0, 9)]);
+        for code in 258..4_095u32 {
+            // The width grows one code early (Table 8, /EarlyChange).
+            let width = (code + 2).ilog2() + 1;
+            codes.push((code, width.clamp(9, 12)));
+        }
+    }
+    codes.push((257, 12));
+    pack_codes(&codes)
+}
+
+fn pack_codes(codes: &[(u32, u32)]) -> Vec<u8> {
+    let (mut held, mut count, mut bytes) = (0u64, 0, Vec::new());
+    for (code, width) in codes {
+        held = held << width | u64::from(*code);
+        count += width;
+        while count >= 8 {
+            count -= 8;
+            bytes.push((held >> count) as u8);
+        }
+        held &= (1 << count) - 1;
+    }
+    if count > 0 {
+        bytes.push((held << (8 - count)) as u8);
+    }
+    bytes
+}
+
+/// Each filter stops at the limit by itself, before it holds what is beyond.
+#[test]
+fn every_filter_stops_at_its_limit() {
+    let bombs = [
+        (
+            "FlateDecode",
+            pdf_objects::flate_encode(&vec![0; 64 * MB]).unwrap(),
+        ),
+        ("LZWDecode", lzw_bomb(10)),
+        ("RunLengthDecode", [129, 0].repeat(MB)),
+        ("ASCII85Decode", vec![b'z'; 16 * MB]),
+        ("ASCIIHexDecode", vec![b'0'; 32 * MB]),
+        // Group 4: a white row is the bit 1.
+        ("CCITTFaxDecode", vec![0xFF; 40 << 10]),
+    ];
+    let limits = ResourceLimits {
+        decoded_bytes: 8 * MB as u64,
+        image_bytes: 8 * MB as u64,
+        ..ResourceLimits::default()
+    };
+    for (filter, data) in bombs {
+        let parms = [
+            ("K", PdfValue::Integer(-1)),
+            ("EndOfBlock", PdfValue::Bool(false)),
+            ("Rows", PdfValue::Integer(40 << 13)),
+        ];
+        let dict = [
+            ("Filter", PdfValue::Name(filter.into())),
+            (
+                "DecodeParms",
+                PdfValue::Dictionary(parms.map(|(key, value)| (key.to_string(), value)).into()),
+            ),
+        ];
+        let stream = PdfStream {
+            dict: dict.map(|(key, value)| (key.to_string(), value)).into(),
+            data: data.into(),
+        };
+        for (name, decode) in [
+            ("decodedBytes", decode_stream as fn(&PdfStream) -> _),
+            ("imageBytes", decode_samples),
+        ] {
+            let (result, most) =
+                held::during(|| limits::within(&limits, || decode(&stream).map(|_| ())));
+            assert_eq!(limit_of(&result.expect_err(filter)), name, "{filter}");
+            // LZW has a table of 4,096 strings of up to as many bytes.
+            let table = if filter == "LZWDecode" { 16 } else { 0 };
+            assert!(most <= (11 + table) * MB, "{filter} held {most} bytes");
+        }
+        // Lifted, it decodes all of it: the 64 MB are really there. The size
+        // of the bomb for LZW is that of its strings, 1 + 2 + ... + 3,838.
+        let decoded = decode_samples(&stream).expect(filter).len();
+        match filter {
+            "LZWDecode" => assert_eq!(decoded, 10 * (3_838 * 3_839 / 2)),
+            "ASCIIHexDecode" => assert_eq!(decoded, 16 * MB),
+            "CCITTFaxDecode" => assert_eq!(decoded, (40 << 13) * 216),
+            _ => assert!(decoded >= 64 * MB, "{filter}: {decoded}"),
+        }
+    }
+}
+
+/// `z` is four bytes for one. The chain costs what both filters hold, which
+/// the memory of a tab has to have room for.
+#[test]
+fn a_chain_of_filters_is_refused_before_it_takes_the_memory() {
+    let data = pdf_objects::flate_encode(&vec![b'z'; 250 * MB]).unwrap();
+    let content = [
+        format!(
+            "<< /Filter [/FlateDecode /ASCII85Decode] /Length {} >>\nstream\n",
+            data.len()
+        )
+        .as_bytes(),
+        &data,
+        b"\nendstream",
+    ]
+    .concat();
+    let page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                  /Resources << >> >>";
+    let original = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        page.to_vec(),
+        content,
+    ]);
+    let (error, most) = refusal(original, ResourceLimits::default());
+    assert_eq!(limit_of(&error.expect("a gigabyte")), "decodedBytes");
+    assert!(most < 340 * MB, "held {} MB", most / MB);
+}
+
+/// A clearing code sets the table back (7.4.4.2). Making its 258 entries anew
+/// each time took a thousand times as long as reading the code.
+#[test]
+fn clearing_codes_cost_no_more_than_others() {
+    let stream = PdfStream {
+        dict: [("Filter".to_string(), PdfValue::Name("LZWDecode".into()))].into(),
+        data: pack_codes(&vec![(256, 9); 8_000_000]).into(),
+    };
+    let start = std::time::Instant::now();
+    assert_eq!(decode_stream(&stream), Ok(Vec::new()));
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+/// All of them lifted is how a caller says that there should be none.
+#[test]
+fn limits_at_their_highest_are_none() {
+    let mut limits = ResourceLimits::default();
+    for name in NAMES {
+        limits.set(name, u64::MAX);
+    }
+    let original = page_with(HELVETICA, "", LINE.as_bytes(), vec![]);
+    assert_eq!(refusal(original, limits).0, None);
+}
+
+/// Work that is honest grows with the pages a plan names, and so does what is
+/// allowed: a scan of 150 pages was refused where one of 29 was accepted.
+#[test]
+fn a_plan_over_many_ordinary_pages_is_accepted() {
+    let scan = |filter: &str, data: Vec<u8>| {
+        let image = format!(
+            "<< /Type /XObject /Subtype /Image /Width 1240 /Height 1754 /BitsPerComponent 8 \
+             /ColorSpace /DeviceRGB /Filter /{filter} /Length {} >>\nstream\n",
+            data.len()
+        );
+        (
+            "q 595 0 0 842 0 0 cm /X Do Q".to_string(),
+            [image.as_bytes(), &data, b"\nendstream"].concat(),
+        )
+    };
+    let text: String = (0..60)
+        .map(|row| {
+            let words = "Some words of an ordinary line that fills the page from left to right";
+            format!(
+                "BT /F1 9 Tf 40 {} Td ({words} {row}) Tj ET\n",
+                800 - row * 13
+            )
+        })
+        .collect();
+    // A4 at 150 dpi, in colour. A flat picture costs what any other does: the
+    // samples are counted and not what is in them.
+    let pixels = vec![200u8; 1240 * 1754 * 3];
+    let mut jpeg = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 75);
+    encoder.set_progressive(true);
+    encoder
+        .encode(&pixels, 1240, 1754, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    let kinds = [
+        ("text", (text, b"null".to_vec())),
+        ("jpeg", scan("DCTDecode", jpeg)),
+        (
+            "flate",
+            scan("FlateDecode", pdf_objects::flate_encode(&pixels).unwrap()),
+        ),
+    ];
+    for (name, (content, image)) in kinds {
+        let run = |count: usize, limits: ResourceLimits| {
+            let kids: String = (0..count)
+                .map(|page| format!("{} 0 R ", 6 + page))
+                .collect();
+            let mut objects = vec![
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                format!(
+                    "<< /Type /Pages /Count {count} /Kids [{kids}] /MediaBox [0 0 595 842] \
+                     /Resources << /Font << /F1 4 0 R >> /XObject << /X 5 0 R >> >> >>"
+                )
+                .into_bytes(),
+                packed("", content.as_bytes()),
+                HELVETICA.as_bytes().to_vec(),
+                image.clone(),
+            ];
+            for _ in 0..count {
+                objects.push(b"<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>".to_vec());
+            }
+            let mut document = PdfDocument::open(&assemble(&objects)).unwrap();
+            let plan = RedactionPlan {
+                targets: (0..count)
+                    .map(|page| rect(page, 60.0, 690.0, 200.0, 14.0))
+                    .collect(),
+                ..Default::default()
+            };
+            limits::measured(&limits, || document.apply_redactions(plan))
+        };
+        let defaults = ResourceLimits::default();
+        let (result, used) = run(4, defaults);
+        result.expect(name);
+        // Far below the allowance of a page, at 300 dpi too.
+        assert!(
+            used.steps / 4 <= defaults.page_steps / 32,
+            "{name}: {} steps a page",
+            used.steps / 4
+        );
+        // And it is the pages that bring it: with nothing else to draw on,
+        // two pages are given twice as much as one.
+        let little = ResourceLimits {
+            steps: 0,
+            page_steps: used.steps / 4 + used.steps / 40,
+            ..defaults
+        };
+        for count in [2, 5] {
+            run(count, little).0.unwrap_or_else(|error| {
+                panic!("{name}, {count} pages: {error}");
+            });
+        }
+        let error = run(
+            2,
+            ResourceLimits {
+                page_steps: 0,
+                ..little
+            },
+        )
+        .0;
+        assert_eq!(limit_of(&error.expect_err(name)), "steps");
+    }
+}

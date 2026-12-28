@@ -10,8 +10,9 @@ use std::ops::{Deref, DerefMut};
 
 use crate::needles::Needles;
 use crate::other_text::PageChanges;
-use crate::text_ops::GlyphRemovalMap;
-use pdf_objects::ObjectRef;
+use crate::text_ops::{GlyphByteRef, GlyphRemovalMap};
+use pdf_objects::limits::{Limit, charge};
+use pdf_objects::{ObjectRef, PdfResult};
 use pdf_text::Glyph;
 
 /// By page index, for every page rewritten so far.
@@ -28,6 +29,26 @@ pub(crate) struct PageRemovals {
     /// What `clean_page` leaves to the step after the last page. The cell is
     /// there because the pages' loop hands the removals out read-only.
     pub(crate) changes: OnceCell<PageChanges>,
+}
+
+impl PageRemovals {
+    /// Lets go of what only the steps on this page need. A plan can take the
+    /// text of a thousand pages, and all removals are kept to the end.
+    pub(crate) fn forget_glyphs(&mut self) -> PdfResult<()> {
+        self.page.glyphs = Vec::new();
+        let mut codes = count(&self.page.removals);
+        for form in &mut self.forms.copies {
+            // The first says where the Form is drawn.
+            form.stream.glyphs.truncate(1);
+            form.stream.glyphs.shrink_to_fit();
+            codes += count(&form.stream.removals);
+        }
+        charge(Limit::Memory, codes * size_of::<GlyphByteRef>())
+    }
+}
+
+fn count(removals: &GlyphRemovalMap) -> usize {
+    removals.values().map(Vec::len).sum()
 }
 
 /// What the Form step did, which is the first to change anything on a page.
@@ -57,7 +78,8 @@ impl DerefMut for FormStep {
 /// What was removed from one content stream.
 #[derive(Default)]
 pub(crate) struct StreamRemovals {
-    /// The removed glyphs in the order the stream draws them.
+    /// The removed glyphs in the order the stream draws them, until
+    /// [`PageRemovals::forget_glyphs`].
     pub(crate) glyphs: Vec<Glyph>,
     /// The same removal as byte ranges. The keys index the operations of
     /// the stream as it was before any step rewrote it.

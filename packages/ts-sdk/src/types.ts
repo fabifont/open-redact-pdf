@@ -404,3 +404,39 @@ export type ApplyReport = {
   signaturesRemoved: RemovedSignature[];
   warnings: string[];
 };
+
+/**
+ * What a document may ask of the engine. A call that passes one of them is
+ * refused, and the message ends with the name of the limit in parentheses.
+ *
+ * Those "of a page" are counted anew for each page. The others hold for one
+ * call, such as opening, or an apply with all its pages.
+ */
+export type ResourceLimits = {
+  /** Bytes of memory held at the same time, estimated. Default 939,524,096. */
+  memory: number;
+  /** Length of the file. Default 402,653,184. */
+  fileBytes: number;
+  /** Indirect objects. Default 2,000,000. */
+  objects: number;
+  /** Rows of cross-reference tables. Default 16,777,216. */
+  xrefRows: number;
+  /** Decoded bytes of the streams of a page. Default 268,435,456. */
+  decodedBytes: number;
+  /** Decoded bytes of one image under a target. Default 536,870,912. */
+  imageBytes: number;
+  /** Operators of a page, those of a Form each time it is drawn. Default 1,000,000. */
+  operators: number;
+  /** Path segments of a page. Default 2,000,000. */
+  pathSegments: number;
+  /** Glyphs of a page. Default 500,000. */
+  glyphs: number;
+  /** How often a page draws a Form. Default 100,000. */
+  formDraws: number;
+  /** Entries in the tables of the fonts of a page. Default 2,097,152. */
+  fontEntries: number;
+  /** Steps of work, which bound the time. Default 60,000,000. */
+  steps: number;
+  /** Steps that an apply gets on top for each page with targets. Default 40,000,000. */
+  pageSteps: number;
+};

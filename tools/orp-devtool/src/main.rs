@@ -3,7 +3,11 @@
 
 use std::process::ExitCode;
 
-use open_redact_pdf::{DocumentSignatures, PdfDocument, RedactionPlan};
+use std::cell::RefCell;
+
+use open_redact_pdf::{
+    DocumentSignatures, PdfCredential, PdfDocument, PdfError, RedactionPlan, ResourceLimits, limits,
+};
 use serde::Serialize;
 
 /// Error carried out of every fallible path in this tool.
@@ -77,6 +81,20 @@ enum Command {
 struct Globals {
     pretty: bool,
     password: Option<String>,
+    limits: ResourceLimits,
+    /// Print to stderr how much of each limit was used.
+    usage: bool,
+    used: RefCell<Option<ResourceLimits>>,
+}
+
+impl Globals {
+    /// One call of the engine under the limits, counted by itself.
+    fn call<T>(&self, work: impl FnOnce() -> Result<T, PdfError>) -> Result<T, CliError> {
+        let (result, used) = limits::measured(&self.limits, work);
+        let mut most = self.used.borrow_mut();
+        *most = Some(most.map_or(used, |most| most.max(used)));
+        result.map_err(|error| CliError::engine(format!("{error}")))
+    }
 }
 
 #[derive(Serialize)]
@@ -151,6 +169,12 @@ fn parse_args(args: &[String]) -> Result<(Command, Globals), CliError> {
                 index += 1;
                 globals.password = Some(value_at(args, index, "--password")?);
             }
+            "--limits" => {
+                index += 1;
+                globals.limits = serde_json::from_str(&value_at(args, index, "--limits")?)
+                    .map_err(|error| CliError::usage(format!("--limits: {error}")))?;
+            }
+            "--usage" => globals.usage = true,
             "--pretty" => globals.pretty = true,
             other if other.starts_with("--") => {
                 return Err(CliError::usage(format!("unknown flag {other}")));
@@ -207,11 +231,9 @@ fn parse_args(args: &[String]) -> Result<(Command, Globals), CliError> {
 fn open(path: &str, globals: &Globals) -> Result<PdfDocument, CliError> {
     let bytes = std::fs::read(path)
         .map_err(|error| CliError::io(format!("cannot read {path}: {error}")))?;
-    match globals.password.as_deref() {
-        Some(password) => PdfDocument::open_with_password(&bytes, password.as_bytes()),
-        None => PdfDocument::open(&bytes),
-    }
-    .map_err(|error| CliError::engine(format!("{error}")))
+    let password = globals.password.as_deref().unwrap_or("").as_bytes();
+    let credential = PdfCredential::Password(password);
+    globals.call(|| PdfDocument::open_with_limits(&bytes, credential, globals.limits))
 }
 
 fn emit<T: Serialize>(value: &T, pretty: bool) -> Result<(), CliError> {
@@ -240,9 +262,7 @@ fn run(command: Command, globals: &Globals) -> Result<(), CliError> {
                     height: size.height,
                 });
             }
-            let signatures = document
-                .signatures()
-                .map_err(|e| CliError::engine(format!("{e}")))?;
+            let signatures = globals.call(|| document.signatures())?;
             emit(
                 &InfoOutput {
                     page_count: document.page_count(),
@@ -256,19 +276,13 @@ fn run(command: Command, globals: &Globals) -> Result<(), CliError> {
             let document = open(&path, globals)?;
             match page {
                 Some(index) => {
-                    let text = document
-                        .extract_text(index)
-                        .map_err(|e| CliError::engine(format!("{e}")))?;
+                    let text = globals.call(|| document.extract_text(index))?;
                     emit(&text, globals.pretty)
                 }
                 None => {
                     let mut all = Vec::new();
                     for index in 0..document.page_count() {
-                        all.push(
-                            document
-                                .extract_text(index)
-                                .map_err(|e| CliError::engine(format!("{e}")))?,
-                        );
+                        all.push(globals.call(|| document.extract_text(index))?);
                     }
                     emit(&all, globals.pretty)
                 }
@@ -276,9 +290,7 @@ fn run(command: Command, globals: &Globals) -> Result<(), CliError> {
         }
         Command::Search { page, query, path } => {
             let document = open(&path, globals)?;
-            let matches = document
-                .search_text(page, &query)
-                .map_err(|e| CliError::engine(format!("{e}")))?;
+            let matches = globals.call(|| document.search_text(page, &query))?;
             emit(&matches, globals.pretty)
         }
         Command::Apply { plan, out, path } => {
@@ -288,12 +300,8 @@ fn run(command: Command, globals: &Globals) -> Result<(), CliError> {
             let plan: RedactionPlan = serde_json::from_slice(&plan_bytes).map_err(|error| {
                 CliError::plan_json(format!("cannot parse plan {plan}: {error}"))
             })?;
-            let report = document
-                .apply_redactions(plan)
-                .map_err(|e| CliError::engine(format!("{e}")))?;
-            let saved = document
-                .save()
-                .map_err(|e| CliError::engine(format!("{e}")))?;
+            let report = globals.call(|| document.apply_redactions(plan))?;
+            let saved = globals.call(|| document.save())?;
             std::fs::write(&out, saved)
                 .map_err(|error| CliError::io(format!("cannot write {out}: {error}")))?;
             emit(&report, globals.pretty)
@@ -303,7 +311,13 @@ fn run(command: Command, globals: &Globals) -> Result<(), CliError> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = parse_args(&args).and_then(|(command, globals)| run(command, &globals));
+    let result = parse_args(&args).and_then(|(command, globals)| {
+        let result = run(command, &globals);
+        if let Some(used) = globals.used.borrow().filter(|_| globals.usage) {
+            eprintln!("{}", serde_json::to_string(&used).unwrap_or_default());
+        }
+        result
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError { kind, message }) => {

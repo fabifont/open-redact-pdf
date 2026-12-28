@@ -70,6 +70,8 @@ In TypeScript: `type PdfHandle = { readonly __brand: "PdfHandle" }`. Callers can
 
 `extract_text` and `search_text` consult a `Mutex<HashMap<usize, Arc<ExtractedPageText>>>` on `PdfDocument`. On a miss, the call performs the full parse content stream → load fonts → interpret operators → decode glyphs pipeline once and stores the `Arc` result. Subsequent calls for the same page clone the `Arc` and skip the walk entirely. `apply_redactions` takes `&mut self`, clears the cache, then runs the redaction so post-redaction extractions always reflect the rewritten content stream.
 
+The cache lets go of all pages when it would hold more glyphs than one page may have (`ResourceLimits::glyphs`), because a file can have any number of large pages.
+
 ## 9. Why it was coded this way
 
 - **Bundler target** (not `web`/`nodejs`): works with Vite, Webpack, and Rollup without extra configuration

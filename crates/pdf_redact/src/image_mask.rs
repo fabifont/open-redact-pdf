@@ -53,11 +53,13 @@
 //! `JPXDecode`, `Lab`, `Separation`, `DeviceN`, etc.) returns
 //! `Unsupported`.
 
-use jpeg_decoder::{Decoder as JpegDecoder, PixelFormat};
+use jpeg_decoder::{CodingProcess, Decoder as JpegDecoder, ImageInfo, PixelFormat};
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
 use pdf_graphics::Color;
+use pdf_objects::limits::{Limit, ResourceLimits, charge, charge_decoded, for_page, within};
 use pdf_objects::{
-    PdfDictionary, PdfError, PdfResult, PdfStream, PdfString, PdfValue, decode_stream, flate_encode,
+    PdfDictionary, PdfError, PdfResult, PdfStream, PdfString, PdfValue, decode_samples,
+    flate_encode,
 };
 
 use crate::image_spec::{
@@ -148,7 +150,7 @@ fn mask_raw_or_flate(
         .expect("check_mask_support accepts no colour space without a component count");
     let width = spec.width;
     let height = spec.height;
-    let mut pixels = decode_stream(stream)?;
+    let mut pixels = decode_samples(stream)?;
     // Rows are packed and padded to a byte boundary, which is the same
     // width * components byte count at 8 bpc.
     let expected_len = packed_row_stride(width, components, spec.bpc)
@@ -168,6 +170,7 @@ fn mask_raw_or_flate(
         FillSamples::Indexed { index, .. } => vec![*index],
     };
     for pixel_rect in pixel_rects {
+        charge(Limit::Steps, 1 + pixel_rect.h as usize / 8)?;
         paint_mask_rect_packed(
             &mut pixels,
             width,
@@ -242,13 +245,8 @@ fn mask_jpeg(
 ) -> PdfResult<MaskedImage> {
     let declared_width = spec.width;
     let declared_height = spec.height;
-    let mut decoder = JpegDecoder::new(stream.data.as_slice());
-    let mut pixels = decoder
-        .decode()
-        .map_err(|err| PdfError::Unsupported(format!("DCTDecode JPEG decode failed: {err}")))?;
-    let info = decoder.info().ok_or_else(|| {
-        PdfError::Corrupt("JPEG decoder produced bytes but no ImageInfo".to_string())
-    })?;
+    let mut jpeg = Jpeg::open(stream)?;
+    let info = jpeg.info;
     let (components, jpeg_color_type) = match info.pixel_format {
         PixelFormat::L8 => (1u8, JpegColorType::Luma),
         PixelFormat::RGB24 => (3u8, JpegColorType::Rgb),
@@ -266,6 +264,7 @@ fn mask_jpeg(
             "JPEG decoder reports {width}x{height} but Image XObject /Width /Height say {declared_width}x{declared_height}"
         )));
     }
+    let mut pixels = jpeg.decode()?;
     let expected_len = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(components as usize))
@@ -305,6 +304,7 @@ fn mask_jpeg(
         }
     };
     for pixel_rect in pixel_rects {
+        charge(Limit::Steps, 1 + pixel_rect.h as usize / 8)?;
         paint_mask_rect_packed(&mut pixels, width, components, 8, pixel_rect, &samples);
     }
 
@@ -331,17 +331,68 @@ fn mask_jpeg(
     })
 }
 
+/// A JPEG of which the header is read.
+struct Jpeg<'a> {
+    decoder: JpegDecoder<&'a [u8]>,
+    data: &'a [u8],
+    info: ImageInfo,
+}
+
+impl<'a> Jpeg<'a> {
+    fn open(stream: &'a PdfStream) -> PdfResult<Self> {
+        let data = &stream.data[..];
+        let mut decoder = JpegDecoder::new(data);
+        decoder.read_info().map_err(unreadable_jpeg)?;
+        let info = decoder.info().ok_or_else(|| {
+            PdfError::Corrupt("JPEG decoder read a header but no ImageInfo".to_string())
+        })?;
+        Ok(Self {
+            decoder,
+            data,
+            info,
+        })
+    }
+
+    /// The samples, a byte each.
+    ///
+    /// The header says how many there are, in four bytes, so they are paid
+    /// for before the decoder reserves them. It holds each component by
+    /// itself as well, and the coefficients of a progressive one, two bytes
+    /// each. Every scan goes over all of the picture, whatever is in it, but
+    /// takes a quarter of the time that making the samples does.
+    fn decode(&mut self) -> PdfResult<Vec<u8>> {
+        let samples = usize::from(self.info.width)
+            .saturating_mul(usize::from(self.info.height))
+            .saturating_mul(self.info.pixel_format.pixel_bytes());
+        let copies = match self.info.coding_process {
+            CodingProcess::DctProgressive => 3,
+            _ => 1,
+        };
+        let scans = self.data.windows(2).filter(|pair| pair == b"\xFF\xDA");
+        within(&ResourceLimits::default(), || {
+            for_page(|| {
+                charge_decoded(Limit::ImageBytes, samples)?;
+                charge(Limit::Memory, samples.saturating_mul(copies))?;
+                charge(Limit::Steps, (samples / 128).saturating_mul(scans.count()))?;
+                self.decoder.decode().map_err(unreadable_jpeg)
+            })
+        })
+    }
+}
+
+fn unreadable_jpeg(error: jpeg_decoder::Error) -> PdfError {
+    PdfError::Unsupported(format!("DCTDecode JPEG decode failed: {error}"))
+}
+
 /// The samples of a JPEG, a byte each, and how many a pixel has.
 pub(crate) fn jpeg_samples(stream: &PdfStream) -> PdfResult<(Vec<u8>, u8)> {
-    let mut decoder = JpegDecoder::new(stream.data.as_slice());
-    let samples = decoder.decode();
-    let samples = samples.map_err(|error| PdfError::Corrupt(format!("JPEG: {error}")))?;
-    let components = match decoder.info().map(|info| info.pixel_format) {
-        Some(PixelFormat::L8) => 1,
-        Some(PixelFormat::RGB24) => 3,
+    let mut jpeg = Jpeg::open(stream)?;
+    let components = match jpeg.info.pixel_format {
+        PixelFormat::L8 => 1,
+        PixelFormat::RGB24 => 3,
         _ => 4,
     };
-    Ok((samples, components))
+    Ok((jpeg.decode()?, components))
 }
 
 fn color_type_for_encoder(decoder_type: JpegColorType) -> jpeg_encoder::ColorType {
@@ -420,8 +471,24 @@ fn paint_mask_rect_packed(
     if stride == 0 {
         return;
     }
-    let bits_per_pixel = u64::from(components) * u64::from(bpc);
     let x_end = rect.x.saturating_add(rect.w).min(width);
+    if rect.x >= x_end {
+        return;
+    }
+    // One row of the fill, which the others copy: an image can have four
+    // thousand million pixels of one bit.
+    let bits_per_pixel = u64::from(components) * u64::from(bpc);
+    let mut fill = vec![0; stride];
+    for x in rect.x..x_end {
+        // x < width, so this stays below width * components * bpc
+        // and cannot overflow u64.
+        let mut bit_in_row = u64::from(x) * bits_per_pixel;
+        for &sample in samples.iter().take(components as usize) {
+            write_bits(&mut fill, 0, bit_in_row, bpc, sample);
+            bit_in_row += u64::from(bpc);
+        }
+    }
+    let span = PixelSpan::new(rect.x, x_end, bits_per_pixel);
     let y_end = rect.y.saturating_add(rect.h);
     for y in rect.y..y_end {
         // Stop at the first row the buffer does not fully contain; a
@@ -435,15 +502,47 @@ fn paint_mask_rect_packed(
             Some(row_end) if row_end <= pixels.len() => row_end,
             _ => break,
         };
-        let row_start = row_end - stride;
-        for x in rect.x..x_end {
-            // x < width, so this stays below width * components * bpc
-            // and cannot overflow u64.
-            let mut bit_in_row = u64::from(x) * bits_per_pixel;
-            for &sample in samples.iter().take(components as usize) {
-                write_bits(pixels, row_start, bit_in_row, bpc, sample);
-                bit_in_row += u64::from(bpc);
+        let row = &mut pixels[row_end - stride..row_end];
+        row[span.whole.clone()].copy_from_slice(&fill[span.whole.clone()]);
+        for (at, mask) in span.edges {
+            if mask != 0 {
+                row[at] = (row[at] & !mask) | (fill[at] & mask);
             }
+        }
+    }
+}
+
+/// The bytes of a row that some neighbouring pixels take: those that are
+/// theirs alone, and the bits they have of the bytes at either end.
+pub(crate) struct PixelSpan {
+    pub(crate) whole: std::ops::Range<usize>,
+    /// The index of a byte and the bits of it. No bits, no byte.
+    pub(crate) edges: [(usize, u8); 2],
+}
+
+impl PixelSpan {
+    /// The pixels `from..to`, of which there is at least one, in a row that
+    /// is known to be in memory.
+    pub(crate) fn new(from: u32, to: u32, bits_per_pixel: u64) -> Self {
+        let split = |pixel: u32| {
+            let bit = u64::from(pixel) * bits_per_pixel;
+            ((bit / 8) as usize, (bit % 8) as u32)
+        };
+        let ((first, first_bit), (last, last_bit)) = (split(from), split(to));
+        let from_first = 0xFFu8 >> first_bit;
+        let up_to_last = !(0xFFu8.checked_shr(last_bit).unwrap_or(0));
+        if first == last {
+            return Self {
+                whole: first..first,
+                edges: [(first, from_first & up_to_last), (last, 0)],
+            };
+        }
+        Self {
+            whole: first + usize::from(first_bit > 0)..last,
+            edges: [
+                (first, if first_bit > 0 { from_first } else { 0 }),
+                (last, up_to_last),
+            ],
         }
     }
 }

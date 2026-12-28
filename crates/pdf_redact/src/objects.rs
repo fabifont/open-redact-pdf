@@ -6,9 +6,10 @@ use std::rc::Rc;
 
 use crate::annotations::{fields_without_widgets, remove_xfa};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
+use pdf_objects::limits::{Limit, charge, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
-    PdfValue, decode_stream,
+    PdfValue, SharedDictionary, decode_stream,
 };
 use pdf_text::form_resources;
 
@@ -72,10 +73,15 @@ impl Displaced {
         pages: &mut [PageInfo],
         warnings: &mut Vec<String>,
     ) -> PdfResult<()> {
-        for page in &mut *pages {
-            let page_ref = page.page_ref;
-            page.annotation_refs
-                .retain(|listed| !self.annotations.contains(&(page_ref, *listed)));
+        // Those of one page follow each other.
+        for taken in self.annotations.chunk_by(|a, b| a.0 == b.0) {
+            let of_page: BTreeSet<ObjectRef> = taken.iter().map(|(_, taken)| *taken).collect();
+            for page in &mut *pages {
+                if page.page_ref == taken[0].0 {
+                    page.annotation_refs
+                        .retain(|listed| !of_page.contains(listed));
+                }
+            }
         }
         if self.form_values {
             remove_xfa(file, warnings)?;
@@ -108,10 +114,11 @@ impl Displaced {
                     .to_string(),
             );
         }
+        let left = self.annotations.iter();
+        let left = left.filter(|(_, annotation)| file.objects.contains_key(annotation));
+        let left: BTreeSet<ObjectRef> = left.map(|(page_ref, _)| *page_ref).collect();
         for (page_index, page) in pages.iter().enumerate() {
-            if self.annotations.iter().any(|(page_ref, annotation)| {
-                *page_ref == page.page_ref && file.objects.contains_key(annotation)
-            }) {
+            if left.contains(&page.page_ref) {
                 warnings.push(format!(
                     "page {page_index}: a removed annotation is also shown on another page and \
                      is not removed from the file"
@@ -191,6 +198,24 @@ struct Scope {
     number: usize,
 }
 
+/// What the resources of a page lead to, and the names in them once a page
+/// that has them was read.
+struct PageResources {
+    lead_to_a_candidate: bool,
+    scope: Option<Scope>,
+}
+
+impl PageResources {
+    fn of(file: &PdfFile, resources: &PdfDictionary, candidates: &[ObjectRef]) -> Self {
+        let mut near = BTreeSet::new();
+        reach(file, resources.values(), &mut near);
+        Self {
+            lead_to_a_candidate: candidates.iter().any(|candidate| near.contains(candidate)),
+            scope: None,
+        }
+    }
+}
+
 impl<'a> DrawnObjects<'a> {
     fn none(file: &'a PdfFile) -> Self {
         Self {
@@ -208,6 +233,8 @@ impl<'a> DrawnObjects<'a> {
     /// says nothing.
     fn of(file: &'a PdfFile, pages: &'a [PageInfo], candidates: &[ObjectRef]) -> Self {
         let mut found = Self::none(file);
+        // Thousands of pages can share the resources of the whole document.
+        let mut read: Vec<(*const PdfDictionary, PageResources)> = Vec::new();
         for page in pages {
             found.drawn.extend(&page.content_refs);
             for annotation in &page.annotation_refs {
@@ -218,30 +245,36 @@ impl<'a> DrawnObjects<'a> {
             }
             // Most pages cannot reach a candidate at all, and their content
             // need not be read.
-            let mut near = BTreeSet::new();
-            reach(file, page.resources.values(), &mut near);
-            if !candidates.iter().any(|candidate| near.contains(candidate)) {
+            let key = std::ptr::from_ref::<PdfDictionary>(&page.resources);
+            let at = read.binary_search_by_key(&key, |(key, _)| *key);
+            let at = at.unwrap_or_else(|at| {
+                let found = PageResources::of(file, &page.resources, candidates);
+                read.insert(at, (key, found));
+                at
+            });
+            let resources = &mut read[at].1;
+            if !resources.lead_to_a_candidate {
                 continue;
             }
             match parse_page_contents(file, page) {
                 Ok(parsed) => {
-                    found.use_resources(&page.resources);
-                    let names = names_with(file, &page.resources, &XObjectNames::new());
-                    let scope = found.scope(names);
-                    found.walk(&parsed.operations, &scope, 0);
+                    let scope = resources.scope.get_or_insert_with(|| {
+                        found.use_resources(&page.resources);
+                        found.scope(names_with(file, &page.resources, &XObjectNames::new()))
+                    });
+                    found.walk(&parsed.operations, scope, 0);
                 }
-                Err(_) => found.whole.extend(near),
+                Err(_) => reach(file, page.resources.values(), &mut found.whole),
             }
         }
         // Pages outside the page tree, such as the templates of a form.
+        let in_tree: BTreeSet<ObjectRef> = pages.iter().map(|page| page.page_ref).collect();
         for (object_ref, object) in &file.objects {
             let PdfObject::Value(PdfValue::Dictionary(dictionary)) = object else {
                 continue;
             };
             let kind = dictionary.get("Type").and_then(PdfValue::as_name);
-            if matches!(kind, Some("Page" | "Template"))
-                && !pages.iter().any(|page| page.page_ref == *object_ref)
-            {
+            if matches!(kind, Some("Page" | "Template")) && !in_tree.contains(object_ref) {
                 found.use_whole(
                     ["Contents", "Resources", "Annots"]
                         .iter()
@@ -270,6 +303,8 @@ impl<'a> DrawnObjects<'a> {
     }
 
     fn scope(&mut self, names: XObjectNames) -> Scope {
+        // The call fails when they are used up, whatever this answers.
+        let _ = spend(16 * names.len());
         let text = names_as_text(&names);
         let next = self.scopes.len();
         let number = *self.scopes.entry(text).or_insert(next);
@@ -336,7 +371,15 @@ impl<'a> DrawnObjects<'a> {
                 let scope = match own {
                     Some(own) => {
                         self.use_resources(own);
-                        self.scope(names_with(self.file, own, &caller.names))
+                        let entries = own.get("XObject");
+                        let entries = entries.and_then(|value| self.file.resolve_dict(value).ok());
+                        if entries.is_none_or(PdfDictionary::is_empty) {
+                            // The names of the caller, which can be as many
+                            // as the page draws Forms.
+                            caller.clone()
+                        } else {
+                            self.scope(names_with(self.file, own, &caller.names))
+                        }
                     }
                     // The caller's, which count already.
                     None => caller.clone(),
@@ -378,10 +421,13 @@ pub(crate) fn names_with(
     resources: &PdfDictionary,
     callers: &XObjectNames,
 ) -> XObjectNames {
-    let mut names = callers.clone();
     let entries = resources
         .get("XObject")
         .and_then(|value| file.resolve_dict(value).ok());
+    if !spend(4 * (callers.len() + entries.map_or(0, PdfDictionary::len))) {
+        return XObjectNames::new();
+    }
+    let mut names = callers.clone();
     for (name, value) in entries.into_iter().flatten() {
         if let PdfValue::Reference(object_ref) = value
             && matches!(file.objects.get(object_ref), Some(PdfObject::Stream(_)))
@@ -419,26 +465,41 @@ fn unlink_objects(
     mut dead: BTreeSet<ObjectRef>,
     originals: &[DisplacedOriginal],
 ) {
-    loop {
+    // Every round goes over all objects, and a chain of elements that each
+    // stand for the next one empties one in a round.
+    while spend(8 * file.objects.len()) {
         let mut emptied = Vec::new();
-        for (object_ref, object) in &mut file.objects {
-            match object {
-                PdfObject::Value(value) => {
-                    if !dead.contains(object_ref) && !keep_without(value, &dead, originals) {
-                        emptied.push(*object_ref);
-                    }
+        file.objects.change_each(|object_ref, object| match object {
+            PdfObject::Value(value) => {
+                if !dead.contains(&object_ref) && !keep_without(value, &dead, originals) {
+                    emptied.push(object_ref);
                 }
-                PdfObject::Stream(stream) => unlink_in(&mut stream.dict, &dead, originals),
             }
-        }
+            PdfObject::Stream(stream) => unlink_in(&mut stream.dict, &dead, originals),
+        });
         if emptied.is_empty() {
             break;
         }
         dead.extend(emptied);
     }
     unlink_in(&mut file.trailer, &dead, originals);
+    // Pages that shared one dictionary go on sharing it: with thousands of
+    // pages and images, a copy for each page takes gigabytes.
+    let mut unlinked: Vec<(SharedDictionary, SharedDictionary)> = Vec::new();
     for page in pages {
-        unlink_in(&mut page.resources, &dead, originals);
+        let old = page.resources.clone();
+        let at = |(known, _): &(SharedDictionary, _)| std::ptr::from_ref::<PdfDictionary>(known);
+        let key = std::ptr::from_ref::<PdfDictionary>(&old);
+        let index = unlinked
+            .binary_search_by_key(&key, at)
+            .unwrap_or_else(|index| {
+                let mut new = PdfDictionary::clone(&old);
+                unlink_in(&mut new, &dead, originals);
+                let new = if new == *old { old.clone() } else { new.into() };
+                unlinked.insert(index, (old, new));
+                index
+            });
+        page.resources = unlinked[index].1.clone();
     }
 }
 
@@ -512,44 +573,34 @@ pub(crate) fn collect_reachable_refs(
     visited: &mut BTreeSet<ObjectRef>,
     skip: &[&str],
 ) {
-    match value {
-        PdfValue::Reference(object_ref) => {
-            if visited.insert(*object_ref) {
+    fn entries<'v>(dictionary: &'v PdfDictionary, skip: &[&str], queue: &mut Vec<&'v PdfValue>) {
+        for (key, value) in dictionary.iter().rev() {
+            if !skip.contains(&key.as_str()) {
+                queue.push(value);
+            }
+        }
+    }
+    // Not recursive: a file can chain as many objects as it has.
+    let mut queue = vec![value];
+    while let Some(value) = queue.pop() {
+        match value {
+            PdfValue::Reference(object_ref) => {
+                if !visited.insert(*object_ref) {
+                    continue;
+                }
                 refs.push(*object_ref);
-                if let Ok(object) = file.get_object(*object_ref) {
-                    match object.clone() {
-                        PdfObject::Value(v) => {
-                            collect_reachable_refs(file, &v, refs, visited, skip);
-                        }
-                        PdfObject::Stream(s) => {
-                            collect_dictionary_refs(file, &s.dict, refs, visited, skip);
-                        }
+                match file.objects.get(object_ref) {
+                    Some(PdfObject::Value(value)) => queue.push(value),
+                    Some(PdfObject::Stream(stream)) => {
+                        entries(&stream.dict, skip, &mut queue);
                     }
+                    None => {}
                 }
             }
+            PdfValue::Array(items) => queue.extend(items.iter().rev()),
+            PdfValue::Dictionary(dictionary) => entries(dictionary, skip, &mut queue),
+            _ => {}
         }
-        PdfValue::Array(items) => {
-            for item in items {
-                collect_reachable_refs(file, item, refs, visited, skip);
-            }
-        }
-        PdfValue::Dictionary(dict) => collect_dictionary_refs(file, dict, refs, visited, skip),
-        _ => {}
-    }
-}
-
-fn collect_dictionary_refs(
-    file: &PdfFile,
-    dictionary: &PdfDictionary,
-    refs: &mut Vec<ObjectRef>,
-    visited: &mut BTreeSet<ObjectRef>,
-    skip: &[&str],
-) {
-    for (key, value) in dictionary {
-        if skip.contains(&key.as_str()) {
-            continue;
-        }
-        collect_reachable_refs(file, value, refs, visited, skip);
     }
 }
 
@@ -624,6 +675,7 @@ pub(crate) fn remove_ref_from_array(
             _ => return Ok(None),
         }
     };
+    charge(Limit::Steps, entries.len() / 4)?;
     let kept: Vec<PdfValue> = entries
         .into_iter()
         .filter(|entry| !matches!(entry, PdfValue::Reference(entry_ref) if *entry_ref == target))
@@ -694,6 +746,9 @@ fn reach<'v>(
     while let Some(object_ref) = queue.pop() {
         if !reached.insert(object_ref) {
             continue;
+        }
+        if !spend(1) {
+            return;
         }
         match file.objects.get(&object_ref) {
             Some(PdfObject::Value(value)) => push_direct_refs(value, &mut queue),

@@ -3,6 +3,7 @@
 
 use crate::text::{ExtractedPageText, Glyph, TextItem};
 use pdf_graphics::{Quad, Rect};
+use pdf_objects::limits::spend;
 
 /// Fraction of the smaller glyph height that an inter-glyph gap must exceed
 /// to count as a word break. Measured against poppler on a real-document
@@ -184,10 +185,8 @@ fn build_visual_display(glyphs: &[Glyph]) -> VisualDisplay {
     for line in &mut lines {
         let dir = line.dir;
         line.indices.sort_by(|left, right| {
-            glyph_along_extent(&glyphs[*left], dir)
-                .0
-                .partial_cmp(&glyph_along_extent(&glyphs[*right], dir).0)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            let start = |index: usize| glyph_along_extent(&glyphs[index], dir).0;
+            in_order(start(*left), start(*right))
         });
     }
     // Lines are ordered against each other in one common frame. A line's
@@ -197,13 +196,12 @@ fn build_visual_display(glyphs: &[Glyph]) -> VisualDisplay {
     // margin label into the middle of the horizontal reading flow at a
     // position decided by an unrelated axis.
     let frame = dominant_line_direction(&lines);
-    lines.sort_by(|left, right| {
-        let left_perp = average_line_perp(glyphs, left, frame);
-        let right_perp = average_line_perp(glyphs, right, frame);
-        right_perp
-            .partial_cmp(&left_perp)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let mut ranked: Vec<(f64, LineCluster)> = lines
+        .into_iter()
+        .map(|line| (average_line_perp(glyphs, &line, frame), line))
+        .collect();
+    ranked.sort_by(|(left, _), (right, _)| in_order(*right, *left));
+    let lines: Vec<LineCluster> = ranked.into_iter().map(|(_, line)| line).collect();
 
     // Recorded after the cross-line sort, so a line index means the same
     // thing to a glyph consumer and to a reader of the display string.
@@ -664,49 +662,125 @@ fn build_visual_lines(glyphs: &[Glyph], accents: &Accents) -> Vec<LineCluster> {
     indices.sort_by(|left, right| {
         let (left_perp, left_along) = glyph_sort_key(&glyphs[*left]);
         let (right_perp, right_along) = glyph_sort_key(&glyphs[*right]);
-        right_perp
-            .partial_cmp(&left_perp)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                left_along
-                    .partial_cmp(&right_along)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+        in_order(right_perp, left_perp).then_with(|| in_order(left_along, right_along))
     });
 
     let mut clusters: Vec<LineCluster> = Vec::new();
+    let mut rows: Vec<Rows> = Vec::new();
     for glyph_index in indices {
         let glyph = &glyphs[glyph_index];
         let glyph_dir = glyph_baseline_dir(glyph);
         let glyph_height = glyph_height(glyph, glyph_dir);
 
-        let target = clusters.iter_mut().find(|cluster| {
+        // The first line that takes it. Pages have few writing directions.
+        if !spend(rows.len()) {
+            break;
+        }
+        let fits = |line: &usize| {
+            let cluster = &clusters[*line];
             let last_along = cluster
                 .indices
                 .last()
                 .map(|i| glyph_along_extent(&glyphs[*i], cluster.dir).0);
-            glyph_fits_line(cluster, glyph, glyph_dir, last_along)
-        });
+            spend(1) && glyph_fits_line(cluster, glyph, glyph_dir, last_along)
+        };
+        let target = rows
+            .iter()
+            .filter_map(|rows| rows.near(glyph, glyph_height).find(fits))
+            .min();
 
-        match target {
+        let line = target.unwrap_or(clusters.len());
+        let same_dir = rows.iter().position(|rows| rows.dir == glyph_dir);
+        match clusters.get_mut(line) {
             Some(cluster) => {
                 cluster.indices.push(glyph_index);
                 if glyph_height > cluster.height_ref {
                     cluster.height_ref = glyph_height;
+                    let dir = cluster.dir;
+                    if let Some(rows) = rows.iter_mut().find(|rows| rows.dir == dir) {
+                        rows.height = rows.height.max(glyph_height);
+                    }
                 }
             }
-            None => clusters.push(LineCluster {
-                indices: vec![glyph_index],
-                dir: glyph_dir,
-                anchor_perp: glyph_axis_coords(glyph, glyph_dir).1,
-                // Floor at 1pt to keep the tolerance non-degenerate when
-                // the first glyph happens to be zero-height (defensive
-                // only; real glyphs always have positive bbox height).
-                height_ref: glyph_height.max(1.0),
-            }),
+            None => {
+                let cluster = LineCluster {
+                    indices: vec![glyph_index],
+                    dir: glyph_dir,
+                    anchor_perp: glyph_axis_coords(glyph, glyph_dir).1,
+                    // Floor at 1pt to keep the tolerance non-degenerate when
+                    // the first glyph happens to be zero-height (defensive
+                    // only; real glyphs always have positive bbox height).
+                    height_ref: glyph_height.max(1.0),
+                };
+                let at = same_dir.unwrap_or_else(|| {
+                    rows.push(Rows::along(glyph_dir));
+                    rows.len() - 1
+                });
+                rows[at].add(line, &cluster);
+                clusters.push(cluster);
+            }
         }
     }
     clusters
+}
+
+/// The lines written along exactly one direction, in the order they were
+/// begun. The glyphs come from the top down, so that is the order of the
+/// anchors as well, and the few lines a glyph can belong to are found without
+/// asking all of them.
+struct Rows {
+    dir: (f64, f64),
+    /// The anchor of each line and its index.
+    lines: Vec<(f64, usize)>,
+    /// The largest `height_ref` among them.
+    height: f64,
+    /// False once an anchor is not a number, or not where it should be.
+    is_sorted: bool,
+}
+
+impl Rows {
+    fn along(dir: (f64, f64)) -> Self {
+        Self {
+            dir,
+            lines: Vec::new(),
+            height: 0.0,
+            is_sorted: true,
+        }
+    }
+
+    fn add(&mut self, line: usize, cluster: &LineCluster) {
+        let anchor = cluster.anchor_perp;
+        let above = self.lines.last().map_or(f64::INFINITY, |(last, _)| *last);
+        self.is_sorted &= anchor <= above;
+        self.height = self.height.max(cluster.height_ref);
+        self.lines.push((anchor, line));
+    }
+
+    /// Those whose anchor is near enough for the glyph, by the tolerance of
+    /// [`glyph_fits_line`] for the highest line.
+    fn near(&self, glyph: &Glyph, glyph_height: f64) -> impl Iterator<Item = usize> + '_ {
+        let perp = glyph_axis_coords(glyph, self.dir).1;
+        let reach = self.height.max(glyph_height) * 0.10;
+        let range = if self.is_sorted && (perp + reach).is_finite() {
+            let from = self
+                .lines
+                .partition_point(|(anchor, _)| *anchor > perp + reach);
+            let to = self
+                .lines
+                .partition_point(|(anchor, _)| *anchor >= perp - reach);
+            from..to
+        } else {
+            0..self.lines.len()
+        };
+        self.lines[range].iter().map(|(_, line)| *line)
+    }
+}
+
+/// The order of two numbers, in which one that is not a number has a place
+/// too: a sort may panic when the order it is given is none.
+fn in_order(left: f64, right: f64) -> std::cmp::Ordering {
+    // Adding zero makes the two zeros equal.
+    (left + 0.0).total_cmp(&(right + 0.0))
 }
 
 /// Perpendicular distance below which two glyphs are on the same row by

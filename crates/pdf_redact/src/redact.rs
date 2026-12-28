@@ -20,8 +20,11 @@ use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text
 use crate::vector::{PaintState, neutralize_vector_operations};
 use crate::verify::{Document, verify_output};
 use crate::visible_area::warn_outside_visible_area;
-use pdf_content::parse_page_contents;
+use pdf_content::{operations_memory, parse_page_contents};
 use pdf_graphics::Matrix;
+use pdf_objects::limits::{
+    GLYPH_BYTES, Limit, ResourceLimits, allow_pages, charge, for_page, page_scope, within,
+};
 use pdf_objects::signatures::{SignatureKind, scan_signatures};
 use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfResult};
 use pdf_targets::{NormalizedPageTarget, NormalizedRedactionPlan, UnsupportedImageFallback};
@@ -141,8 +144,8 @@ pub struct PageRedactionPlan {
 /// Applies `plan` to the document `file` and `pages` describe.
 ///
 /// The work is done on a copy that takes the document's place at the end, so
-/// after an error both are exactly what they were. The copy costs as much
-/// memory as the document takes, for as long as the apply runs.
+/// after an error both are exactly what they were. The copy shares every
+/// object that the apply does not change.
 ///
 /// The result is checked before it is handed over. If it is wrong the error
 /// is [`PdfError::VerificationFailed`].
@@ -170,6 +173,18 @@ pub fn apply_with_fault(
 }
 
 fn apply_and_check(
+    file: &mut PdfFile,
+    pages: &mut [PageInfo],
+    plan: &NormalizedRedactionPlan,
+    rewritten_for: &NormalizedRedactionPlan,
+    fault: impl FnOnce(&mut PdfFile, &mut [PageInfo]),
+) -> PdfResult<ApplyReport> {
+    within(&ResourceLimits::default(), || {
+        apply_within(file, pages, plan, rewritten_for, fault)
+    })
+}
+
+fn apply_within(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
     plan: &NormalizedRedactionPlan,
@@ -211,6 +226,7 @@ fn rewrite_document(
         ..ApplyReport::default()
     };
     let page_targets = group_targets(plan);
+    allow_pages(page_targets.len());
 
     // Scanned once, before anything is decided, and reused by both the
     // refusal and the strip. The walk is a catalog lookup plus a field
@@ -260,6 +276,8 @@ fn rewrite_document(
     let mut overlay_font_ref: Option<ObjectRef> = None;
 
     for (page_index, targets) in page_targets {
+        // What this page needs is let go of at its end.
+        let scope = page_scope();
         let mut page = pages
             .get(page_index)
             .cloned()
@@ -267,6 +285,12 @@ fn rewrite_document(
         let page_transform = page.page_box.normalized_transform();
         let extracted = analyze_page_text(file, page_index, &page)?;
         let parsed = parse_page_contents(file, &page)?;
+        // They stay for the whole of this page, and so does a copy of the
+        // operations.
+        charge(
+            Limit::Memory,
+            extracted.glyphs.len() * GLYPH_BYTES + 2 * operations_memory(&parsed.operations),
+        )?;
         ensure_supported_operators(&parsed.operations, ContentScope::Page)?;
         let xobjects = load_xobjects(file, &page.resources)?;
 
@@ -291,20 +315,22 @@ fn rewrite_document(
             needles,
             ..PageRemovals::default()
         };
-        redact_page_forms(
-            file,
-            pages,
-            page_index,
-            &mut operations,
-            &targets,
-            page_transform,
-            &xobjects,
-            &form_glyph_groups,
-            plan,
-            &mut report,
-            &mut displaced,
-            &mut page_removals.forms,
-        )?;
+        for_page(|| {
+            redact_page_forms(
+                file,
+                pages,
+                page_index,
+                &mut operations,
+                &targets,
+                page_transform,
+                &xobjects,
+                &form_glyph_groups,
+                plan,
+                &mut report,
+                &mut displaced,
+                &mut page_removals.forms,
+            )
+        })?;
 
         page_removals.page = collect_glyph_removals(&page_glyphs, &targets, plan.min_glyph_overlap);
         let glyph_removals = &page_removals.page.removals;
@@ -380,13 +406,17 @@ fn rewrite_document(
         let old_content_refs = std::mem::take(&mut pages[page_index].content_refs);
         displaced.content_removals.extend(old_content_refs);
         write_page_contents_without_removal(file, pages, page_index, content_bytes)?;
-        clean_page(
-            file,
-            &mut pages[page_index],
-            &parsed.operations,
-            &targets,
-            &page_removals,
-        )?;
+        for_page(|| {
+            clean_page(
+                file,
+                &mut pages[page_index],
+                &parsed.operations,
+                &targets,
+                &page_removals,
+            )
+        })?;
+        drop(scope);
+        page_removals.forget_glyphs()?;
         removed.insert(page_index, page_removals);
         report.pages_touched += 1;
     }

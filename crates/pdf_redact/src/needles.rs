@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use crate::other_text::{fold, text_string};
 use pdf_graphics::Point;
+use pdf_objects::limits::spend;
 use pdf_objects::{PdfDictionary, PdfFile, PdfObject, PdfString, PdfValue, decode_stream};
 
 /// Shorter pieces say too little to be looked for.
@@ -129,6 +130,9 @@ impl Needles {
     fn are_said_by(&self, text: &str) -> bool {
         let words: Vec<&str> = words(text).collect();
         for start in 0..words.len() {
+            if !spend(1) {
+                return false;
+            }
             let mut joined = String::new();
             for word in &words[start..] {
                 joined.push_str(word);
@@ -139,6 +143,9 @@ impl Needles {
                     return true;
                 }
             }
+        }
+        if !spend(self.pages.len()) {
+            return false;
         }
         // Of a long string the beginning will do.
         let Some(piece) = pieces(text).next() else {
@@ -284,6 +291,10 @@ impl WordIndex {
             index.text.push('\n');
         }
         let mut starts = std::mem::take(&mut index.starts);
+        // Words that are all alike are compared far into the text.
+        if !spend(starts.len() * 8) {
+            return index;
+        }
         starts.sort_unstable_by(|a, b| {
             let (a, b) = (index.at(*a), index.at(*b));
             a.take(LONGEST_PIECE).cmp(b.take(LONGEST_PIECE))

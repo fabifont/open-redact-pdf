@@ -7,14 +7,16 @@ mod cut;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use crate::content::{matrix_from_operands, operand_number};
 use crate::other_text::pattern_shows_text;
 use crate::redact::TargetReport;
 use crate::target_report::credit;
 use cut::{Blade, Pen, Segment, Stroke, bounds};
-use pdf_content::Operation;
+use pdf_content::{Operation, operations_memory};
 use pdf_graphics::{Matrix, Point, Quad, Rect, StateStack};
+use pdf_objects::limits::{Limit, charge, charge_values, page_scope, spend};
 use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
 use pdf_targets::NormalizedPageTarget;
 
@@ -91,6 +93,7 @@ pub(crate) fn neutralize_vector_operations<'a>(
                 changed += 1;
                 credit(reports, outcome.met_by, |report| &mut report.paths_removed);
             }
+            charge(Limit::Memory, operations_memory(&outcome.operations))?;
             reaches_outside += usize::from(outcome.reaches_outside);
             rewrites.push((path.operations, outcome.operations));
         }
@@ -135,11 +138,13 @@ pub(crate) fn neutralize_vector_operations<'a>(
 
 /// Where a pattern comes from: its name, and the resources to look the name
 /// up in, which inside a Form can be those of a caller.
-type Source<'a> = Option<(&'a PdfDictionary, String)>;
+type Source<'a> = Option<(&'a PdfDictionary, Rc<str>)>;
 
 /// The graphics state a path is painted in, as far as it decides what the
 /// paint covers. A Form starts with the state at its `Do` (ISO 32000-1
 /// 8.10.1).
+///
+/// A page can save it 65,536 times, so what has a length is shared.
 #[derive(Debug, Clone)]
 pub(crate) struct PaintState<'a> {
     pub(crate) ctm: Matrix,
@@ -148,7 +153,7 @@ pub(crate) struct PaintState<'a> {
     has_miter_joins: bool,
     miter_limit: f64,
     /// The dash array and phase, unless the line is solid.
-    dash: Option<(Vec<PdfValue>, f64)>,
+    dash: Option<(Rc<[PdfValue]>, f64)>,
     fill_pattern: Source<'a>,
     stroke_pattern: Source<'a>,
 }
@@ -175,7 +180,7 @@ impl PaintState<'_> {
             .iter()
             .any(|length| length.as_number().is_some_and(|length| length > 0.0));
         let phase = phase.and_then(PdfValue::as_number).unwrap_or(0.0);
-        self.dash = is_dashed.then(|| (array.to_vec(), phase));
+        self.dash = is_dashed.then(|| (Rc::from(array), phase));
     }
 }
 
@@ -209,7 +214,7 @@ impl<'a> PaintWalk<'a> {
             let defines =
                 |scope: &&&PdfDictionary| named_resource(file, scope, category, name).is_some();
             let scope = scopes.iter().rev().find(defines).or(scopes.last())?;
-            Some((*scope, name.to_string()))
+            Some((*scope, Rc::from(name)))
         };
         match operation.operator.as_str() {
             "q" => self.saved.push(state.clone()),
@@ -504,6 +509,12 @@ impl PaintJob<'_> {
         let fills = !matches!(self.operator, "S" | "s" | "n");
         let strokes = matches!(self.operator, "S" | "s" | "B" | "B*" | "b" | "b*");
         let even_odd = self.operator.ends_with('*');
+        // The path, and the copy that is worked on.
+        let _scope = page_scope();
+        let segments = path.subpaths.iter().map(|part| part.segments.len());
+        let segments = segments.sum::<usize>();
+        let memory = segments * size_of::<Segment>() + path.subpaths.len() * size_of::<Subpath>();
+        charge(Limit::Memory, memory.saturating_mul(2))?;
         let mut subpaths: Vec<Subpath> = path
             .subpaths
             .iter()
@@ -561,6 +572,10 @@ impl PaintJob<'_> {
         if near.is_empty() {
             return Ok(None);
         }
+        // Each segment is held against each target near the path. Its lines,
+        // its areas and what is left of them are lists of segments again.
+        charge(Limit::Steps, segments.saturating_mul(near.len()))?;
+        charge(Limit::Memory, memory.saturating_mul(4))?;
         let blades = Blades::new(&near, matrix, scale);
         // Without an inverse matrix the path is a line or a dot on the page,
         // and nothing can be cut out of it.
@@ -720,7 +735,7 @@ impl PaintJob<'_> {
             let Some((resources, name)) = pattern.as_ref().filter(|_| met) else {
                 continue;
             };
-            let key = (std::ptr::from_ref(*resources), name.clone());
+            let key = (std::ptr::from_ref(*resources), name.to_string());
             if self.textless.borrow().contains(&key) {
                 continue;
             }
@@ -853,6 +868,10 @@ impl Outcome {
             if is_plain(&subpaths[index]) {
                 continue;
             }
+            // It is held against all the others.
+            if !spend(1 + boxes.len() / 4) {
+                return whole;
+            }
             // The largest shape around it, itself included, that targets
             // cover enough of: a letter with its hole, but not the panel
             // the letter is a hole in.
@@ -867,6 +886,9 @@ impl Outcome {
                     continue;
                 }
                 let share = *shares[candidate].get_or_insert_with(|| {
+                    if !spend(1 + boxes.len() / 4) {
+                        return 0.0;
+                    }
                     let is_hole_of_frame = fills
                         && boxes.iter().zip(subpaths).any(|(frame, subpath)| {
                             frame.is_some_and(|frame| {
@@ -892,7 +914,8 @@ impl Outcome {
             // much of it that could hide what showed through, so the two go
             // together.
             while let Some(around) = boxes.iter().flatten().find(|around| {
-                area(around) > area(&outer)
+                spend(1)
+                    && area(around) > area(&outer)
                     && area(&outer) >= WHOLE_SHAPE_SHARE * area(around)
                     && fills
                     && holds(around, &outer)
@@ -923,7 +946,7 @@ impl Outcome {
         mut kept: Vec<Subpath>,
         pieces: Vec<Stroke>,
         grid: f64,
-        dash: Option<&(Vec<PdfValue>, f64)>,
+        dash: Option<&(Rc<[PdfValue]>, f64)>,
     ) {
         let mut own = Vec::new();
         let mut square = Vec::new();
@@ -946,7 +969,12 @@ impl Outcome {
             self.write_path(&square, "S");
             self.operations.push(operation("Q", &[]));
         }
+        // Each piece writes the whole array again.
+        let elements = dash.map_or(0, |(array, _)| 2 * array.len());
         for piece in own {
+            if charge_values(elements).is_err() {
+                return;
+            }
             self.operations.push(operation("q", &[]));
             if let Some(half) = piece.half {
                 let width = (2.0 * half * grid).round() / grid;
@@ -959,7 +987,7 @@ impl Outcome {
             if let Some((array, phase)) = dash {
                 let phase = ((phase + piece.offset) * grid).round() / grid;
                 let mut dash = operation("d", &[phase]);
-                dash.operands.insert(0, PdfValue::Array(array.clone()));
+                dash.operands.insert(0, PdfValue::Array(array.to_vec()));
                 self.operations.push(dash);
             }
             self.write_path(

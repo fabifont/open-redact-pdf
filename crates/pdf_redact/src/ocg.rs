@@ -259,7 +259,7 @@ fn rewrite_content_stream_stripping_hidden_ocgs(
         content_ref,
         PdfObject::Stream(PdfStream {
             dict: new_dict,
-            data: new_bytes,
+            data: new_bytes.into(),
         }),
     );
     Ok(())

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::font::resolved_entry;
+use pdf_objects::limits::{Limit, charge};
 use pdf_objects::{
     PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream, PdfValue, decode_stream,
 };
@@ -44,7 +45,15 @@ struct CidRange {
     cid: u32,
 }
 
+/// How many ranges are compared in a step.
+const RANGES_PER_STEP: usize = 8;
+
 impl CodeMap {
+    /// What finding one code costs: every range is asked.
+    pub(crate) fn lookup_steps(&self) -> usize {
+        (self.codespaces.len() + self.ranges.len()) / RANGES_PER_STEP
+    }
+
     /// The length, value and CID of the code `bytes` starts with, or `None`
     /// when it is in no codespace range or has no CID.
     pub(crate) fn next_code(&self, bytes: &[u8]) -> Option<(usize, u32, u16)> {
@@ -158,7 +167,7 @@ fn read_encoding_cmap(file: &PdfFile, stream: &PdfStream) -> PdfResult<CodeMap> 
             }
         }
         _ => {}
-    });
+    })?;
     if vertical {
         return unsupported("vertical writing (WMode 1) in an /Encoding CMap is not supported");
     }
@@ -234,11 +243,18 @@ enum Token<'a> {
 /// tokens in front of it. A `begin… end…` section is one call, named without
 /// the `begin`. Line ends mean nothing in a CMap, so nothing here looks at
 /// them. A section that is never closed ends with the data.
-fn read_cmap<'a>(data: &'a [u8], visit: &mut dyn FnMut(&[u8], &[Token<'a>])) {
+///
+/// Each token is paid for as an entry, because a section holds all of its.
+fn read_cmap<'a>(data: &'a [u8], visit: &mut dyn FnMut(&[u8], &[Token<'a>])) -> PdfResult<()> {
     let mut section: &[u8] = b"";
     let mut operands = Vec::new();
     let mut position = 0;
     while let Some(token) = next_token(data, &mut position) {
+        let length = match &token {
+            Token::Code(bytes) => bytes.len(),
+            _ => 0,
+        };
+        charge(Limit::FontEntries, text_entries(length))?;
         match token {
             Token::Word(b"def" | b"usecmap") if section.is_empty() => {
                 if let Token::Word(operator) = token {
@@ -263,6 +279,12 @@ fn read_cmap<'a>(data: &'a [u8], visit: &mut dyn FnMut(&[u8], &[Token<'a>])) {
         }
     }
     visit(section, &operands);
+    Ok(())
+}
+
+/// What a text of a CMap counts for: a long one takes the room of many.
+fn text_entries(length: usize) -> usize {
+    1 + length / 32
 }
 
 fn next_token<'a>(data: &'a [u8], position: &mut usize) -> Option<Token<'a>> {
@@ -327,12 +349,6 @@ fn hex_bytes(digits: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// The most UTF-16 units that the `bfrange` entries of one CMap may write. A
-/// range repeats its text for each of up to 65,536 codes, so a few kilobytes
-/// could otherwise ask for gigabytes. This is all two-byte codes sixteen
-/// times over.
-const MAX_RANGE_UNITS: usize = 16 * 65_536;
-
 /// Reads a `/ToUnicode` CMap (9.10.3).
 ///
 /// A source code longer than two bytes (a UTF-16 surrogate pair in a
@@ -340,7 +356,7 @@ const MAX_RANGE_UNITS: usize = 16 * 65_536;
 /// those fonts reads such a code as UTF-16 by itself.
 fn parse_to_unicode_cmap(data: &[u8]) -> PdfResult<BTreeMap<u16, String>> {
     let mut mapping = BTreeMap::new();
-    let mut units_left = Some(MAX_RANGE_UNITS);
+    let mut paid = Ok(());
     read_cmap(data, &mut |operator, operands| match operator {
         b"bfchar" => {
             for pair in operands.chunks(2) {
@@ -351,24 +367,18 @@ fn parse_to_unicode_cmap(data: &[u8]) -> PdfResult<BTreeMap<u16, String>> {
                 }
             }
         }
-        b"bfrange" => map_bfranges(operands, &mut mapping, &mut units_left),
+        b"bfrange" => map_bfranges(operands, &mut mapping, &mut paid),
         _ => {}
-    });
-    match units_left {
-        Some(_) => Ok(mapping),
-        None => Err(PdfError::Unsupported(format!(
-            "a /ToUnicode CMap whose ranges expand to more than {MAX_RANGE_UNITS} characters is \
-             not supported"
-        ))),
-    }
+    })?;
+    paid.map(|()| mapping)
 }
 
-/// `units_left` becomes `None`, and nothing more is mapped, when the ranges
-/// would write more than it holds.
+/// Maps nothing more once `paid` is an error. A range repeats its text for
+/// each of up to 65,536 codes, so a few kilobytes could ask for gigabytes.
 fn map_bfranges(
     operands: &[Token<'_>],
     mapping: &mut BTreeMap<u16, String>,
-    units_left: &mut Option<usize>,
+    paid: &mut PdfResult<()>,
 ) {
     let mut operands = operands.iter();
     while let (Some(first), Some(last), Some(target)) =
@@ -381,9 +391,11 @@ fn map_bfranges(
         let mut codes = codes.into_iter().flat_map(|(first, last)| first..=last);
         match target {
             Token::Code(text) => {
-                let units = codes.clone().count() * (text.len() / 2).max(1);
-                *units_left = units_left.and_then(|left| left.checked_sub(units));
-                if units_left.is_none() {
+                let entries = codes.clone().count() * text_entries(text.len());
+                if paid.is_ok() {
+                    *paid = charge(Limit::FontEntries, entries);
+                }
+                if paid.is_err() {
                     return;
                 }
                 for (offset, code) in codes.enumerate() {
@@ -577,7 +589,7 @@ mod tests {
     fn encoding(dict: &[(&str, PdfValue)], body: &str) -> PdfResult<CodeMap> {
         let file = PdfFile {
             version: "1.7".to_string(),
-            objects: BTreeMap::new(),
+            objects: Default::default(),
             trailer: BTreeMap::new(),
             max_object_number: 0,
             xref_form: XrefForm::Classic,
@@ -587,7 +599,7 @@ mod tests {
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.clone()))
                 .collect(),
-            data: body.as_bytes().to_vec(),
+            data: body.as_bytes().to_vec().into(),
         };
         read_encoding_cmap(&file, &stream)
     }
