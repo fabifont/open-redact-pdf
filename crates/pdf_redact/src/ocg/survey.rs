@@ -32,17 +32,19 @@ pub(super) enum Fate {
 
 /// What becomes of the operations of one content stream.
 #[derive(Default)]
-pub(super) struct Plan {
+pub(super) struct Plan<'a> {
     /// One for each operation, or empty when all of them stay.
     pub(super) fates: Vec<Fate>,
     /// The Forms and images it goes on drawing, with the index of the `Do`,
     /// in that order.
     draws: Vec<(usize, ObjectRef)>,
+    /// The resources in force in it where it was first met.
+    pub(super) resources: Option<&'a PdfDictionary>,
     /// The sets of names it was looked at with.
     names: Vec<Vec<usize>>,
 }
 
-impl Plan {
+impl Plan<'_> {
     pub(super) fn hides(&self, index: usize) -> bool {
         self.fates.get(index) == Some(&Fate::Hidden)
     }
@@ -52,7 +54,7 @@ pub(super) struct Survey<'a> {
     file: &'a PdfFile,
     layers: &'a Layers,
     /// Forms, patterns, the groups of masks, and appearances of annotations.
-    pub(super) streams: BTreeMap<ObjectRef, Plan>,
+    pub(super) streams: BTreeMap<ObjectRef, Plan<'a>>,
     visits: usize,
     /// The streams around the one that is looked at.
     drawing: Vec<ObjectRef>,
@@ -79,7 +81,7 @@ impl<'a> Survey<'a> {
         }
     }
 
-    pub(super) fn page(&mut self, page_index: usize, page: &'a PageInfo) -> PdfResult<Plan> {
+    pub(super) fn page(&mut self, page_index: usize, page: &'a PageInfo) -> PdfResult<Plan<'a>> {
         self.page_index = page_index;
         let mut scopes: Scopes<'a> = vec![&page.resources];
         match parse_page_contents(self.file, page) {
@@ -196,7 +198,7 @@ impl<'a> Survey<'a> {
         operations: &[Operation],
         scopes: &mut Scopes<'a>,
         depth: usize,
-    ) -> PdfResult<Plan> {
+    ) -> PdfResult<Plan<'a>> {
         let mut plan = Plan::default();
         let mut fates = Vec::with_capacity(operations.len());
         let mut open = Vec::new();
@@ -311,6 +313,7 @@ impl<'a> Survey<'a> {
             Err(_) => Ok(Plan::default()),
         };
         self.drawing.pop();
+        let resources = scopes.last().copied();
         if own.is_some() {
             scopes.pop();
         }
@@ -318,6 +321,7 @@ impl<'a> Survey<'a> {
         let known = self.streams.entry(stream_ref).or_default();
         if is_first {
             (known.fates, known.draws) = (plan.fates, plan.draws);
+            known.resources = resources;
         } else if known.fates != plan.fates {
             return Err(PdfError::Unsupported(
                 "a Form without names of its own is drawn where its layer is hidden and where \
@@ -329,7 +333,7 @@ impl<'a> Survey<'a> {
     }
 
     /// Whether hidden content draws `glyph` of a page with this `plan`.
-    pub(super) fn hides_glyph(&self, plan: &Plan, glyph: &Glyph) -> bool {
+    pub(super) fn hides_glyph(&self, plan: &Plan<'_>, glyph: &Glyph) -> bool {
         let mut plan = plan;
         for index in glyph.invocation.iter() {
             if plan.hides(*index) {
@@ -346,7 +350,7 @@ impl<'a> Survey<'a> {
     }
 
     /// The changed streams that a page draws through its Forms.
-    pub(super) fn changed_forms(&self, plan: &Plan) -> BTreeSet<ObjectRef> {
+    pub(super) fn changed_forms(&self, plan: &Plan<'_>) -> BTreeSet<ObjectRef> {
         let mut met = BTreeSet::new();
         let mut queue: Vec<ObjectRef> = plan.draws.iter().map(|(_, drawn)| *drawn).collect();
         while let Some(form) = queue.pop() {

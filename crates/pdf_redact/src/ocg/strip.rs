@@ -137,7 +137,11 @@ pub(crate) fn sanitize_hidden_optional_content(
         work.mcids = texts.clean_marks(file, &mut operations, &dropped, own.unwrap_or(&nothing));
         // One that no page draws by a `Do` is read by itself.
         let codes = work.codes.take().unwrap_or_else(|| {
-            let glyphs = glyphs_of_stream(file, work.stream, own.cloned().unwrap_or_default());
+            let glyphs = glyphs_of_stream(
+                file,
+                work.stream,
+                plan.resources.cloned().unwrap_or_default(),
+            );
             codes_of(&glyphs, plan, None)
         });
         work.content = Some(reduce(operations, &plan.fates, &codes)?);
@@ -230,7 +234,7 @@ pub(crate) fn sanitize_hidden_optional_content(
     Ok(stripped)
 }
 
-fn hidden_flags(plan: &Plan) -> Vec<bool> {
+fn hidden_flags(plan: &Plan<'_>) -> Vec<bool> {
     (0..plan.fates.len())
         .map(|index| plan.hides(index))
         .collect()
@@ -239,7 +243,7 @@ fn hidden_flags(plan: &Plan) -> Vec<bool> {
 /// The hidden codes of one stream, at the first place that draws it.
 fn codes_of(
     glyphs: &PdfResult<Vec<Glyph>>,
-    plan: &Plan,
+    plan: &Plan<'_>,
     form: Option<ObjectRef>,
 ) -> PdfResult<GlyphRemovalMap> {
     let glyphs = glyphs.as_ref().map_err(Clone::clone)?;

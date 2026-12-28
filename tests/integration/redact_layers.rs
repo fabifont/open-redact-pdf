@@ -514,8 +514,22 @@ fn text_goes_on_after_hidden_text_in_any_stream() {
             31,
             "<< /Type /Annot /Subtype /Stamp /Rect [0 0 400 300] /AP << /N 30 0 R >> >>".into(),
         ),
+        // Named by the page and drawn by nothing, and its inner Form has the
+        // font from it.
+        (
+            32,
+            stream_body(&form.replace("/Me 6 0 R", "/In 33 0 R"), "/In Do"),
+        ),
+        (
+            33,
+            stream_body(
+                "/Type /XObject /Subtype /Form /BBox [0 0 400 300]",
+                &content["/Me Do ".len()..],
+            ),
+        ),
     ];
-    let original = layered(OFF, &[GROUP], "20 0 R", "/Annots [31 0 R]", &extra);
+    let page = "/Annots [31 0 R] /Others [32 0 R]";
+    let original = layered(OFF, &[GROUP], "20 0 R", page, &extra);
     let mut parsed = parse_pdf(&original).expect("opens");
     let page = parsed.pages[0].content_refs[0];
     let data = b"/Fm Do BT /F1 20 Tf 40 40 Td (Nine) Tj ET".to_vec();
@@ -532,12 +546,14 @@ fn text_goes_on_after_hidden_text_in_any_stream() {
     let saved = document.save().expect("saves");
     assert_absent_from_bytes(&saved, "Harbor");
     let saved = parse_pdf(&saved).expect("opens");
-    let appearance = saved.file.get_object(ObjectRef::new(30, 0));
-    let Ok(PdfObject::Stream(appearance)) = appearance else {
-        panic!("the appearance is there");
-    };
-    let content = decode_stream(appearance).expect("decodes");
-    assert!(String::from_utf8_lossy(&content).contains("[-3334] TJ"));
+    for number in [6, 30, 33] {
+        let stream = saved.file.get_object(ObjectRef::new(number, 0));
+        let Ok(PdfObject::Stream(stream)) = stream else {
+            panic!("{number} is there");
+        };
+        let content = decode_stream(stream).expect("decodes");
+        assert!(String::from_utf8_lossy(&content).contains("[-3334] TJ"));
+    }
 }
 
 /// An annotation goes with its layer: the note, its pop-up, its text, and
