@@ -54,7 +54,7 @@
 //! `Unsupported`.
 
 use jpeg_decoder::{CodingProcess, Decoder as JpegDecoder, ImageInfo, PixelFormat};
-use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
+use jpeg_encoder::{Encoder as JpegEncoder, ImageBuffer, JpegColorType, rgb_to_ycbcr};
 use pdf_graphics::Color;
 use pdf_objects::limits::{Limit, ResourceLimits, charge, charge_decoded, for_page, within};
 use pdf_objects::{
@@ -247,10 +247,10 @@ fn mask_jpeg(
     let declared_height = spec.height;
     let mut jpeg = Jpeg::open(stream)?;
     let info = jpeg.info;
-    let (components, jpeg_color_type) = match info.pixel_format {
-        PixelFormat::L8 => (1u8, JpegColorType::Luma),
-        PixelFormat::RGB24 => (3u8, JpegColorType::Rgb),
-        PixelFormat::CMYK32 => (4u8, JpegColorType::Cmyk),
+    let components = match info.pixel_format {
+        PixelFormat::L8 => 1u8,
+        PixelFormat::RGB24 => 3u8,
+        PixelFormat::CMYK32 => 4u8,
         PixelFormat::L16 => {
             return Err(PdfError::Unsupported(
                 "16-bit JPEG decode is not supported (Image XObject must be 8 bpc)".to_string(),
@@ -312,12 +312,12 @@ fn mask_jpeg(
     {
         let encoder = JpegEncoder::new(&mut encoded, 85);
         encoder
-            .encode(
-                &pixels,
-                width as u16,
-                height as u16,
-                color_type_for_encoder(jpeg_color_type),
-            )
+            .encode_image(Samples {
+                samples: &pixels,
+                width: info.width,
+                height: info.height,
+                components: usize::from(components),
+            })
             .map_err(|err| PdfError::Corrupt(format!("JPEG re-encode failed: {err}")))?;
     }
     let mut new_dict = stream.dict.clone();
@@ -395,13 +395,53 @@ pub(crate) fn jpeg_samples(stream: &PdfStream) -> PdfResult<(Vec<u8>, u8)> {
     Ok((jpeg.decode()?, components))
 }
 
-fn color_type_for_encoder(decoder_type: JpegColorType) -> jpeg_encoder::ColorType {
-    match decoder_type {
-        JpegColorType::Luma => jpeg_encoder::ColorType::Luma,
-        JpegColorType::Rgb => jpeg_encoder::ColorType::Rgb,
-        JpegColorType::Cmyk => jpeg_encoder::ColorType::Cmyk,
-        // Other variants are not produced for our supported PixelFormats.
-        _ => jpeg_encoder::ColorType::Rgb,
+/// Samples of 1 (gray), 3 (RGB) or 4 (CMYK) components for the encoder.
+///
+/// `Encoder::encode` does the same for the nine formats it knows, each with an
+/// encoder of its own in the bundle.
+struct Samples<'a> {
+    samples: &'a [u8],
+    width: u16,
+    height: u16,
+    components: usize,
+}
+
+impl ImageBuffer for Samples<'_> {
+    fn get_jpeg_color_type(&self) -> JpegColorType {
+        match self.components {
+            1 => JpegColorType::Luma,
+            3 => JpegColorType::Ycbcr,
+            _ => JpegColorType::Cmyk,
+        }
+    }
+
+    fn width(&self) -> u16 {
+        self.width
+    }
+
+    fn height(&self) -> u16 {
+        self.height
+    }
+
+    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
+        let row = usize::from(self.width) * self.components;
+        let start = usize::from(y) * row;
+        for pixel in self.samples[start..start + row].chunks_exact(self.components) {
+            match *pixel {
+                [r, g, b] => {
+                    let (y, cb, cr) = rgb_to_ycbcr(r, g, b);
+                    buffers[0].push(y);
+                    buffers[1].push(cb);
+                    buffers[2].push(cr);
+                }
+                [gray] => buffers[0].push(gray),
+                _ => {
+                    for (buffer, sample) in buffers.iter_mut().zip(pixel) {
+                        buffer.push(255 - sample);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -756,6 +796,30 @@ fn store_sample(value: u8, (dmin, dmax): (f64, f64), bpc: u8) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Masked JPEGs must not depend on who hands the samples to the encoder.
+    #[test]
+    fn samples_encode_like_the_formats_of_the_encoder() {
+        use jpeg_encoder::ColorType::{Cmyk, Luma, Rgb};
+        for (components, format) in [(1, Luma), (3, Rgb), (4, Cmyk)] {
+            let (width, height) = (37u16, 21u16);
+            let len = usize::from(width) * usize::from(height) * components;
+            let samples: Vec<u8> = (0..len).map(|i| (i * i / 7 + i * 31) as u8).collect();
+            let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+            JpegEncoder::new(&mut ours, 85)
+                .encode_image(Samples {
+                    samples: &samples,
+                    width,
+                    height,
+                    components,
+                })
+                .expect("ours");
+            JpegEncoder::new(&mut theirs, 85)
+                .encode(&samples, width, height, format)
+                .expect("theirs");
+            assert_eq!(ours, theirs, "{components} components");
+        }
+    }
 
     fn spec_for_test(cs: ImageColorSpace, bpc: u8) -> ImageSpec {
         ImageSpec {
