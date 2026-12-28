@@ -29,6 +29,14 @@
 //   /G1; the test changes that to /G0. Poppler reads the text of a mask as
 //   text of the page, so with /G0 the extraction gates would compare the
 //   engine with words that are not painted.
+// - undrawn-resources.pdf: "Pay Nora", with copies of it in a Form, a pattern
+//   and a soft mask that the resources name /Old and nothing draws.
+// - shared-descriptions.pdf: two pages with one resource dictionary. /M0 is
+//   the name behind the initials at y = 240 and /M1 describes the drawing at
+//   y = 160, both of page 1 only; /M2 describes the one at y = 80 on both.
+// - pictures-in-paint.pdf: 60 x 40 areas. At y = 240 a photo (x = 40) and a
+//   signature (x = 140) in the only tile of a pattern, and at (240, 200) two by
+//   two tiles of a photo. At y = 140 a photo and a signature in a soft mask.
 
 // Helvetica AFM advances of codes 32 to 126.
 const HELVETICA = [
@@ -317,7 +325,7 @@ export default function ({ writeFixture }) {
     },
   );
 
-  const cell = (id, data) => ({
+  const cell = (id, data, resources = { Font: FONTS, XObject: { X1: ref(12) } }) => ({
     id,
     stream: {
       dict: {
@@ -328,7 +336,7 @@ export default function ({ writeFixture }) {
         BBox: [0, 0, 60, 20],
         XStep: 60,
         YStep: 20,
-        Resources: { Font: FONTS, XObject: { X1: ref(12) } },
+        Resources: resources,
       },
       data,
     },
@@ -372,6 +380,132 @@ export default function ({ writeFixture }) {
         form(10, `1 g\n${pay(200)}${name(200, "Nora")}`, {
           Group: { S: "/Transparency", CS: "/DeviceGray" },
         }),
+      ],
+    },
+  );
+
+  write(
+    "undrawn-resources.pdf",
+    [
+      {
+        content: `${pay(240)}${name(240, "Nora")}/X1 Do\n`,
+        resources: {
+          XObject: { X1: ref(10), Old: ref(11) },
+          Pattern: { Old: ref(12) },
+          ExtGState: { Old: { SMask: { Type: "/Mask", S: "/Luminosity", G: ref(13) } } },
+        },
+      },
+    ],
+    {
+      objects: [
+        form(10, `${pay(200)}${name(200, "Otto")}`),
+        form(11, `${pay(240)}${name(240, "Nora")}`),
+        cell(12, "BT /F1 12 Tf 5 5 Td (Nora) Tj ET\n", { Font: FONTS }),
+        form(13, name(240, "Nora"), { Group: { S: "/Transparency", CS: "/DeviceGray" } }),
+      ],
+    },
+  );
+
+  const signature = (x, y) =>
+    `2 w ${x} ${y} m ${x + 12} ${y + 30} l ${x + 24} ${y} l ${x + 40} ${y + 34} l S\n`;
+
+  write(
+    "shared-descriptions.pdf",
+    [
+      {
+        content: [
+          `/Span /M0 BDC\n${name(240, "N.Q.")}EMC\n`,
+          `/Figure /M1 BDC\n${signature(80, 160)}EMC\n`,
+          `/Figure /M2 BDC\n${signature(80, 80)}EMC\n`,
+          name(40, "Emil"),
+        ].join(""),
+        page: { Resources: ref(20) },
+      },
+      {
+        content: `/Figure /M2 BDC\n${signature(80, 80)}EMC\n${name(40, "Vera")}`,
+        page: { Resources: ref(20) },
+      },
+    ],
+    {
+      objects: [
+        { id: 10, value: { E: "Nora Quill" } },
+        { id: 11, value: { Alt: "Signature of Otto Quill" } },
+        { id: 12, value: { Alt: "Signature of Ivan Quill" } },
+        {
+          id: 20,
+          value: { Font: FONTS, Properties: { M0: ref(10), M1: ref(11), M2: ref(12) } },
+        },
+      ],
+    },
+  );
+
+  const photo = {
+    id: 15,
+    stream: {
+      dict: {
+        Type: "/XObject",
+        Subtype: "/Image",
+        Width: 4,
+        Height: 4,
+        BitsPerComponent: 8,
+        ColorSpace: "/DeviceGray",
+      },
+      data: "@Pp@pP@@@@Pppp@P",
+    },
+  };
+  const tile = (id, matrix, data) => ({
+    id,
+    stream: {
+      dict: {
+        Type: "/Pattern",
+        PatternType: 1,
+        PaintType: 1,
+        TilingType: 1,
+        BBox: [0, 0, 60, 40],
+        XStep: 60,
+        YStep: 40,
+        Matrix: matrix,
+        Resources: { XObject: { Im1: ref(15) } },
+      },
+      data,
+    },
+  });
+  const drawnPhoto = "q 60 0 0 40 0 0 cm /Im1 Do Q\n";
+
+  write(
+    "pictures-in-paint.pdf",
+    [
+      {
+        content: [
+          "/Pattern cs /P1 scn 40 240 60 40 re f\n",
+          "/P2 scn 140 240 60 40 re f\n",
+          "/P3 scn 240 200 120 80 re f\n",
+          "q /G1 gs 0 g 40 140 60 40 re f Q\n",
+          "q /G2 gs 0 g 140 140 60 40 re f Q\n",
+          `0 g ${pay(40)}`,
+        ].join(""),
+        resources: {
+          Pattern: { P1: ref(10), P2: ref(11), P3: ref(12) },
+          ExtGState: {
+            G1: { SMask: { Type: "/Mask", S: "/Luminosity", G: ref(13) } },
+            G2: { SMask: { Type: "/Mask", S: "/Luminosity", G: ref(14) } },
+          },
+        },
+      },
+    ],
+    {
+      objects: [
+        tile(10, [1, 0, 0, 1, 40, 240], drawnPhoto),
+        tile(11, [1, 0, 0, 1, 140, 240], signature(8, 3)),
+        tile(12, [1, 0, 0, 1, 240, 200], drawnPhoto),
+        form(13, "q 60 0 0 40 40 140 cm /Im1 Do Q\n", {
+          Group: { S: "/Transparency", CS: "/DeviceGray" },
+          Resources: { XObject: { Im1: ref(15) } },
+        }),
+        form(14, `1 G ${signature(148, 143)}`, {
+          Group: { S: "/Transparency", CS: "/DeviceGray" },
+        }),
+        photo,
       ],
     },
   );

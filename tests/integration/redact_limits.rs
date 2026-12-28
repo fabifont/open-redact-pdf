@@ -1121,7 +1121,7 @@ fn one_long_value_takes_no_more_than_the_limit() {
             b"null".to_vec(),
             packed("/Type /ObjStm /N 1 /First 4", &data),
         ];
-        let resources = "/Properties << /P 6 0 R >>";
+        let resources = "/Other << /P 6 0 R >>";
         with_xref_stream(
             &page_with(HELVETICA, resources, LINE.as_bytes(), more),
             6,
@@ -1140,7 +1140,7 @@ fn one_long_value_takes_no_more_than_the_limit() {
     type File<'f> = &'f dyn Fn(Run) -> Vec<u8>;
     let cases: [(&str, File, Run, bool); 10] = [
         ("a short string", &in_file, string(0, 1), true),
-        ("a string", &in_file, string(0, 6), false),
+        ("a string", &in_file, string(0, 7), false),
         ("a string of text", &in_file, string(b'a', 6), true),
         ("a name", &in_file, ("/", 0xFF, 6, ""), false),
         ("a number", &in_file, ("", b'7', 6, ""), false),

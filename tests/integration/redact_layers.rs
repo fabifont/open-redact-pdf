@@ -469,7 +469,7 @@ fn what_something_visible_draws_as_well_stays() {
 }
 
 /// A target takes the one visible place of a Form that a hidden section draws
-/// as well. The page still has a name for it, in a graphics state.
+/// as well. The page still uses it, in the soft mask of a graphics state.
 #[test]
 fn a_target_can_take_what_a_hidden_layer_draws_too() {
     let form = "/Type /XObject /Subtype /Form /BBox [0 0 400 300] /Group << /S /Transparency \
@@ -486,7 +486,7 @@ fn a_target_can_take_what_a_hidden_layer_draws_too() {
     prepend(
         &mut parsed.file,
         page.content_refs[0],
-        "/Fm Do /OC /M BDC /Fm Do EMC ",
+        "/Fm Do /OC /M BDC /Fm Do EMC /G gs ",
     );
     let entry = |key: &str, value| PdfValue::Dictionary([(key.to_string(), value)].into());
     let mask = entry("G", PdfValue::Reference(ObjectRef::new(6, 0)));

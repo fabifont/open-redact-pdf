@@ -169,7 +169,7 @@ fn the_element_of_a_removed_name_and_its_ancestors_lose_their_text() {
     let (section, span) = (dictionary(&parsed, 21), dictionary(&parsed, 24));
     assert!(!section.contains_key("Alt"), "it stood for the name too");
     assert!(!section.contains_key("T"), "a title that quotes the name");
-    assert_eq!(text(span.get("T")).as_deref(), Some("Recipient"));
+    assert!(!span.contains_key("T"), "the title of what was removed");
     assert_eq!(span["K"], PdfValue::Integer(0), "the element still exists");
     // The section beside it is as it was.
     assert_same_elements(&original, &redacted.saved, &[22, 23, 25, 26, 27]);
@@ -863,6 +863,12 @@ fn a_mark_without_an_owner_costs_the_text_that_quotes_it() {
             "/ParentTree << /Nums [0 []] >>",
             "/K 5 /Pg 3 0 R",
         ),
+        // Nothing says what this one belongs to, and the report says so.
+        (
+            "/StructParents 0",
+            "/ParentTree << /Nums [0 [null]] >>",
+            "/K 5",
+        ),
     ];
     for (page, root, entries) in cases {
         let mut quoting = element(entries);
@@ -1036,15 +1042,15 @@ fn a_named_list_that_shared_resources_keep_is_reported() {
         pdf_objects::serialize_pdf(&parsed.file)
     };
     let target = || plan(vec![over_name(0, 240.0)]);
-    let (report, _) = apply(&parsed("Nora"), target());
-    let [warning] = report.warnings.as_slice() else {
-        panic!("one warning, not {:?}", report.warnings);
-    };
-    assert!(warning.contains("property list"), "{warning}");
-    assert!(!warning.contains("Nora"));
-    // It says something else, which can be said of other content too.
-    let (report, _) = apply(&parsed("Logo"), target());
-    assert!(report.warnings.is_empty());
+    // The second does not repeat the text, and still says what it was.
+    for replacement in ["Nora", "The recipient"] {
+        let (report, _) = apply(&parsed(replacement), target());
+        let [warning] = report.warnings.as_slice() else {
+            panic!("one warning, not {:?}", report.warnings);
+        };
+        assert!(warning.contains("property list"), "{warning}");
+        assert!(!warning.contains(replacement));
+    }
 }
 
 /// A point (`DP`), or a mark with nothing in it, covers no text that could
@@ -1166,4 +1172,411 @@ fn stripping_metadata_removes_the_private_data_of_the_document() {
         ..plan(vec![over_name(0, 240.0)])
     };
     without_nora(&sheet, stripping);
+}
+
+// Findings of the final review.
+
+fn warns(report: &ApplyReport, words: &str) -> bool {
+    report
+        .warnings
+        .iter()
+        .any(|warning| warning.contains(words))
+}
+
+const SHARED_LIST: &str = "is still in a property list of shared or inherited resources";
+
+/// The description of what was removed need not repeat a letter of it.
+#[test]
+fn a_shared_description_goes_when_only_the_removed_content_used_it() {
+    let original = fixture("shared-descriptions.pdf");
+    let (initials, first, second) = (
+        over_name(0, 240.0),
+        rect(0, 75.0, 155.0, 60.0, 45.0),
+        rect(0, 75.0, 75.0, 60.0, 45.0),
+    );
+    let (report, saved) = apply(&original, plan(vec![initials, first.clone()]));
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert_absent_from_bytes(&saved, "Nora");
+    assert_absent_from_bytes(&saved, "Otto");
+    // The other page draws the third by the same list.
+    let (report, saved) = apply(&original, plan(vec![second]));
+    assert!(warns(&report, SHARED_LIST), "{:?}", report.warnings);
+    assert!(has_object(&parse_pdf(&saved).unwrap(), 12));
+    // And a list that only another page uses is no reason for a warning.
+    let elsewhere = rect(1, 80.5, 40.0, 40.0, 14.0);
+    let (report, saved) = apply(&original, plan(vec![elsewhere]));
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert!(has_object(&parse_pdf(&saved).unwrap(), 10));
+}
+
+#[test]
+fn a_copy_that_no_page_draws_goes_with_the_text() {
+    let original = fixture("undrawn-resources.pdf");
+    let (report, saved) = apply(&original, plan(vec![over_name(0, 240.0)]));
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert_absent_from_bytes(&saved, "Nora");
+    let parsed = parse_pdf(&saved).unwrap();
+    let left: Vec<bool> = (10..14).map(|number| has_object(&parsed, number)).collect();
+    assert_eq!(left, [true, false, false, false]);
+}
+
+/// The places a removed name can be repeated in, each with the name in
+/// PDFDocEncoding, in which half of Europe has letters above 0x92.
+#[test]
+fn a_name_is_found_in_the_encoding_of_the_document() {
+    let letters = "/Encoding << /Differences [1 /Lslash /Scaron /Zcaron] >>";
+    for (code, doc) in [("\\001", "\\225"), ("\\002", "\\227"), ("\\003", "\\231")] {
+        let name = format!("{doc}ukasz");
+        let build = |page: &str, catalog: &str, object: String| {
+            let content = format!("BT /F2 20 Tf 80.02 240 Td ({code}ukasz) Tj ET");
+            let sheet = Sheet {
+                catalog,
+                page,
+                resources: "/ExtGState << >>",
+                content: &content,
+                objects: vec![(10, object)],
+                ..Sheet::default()
+            };
+            let built = String::from_utf8(sheet.build()).unwrap();
+            // A second font beside the one every sheet has.
+            let font = format!(
+                "/F1 5 0 R /F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica {letters} >>"
+            );
+            let changed = built.replacen("/F1 5 0 R", &font, 1);
+            with_new_offsets(&changed)
+        };
+        let over = || plan(vec![rect(0, 80.5, 240.0, 60.0, 14.0)]);
+        let note =
+            format!("<< /Type /Annot /Subtype /Text /Rect [9 9 29 29] /Contents ({name}) >>");
+        let error = refusal(&build("/Annots [10 0 R]", "", note), over());
+        assert!(error.contains("comment of an annotation"), "{error}");
+        let field = format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [9 9 29 29] /V ({name}) >>"
+        );
+        let form = "/AcroForm << /Fields [10 0 R] >>";
+        let error = refusal(&build("/Annots [10 0 R]", form, field), over());
+        assert!(error.contains("value of a form field"), "{error}");
+        let element =
+            format!("<< /Type /StructTreeRoot /K << /S /P /P 10 0 R /Pg 3 0 R /Alt ({name}) >> >>");
+        let original = build("", "/StructTreeRoot 10 0 R", element);
+        let (_, saved) = apply(&original, over());
+        assert!(!saved.windows(5).any(|part| part == b"ukasz"));
+    }
+}
+
+/// `text`, a file whose objects were changed, with the offsets they have now.
+fn with_new_offsets(text: &str) -> Vec<u8> {
+    let table = text.rfind("xref\n0 1").expect("a table");
+    let mut output = text[..table].to_string();
+    for line in text[table..].lines() {
+        match line.strip_suffix(" 1").filter(|number| *number != "0") {
+            Some(number) => {
+                let object = format!("\n{number} 0 obj");
+                let at = text.find(&object).expect("the object") + 1;
+                output += &format!("{line}\n{at:010} 00000 n \n");
+            }
+            None if line.ends_with(" n ") => {}
+            None if line.parse::<usize>().is_ok() => output += &format!("{table}\n"),
+            None => output += &format!("{line}\n"),
+        }
+    }
+    output.into_bytes()
+}
+
+/// "Quillen-" and "feather" on two lines, and what search makes of them.
+#[test]
+fn a_name_divided_at_a_line_end_is_found_in_a_comment() {
+    let sheet = Sheet {
+        page: "/Annots [10 0 R]",
+        content: "BT /F1 12 Tf 80 200 Td (Quillen-) Tj -25 -20 Td (feather) Tj ET",
+        objects: vec![(
+            10,
+            "<< /Type /Annot /Subtype /Text /Rect [9 9 29 29] /Contents (Call Quillenfeather) >>"
+                .to_string(),
+        )],
+        ..Sheet::default()
+    };
+    let original = sheet.build();
+    let targets = common::search_targets(&original, "Quillenfeather");
+    let error = refusal(&original, plan(targets));
+    assert!(error.contains("comment of an annotation"), "{error}");
+}
+
+/// Codes without a character cannot be looked for anywhere else.
+#[test]
+fn text_that_cannot_be_read_is_said_to_be_so() {
+    let build = |font: &str| {
+        let sheet = Sheet {
+            content: "BT /F2 20 Tf 80.02 240 Td (\\001\\002) Tj ET",
+            ..Sheet::default()
+        };
+        let text = String::from_utf8(sheet.build()).unwrap();
+        with_new_offsets(&text.replacen("/F1 5 0 R", &format!("/F1 5 0 R /F2 {font}"), 1))
+    };
+    let font = |names: &str| {
+        format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Demo /FirstChar 1 /LastChar 2 \
+             /Widths [600 600] /Encoding << /Differences [1 {names}] >> >>"
+        )
+    };
+    for (names, is_unknown) in [("/g1 /g2", true), ("/N /o", false)] {
+        let (report, _) = apply(&build(&font(names)), plan(vec![over_name(0, 240.0)]));
+        assert_eq!(
+            warns(&report, "have no Unicode value"),
+            is_unknown,
+            "{names}"
+        );
+    }
+}
+
+const NAME: &str = "Nora Quill";
+
+/// "Nora Quill" removed, and said again in `page`, `catalog` or object 10.
+fn said_again(page: &str, catalog: &str, object: &str) -> Vec<u8> {
+    let sheet = Sheet {
+        catalog,
+        page,
+        content: "BT /F1 20 Tf 80.02 240 Td (Nora Quill) Tj ET",
+        objects: vec![(10, object.to_string())],
+        ..Sheet::default()
+    };
+    sheet.build()
+}
+
+fn over_both() -> RedactionPlan {
+    plan(vec![rect(0, 80.5, 240.0, 95.0, 14.0)])
+}
+
+#[test]
+fn every_other_string_that_says_the_text_is_warned_of() {
+    let annotation = |entries: &str| format!("<< /Type /Annot /Rect [9 9 29 29] {entries} >>");
+    let widget = |entries: &str| annotation(&format!("/Subtype /Widget /T (a) {entries}"));
+    let cases = [
+        (
+            annotation("/Subtype /Link /A << /S /URI /URI (mailto:nora.quill@example.com) >>"),
+            "links",
+        ),
+        (widget("/FT /Tx /TU (Nora Quill)"), "names of form fields"),
+        (
+            widget("/FT /Ch /Opt [(Otto) (Nora Quill)] /V (Otto)"),
+            "choices of form fields",
+        ),
+        (widget("/FT /Btn /MK << /CA (Nora Quill) >>"), "captions"),
+        (
+            widget("/AA << /F << /S /JavaScript /JS (show\\('Nora Quill'\\)) >> >>"),
+            "scripts",
+        ),
+        (
+            annotation("/Subtype /Square /Subj (Nora Quill)"),
+            "subjects",
+        ),
+        (annotation("/Subtype /Square /T (Nora Quill)"), "titles"),
+        (
+            annotation("/Subtype /Redact /OverlayText (Nora Quill)"),
+            "labels",
+        ),
+        (
+            annotation("/Subtype /Square /NM (Nora Quill)"),
+            "other entries",
+        ),
+    ];
+    for (object, kind) in cases {
+        let (report, saved) = apply(&said_again("/Annots [10 0 R]", "", &object), over_both());
+        assert!(warns(&report, kind), "{kind}: {:?}", report.warnings);
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Quill"))
+        );
+        assert!(parse_pdf(&saved).is_ok());
+        // Without a name in it there is nothing to say.
+        let other = object
+            .replace("Nora Quill", "Otto Vale")
+            .replace("nora.quill", "otto");
+        let (report, _) = apply(&said_again("/Annots [10 0 R]", "", &other), over_both());
+        assert_eq!(report.warnings, Vec::<String>::new(), "{kind}");
+    }
+    let layer = "/OCProperties << /OCGs [10 0 R] /D << >> >>";
+    let names = "/Names << /JavaScript << /Names [(Nora Quill) << /S /JavaScript /JS () >>] >> >>";
+    let template = "/Names << /Templates << /Names [(a) 10 0 R] >> >>";
+    let page = "<< /Type /Template /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>";
+    for (catalog, object, kind) in [
+        (
+            layer,
+            "<< /Type /OCG /Name (Nora Quill) >>",
+            "names of layers",
+        ),
+        (names, "null", "names of destinations"),
+        (template, page, "pages outside the page tree"),
+        (
+            "/OpenAction 10 0 R",
+            "<< /S /JavaScript /JS (Nora Quill) >>",
+            "scripts",
+        ),
+        ("/AcroForm << /XFA (<a/>) /Fields [] >>", "null", "XFA"),
+    ] {
+        let (report, _) = apply(&said_again("", catalog, object), over_both());
+        assert!(warns(&report, kind), "{kind}: {:?}", report.warnings);
+    }
+}
+
+/// The value of a choice can be a code, with the text beside it.
+#[test]
+fn the_chosen_text_of_a_list_is_its_value() {
+    let field = |value: &str| {
+        let entries = format!("/FT /Ch /T (a) /Opt [[(1) ({NAME})] [(2) (Otto)]] /V {value}");
+        let object = format!("<< /Type /Annot /Subtype /Widget /Rect [9 9 29 29] {entries} >>");
+        said_again(
+            "/Annots [10 0 R]",
+            "/AcroForm << /Fields [10 0 R] >>",
+            &object,
+        )
+    };
+    for value in ["(1)", "[(2) (1)]"] {
+        let error = refusal(&field(value), over_both());
+        assert!(error.contains("chosen value of a form field"), "{error}");
+    }
+    let (report, _) = apply(&field("(2)"), over_both());
+    assert!(
+        warns(&report, "choices of form fields"),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn a_kept_annotation_over_the_mark_is_told_or_refused() {
+    let build = |shown: &str| {
+        let form = format!("/Type /XObject /Subtype /Form /BBox [0 0 95 14] {FONT}");
+        let sheet = Sheet {
+            page: "/Annots [10 0 R]",
+            content: "BT /F1 20 Tf 80.02 240 Td (Nora Quill) Tj ET",
+            objects: vec![
+                (
+                    10,
+                    "<< /Type /Annot /Subtype /Stamp /Rect [80 240 175 254] /AP << /N 11 0 R >> >>"
+                        .to_string(),
+                ),
+                (11, stream(&form, &format!("BT /F1 12 Tf ({shown}) Tj ET"))),
+            ],
+            ..Sheet::default()
+        };
+        sheet.build()
+    };
+    let keeping = || RedactionPlan {
+        remove_intersecting_annotations: Some(false),
+        ..over_both()
+    };
+    let error = refusal(&build(NAME), keeping());
+    assert!(error.contains("which the plan keeps"), "{error}");
+    let (report, _) = apply(&build("Draft"), keeping());
+    assert!(warns(
+        &report,
+        "1 annotation(s) that the plan keeps lie on a target"
+    ));
+}
+
+/// What programs add to a Form on their own, and the title of the figure that
+/// was removed.
+#[test]
+fn a_redacted_copy_has_only_what_it_is_drawn_with() {
+    let form = format!("{FORM} {FONT} /PTEX.InfoDict << /Title (Letter to {NAME}) >>");
+    let sheet = Sheet {
+        catalog: "/StructTreeRoot 12 0 R",
+        resources: "/XObject << /X1 11 0 R >>",
+        content: "/X1 Do /Figure << /MCID 0 >> BDC 80 100 m 95 130 l 110 100 l S EMC",
+        objects: vec![
+            (11, stream(&form, &nora(240))),
+            (12, "<< /Type /StructTreeRoot /K 13 0 R >>".to_string()),
+            (
+                13,
+                "<< /S /Sect /P 12 0 R /T (Part One) /K << /S /Figure /P 13 0 R /Pg 3 0 R \
+                         /T 14 0 R /K 0 >> >>"
+                    .to_string(),
+            ),
+            (14, format!("(Signature of {NAME})")),
+        ],
+        ..Sheet::default()
+    };
+    let targets = vec![over_name(0, 240.0), rect(0, 75.0, 95.0, 50.0, 50.0)];
+    let (_, saved) = apply(&sheet.build(), plan(targets));
+    assert_absent_from_bytes(&saved, NAME);
+    // The title of the part around it says nothing about it.
+    assert!(!parse_pdf(&saved).unwrap().file.objects.is_empty());
+    assert!(saved.windows(8).any(|part| part == b"Part One"));
+}
+
+// Pictures in patterns and soft masks.
+
+const PHOTO: u32 = 15;
+
+fn pictures(target: RedactionTarget, removes: bool) -> (Vec<u8>, RedactionPlan) {
+    let fallback = removes.then_some(pdf_targets::UnsupportedImageFallback::Remove);
+    let plan = RedactionPlan {
+        unsupported_image_fallback: fallback,
+        ..plan(vec![target])
+    };
+    (fixture("pictures-in-paint.pdf"), plan)
+}
+
+#[test]
+fn a_picture_in_a_pattern_goes_with_its_paint() {
+    for (x, number) in [(40.0, 10), (140.0, 11)] {
+        let whole = rect(0, x - 1.0, 239.0, 62.0, 42.0);
+        let (original, plan) = pictures(whole, false);
+        let (report, saved) = apply(&original, plan);
+        assert_eq!(report.warnings, Vec::<String>::new());
+        assert!(!has_object(&parse_pdf(&saved).unwrap(), number), "{x}");
+        // In part it cannot be cut out of the cell.
+        let part = rect(0, x + 5.0, 245.0, 30.0, 20.0);
+        let (original, plan) = pictures(part.clone(), false);
+        let error = refusal(&original, plan);
+        assert!(
+            error.contains("set unsupportedImageFallback to \"remove\""),
+            "{error}"
+        );
+        let (original, plan) = pictures(part, true);
+        let (report, saved) = apply(&original, plan);
+        assert!(warns(
+            &report,
+            "with a picture in a tiling pattern went whole"
+        ));
+        assert!(!has_object(&parse_pdf(&saved).unwrap(), number), "{x}");
+    }
+}
+
+/// Two by two tiles: beside a box on one of them the others show the same.
+#[test]
+fn a_texture_stays_where_a_whole_tile_of_it_is_seen() {
+    let (original, plan) = pictures(rect(0, 245.0, 205.0, 40.0, 20.0), false);
+    let (report, saved) = apply(&original, plan);
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert!(has_object(&parse_pdf(&saved).unwrap(), 12));
+    // On all four none is whole.
+    let (original, plan) = pictures(rect(0, 290.0, 230.0, 20.0, 20.0), false);
+    refusal(&original, plan);
+}
+
+#[test]
+fn a_picture_in_a_soft_mask_goes_with_what_is_painted_through_it() {
+    for (x, number) in [(40.0, 13), (140.0, 14)] {
+        let whole = rect(0, x - 1.0, 139.0, 62.0, 42.0);
+        let (original, plan) = pictures(whole, false);
+        let (_, saved) = apply(&original, plan);
+        assert!(!has_object(&parse_pdf(&saved).unwrap(), number), "{x}");
+        let part = rect(0, x + 5.0, 145.0, 30.0, 20.0);
+        let (original, plan) = pictures(part.clone(), false);
+        let error = refusal(&original, plan);
+        assert!(error.contains("a picture in the soft mask"), "{error}");
+        let (original, plan) = pictures(part, true);
+        let (report, saved) = apply(&original, plan);
+        assert!(warns(&report, "is not shown any more"));
+        assert!(!has_object(&parse_pdf(&saved).unwrap(), number), "{x}");
+    }
+    // All of them, and the photo goes too.
+    let all = rect(0, 0.0, 100.0, 400.0, 200.0);
+    let (original, plan) = pictures(all, false);
+    let (_, saved) = apply(&original, plan);
+    assert!(!has_object(&parse_pdf(&saved).unwrap(), PHOTO));
 }
