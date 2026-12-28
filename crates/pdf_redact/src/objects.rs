@@ -303,6 +303,8 @@ impl<'a> DrawnObjects<'a> {
     }
 
     fn scope(&mut self, names: XObjectNames) -> Scope {
+        // The call fails when they are used up, whatever this answers.
+        let _ = spend(8 * names.len());
         let text = names_as_text(&names);
         let next = self.scopes.len();
         let number = *self.scopes.entry(text).or_insert(next);
@@ -369,7 +371,15 @@ impl<'a> DrawnObjects<'a> {
                 let scope = match own {
                     Some(own) => {
                         self.use_resources(own);
-                        self.scope(names_with(self.file, own, &caller.names))
+                        let entries = own.get("XObject");
+                        let entries = entries.and_then(|value| self.file.resolve_dict(value).ok());
+                        if entries.is_none_or(PdfDictionary::is_empty) {
+                            // The names of the caller, which can be as many
+                            // as the page draws Forms.
+                            caller.clone()
+                        } else {
+                            self.scope(names_with(self.file, own, &caller.names))
+                        }
                     }
                     // The caller's, which count already.
                     None => caller.clone(),

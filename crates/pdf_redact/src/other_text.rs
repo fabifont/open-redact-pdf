@@ -19,7 +19,7 @@ use crate::removed::{PageRemovals, RemovedContent};
 use marks::{ChangedStream, clean_stream, is_same_draw};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::Rect;
-use pdf_objects::limits::{Limit, charge, dictionary_cost, spend};
+use pdf_objects::limits::{Limit, charge, memory_of, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfStream, PdfValue,
     decode_stream, document::get_stream, flate_encode,
@@ -310,25 +310,34 @@ fn clean_forms(
         let (_, before) = parse(form.original_ref)?;
         let (mut dict, mut after) = parse(form.copy_ref)?;
         let own = dict.get("Resources").map(|value| file.resolve_dict(value));
-        let resources = own.transpose()?.unwrap_or(&page.resources);
-        // Two copies for each placement, and a look through those before it.
-        let copied = 2 * dictionary_cost(resources) + (copies.len() + forms.len()) / 8;
-        charge(Limit::Steps, copied)?;
-        let mut resources = resources.clone();
-        let draws = resources.clone();
+        let own = own.transpose()?;
+        let draws = own.unwrap_or(&page.resources);
+        // The lists are all that changes. A page can draw a Form ten thousand
+        // times, and then its own resources name as many copies of it.
+        let mut lists = PdfDictionary::new();
+        if let Some(properties) = draws.get("Properties") {
+            charge(Limit::Steps, memory_of(properties) / 32)?;
+            lists.insert("Properties".to_string(), properties.clone());
+        }
+        charge(Limit::Steps, (copies.len() + forms.len()) / 8)?;
         let (stream, edited) = clean_stream(
             file,
             &before,
             &mut after,
-            &mut resources,
-            &|old, new| is_same_draw(file, &draws, &copies, last_object_before, old, new),
+            &mut lists,
+            &|old, new| is_same_draw(file, draws, &copies, last_object_before, old, new),
             removed_text,
             &removals.needles,
             detached,
         );
+        let edited_resources = own.filter(|_| edited).map(|own| {
+            let mut resources = own.clone();
+            resources.append(&mut lists);
+            resources
+        });
         let private = detach(&mut dict, &["PieceInfo"], detached);
         if edited {
-            if dict.contains_key("Resources") {
+            if let Some(resources) = edited_resources {
                 let resources = PdfValue::Dictionary(resources);
                 detached.extend(dict.insert("Resources".to_string(), resources));
             }
