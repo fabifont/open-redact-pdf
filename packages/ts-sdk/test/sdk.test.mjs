@@ -510,7 +510,7 @@ describe("with the module loaded", () => {
         { glyphs: 1.5 },
         { glyphs: "5" },
         { glyphs: Number.NaN },
-        { glyphs: undefined },
+        { glyphs: null },
       ]) {
         const open = () => sdk.openPdfWithLimits(sheet(), limits);
         refusal(open, sdk.PdfInputError, "invalidInput");
@@ -518,7 +518,10 @@ describe("with the module loaded", () => {
       const open = (credential) => sdk.openPdfWithLimits(encrypted(), {}, credential);
       refusal(() => open({ certDer: new Uint8Array() }), sdk.PdfInputError, "invalidInput");
       refusal(() => open({ password: "wrong" }), sdk.PdfPasswordError, "invalidPassword");
-      assert.equal(sdk.getPageCount(sdk.openPdfWithLimits(sheet(), {})), 1);
+      // The type allows a limit that is undefined, which is one left out.
+      for (const limits of [{}, { glyphs: undefined }]) {
+        assert.equal(sdk.getPageCount(sdk.openPdfWithLimits(sheet(), limits)), 1);
+      }
     });
 
     test("a target at the place completes the plan, whatever the comment's rectangle", () => {

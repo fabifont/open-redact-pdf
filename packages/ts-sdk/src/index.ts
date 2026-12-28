@@ -159,8 +159,13 @@ export function openPdfWithLimits(
     | { password?: never; certDer: Uint8Array; privateKeyDer: Uint8Array } = {}
 ): PdfHandle {
   const { password, certDer, privateKeyDer } = credential;
+  // `{ glyphs: undefined }` is a limit left out.
+  const given =
+    limits && typeof limits === "object"
+      ? Object.fromEntries(Object.entries(limits).filter(([, value]) => value !== undefined))
+      : limits;
   return call((wasm) =>
-    wasm.openPdfWithLimits(input, limits, password, certDer, privateKeyDer)
+    wasm.openPdfWithLimits(input, given, password, certDer, privateKeyDer)
   );
 }
 
@@ -239,11 +244,11 @@ export function searchText(
   handle: PdfHandle,
   pageIndex: number,
   query: string,
-  options?: SearchOptions
+  options?: SearchOptions | null
 ): TextMatch[] {
   return callForPage(pageIndex, (wasm) => {
-    checkSearchOptions(options);
-    return wasm.searchText(handle, pageIndex, query, options);
+    checkSearchOptions(options ?? undefined);
+    return wasm.searchText(handle, pageIndex, query, options ?? undefined);
   }).map(normalizeTextMatch);
 }
 
@@ -297,11 +302,11 @@ export function searchRegex(
   handle: PdfHandle,
   pageIndex: number,
   pattern: string,
-  options?: SearchOptions
+  options?: SearchOptions | null
 ): TextMatch[] {
   return callForPage(pageIndex, (wasm) => {
-    checkSearchOptions(options);
-    return wasm.searchRegex(handle, pageIndex, pattern, options);
+    checkSearchOptions(options ?? undefined);
+    return wasm.searchRegex(handle, pageIndex, pattern, options ?? undefined);
   }).map(normalizeTextMatch);
 }
 

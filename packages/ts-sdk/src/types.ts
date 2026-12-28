@@ -192,7 +192,7 @@ export type PageSize = { width: number; height: number };
 export type TextItem = {
   text: string;
   bbox: { x: number; y: number; width: number; height: number };
-  quad?: [Point, Point, Point, Point];
+  quad?: [Point, Point, Point, Point] | undefined;
   /**
    * Byte offset of the item's first character in the visual-order page
    * text, measured in UTF-8 bytes and not in JavaScript string units.
@@ -327,7 +327,7 @@ export type SignatureField = {
    * the field carries no name, which is legal, and for a signature reached
    * only through the catalog's `/Perms`, which has no field at all.
    */
-  name?: string;
+  name?: string | undefined;
   /** True when this structure covers bytes a save would relocate. */
   signed: boolean;
   kind: SignatureKind;
@@ -335,17 +335,17 @@ export type SignatureField = {
    * The signature's `/SubFilter`, which names the format of the blob rather
    * than anything about its validity.
    */
-  subFilter?: string;
+  subFilter?: string | undefined;
   /**
    * A certification signature's `/DocMDP` permission level: 1, 2 or 3,
    * saying how much change the certifier permitted.
    */
-  docMdpPermissions?: number;
+  docMdpPermissions?: number | undefined;
   /**
    * The page the signature's first widget is on. Absent when it has no
    * widget or when no page lists it.
    */
-  pageIndex?: number;
+  pageIndex?: number | undefined;
   /**
    * The widget's rectangle in normalized page space, the same frame
    * {@link Glyph.bbox} and {@link TextMatch} quads use. Present only when
@@ -356,7 +356,7 @@ export type SignatureField = {
    * widget, or with no widget at all, protects exactly as much as one that
    * draws a stamp.
    */
-  bbox?: { x: number; y: number; width: number; height: number };
+  bbox?: { x: number; y: number; width: number; height: number } | undefined;
 };
 
 /** What a document carries in the way of digital signatures. */
@@ -380,7 +380,7 @@ export type DocumentSignatures = {
    * Raw `/AcroForm /SigFlags`. Evidence only: never the reason a document is
    * refused.
    */
-  sigFlags?: number;
+  sigFlags?: number | undefined;
   hasPermsDocMdp: boolean;
   hasPermsUr3: boolean;
   hasDss: boolean;
@@ -401,7 +401,7 @@ export type RemovedSignature = {
    * for a field carrying no name, which is legal, and for a signature
    * reached only through the catalog's `/Perms`.
    */
-  fieldName?: string;
+  fieldName?: string | undefined;
   /**
    * The same {@link SignatureKind} {@link getSignatures} reports, so a
    * caller can line up what the document carried against what the apply
@@ -410,7 +410,7 @@ export type RemovedSignature = {
    */
   kind: SignatureKind;
   /** The signature's `/SubFilter`, naming the format of the removed blob. */
-  subFilter?: string;
+  subFilter?: string | undefined;
   /**
    * Widget annotations unlinked with it. Zero for a document timestamp
    * and for any other signature that never had a widget. Disjoint from
@@ -585,7 +585,7 @@ export type Remedy =
 export type PdfErrorDetails =
   | { kind: "parse"; message: string }
   | { kind: "corrupt"; message: string }
-  | { kind: "unsupported"; message: string; feature: string; remedy?: Remedy }
+  | { kind: "unsupported"; message: string; feature: string; remedy?: Remedy | undefined }
   | { kind: "invalidPageIndex"; message: string; pageIndex: number }
   | { kind: "missingObject"; message: string }
   | { kind: "unsupportedOption"; message: string }
@@ -594,9 +594,9 @@ export type PdfErrorDetails =
       kind: "verificationFailed";
       message: string;
       check: VerificationCheck;
-      pageIndex?: number;
+      pageIndex?: number | undefined;
       reason: string;
-      area?: { x: number; y: number; width: number; height: number };
+      area?: { x: number; y: number; width: number; height: number } | undefined;
     }
   | { kind: "limitExceeded"; message: string; limit: string; allowed: number }
   | { kind: "invalidInput"; message: string };
