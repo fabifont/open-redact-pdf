@@ -11,6 +11,8 @@ type PageViewProps = {
   onToggleCollapsed: () => void;
   manualTargets: RectTarget[];
   searchTargets: QuadGroupTarget[];
+  /** Where a refused apply says more has to go. */
+  refusedPlace: RectTarget | null;
   onCreateRectTarget: (target: RectTarget) => void;
   onRenderError: (pageIndex: number, message: string | null) => void;
   renderError: string | null;
@@ -34,6 +36,7 @@ export function PageView({
   onToggleCollapsed,
   manualTargets,
   searchTargets,
+  refusedPlace,
   onCreateRectTarget,
   onRenderError,
   renderError,
@@ -155,18 +158,24 @@ export function PageView({
     manualTargets.length + searchTargets.reduce((sum, target) => sum + target.quads.length, 0);
 
   return (
-    <div className={`page-card${collapsed ? " page-card-collapsed" : ""}`}>
+    <div id={`page-${pageIndex}`} className={`page-card${collapsed ? " page-card-collapsed" : ""}`}>
       <div
         className="page-card-header"
         onClick={onToggleCollapsed}
         role="button"
         tabIndex={0}
+        aria-expanded={!collapsed}
         onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") onToggleCollapsed();
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onToggleCollapsed();
+          }
         }}
       >
         <span>
-          <span className="page-collapse-icon">{collapsed ? "\u25b6" : "\u25bc"}</span>
+          <span className="page-collapse-icon" aria-hidden="true">
+            {collapsed ? "\u25b6" : "\u25bc"}
+          </span>
           Page {pageIndex + 1}
           {targetCount > 0 ? <span className="page-target-badge">{targetCount}</span> : null}
         </span>
@@ -210,6 +219,15 @@ export function PageView({
                       .join(" ")}
                   />
                 ))}
+              {refusedPlace ? (
+                <rect
+                  className="target-refused"
+                  x={refusedPlace.x * viewport.scale}
+                  y={(size.height - refusedPlace.y - refusedPlace.height) * viewport.scale}
+                  width={refusedPlace.width * viewport.scale}
+                  height={refusedPlace.height * viewport.scale}
+                />
+              ) : null}
               {draftRect ? (
                 <rect
                   className="target-draft"

@@ -11,6 +11,7 @@ import {
   openPdfWithPassword,
   savePdf,
   searchText,
+  PdfPasswordError,
   type PdfHandle,
   type Point,
   type QuadGroupTarget,
@@ -24,6 +25,7 @@ import { GlobalWorkerOptions, getDocument, type PDFDocumentProxy } from "pdfjs-d
 import { Toolbar } from "./components/Toolbar";
 import { Sidebar } from "./components/Sidebar";
 import { PageView } from "./components/PageView";
+import { explain, type Refusal } from "./refusal";
 
 GlobalWorkerOptions.workerSrc = new URL(
   "pdfjs-dist/build/pdf.worker.min.mjs",
@@ -31,13 +33,6 @@ GlobalWorkerOptions.workerSrc = new URL(
 ).toString();
 
 export const ZOOM_LEVELS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
-
-function isPasswordError(message: string): boolean {
-  // The Rust `PdfError::InvalidPassword` surfaces as an error whose
-  // Display string starts with "invalid password". Match case-
-  // insensitively so future phrasing tweaks still route correctly.
-  return /invalid password/i.test(message);
-}
 
 type UiTextMatch = {
   text: string;
@@ -58,6 +53,10 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [downloadBytes, setDownloadBytes] = useState<Uint8Array | null>(null);
   const [applyReport, setApplyReport] = useState<ApplyReport | null>(null);
+  // The page of each target the report speaks of. The targets themselves are
+  // cleared when the redacted file is opened.
+  const [reportPages, setReportPages] = useState<number[]>([]);
+  const [refusal, setRefusal] = useState<Refusal | null>(null);
   const [redactionMode, setRedactionMode] = useState<RedactionMode>("redact");
   const [pageTexts, setPageTexts] = useState<Array<{ text: string; error: string | null }>>([]);
   const [renderErrors, setRenderErrors] = useState<Record<number, string>>({});
@@ -66,6 +65,8 @@ export function App() {
   const [collapsedPages, setCollapsedPages] = useState<Set<number>>(new Set());
   const [sanitizeHiddenOcgs, setSanitizeHiddenOcgs] = useState(false);
   const [removeUnsupportedImages, setRemoveUnsupportedImages] = useState(false);
+  const [stripNavigation, setStripNavigation] = useState(false);
+  const [minGlyphOverlap, setMinGlyphOverlap] = useState(0);
   const [allowInvalidatingSignatures, setAllowInvalidatingSignatures] = useState(false);
   const [signatures, setSignatures] = useState<DocumentSignatures | null>(null);
   // A signature scan can fail on its own (a malformed /ByteRange, say)
@@ -94,9 +95,8 @@ export function App() {
         if (!cancelled) setPreviewDocument(document);
       })
       .catch((caught) => {
-        const message = caught instanceof Error ? caught.message : String(caught);
         if (!cancelled) {
-          setError(message);
+          setError(explain(caught).text);
           setStatus("PDF.js preview failed.");
           setPreviewDocument(null);
         }
@@ -110,6 +110,7 @@ export function App() {
 
   async function loadPdfBytes(bytes: Uint8Array, password: string | null = null) {
     setError(null);
+    setRefusal(null);
     setStatus("Initializing WebAssembly...");
     await initWasm();
     if (handle) {
@@ -138,14 +139,14 @@ export function App() {
       setSignatureScanError(null);
     } catch (caught) {
       setSignatures(null);
-      setSignatureScanError(caught instanceof Error ? caught.message : String(caught));
+      setSignatureScanError(explain(caught).text);
     }
     const texts = Array.from({ length: pageCount }, (_, pageIndex) => {
       try {
         return { text: extractText(nextHandle, pageIndex).text, error: null };
       } catch (caught) {
-        const message = caught instanceof Error ? caught.message : String(caught);
-        return { text: "", error: message };
+        const { text, detail } = explain(caught);
+        return { text: "", error: detail ?? text };
       }
     });
     setPageTexts(texts);
@@ -166,8 +167,7 @@ export function App() {
     try {
       bytes = new Uint8Array(await file.arrayBuffer());
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : String(caught);
-      setError(message);
+      setError(explain(caught).text);
       setStatus("Failed to read file.");
       return;
     }
@@ -176,14 +176,13 @@ export function App() {
       setPendingEncryptedBytes(null);
       setPasswordInput("");
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : String(caught);
-      if (isPasswordError(message)) {
+      if (caught instanceof PdfPasswordError) {
         setPendingEncryptedBytes(bytes);
         setPasswordInput("");
         setStatus("Enter the password to open this encrypted PDF.");
         setError(null);
       } else {
-        setError(message);
+        setError(explain(caught).text);
         setStatus("Failed to load PDF.");
       }
     }
@@ -197,11 +196,10 @@ export function App() {
       setPendingEncryptedBytes(null);
       setPasswordInput("");
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : String(caught);
-      if (isPasswordError(message)) {
+      if (caught instanceof PdfPasswordError) {
         setError("Password did not authenticate. Try again.");
       } else {
-        setError(message);
+        setError(explain(caught).text);
         setStatus("Failed to load PDF.");
         setPendingEncryptedBytes(null);
         setPasswordInput("");
@@ -218,6 +216,7 @@ export function App() {
 
   function addManualTarget(target: RectTarget) {
     setManualTargets((current) => [...current, target]);
+    setRefusal(null);
   }
 
   function clearTargets() {
@@ -225,6 +224,7 @@ export function App() {
     setSearchTargets([]);
     setSearchMatches([]);
     setApplyReport(null);
+    setRefusal(null);
   }
 
   function togglePageCollapsed(pageIndex: number) {
@@ -252,8 +252,8 @@ export function App() {
             }
           }
         } catch (caught) {
-          const message = caught instanceof Error ? caught.message : String(caught);
-          failures.push(`Page ${pageIndex + 1}: ${message}`);
+          const { text, detail } = explain(caught);
+          failures.push(`Page ${pageIndex + 1}: ${detail ?? text}`);
         }
       }
       const targets = matches.map<QuadGroupTarget>((match) => ({
@@ -270,8 +270,7 @@ export function App() {
         setStatus(`Found ${matches.length} match${matches.length === 1 ? "" : "es"}.`);
       }
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : String(caught);
-      setError(message);
+      setError(explain(caught).text);
       setStatus("Search failed.");
     }
   }
@@ -285,6 +284,8 @@ export function App() {
       stripMetadata: true,
       stripAttachments: true,
       sanitizeHiddenOcgs,
+      stripNavigation,
+      minGlyphOverlap,
       // Omitted rather than sent as "error" when the box is unchecked, so
       // the plan carries the engine's own default instead of restating it.
       ...(removeUnsupportedImages ? { unsupportedImageFallback: "remove" as const } : {}),
@@ -293,6 +294,8 @@ export function App() {
       // this demo happens to pass.
       ...(allowInvalidatingSignatures ? { allowInvalidatingSignatures: true } : {}),
     };
+    setRefusal(null);
+    setError(null);
     try {
       const report = applyRedactions(handle, plan);
       const nextBytes = savePdf(handle);
@@ -301,13 +304,20 @@ export function App() {
       setStatus("Redactions applied. Reopening sanitized PDF...");
       await loadPdfBytes(stableBytes);
       setApplyReport(report);
+      setReportPages(plan.targets.map((target) => target.pageIndex));
       setDownloadBytes(stableBytes);
       setStatus("Sanitized PDF ready for download.");
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : String(caught);
-      setError(message);
-      setStatus("Redaction failed.");
+      const refused = explain(caught);
+      setRefusal(refused);
+      setStatus("Not redacted. The reason is beside the plan.");
+      if (refused.place) showPage(refused.place.pageIndex);
     }
+  }
+
+  function showPage(pageIndex: number) {
+    setCollapsedPages((current) => new Set([...current].filter((page) => page !== pageIndex)));
+    window.document.getElementById(`page-${pageIndex}`)?.scrollIntoView({ block: "center" });
   }
 
   function downloadSanitizedPdf() {
@@ -405,12 +415,18 @@ export function App() {
           onRemoveUnsupportedImagesChange={setRemoveUnsupportedImages}
           allowInvalidatingSignatures={allowInvalidatingSignatures}
           onAllowInvalidatingSignaturesChange={setAllowInvalidatingSignatures}
+          stripNavigation={stripNavigation}
+          onStripNavigationChange={setStripNavigation}
+          minGlyphOverlap={minGlyphOverlap}
+          onMinGlyphOverlapChange={setMinGlyphOverlap}
           onApply={applyPlan}
           onClear={clearTargets}
           onDownload={downloadSanitizedPdf}
           applyReport={applyReport}
+          reportPages={reportPages}
           downloadReady={downloadBytes !== null}
-          error={error}
+          refusal={refusal}
+          onAddTarget={addManualTarget}
           pageTexts={pageTexts}
         />
         <div className="page-stage">
@@ -428,6 +444,7 @@ export function App() {
                 onToggleCollapsed={() => togglePageCollapsed(pageIndex)}
                 manualTargets={manualTargets.filter((target) => target.pageIndex === pageIndex)}
                 searchTargets={searchTargets.filter((target) => target.pageIndex === pageIndex)}
+                refusedPlace={refusal?.place?.pageIndex === pageIndex ? refusal.place : null}
                 onCreateRectTarget={addManualTarget}
                 onRenderError={setRenderError}
                 renderError={renderErrors[pageIndex] ?? null}

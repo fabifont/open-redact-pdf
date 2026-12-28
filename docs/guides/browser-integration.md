@@ -18,9 +18,50 @@ title: Browser Integration
 4. Read page sizes and render the preview with a viewer
 5. Call `getSignatures(handle)` and tell the user what saving will cost them
 6. Convert pointer or search results into `RectTarget`, `QuadTarget`, or `QuadGroupTarget`
-7. Call `applyRedactions`
-8. Call `savePdf`
-9. Offer the returned bytes as a download
+7. Call `applyRedactions`, and turn a refusal into something the person can do
+8. Show what each box removed, and the warnings
+9. Call `savePdf`
+10. Offer the returned bytes as a download
+
+## Before the file leaves the browser
+
+`applyRedactions` returns, for every target, the text it removed. Show it next to the box. It is the one check the engine cannot make by itself: it reads positions from the font, and a font that lies about them makes a box remove other letters than the ones under it.
+
+```ts
+const report = applyRedactions(handle, plan)
+for (const { planIndex, removedText, glyphsRemoved } of report.targets) {
+  showBox(planIndex, removedText, glyphsRemoved)
+}
+report.warnings.forEach(showWarning)
+```
+
+`removedText` is the secret itself. Render it and forget it: no log, no analytics, no error report, no request. Add `ApplyReport` to whatever your error reporter scrubs.
+
+Read the saved bytes again with your viewer, and let the person look, before anything is uploaded.
+
+## When an apply is refused
+
+A refused apply has changed nothing, so the person can add a box or tick an option and try again with the same handle. The [error classes](../reference/ts-sdk.md#errors) say what to offer:
+
+| error | offer |
+|---|---|
+| `PdfUnsupportedError` with a `remedy` | the option of that name, with what it costs. Do not set it silently |
+| `PdfUnsupportedError` without one | nothing will help here: say so, and do not send the file as if it were redacted |
+| `PdfVerificationError` with an `area` | mark the place and offer to redact it as well: a comment or form field there says the removed text |
+| `PdfVerificationError` without one | other boxes may work; ask for a report of the file |
+| `PdfPasswordError` | ask for the password |
+
+Never fall back to the original file, and never draw a rectangle over it instead.
+
+The demo does all of this in about 100 lines, in [`refusal.ts`](https://github.com/fabifont/open-redact-pdf/blob/main/apps/demo-web/src/refusal.ts) and [`Sidebar.tsx`](https://github.com/fabifont/open-redact-pdf/blob/main/apps/demo-web/src/components/Sidebar.tsx).
+
+## Boxes drawn by hand
+
+A box has a margin, and on tight lines it touches the letters above and below, which then go as well. Offer `minGlyphOverlap: 0.2` for such boxes; the demo has it as a setting. See the [target model](../reference/target-model.md#loose-boxes-on-tight-rows) for what it spares.
+
+## In a worker
+
+An apply can take seconds, and every call is synchronous. In a worker, post `error.toJSON()` to the page: an `Error` loses its class and fields on the way.
 
 ## Signed documents
 

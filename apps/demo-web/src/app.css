@@ -19,13 +19,13 @@
 
   --text: #171717;
   --text-secondary: #525252;
-  --text-tertiary: #a3a3a3;
+  --text-tertiary: #6b6b6b;
 
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
 
   --danger: #dc2626;
-  --warning: #d97706;
+  --warning: #92400e;
 
   --radius-sm: 6px;
   --radius: 8px;
@@ -267,6 +267,13 @@ body {
   stroke-width: 1.5;
 }
 
+.target-refused {
+  fill: rgba(220, 38, 38, 0.15);
+  stroke: var(--danger);
+  stroke-width: 2;
+  stroke-dasharray: 6 3;
+}
+
 .target-draft {
   fill: rgba(37, 99, 235, 0.08);
   stroke: var(--accent);
@@ -377,6 +384,7 @@ body {
 
 /* ── Field ── */
 .field {
+  display: block;
   margin-bottom: 10px;
 }
 
@@ -415,6 +423,48 @@ body {
   color: var(--text-secondary);
 }
 
+.report-heading {
+  margin-top: 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.report-note {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.report-targets {
+  margin-top: 6px;
+  list-style: none;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.report-targets li {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.report-targets q {
+  display: block;
+  max-height: 120px;
+  overflow: hidden auto;
+  font-family: var(--font-mono);
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sidebar-error .btn,
+.sidebar-error details {
+  margin-top: 8px;
+}
+
+.sidebar-error summary {
+  cursor: pointer;
+}
+
 .sidebar-error {
   margin-top: 10px;
   padding: 8px 10px;
@@ -428,7 +478,7 @@ body {
 
 .report-warnings {
   margin-top: 8px;
-  padding: 8px 10px;
+  padding: 8px 10px 8px 24px;
   background: #fffbeb;
   border: 1px solid #fde68a;
   border-radius: var(--radius-sm);
