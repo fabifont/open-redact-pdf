@@ -54,8 +54,8 @@ struct PageWork {
 /// The same for a stream that pages draw.
 struct StreamWork {
     stream: ObjectRef,
-    /// Its hidden codes, once a page that draws it was read.
-    codes: Option<PdfResult<GlyphRemovalMap>>,
+    /// The first page that draws it.
+    page: Option<usize>,
     content: Option<NewContent>,
     mcids: MarkedContent,
 }
@@ -113,7 +113,7 @@ pub(crate) fn sanitize_hidden_optional_content(
     let mut streams: Vec<StreamWork> = changed
         .map(|(stream, _)| StreamWork {
             stream: *stream,
-            codes: None,
+            page: None,
             content: None,
             mcids: Default::default(),
         })
@@ -125,22 +125,14 @@ pub(crate) fn sanitize_hidden_optional_content(
         }
         // The page need not have a target, so text that cannot be read is no
         // reason to refuse the apply unless its width is needed.
-        let glyphs = analyze_page_text(file, index, page).map(|text| text.glyphs);
-        if let Ok(glyphs) = &glyphs {
-            texts.note_text(
-                glyphs
-                    .iter()
-                    .filter(|glyph| survey.hides_glyph(plan, glyph)),
-            );
+        if let Ok(text) = analyze_page_text(file, index, page) {
+            let glyphs = text.glyphs.iter();
+            texts.note_text(glyphs.filter(|glyph| survey.hides_glyph(plan, glyph)));
         }
-        let page_codes = codes_of(&glyphs, plan, None);
-        for work in streams.iter_mut().filter(|work| work.codes.is_none()) {
-            if forms.contains(&work.stream) {
-                let plan = &survey.streams[&work.stream];
-                work.codes = Some(codes_of(&glyphs, plan, Some(work.stream)));
-            }
+        for form in streams.iter_mut().filter(|work| work.page.is_none()) {
+            form.page = forms.contains(&form.stream).then_some(index);
         }
-        work.push((index, page_codes, forms));
+        work.push((index, forms));
     }
 
     for work in &mut streams {
@@ -151,15 +143,21 @@ pub(crate) fn sanitize_hidden_optional_content(
         let resources = plan.resources.unwrap_or(&nothing);
         let dropped = hidden_flags(plan);
         work.mcids = texts.clean_marks(file, &mut operations, &dropped, resources);
-        // One that no page draws by a `Do` is read by itself.
-        let codes = work.codes.take().unwrap_or_else(|| {
-            let glyphs = glyphs_of_stream(file, work.stream, resources.clone());
-            codes_of(&glyphs, plan, None)
-        });
-        work.content = Some(reduce(operations, &plan.fates, &codes)?.into());
+        let read = || match work.page {
+            Some(index) => {
+                let text = analyze_page_text(file, index, &pages[index])?;
+                Ok(codes_of(&text.glyphs, plan, Some(work.stream)))
+            }
+            // One that no page draws by a `Do` is read by itself.
+            None => {
+                let glyphs = glyphs_of_stream(file, work.stream, resources.clone())?;
+                Ok(codes_of(&glyphs, plan, None))
+            }
+        };
+        work.content = Some(reduce(operations, &plan.fates, &read)?.into());
     }
     let mut pages_to_write = Vec::new();
-    for (index, codes, forms) in work {
+    for (index, forms) in work {
         let (page, plan) = (&pages[index], &plans[index]);
         let mut operations = parse_page_contents(file, page)?.operations;
         let dropped = hidden_flags(plan);
@@ -167,7 +165,11 @@ pub(crate) fn sanitize_hidden_optional_content(
         let content = if plan.fates.is_empty() {
             None
         } else {
-            Some(reduce(operations, &plan.fates, &codes)?.into())
+            let read = || {
+                let text = analyze_page_text(file, index, page)?;
+                Ok(codes_of(&text.glyphs, plan, None))
+            };
+            Some(reduce(operations, &plan.fates, &read)?.into())
         };
         let forms = streams.iter().filter(|work| forms.contains(&work.stream));
         let forms = forms.map(|work| StrippedForm {
@@ -252,12 +254,7 @@ fn hidden_flags(plan: &Plan<'_>) -> Vec<bool> {
 }
 
 /// The hidden codes of one stream, at the first place that draws it.
-fn codes_of(
-    glyphs: &PdfResult<Vec<Glyph>>,
-    plan: &Plan<'_>,
-    form: Option<ObjectRef>,
-) -> PdfResult<GlyphRemovalMap> {
-    let glyphs = glyphs.as_ref().map_err(Clone::clone)?;
+fn codes_of(glyphs: &[Glyph], plan: &Plan<'_>, form: Option<ObjectRef>) -> GlyphRemovalMap {
     let mut drawn = glyphs.iter().filter(|glyph| glyph.source_form == form);
     let mut codes = GlyphRemovalMap::new();
     let mut place = None;
@@ -270,7 +267,7 @@ fn codes_of(
             codes.push(GlyphByteRef::of(glyph));
         }
     }
-    Ok(codes)
+    codes
 }
 
 /// The glyphs of a Type3 font are content streams with resources as well.

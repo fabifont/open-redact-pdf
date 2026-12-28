@@ -33,13 +33,14 @@ enum Action {
     Leading,
 }
 
-/// `codes` are those of the hidden text, or why they cannot be read, which
-/// matters only when visible text goes on after one of them.
+/// `read_codes` finds those of the hidden text. It is asked, once, only when
+/// visible text goes on after some of it.
 pub(super) fn reduce(
     operations: Vec<Operation>,
     fates: &[Fate],
-    codes: &PdfResult<GlyphRemovalMap>,
+    read_codes: &dyn Fn() -> PdfResult<GlyphRemovalMap>,
 ) -> PdfResult<Reduced> {
+    let mut codes = None;
     let mut actions = vec![Action::Keep; operations.len()];
     for (index, fate) in fates.iter().enumerate() {
         if *fate == Fate::Unbound || *fate == Fate::Hidden && !is_state(&operations[index]) {
@@ -76,7 +77,11 @@ pub(super) fn reduce(
                 reduced.operations.extend(spacings);
             }
             Action::Text { moves_on } => {
-                let operations = text_moves(&operation, index, moves_on, codes)?;
+                if moves_on && codes.is_none() {
+                    codes = Some(read_codes()?);
+                }
+                let shown = codes.as_ref().filter(|_| moves_on);
+                let operations = text_moves(&operation, index, shown)?;
                 reduced.operations.extend(operations);
             }
         }
@@ -294,19 +299,16 @@ fn find_moves(operations: &[Operation], actions: &mut [Action]) {
     }
 }
 
-/// What the hidden `operation` does besides showing its text.
+/// What the hidden `operation` does besides showing its text. It moves the
+/// pen by its `codes`, when they are given.
 fn text_moves(
     operation: &Operation,
     index: usize,
-    moves_on: bool,
-    codes: &PdfResult<GlyphRemovalMap>,
+    codes: Option<&GlyphRemovalMap>,
 ) -> PdfResult<Vec<Operation>> {
-    let shown = moves_on.then(|| operation.operands.last()).flatten();
-    let mut refs = &[][..];
-    if moves_on {
-        let codes = codes.as_ref().map_err(Clone::clone)?;
-        refs = codes.get(&index).map_or(refs, Vec::as_slice);
-    }
+    let shown = codes.and_then(|_| operation.operands.last());
+    let refs = codes.and_then(|codes| codes.get(&index));
+    let refs = refs.map_or(&[][..], Vec::as_slice);
     let mut moves = replacement_operations(operation, shown, &crate::text_ops::by_element(refs));
     // The array comes last.
     let Some(PdfValue::Array(items)) = moves.last().and_then(|last| last.operands.first()) else {
@@ -359,7 +361,7 @@ mod tests {
         let Reduced {
             operations,
             origins,
-        } = reduce(operations, &fates, &Ok(codes)).map_err(|error| error.to_string())?;
+        } = reduce(operations, &fates, &|| Ok(codes.clone())).map_err(|error| error.to_string())?;
         assert_eq!(origins.len(), operations.len());
         let write = |operation: &Operation| {
             let bytes = crate::content::serialize_operations(std::slice::from_ref(operation));
