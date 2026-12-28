@@ -25,6 +25,13 @@ if (rootPackage.version !== version || sdkPackage.version !== version || cargoVe
   process.exit(1);
 }
 
+// Whoever upgrades reads there what breaks, and the tag cannot be moved later.
+const changelog = readFileSync(resolve(repoRoot, "CHANGELOG.md"), "utf8");
+if (!changelog.split("\n").some((line) => line.startsWith(`## [${version}]`))) {
+  console.error(`CHANGELOG.md has no section for ${version}: git-cliff --tag v${version} -o CHANGELOG.md`);
+  process.exit(1);
+}
+
 // Every crates/*/Cargo.toml inter-crate dep pin must match the workspace
 // version. Otherwise `cargo publish` resolves path-dep siblings from
 // crates.io at a stale version, which either fails to compile (if the new

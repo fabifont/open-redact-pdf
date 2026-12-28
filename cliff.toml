@@ -1,9 +1,9 @@
 # git-cliff configuration for open-redact-pdf.
 #
-# Regenerate CHANGELOG.md before a release with:
-#   git-cliff -o CHANGELOG.md
-# Or for the unreleased range only (e.g. when staging a new tag):
-#   git-cliff --unreleased --tag v0.7.0 --prepend CHANGELOG.md
+# Write CHANGELOG.md for a release that is not tagged yet with:
+#   git-cliff --tag v0.12.0 -o CHANGELOG.md
+# It writes the whole file. What people have to read about a release goes into
+# the template below, under its version, or it would be lost the next time.
 
 [changelog]
 # Keep a Changelog 1.1.0 conventions.
@@ -23,10 +23,33 @@ body = """
 {% else %}\
 ## [Unreleased]
 {% endif %}\
+{% if version and version == "v0.12.0" %}
+**Redact again what matters.** Versions up to 0.11.0 could leave text under a painted box in the file, readable for anyone who copies or extracts it: in Forms and images drawn at several places, on turned and cropped pages, in fonts without widths, beside spaced or slanted text, in descriptions, comments, form fields and hidden layers. They could also remove what nobody asked for. A file that an older version wrote is not repaired by an upgrade: redact it again from the original.
+
+0.12 fixes the causes that are known, checks every result before it returns it, and refuses where it cannot be right. [Migrating to 0.12](docs/guides/migrating-to-0.12.md) has every change with what to do about it.
+
+What breaks:
+
+- **Errors.** The SDK throws subclasses of `PdfError` instead of strings. In Rust `PdfError` has the new variants `VerificationFailed` and `LimitExceeded`.
+- **Coordinates** on pages with `/Rotate` 90 or 270, an inherited or oversized `/CropBox`, or `/UserUnit` are those a viewer shows. Make stored plans for them again.
+- **Boxes with a margin** take more letters of the rows beside them, because a glyph is tested as high as its ink. `minGlyphOverlap: 0.2` spares them.
+- **Text and search.** Extracted text and the offsets into it change, and a search finds more.
+- **Names** in a plan, a target or options that do not exist are refused.
+- **The report** has the removed text in `targets`. Do not log it.
+- **Removed along**: the form field and value behind a widget, descriptions of what goes, the thumbnail and private data of a changed page.
+- **Rust types**: new fields in `Glyph`, `ApplyReport`, `RedactionPlan`, `NormalizedRedactionPlan` and `PageBox`; `PdfFile::objects`, `PdfStream::data` and `PageInfo::resources` are shared types; `save_document` returns a `Result`; `ContentStream::decoded` and `ParsedPageContent::bytes` are gone.
+
+What is refused now, always with a reason: a comment or form field that still says removed text; fonts whose widths the file does not give, vertical writing and unmapped codes; text or pictures in a tiling pattern or soft mask under a target; layers hidden in ways 0.11 did not notice; numbers PDF does not have; and documents beyond the new limits on memory and work.
+
+A `fix` below can also be about something that no released version had.
+{% endif %}\
 {% for group, commits in commits | group_by(attribute="group") %}
 ### {{ group | striptags | trim | upper_first }}
 {% for commit in commits %}
-- {% if commit.scope %}**{{ commit.scope }}**: {% endif %}{{ commit.message | upper_first | trim }}\
+- {% if commit.breaking %}**Breaking.** {% endif %}{% if commit.scope %}**{{ commit.scope }}**: {% endif %}{{ commit.message | upper_first | trim }}\
+{% if commit.breaking and commit.breaking_description and commit.breaking_description != commit.message %}\
+: {{ commit.breaking_description | trim | split(pat="\n") | join(sep=" ") }}\
+{% endif %}\
 {% endfor %}
 {% endfor %}\n
 """

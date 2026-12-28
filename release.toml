@@ -1,16 +1,16 @@
 # cargo-release configuration.
 #
-# With this file in place, `cargo release <level>` (e.g. `cargo release minor`)
-# performs the whole Rust-side bump locally: updates the workspace
-# `[workspace.package].version`, rewrites every `path = "../foo", version = "X.Y.Z"`
-# inter-crate pin inside `crates/*/Cargo.toml` (via `dependent-version = "upgrade"`),
-# keeps the two JavaScript `package.json` files in lock-step (via
-# `pre-release-replacements`), commits the result, creates the `vX.Y.Z` tag,
-# and pushes it. The existing `.github/workflows/release.yml` then takes over:
-# `scripts/check-release-version.mjs` re-verifies the pin invariants (defence
-# in depth against a pre-release-replacements bug) and `scripts/publish-crates.sh`
-# publishes the Rust crates in topological order with retries for the crates.io
-# propagation delay. `pdf_wasm` stays out of this flow (its `publish = false` in
+# `cargo release version <level> --execute` updates `[workspace.package].version`
+# and rewrites every `path = "../foo", version = "X.Y.Z"` pin inside
+# `crates/*/Cargo.toml` (via `dependent-version = "upgrade"`), and
+# `cargo release replace --execute` keeps the two JavaScript `package.json`
+# files in lock-step (via `pre-release-replacements`). The changelog, the check
+# of the bundle size and a green CI come between that and the tag, so nothing
+# here commits, tags or pushes: docs/guides/releasing.md has the order. The tag
+# starts `.github/workflows/release.yml`, where `scripts/check-release-version.mjs`
+# verifies the versions once more and `scripts/publish-crates.sh` publishes the
+# Rust crates in topological order with retries for the crates.io propagation
+# delay. `pdf_wasm` stays out of this flow (its `publish = false` in
 # `crates/pdf_wasm/Cargo.toml` already opts it out of crates.io).
 
 # All workspace crates publish together under a single version.
@@ -29,17 +29,9 @@ pre-release-replacements = [
   { file = "packages/ts-sdk/package.json", search = "\"version\": \"[0-9A-Za-z.+-]+\"", replace = "\"version\": \"{{version}}\"", exactly = 1 },
 ]
 
-# Tag the workspace version once, not once per crate. Only the first
-# crate processed creates the tag; every sibling after that sees the
-# same tag-name (because `shared-version = true`) and skips re-creating
-# it.
-tag = true
-tag-name = "v{{version}}"
-tag-message = "Release v{{version}}"
-
-# Push the commit and tag after a successful bump; this is what the
-# release workflow is listening for.
-push = true
+# A tag that is pushed publishes, so tagging and pushing are steps of their own.
+tag = false
+push = false
 
 # The actual publish happens through `.github/workflows/release.yml`, which
 # runs `scripts/publish-crates.sh` in a controlled environment (network

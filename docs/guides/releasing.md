@@ -6,52 +6,57 @@ title: Releasing a new version
 
 The repository ships the Rust workspace to crates.io and the TypeScript SDK to npm from a single Git tag. All artifacts must carry the same semver string — the CI job `release.yml` refuses to publish otherwise.
 
-## One-shot release with cargo-release
+## Steps
 
-Install [`cargo-release`](https://github.com/crate-ci/cargo-release) once:
+Pushing the tag publishes, and a public tag cannot be taken back, so everything that can fail comes before it. `main` has to be green in CI first, `just check-wasm-size` included.
 
-```bash
-cargo install cargo-release --locked
-```
+1. **Bump the version.** With [`cargo-release`](https://github.com/crate-ci/cargo-release) (`cargo install cargo-release --locked`), and without letting it commit, tag or push:
 
-Then cut a release with a single command:
+   ```bash
+   # pick one of: patch | minor | major | <exact version>
+   cargo release version minor --execute
+   cargo release replace --execute
+   ```
 
-```bash
-# pick one of: patch | minor | major | <exact version>
-cargo release minor
-```
+   The first writes `[workspace.package].version` and the `version` of every pin between the crates; the second the two `package.json` files (`release.toml`). By hand it is the same four places: the root `Cargo.toml`, every `path = "../foo", version = "X.Y.Z"` under `crates/*`, `package.json` and `packages/ts-sdk/package.json`.
+2. `cargo build --workspace`, so that `Cargo.lock` follows, and `node scripts/third-party-notices.mjs`.
+3. **Write the changelog.** What people have to read goes into `cliff.toml`, under its version: what breaks, what is refused now, whether files have to be redacted again. Then:
 
-That command, driven by `release.toml` at the workspace root, does the following in order:
+   ```bash
+   git-cliff --tag vX.Y.Z -o CHANGELOG.md
+   ```
 
-1. Bumps `[workspace.package].version` in the root `Cargo.toml`.
-2. Rewrites every `path = "../foo", version = "X.Y.Z"` inter-crate pin inside `crates/*/Cargo.toml` to the new version (`dependent-version = "upgrade"`).
-3. Rewrites the `"version"` field in the root `package.json` and `packages/ts-sdk/package.json`.
-4. Commits the result as `chore(release): vX.Y.Z`.
-5. Creates and pushes the `vX.Y.Z` tag.
+   It writes the whole file and leaves the older sections as they are. Read the new one: a `fix` can be about something that was never released.
+4. **Check.**
 
-Pushing the tag triggers `.github/workflows/release.yml`, which runs `scripts/check-release-version.mjs` to verify all four places agree (defence in depth against a `pre-release-replacements` bug) and then publishes both targets in parallel:
+   ```bash
+   node scripts/check-release-version.mjs vX.Y.Z
+   node scripts/third-party-notices.mjs --check
+   just check-wasm-size
+   ```
 
-- **npm** — `packages/ts-sdk` is built and pushed as `@fabifont/open-redact-pdf`.
-- **crates.io** — `scripts/publish-crates.sh` publishes the eight Rust crates in topological order with retry-on-propagation-delay.
+   The first compares the version in all places and asks for the section in `CHANGELOG.md`; CI runs it again before it publishes.
+5. **Commit** all of it as `chore(release): vX.Y.Z`, push `main`, and wait until CI is green.
+6. **Tag** that commit and push this one tag. `git push --tags` would push every tag that is only on this machine.
 
-`pdf_wasm` is excluded from crates.io (`publish = false` in its `Cargo.toml`) because it is the wasm-bindgen wrapper bundled into the npm package.
+   ```bash
+   git tag -a vX.Y.Z -m "Release vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
 
-## Manual fallback
+7. Put the introduction of the section into the GitHub release. When files made with older versions can still have the text that was to go, consider a security advisory.
 
-If you cannot run `cargo-release` locally, the release is still reproducible by hand:
+The tag starts `.github/workflows/release.yml`, which tests again and then publishes both targets in parallel:
 
-1. Edit `[workspace.package].version` in the root `Cargo.toml`.
-2. For every crate under `crates/*`, edit every `path = ..., version = "X.Y.Z"` pin to the new version.
-3. Edit the `"version"` field in `package.json` and `packages/ts-sdk/package.json`.
-4. `cargo build --workspace` once to refresh `Cargo.lock`.
-5. Commit, tag `vX.Y.Z`, push the tag.
+- **npm**: `packages/ts-sdk` is built and pushed as `@fabifont/open-redact-pdf`, with the licence texts that `scripts/copy-licences.mjs` puts into it.
+- **crates.io**: `scripts/publish-crates.sh` publishes the eight Rust crates in topological order, and tries again when crates.io is slow to know a crate.
 
-Run `node scripts/check-release-version.mjs v$NEW_VERSION` before pushing to catch any mismatches locally; CI will run the same check and block the publish if it fails.
+`pdf_wasm` is not on crates.io (`publish = false` in its `Cargo.toml`): it is the wasm-bindgen wrapper inside the npm package.
 
 ## Related files
 
 - `release.toml` — cargo-release configuration
-- `scripts/check-release-version.mjs` — cross-manifest version invariant check (run in CI)
+- `scripts/check-release-version.mjs` — compares the version in all manifests and asks for the section in the changelog (run in CI)
 - `scripts/publish-crates.sh` — ordered crates.io publish with propagation retries
 - `.github/workflows/release.yml` — CI glue triggered by the `v*` tag
 
