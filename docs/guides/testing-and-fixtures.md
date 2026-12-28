@@ -100,6 +100,23 @@ The job installs `poppler-utils`, `ghostscript`, `qpdf` and `pytest`, builds `or
 
 The harness drives the `orp-devtool` JSON CLI one page at a time and compares the extracted text against an oracle using order-insensitive metrics. Sequence diffs are never used, because oracles reorder lines on dense pages.
 
+### The devtool
+
+`orp-devtool` is a developer tool and is not published. It prints one JSON object per call:
+
+```bash
+orp-devtool info FILE
+orp-devtool extract [--page N|all] FILE
+orp-devtool search --page N --query TEXT FILE
+orp-devtool apply --plan PLAN.json --out OUT.pdf [options] FILE
+```
+
+`--password` and `--pretty` work with all of them. `apply` takes every plan option as a flag as well, which wins over the plan file: `--mode`, `--fill-color 255,0,0`, `--overlay-text`, `--min-glyph-overlap 0.2`, `--unsupported-image-fallback remove`, `--keep-annotations`, `--strip-metadata`, `--strip-attachments`, `--strip-navigation`, `--sanitize-hidden-ocgs` and `--allow-invalidating-signatures`.
+
+What `apply` prints is the [report](../reference/rust-api.md#applyreport). **Its `targets` have the removed text in them.** Treat the output of `apply`, like that of `extract` and `search`, as you treat the document: do not log it, do not attach it to an issue, and delete it when done. The harness keeps counts only.
+
+After a failure the exit code is not 0 and the object is `{"error": {"kind", "message"}}`, with `kind` one of `usage`, `io`, `plan_json` and `engine`. For `engine` there is a `details` as well, the same object the browser package throws ([`PdfErrorDetails`](../reference/ts-sdk.md#errors)).
+
 ### Oracles
 
 - **poppler** (`pdftotext`) is the primary oracle. Install `poppler-utils`. Tests marked `poppler` skip when the binary is missing.
