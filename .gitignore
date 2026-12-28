@@ -31,3 +31,8 @@ tests/differential/local-corpus/
 tests/differential/local-pins.json
 .pytest_cache/
 __pycache__/
+
+# Copied from the root when the package is packed (scripts/copy-licences.mjs).
+packages/ts-sdk/LICENSE-MIT
+packages/ts-sdk/LICENSE-APACHE
+packages/ts-sdk/THIRD-PARTY-NOTICES.md
