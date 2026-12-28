@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::other_text::{fold, text_string};
 use pdf_graphics::Point;
-use pdf_objects::limits::spend;
+use pdf_objects::limits::{Limit, charge, for_step, spend};
 use pdf_objects::{PdfDictionary, PdfFile, PdfObject, PdfString, PdfValue, decode_stream};
 use pdf_text::Glyph;
 
@@ -183,7 +183,7 @@ impl Needles {
     }
 
     pub(crate) fn are_in_string(&self, string: &PdfString) -> bool {
-        self.are_in_text(&text_string(string))
+        paid(string.0.len(), || self.are_in_text(&text_string(string)))
     }
 
     /// Whether what `glyphs` show, in that order, says removed text.
@@ -252,8 +252,10 @@ impl Needles {
             _ => None,
         };
         text.is_some_and(|text| {
-            let text = text_string(&text);
-            self.are_in_text(&text) || self.are_in_text(&without_tags(&text))
+            paid(2 * text.0.len(), || {
+                let text = text_string(&text);
+                self.are_in_text(&text) || self.are_in_text(&without_tags(&text))
+            })
         })
     }
 
@@ -307,6 +309,21 @@ impl Needles {
                 _ => false,
             })
     }
+}
+
+/// Runs `work`, which looks at a string of `length` bytes, when the budget
+/// allows it. The string is read as text and once more in lower case, and any
+/// byte can take three. The call fails when that is too much, whatever this
+/// says.
+fn paid(length: usize, work: impl FnOnce() -> bool) -> bool {
+    /// An ordinary string is not worth the question.
+    const LONG: usize = 1 << 12;
+    if length < LONG {
+        return work();
+    }
+    for_step(|| {
+        spend(length / 4) && charge(Limit::Memory, length.saturating_mul(6)).is_ok() && work()
+    })
 }
 
 /// XHTML without its tags. The end of a block separates words.

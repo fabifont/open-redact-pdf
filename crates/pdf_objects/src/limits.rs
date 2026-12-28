@@ -211,6 +211,8 @@ struct Meter {
     exceeded: Option<Limit>,
     /// Memory taken for what stays when the walk that made it ends.
     kept: u64,
+    /// The steps that saving the document may take, see [`charge_save`].
+    save_steps: u64,
     /// Whether the counts of a page belong to a walk that [`page_scope`] began.
     in_page: bool,
 }
@@ -248,6 +250,7 @@ impl Session {
             most: [0; COUNT],
             exceeded: None,
             kept: 0,
+            save_steps: limits.steps.saturating_add(limits.page_steps),
             in_page: false,
         };
         Self(METER.with(|current| current.borrow_mut().replace(meter)))
@@ -422,6 +425,22 @@ pub fn allow_pages(count: usize) {
             *steps = steps.saturating_add(more);
         }
     });
+}
+
+/// Pays for the steps of saving a document. The call that saves it has those of
+/// one page of an apply, however many this one has, so that an apply does not
+/// end with a document that cannot be saved.
+pub(crate) fn charge_save(steps: usize) -> PdfResult<()> {
+    with_meter(|meter| {
+        if let Some(meter) = meter {
+            let limit = &mut meter.limits[Limit::Steps as usize];
+            *limit = (*limit).max(meter.save_steps);
+            if steps as u64 > meter.save_steps && meter.exceeded.is_none() {
+                meter.exceeded = Some(Limit::Steps);
+            }
+        }
+    });
+    charge(Limit::Steps, steps)
 }
 
 /// Pays for steps where no error can be returned. The call fails all the same

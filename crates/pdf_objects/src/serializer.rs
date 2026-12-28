@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use crate::error::PdfResult;
-use crate::limits::{Limit, charge, grow};
+use crate::limits::{Limit, charge, charge_save, grow};
 use crate::parser::MAX_OBJECT_NUMBER;
 use crate::stream::{FlateEncoder, flate_encode};
 use crate::token::is_delimiter;
@@ -71,11 +71,12 @@ pub fn charge_for_saving(file: &PdfFile) -> PdfResult<()> {
     let of_dictionary =
         |dictionary: &PdfDictionary| dictionary.iter().map(written_entry).fold([0; 2], add);
     let mut direct = of_dictionary(&file.trailer)[0];
+    let mut packed = 0usize;
     for (object_ref, object) in file.objects.iter() {
         match object {
             PdfObject::Value(value) if packs && object_ref.generation == 0 => {
                 let [written, held] = written_length(value);
-                charge(Limit::Steps, written / PACKED_BYTES_PER_STEP)?;
+                packed = packed.saturating_add(written);
                 // The digits that stand for a byte are compressed to little
                 // more than that byte.
                 direct = direct.saturating_add(written.min(held.saturating_mul(2)));
@@ -86,7 +87,7 @@ pub fn charge_for_saving(file: &PdfFile) -> PdfResult<()> {
             }
         }
     }
-    charge(Limit::Steps, direct / 32)?;
+    charge_save(packed / PACKED_BYTES_PER_STEP + direct / 32)?;
     charge(Limit::Memory, direct)
 }
 

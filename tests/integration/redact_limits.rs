@@ -1324,3 +1324,35 @@ fn many_signatures_cost_what_they_are() {
     let (few, many) = (steps(250), steps(1_000));
     assert!(many < 8 * few, "{few} and {many} steps");
 }
+
+/// An apply has steps of its own, and a document that it returned could then
+/// have been more than the steps of the call that saves it.
+#[test]
+fn what_an_apply_returns_can_be_saved() {
+    let object = |megabytes: usize| {
+        let mut object = b"<< /Old (".to_vec();
+        object.resize(object.len() + megabytes * MB, 0);
+        object.extend_from_slice(b") >>");
+        object
+    };
+    let limits = ResourceLimits {
+        steps: 1_000_000,
+        page_steps: 1_000_000,
+        ..ResourceLimits::default()
+    };
+    for (megabytes, is_accepted) in [(2, true), (5, false)] {
+        let data = [b"6 0 ".to_vec(), object(megabytes)].concat();
+        let more = vec![
+            b"null".to_vec(),
+            packed("/Type /ObjStm /N 1 /First 4", &data),
+        ];
+        let original = page_with(HELVETICA, "/Other << /P 6 0 R >>", LINE.as_bytes(), more);
+        let original = with_xref_stream(&original, 6, 7);
+        let credential = PdfCredential::Password(b"");
+        let mut document =
+            PdfDocument::open_with_limits(&original, credential, limits).expect("opens");
+        let applied = document.apply_redactions(secret());
+        assert_eq!(applied.is_ok(), is_accepted, "{megabytes} MB: {applied:?}");
+        assert_eq!(document.save().is_ok(), is_accepted, "{megabytes} MB");
+    }
+}
