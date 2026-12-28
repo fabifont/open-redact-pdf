@@ -12,6 +12,8 @@ The browser-facing API lives in `@fabifont/open-redact-pdf`.
 
 Loads the generated wasm module. Call this once before opening PDFs.
 
+The package is an ES module that imports its `.wasm` file, which bundlers and Node 22 or newer understand. In Node a warning says that such imports are experimental.
+
 ## Document handle
 
 ### `openPdf(input: Uint8Array): PdfHandle`
@@ -20,7 +22,7 @@ Parses an unencrypted PDF, or an encrypted PDF whose user password is empty, and
 
 ### `openPdfWithPassword(input: Uint8Array, password: string): PdfHandle`
 
-Opens an encrypted PDF using the supplied password. The password is tried first as the user password, then as the owner password; if neither authenticates, the call throws. The password is interpreted as UTF-8 bytes. For unencrypted documents the password is ignored.
+Opens an encrypted PDF using the supplied password. The password is tried first as the user password, then as the owner password; if neither authenticates, the call throws a [`PdfPasswordError`](#errors), as `openPdf` does for a document that needs one. The password is interpreted as UTF-8 bytes. For unencrypted documents the password is ignored.
 
 ### `freePdf(handle: PdfHandle): void`
 
@@ -84,15 +86,59 @@ Zero-width matches are dropped, so `a*` returns nothing rather than one empty ma
 
 ### `applyRedactions(handle: PdfHandle, plan: RedactionPlan): ApplyReport`
 
-Applies redactions to the document of the opened handle. When it throws, the document is what it was before the call. While it runs, the document is in memory twice. The per-page text cache is cleared before the call returns so later `extractText` / `searchText` calls reflect the rewritten content streams.
+Applies redactions to the document of the opened handle. It succeeds as a whole or changes nothing: when it throws, the document is what it was before the call, and the handle can be used on. While it runs, the document is in memory twice. The per-page text cache is cleared before the call returns so later `extractText` / `searchText` calls reflect the rewritten content streams.
 
-A document carrying a signature that still protects bytes throws. So does an apply whose result does not pass the engine's own check; the message begins with `verification failed`, names the check and the page, and never quotes the document. If it ends with a place, `(from 200, 20 to 220, 40)`, the comment or form field there says removed text, and a target over it completes the plan. Set `allowInvalidatingSignatures: true` on the plan to redact it anyway, destroying the signatures; what was destroyed comes back in `signaturesRemoved`. `getSignatures` answers which of the two a document needs.
+A document carrying a signature that still protects bytes throws a [`PdfUnsupportedError`](#errors). Set `allowInvalidatingSignatures: true` on the plan to redact it anyway, destroying the signatures; what was destroyed comes back in `signaturesRemoved`. `getSignatures` answers which of the two a document needs.
+
+An apply whose result does not pass the engine's own check throws a [`PdfVerificationError`](#errors).
 
 ### `savePdf(handle: PdfHandle): Uint8Array`
 
 Serializes the sanitized PDF as a new byte array.
 
 Saving invalidates every digital signature the document carries, even when nothing was redacted: the writer is a full save, so every byte a `/ByteRange` covers moves, a hex `/Contents` token is re-emitted at a different length, and any incremental-update chain is flattened. It is permitted rather than refused so a signed document can still be round-tripped for inspection, but it returns bytes and no report, so nothing warns at this point. `getSignatures` is the pre-check; `applyRedactions` does refuse, because it has a plan to opt into and a report to speak through.
+
+## Errors
+
+Every function throws a subclass of `PdfError` when the engine refuses. Branch on the class or on `kind`, both of which are stable. `message` is for people and can change with any release.
+
+```ts
+import { PdfPasswordError, PdfUnsupportedError, PdfVerificationError } from "@fabifont/open-redact-pdf"
+
+try {
+  return applyRedactions(handle, plan)
+} catch (error) {
+  if (error instanceof PdfUnsupportedError && error.remedy) {
+    return askToAllow(error.remedy)               // "sanitizeHiddenOcgs", ...
+  }
+  if (error instanceof PdfVerificationError && error.area && error.pageIndex !== undefined) {
+    // A comment or form field there says the removed text as well.
+    return offerTarget({ kind: "rect", pageIndex: error.pageIndex, ...error.area })
+  }
+  throw error
+}
+```
+
+| class | `kind` | when | more fields |
+|---|---|---|---|
+| `PdfParseError` | `"parse"` | the bytes are no PDF, or a part cannot be read | |
+| `PdfCorruptError` | `"corrupt"` | the file contradicts itself | |
+| `PdfMissingObjectError` | `"missingObject"` | the file refers to something it does not contain | |
+| `PdfPasswordError` | `"invalidPassword"` | the password or certificate does not open it, or one is needed | |
+| `PdfUnsupportedError` | `"unsupported"` | the file, or the place under a target, needs something the engine does not do | `feature`, `remedy?` |
+| `PdfVerificationError` | `"verificationFailed"` | the engine found its own result wrong and dropped it | `check`, `reason`, `pageIndex?`, `area?` |
+| `PdfPageIndexError` | `"invalidPageIndex"` | no such page | `pageIndex` |
+| `PdfOptionError` | `"unsupportedOption"` | a plan value or search pattern that cannot be used | |
+| `PdfInputError` | `"invalidInput"` | a plan or options object of the wrong shape | |
+
+- `feature` says in words what is not supported. It can name fields and resources of the document.
+- `remedy` is the plan option that lets the apply go ahead: `"allowInvalidatingSignatures"`, `"sanitizeHiddenOcgs"` (both to be set to `true`) or `"unsupportedImageFallback"` (`"remove"`). Each of them removes more than was asked for, so ask the person first. Without `remedy` no option is known to help.
+- `check` is one of the checks of [Self-verification](../internals/09-redaction-pipeline.md#9b-the-check-of-the-output). `reason` is one of a fixed set of sentences and never quotes the document.
+- `area` is `{ x, y, width, height }` in page space, around the comment or form field the failure is about. With the check `"residue"`, a target there completes the plan. There can be more than one such place, and the next apply then names the next. A verification error without an `area` is a fault of the engine or a file it does not get right: please report it.
+
+`error.toJSON()` returns all of it as a plain object of type `PdfErrorDetails`. An `Error` that crosses `postMessage` keeps only its message, so post that object from a worker.
+
+What the engine did not throw comes as it is: an `Error` before `initWasm()` or for a freed handle, and a `WebAssembly.RuntimeError` when the module ran out of memory. After the latter the module cannot be used on; reload the page, or drop the worker it runs in.
 
 ## Canonical types
 
@@ -167,11 +213,28 @@ type RedactionPlan = {
   stripMetadata?: boolean
   stripAttachments?: boolean
   stripNavigation?: boolean
+  minGlyphOverlap?: number
   sanitizeHiddenOcgs?: boolean
   unsupportedImageFallback?: "error" | "remove"
   allowInvalidatingSignatures?: boolean
 }
 ```
+
+| option | default | what it does | what it costs |
+|---|---|---|---|
+| `mode` | `"redact"` | see [`RedactionMode`](#redactionmode) | `"strip"` moves the rest of the line |
+| `fillColor` | black | colour of the mark and of masked image parts, 0 to 255 each | |
+| `overlayText` | none | label for targets without their own | |
+| `removeIntersectingAnnotations` | `true` | removes comments, links and form fields a target touches | `false` keeps their appearance, which can show removed text |
+| `stripMetadata` | `false` | removes the document information and XMP | title and author are gone |
+| `stripAttachments` | `false` | removes embedded files | |
+| `stripNavigation` | `false` | removes the outline, named destinations and page labels | no bookmarks |
+| `minGlyphOverlap` | `0` | spares letters of the rows above and below a loose box | a letter there that is hidden up to that share stays |
+| `sanitizeHiddenOcgs` | `false` | accepts hidden layers and removes them | the layers are gone |
+| `unsupportedImageFallback` | `"error"` | `"remove"` drops an image that cannot be masked | the whole image is gone |
+| `allowInvalidatingSignatures` | `false` | accepts a signed document and removes the signatures | the signatures are gone |
+
+`minGlyphOverlap` takes 0 to 0.2 and is refused outside. By default whatever a target touches goes, so a box with a margin takes letters of the rows above and below along. Set 0.2 for boxes drawn by hand or taken from a viewer's text highlight. Leave it out for targets from `searchText` and `searchRegex`, whose quads need no margin. The [target model](target-model.md#loose-boxes-on-tight-rows) has the exact rule and measurements.
 
 `stripNavigation: true` removes the outline, named destinations, page labels and the information about article threads. Links by name are rewritten to their destination, so they still work. Without it these stay, and when they quote removed text `warnings` says which of them do, never what they say.
 
@@ -361,17 +424,20 @@ type ApplyReport = {
   overlayLabelsApplied: number
   overlayLabelsClipped: { pageIndex: number; targetIndex: number }[]
   signaturesRemoved: RemovedSignature[]
+  targets: TargetReport[]
   warnings: string[]
 }
 ```
+
+`targets` says what each target removed, one entry for every target of the plan in its order. See [`TargetReport`](#targetreport).
+
+`warnings` are sentences for the person who redacts, not codes to branch on. They count pages and targets from 0 and never quote removed text. Show them all; the kinds are listed [below](#warnings).
 
 `imageDrawsRemoved` counts the Image XObject draws removed whole because the targets covered the entire image. It counts intended full-coverage removals only and is disjoint from `imageDrawsRemovedUnsupported`.
 
 `imageDrawsMasked` counts the Image XObject draws whose stream was rewritten in place to mask only the targeted pixel region, via copy-on-write so images shared across pages are unaffected. An image's `/SMask` alpha and stencil `/Mask` are copy-on-written and rewritten over the same region as part of the same masked draw, so an image whose information lives in its alpha is redacted rather than left legible.
 
 `imageDrawsRemovedUnsupported` counts the Image XObject draws removed whole because a partial overlap could not be masked, either because the image format is outside the supported masking subset or because its geometry could not be computed. Every one of them is accompanied by a warning naming the XObject. Only the first source is governed by `unsupportedImageFallback`, and only its `"remove"` setting ever produces a report at all, since `"error"` throws instead.
-
-Four kinds of `warnings` entry are worth reading rather than logging: an `Indexed` image masked with the nearest palette entry because its palette was full (the pixels are gone, but the block renders in a colour the plan did not ask for), a colour-key `/Mask` dropped from the masked copy, an original that was redacted at one place and stays in the file because it is still drawn at another (or a form field that keeps its value because another widget shows it), and each unsupported-format removal under `"remove"`, which names the image and the blocker.
 
 All three `imageDraws*` counters cover page-level image work. If a target intersects an Image XObject inside a Form XObject, apply throws an explicit unsupported error instead of retaining an unreported raster stream.
 
@@ -382,6 +448,50 @@ All three `imageDraws*` counters cover page-level image work. If a target inters
 `overlayLabelsClipped` lists the targets whose label did not fit inside its selected concrete quad even at the smallest allowed font size. `targetIndex` is the position of the target in the plan's `targets` array, not its position within the page. The clip is visual only: the label is painted inside that quad, while the full label text still lands in the page's text layer, so a clipped label extracts and searches in full. A labelled target must contain a non-degenerate parallelogram quad; quad groups use the largest such member, and unsupported geometry is rejected before mutation.
 
 `signaturesRemoved` lists the signature structures destroyed under `allowInvalidatingSignatures`, one entry per structure. It is empty on every other apply, including on a document whose only signature fields were never signed, so an empty array is never evidence that a signature survived: without the opt-in a signed document is refused instead. Older vendored wasm bundles omit the field on the wire, and the SDK normalizes that to an empty array, so callers can iterate it without a null check.
+
+### `TargetReport`
+
+```ts
+type TargetReport = {
+  planIndex: number
+  glyphsRemoved: number
+  removedText: string
+  pathsRemoved: number
+  imagesRemoved: number
+  annotationsRemoved: number
+}
+```
+
+A second opinion on every box: show the person `removedText` before they use the file, or compare it with the text your viewer sees under the target. The engine cannot notice by itself that a font states wrong widths or characters, and this can.
+
+- `planIndex`: position in the plan's `targets`, and in this list.
+- `glyphsRemoved`: counted like `textGlyphsRemoved`.
+- `removedText`: in reading order, with a space or a line break where the page has one or where text in between was kept. Invisible text, such as the text layer of a scan, comes last. Text of an annotation or image is not in it. **It is the sensitive text itself.** Do not log it, store it or send it anywhere, and keep it out of error reports and analytics.
+- `pathsRemoved`: painted paths that lost all or part of their paint to this target.
+- `imagesRemoved`: draws of images it removed or masked.
+- `annotationsRemoved`: annotations it touches, and a pop-up or note that went along. File attachments and annotations without a place count for no target.
+
+What lies under two targets counts for both, so the sums can be larger than the totals of the report.
+
+### Warnings
+
+| says | means |
+|---|---|
+| target N removed nothing | the box missed, or covers paint the engine does not count: look at it |
+| target N lies outside the visible page area | it was applied; the coordinates may be wrong |
+| characters outside the visible page area stay | text nobody sees is in the file and can be extracted |
+| removed text is still quoted in the outline, destinations or page labels | set `stripNavigation` |
+| removed text is still said elsewhere in the document | a comment, field or description on a page without a target says it |
+| comments, fields or a description have a word in common with the removed text | they stay; the first one's place is given |
+| an annotation that no viewer shows said removed text and was removed | |
+| a form field keeps its value | another widget of it was not redacted |
+| ... remains referenced by content that was not redacted | an original is still drawn at another place and is still in the file |
+| a removed annotation is also shown on another page | it is still there |
+| replacement text is still in a shared property list | the file still says it, where only extraction finds it |
+| image removed entirely, or colour-key `/Mask` dropped, or nearest palette entry used | the picture lost more, or looks different, than asked |
+| a Form, mask or pattern closed or opened more than it should | the file was faulty and other viewers may now show it differently |
+| the XFA description of the form was removed | it repeats all values |
+| a hidden layer was removed and what is left could not be checked | look at the page |
 
 ### `RemovedSignature`
 

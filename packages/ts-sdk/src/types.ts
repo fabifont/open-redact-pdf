@@ -1,3 +1,8 @@
+/** An opened document. Free it with {@link freePdf} when done. */
+export type PdfHandle = {
+  readonly __brand: "PdfHandle";
+};
+
 /** Two-dimensional point in normalized page-space PDF units. */
 export type Point = { x: number; y: number };
 
@@ -60,27 +65,84 @@ export type RedactionTarget = RectTarget | QuadTarget | QuadGroupTarget;
  */
 export type RedactionMode = "strip" | "redact" | "erase";
 
-/** Redaction plan passed to the apply pipeline. */
+/** Redaction plan passed to the apply pipeline. Every option can be left out. */
 export type RedactionPlan = {
+  /**
+   * What to remove, in page space. A target removes everything it touches, so
+   * a box drawn with a margin also takes letters of the rows above and below;
+   * see {@link RedactionPlan.minGlyphOverlap}.
+   */
   targets: RedactionTarget[];
+  /** @defaultValue `"redact"` */
   mode?: RedactionMode;
+  /**
+   * Colour of the mark in `"redact"` mode, and of the masked part of an image
+   * in every mode. Each channel is a whole number from 0 to 255.
+   *
+   * @defaultValue black
+   */
   fillColor?: { r: number; g: number; b: number };
   /**
    * Fallback label for targets without their own label. Every target must
    * contain a non-degenerate parallelogram quad when this is set.
    */
   overlayText?: string | null;
+  /**
+   * When `false`, keep the annotations a target touches: comments, links and
+   * form fields. One that lies on removed text then loses its comment text,
+   * but not its appearance, which can still show what was removed.
+   *
+   * @defaultValue `true`
+   */
   removeIntersectingAnnotations?: boolean;
+  /**
+   * When `true`, remove the document information and the XMP metadata of the
+   * document, its pages, images, Forms and fonts. By default they stay, and
+   * nothing checks whether they repeat removed text: a title often does.
+   *
+   * @defaultValue `false`
+   */
   stripMetadata?: boolean;
+  /**
+   * When `true`, remove embedded files. One that a file attachment annotation
+   * on a page without a target also uses stays. By default they all stay, and
+   * nothing looks into them.
+   *
+   * @defaultValue `false`
+   */
   stripAttachments?: boolean;
   /**
    * When `true`, remove the outline, named destinations, page labels and the
    * information about article threads: text about the pages that can repeat
    * what a page says. Links by name get their destination instead, so they
    * still work. By default they stay, and the report has a warning when they
-   * quote removed text. The warning does not repeat the text.
+   * quote removed text. The warning does not repeat the text. The cost is a
+   * document without bookmarks.
+   *
+   * @defaultValue `false`
    */
   stripNavigation?: boolean;
+  /**
+   * How much of a letter a target has to cover when it comes from the row
+   * above or below, as a share of the height of the letter's box: from 0 to
+   * 0.2. Anything else is refused.
+   *
+   * At 0 whatever a target touches goes, and a box with a margin takes
+   * letters of the neighbouring rows along. Raising it spares them: 0.2 is
+   * the value to use for boxes drawn by hand or taken from a viewer's text
+   * highlight. Leave it out for targets from {@link searchText} and
+   * {@link searchRegex}, which need no margin, and when nothing a box
+   * touches may stay.
+   *
+   * The cost: a letter of the next row that a box hides up to this share
+   * stays in the file. A letter or digit whose ink is covered goes at every
+   * value, and so do signs and whatever a target drawn on the row itself
+   * touches. The one exception is a sign that the font's character map calls
+   * a letter: an underscore can then stay under a box from the row below.
+   *
+   * @defaultValue `0`
+   */
+  minGlyphOverlap?: number;
   /**
    * When `true`, opt in to stripping Optional Content Group content that is
    * off in the default configuration. By default, documents whose catalog
@@ -359,6 +421,39 @@ export type RemovedSignature = {
   widgetsRemoved: number;
 };
 
+/**
+ * What one target of the plan removed.
+ *
+ * Show it to the person who drew the box before the file leaves their hands.
+ * The engine lays text out by the widths and characters the font states and
+ * cannot notice when those are wrong; a reader can.
+ */
+export type TargetReport = {
+  /** Position in the plan's `targets`, and in {@link ApplyReport.targets}. */
+  planIndex: number;
+  /** Counted like {@link ApplyReport.textGlyphsRemoved}. */
+  glyphsRemoved: number;
+  /**
+   * The removed text in reading order, with a space or a line break where the
+   * page has one or where text in between was kept. Invisible text, such as
+   * the text layer of a scan, comes last. Text of an image or annotation is
+   * not in it.
+   *
+   * This is the sensitive text itself. Do not log it, store it, or send it
+   * anywhere, and leave it out of error reports.
+   */
+  removedText: string;
+  /** Painted paths that lost all or part of their paint to this target. */
+  pathsRemoved: number;
+  /** Draws of images that were removed or masked. */
+  imagesRemoved: number;
+  /**
+   * Annotations the target touches, with a pop-up or note that went along.
+   * File attachments and annotations without a place count for no target.
+   */
+  annotationsRemoved: number;
+};
+
 /** Summary of work performed by a redaction apply pass. */
 export type ApplyReport = {
   pagesTouched: number;
@@ -402,5 +497,69 @@ export type ApplyReport = {
    * survived: a signed document without the opt-in is refused instead.
    */
   signaturesRemoved: RemovedSignature[];
+  /**
+   * What each target removed: one entry for every target of the plan, in its
+   * order. What lies under two targets counts for both, so the sums can be
+   * larger than the totals above. Has the removed text in it: see
+   * {@link TargetReport.removedText}.
+   */
+  targets: TargetReport[];
+  /**
+   * What the person should know before using the file, such as text that is
+   * still said elsewhere or a target that removed nothing. The sentences are
+   * for reading and can change; they never quote removed text. Pages and
+   * targets in them are counted from 0.
+   */
   warnings: string[];
 };
+
+/**
+ * What the engine asked of its own result:
+ *
+ * - `"ledger"`: exactly the targeted text is gone, and nothing else
+ * - `"stillness"`: what stays is where it was
+ * - `"emptiness"`: nothing is left under a target
+ * - `"mark"`: the fill is on every target, on top
+ * - `"references"`: the document is still in one piece
+ * - `"residue"`: nothing else says the removed text
+ */
+export type VerificationCheck =
+  | "ledger"
+  | "stillness"
+  | "emptiness"
+  | "mark"
+  | "references"
+  | "residue";
+
+/** A plan option that lets an apply go ahead that is refused without it. */
+export type Remedy =
+  | "allowInvalidatingSignatures"
+  | "sanitizeHiddenOcgs"
+  | "unsupportedImageFallback";
+
+/**
+ * A refusal as plain data: what {@link PdfError.toJSON} returns, and what to
+ * post from a worker. `kind` is stable; `message` is for people and can change
+ * with any release.
+ */
+export type PdfErrorDetails =
+  | { kind: "parse"; message: string }
+  | { kind: "corrupt"; message: string }
+  | { kind: "unsupported"; message: string; feature: string; remedy?: Remedy }
+  | { kind: "invalidPageIndex"; message: string; pageIndex: number }
+  | { kind: "missingObject"; message: string }
+  | { kind: "unsupportedOption"; message: string }
+  | { kind: "invalidPassword"; message: string }
+  | {
+      kind: "verificationFailed";
+      message: string;
+      check: VerificationCheck;
+      pageIndex?: number;
+      reason: string;
+      area?: { x: number; y: number; width: number; height: number };
+    }
+  // LIMITS: the refusal of a document that asks for too much gets its line here.
+  | { kind: "invalidInput"; message: string };
+
+/** The stable discriminant of every refusal. */
+export type PdfErrorKind = PdfErrorDetails["kind"];

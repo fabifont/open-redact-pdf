@@ -20,7 +20,7 @@ Methods:
 
 - `PdfDocument::open(bytes: &[u8]) -> PdfResult<PdfDocument>` — opens an unencrypted PDF, or an encrypted PDF whose user password is empty
 - `PdfDocument::open_with_password(bytes: &[u8], password: &[u8]) -> PdfResult<PdfDocument>` — opens an encrypted PDF using the supplied password. The password is tried first as the user password, then as the owner password. Returns `PdfError::InvalidPassword` if neither authenticates.
-- `PdfDocument::open_with_certificate(bytes: &[u8], cert_der: &[u8], private_key_der: &[u8]) -> PdfResult<PdfDocument>`: opens an Adobe.PubSec-encrypted PDF with the recipient's DER-encoded X.509 certificate and PKCS#8 RSA private key. Returns `PdfError::InvalidPassword` when no recipient blob unwraps with the key, and `PdfError::Unsupported` for password-encrypted or unencrypted documents.
+- `PdfDocument::open_with_certificate(bytes: &[u8], cert_der: &[u8], private_key_der: &[u8]) -> PdfResult<PdfDocument>`: opens an Adobe.PubSec-encrypted PDF with the recipient's DER-encoded X.509 certificate and PKCS#8 RSA private key. Returns `PdfError::InvalidPassword` when no recipient blob unwraps with the key, and `PdfError::Unsupported` for password-encrypted documents. An unencrypted document opens, and the certificate is ignored.
 - `PdfDocument::page_count(&self) -> usize`
 - `PdfDocument::page_size(&self, page_index: usize) -> PdfResult<PageSize>`: the size of the page as it is displayed, in points, after crop box, rotation and `/UserUnit` (see the [target model](target-model.md#coordinate-system))
 - `PdfDocument::extract_text(&self, page_index: usize) -> PdfResult<PageText>`: returns the page text in visual reading order. Results are cached per-page; repeated calls on the same page skip the content-stream walk
@@ -375,7 +375,7 @@ A second opinion on every box: show the user `removed_text`, or compare it with 
 - `paths_removed` counts painted paths that lost all or part of their paint to this target, `images_removed` the draws of images it removed or masked, inline images not among them because those refuse the apply.
 - `annotations_removed` counts the annotations it touches, and a pop-up or note that goes along with one of them. File attachments and annotations without a `/Rect` are removed whatever the targets are and count for none.
 
-What lies under two targets counts for both, so the sums can be larger than the totals of the report. In JSON the names are those of the fields, in snake case. The TypeScript SDK does not pass this list on yet.
+What lies under two targets counts for both, so the sums can be larger than the totals of the report. In JSON the names are those of the fields, in snake case.
 
 ### `OverlayLabelClip`
 
@@ -425,6 +425,10 @@ Typical categories in the MVP:
 - unsupported options
 - a failed verification: `VerificationFailed { check, page_index, reason, area }`. The engine checks the result of every apply and found it wrong. `check` is one of `ledger`, `stillness`, `emptiness`, `mark`, `references` and `residue` ([what they ask](../internals/09-redaction-pipeline.md#9b-the-check-of-the-output)), `page_index` is `None` when it is not about one page, `reason` is a fixed sentence that never has content of the document in it, and `area` is the place of the annotation it is about, as left, lower, right and upper edge in page space. The document is unchanged. For `residue` with an `area` the caller can help: a comment or form field there says the removed text or a part of it, and a target over it completes the plan
 - invalid password — the supplied password does not authenticate as the user or owner password on an encrypted document
+
+### `PdfErrorDetails`
+
+`PdfErrorDetails::from(&error)` is a `PdfError` as plain data with serde, for callers on the other side of JSON or wasm. The TypeScript SDK throws it, `orp-devtool` prints it, and its fields are described in the [SDK reference](ts-sdk.md#errors). It has a stable `kind` in camel case, the `message`, and the parts of the error in fields of their own. `Unsupported` has `remedy: Option<Remedy>`, the plan option that lifts the refusal, and `VerificationFailed` has its `area` as a `Rect`. `InvalidInput` is for layers that read plans from outside; no `PdfError` becomes it.
 
 ## Example
 

@@ -1,0 +1,137 @@
+//! [`PdfError`] as plain data, for callers on the other side of JSON or wasm.
+
+use pdf_graphics::Rect;
+use pdf_objects::PdfError;
+use serde::{Deserialize, Serialize};
+
+/// A [`PdfError`] with a stable `kind` and its parts in fields of their own.
+///
+/// The browser package throws this and `orp-devtool` prints it. A caller
+/// branches on `kind` and the other fields; `message` is for people and may
+/// change with any release.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PdfErrorDetails {
+    /// The bytes are no PDF, or a part of it cannot be read.
+    Parse { message: String },
+    /// The file contradicts itself.
+    Corrupt { message: String },
+    /// The file, or the place a target covers, needs something the engine
+    /// does not do.
+    Unsupported {
+        message: String,
+        /// The message without its prefix: what is not supported.
+        feature: String,
+        /// The plan option that lets this apply go ahead, at the cost its
+        /// documentation names. Absent when none is known to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remedy: Option<Remedy>,
+    },
+    /// The document has no such page.
+    InvalidPageIndex { message: String, page_index: usize },
+    /// The file refers to something it does not contain.
+    MissingObject { message: String },
+    /// A value in the plan, or a search pattern, that cannot be used.
+    UnsupportedOption { message: String },
+    /// The password or certificate does not open the document.
+    InvalidPassword { message: String },
+    /// The engine found its own result wrong and dropped it. The document is
+    /// unchanged.
+    VerificationFailed {
+        message: String,
+        /// One of `ledger`, `stillness`, `emptiness`, `mark`, `references`
+        /// and `residue`.
+        check: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page_index: Option<usize>,
+        /// One of a fixed set of sentences. Never quotes the document.
+        reason: String,
+        /// Where the comment or form field is that the failure is about, in
+        /// page space. For `residue`, a target there completes the plan.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        area: Option<Rect>,
+    },
+    // LIMITS: a `PdfError` variant for exceeded resource bounds gets its
+    // counterpart here. The other places are marked with the same word:
+    // `tests/integration/sdk_types.rs`, and in `packages/ts-sdk` `src/types.ts`
+    // and `src/errors.ts`.
+    /// The plan or options are not of the expected shape. No [`PdfError`]
+    /// becomes this; it is for the layers that read plans from outside.
+    InvalidInput { message: String },
+}
+
+/// The plan option that lifts a refusal, by its name in the plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Remedy {
+    /// Set it to `true`; the signatures are removed.
+    AllowInvalidatingSignatures,
+    /// Set it to `true`; the hidden layers are removed.
+    SanitizeHiddenOcgs,
+    /// Set it to `"remove"`; the image goes as a whole.
+    UnsupportedImageFallback,
+}
+
+impl From<&PdfError> for PdfErrorDetails {
+    fn from(error: &PdfError) -> Self {
+        let message = error.to_string();
+        match error {
+            PdfError::Parse(_) => Self::Parse { message },
+            PdfError::Corrupt(_) => Self::Corrupt { message },
+            PdfError::Unsupported(feature) => Self::Unsupported {
+                message,
+                feature: feature.clone(),
+                remedy: remedy_for(feature),
+            },
+            PdfError::InvalidPageIndex(page_index) => Self::InvalidPageIndex {
+                message,
+                page_index: *page_index,
+            },
+            PdfError::MissingObject(_) => Self::MissingObject { message },
+            PdfError::UnsupportedOption(_) => Self::UnsupportedOption { message },
+            PdfError::InvalidPassword => Self::InvalidPassword { message },
+            PdfError::VerificationFailed {
+                check,
+                page_index,
+                reason,
+                area,
+            } => Self::VerificationFailed {
+                message,
+                check: (*check).to_string(),
+                page_index: *page_index,
+                reason: (*reason).to_string(),
+                area: area.map(|[left, lower, right, upper]| Rect {
+                    x: f64::from(left),
+                    y: f64::from(lower),
+                    width: f64::from(right) - f64::from(left),
+                    height: f64::from(upper) - f64::from(lower),
+                }),
+            },
+        }
+    }
+}
+
+/// `PdfError::Unsupported` holds only a sentence, so the refusals an option
+/// lifts are told by theirs. A sentence that changes costs the caller the
+/// hint and nothing else; `sdk_types.rs` applies each remedy to a real file.
+fn remedy_for(feature: &str) -> Option<Remedy> {
+    let is_partly_covered_image = || {
+        let (page, rest) = feature.split_once(": ")?;
+        Some(page.starts_with("page ") && rest.starts_with("image /"))
+    };
+    if feature.contains("set allowInvalidatingSignatures") {
+        Some(Remedy::AllowInvalidatingSignatures)
+    } else if feature.starts_with("documents with Optional Content Groups that are off")
+        || feature.starts_with("documents with /OCProperties /D /BaseState")
+    {
+        Some(Remedy::SanitizeHiddenOcgs)
+    } else if is_partly_covered_image() == Some(true) {
+        Some(Remedy::UnsupportedImageFallback)
+    } else {
+        None
+    }
+}

@@ -40,8 +40,9 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json --noEmit",
-    "format": "prettier --write \"src/**/*.ts\""
+    "pretest": "node ../../scripts/ensure-demo-artifacts.mjs",
+    "test": "tsc -p tsconfig.test.json && node --test \"test/*.test.mjs\"",
+    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.mjs\""
   },
   "devDependencies": {
     "prettier": "^3.5.3",

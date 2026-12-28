@@ -4,5 +4,7 @@
 //! target normalization, redaction, and writer crates.
 
 mod api;
+mod error_details;
 
 pub use api::*;
+pub use error_details::{PdfErrorDetails, Remedy};

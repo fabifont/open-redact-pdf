@@ -1,0 +1,448 @@
+// The SDK as an application uses it, over the wasm bundle that is published.
+// Needs `pnpm wasm:build` and the `build` script of this package first.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { before, describe, test } from "node:test";
+import * as sdk from "../dist/index.js";
+import { fixture, overNora, pdf, sheet, sheetWithComment, stream, unpacked } from "./support.mjs";
+
+test("a call before initWasm says so", () => {
+  assert.throws(() => sdk.openPdf(sheet()), /Call initWasm\(\) first/);
+});
+
+describe("with the module loaded", () => {
+  before(() => sdk.initWasm());
+
+  /** Applies a plan and reopens what was saved. */
+  function redact(bytes, plan) {
+    const handle = sdk.openPdf(bytes);
+    const report = sdk.applyRedactions(handle, plan);
+    const saved = sdk.savePdf(handle);
+    sdk.freePdf(handle);
+    return { report, saved, raw: unpacked(saved), after: sdk.openPdf(saved) };
+  }
+
+  function thrownBy(run) {
+    try {
+      run();
+    } catch (error) {
+      return error;
+    }
+    return assert.fail("nothing was thrown");
+  }
+
+  const text = (handle, page = 0) => sdk.extractText(handle, page).text;
+  const leftOf = (handle, letter) =>
+    sdk.getPageGlyphs(handle, 0).find((glyph) => glyph.text === letter).bbox.x;
+
+  describe("reading", () => {
+    test("page size, text, glyphs and search share one space", () => {
+      const handle = sdk.openPdf(sheet());
+      assert.equal(sdk.getPageCount(handle), 1);
+      assert.deepEqual(sdk.getPageSize(handle, 0), { width: 300, height: 300 });
+
+      const page = sdk.extractText(handle, 0);
+      assert.equal(page.pageIndex, 0);
+      assert.equal(page.text, "Nora Quill\nVale Road");
+      assert.deepEqual(
+        page.items.map(({ byteStart, byteEnd }) => page.text.slice(byteStart, byteEnd)),
+        ["Nora Quill", "Vale Road"]
+      );
+
+      const [first] = sdk.getPageGlyphs(handle, 0);
+      assert.equal(first.text, "N");
+      assert.equal(first.visible, true);
+      assert.equal(first.widthUnits, 722);
+      assert.equal(first.quad[0].x, 20);
+
+      const [match] = sdk.searchText(handle, 0, "nora");
+      assert.equal(match.text, "Nora");
+      assert.equal(match.quads.length, 1);
+      assert.ok(Math.abs(match.quads[0][1].x - (20 + 21.67)) < 0.01);
+    });
+
+    test("a turned page is measured as it is displayed", () => {
+      // 400 x 300 in the file, turned by 90.
+      const handle = sdk.openPdf(fixture("page-rotate-90.pdf"));
+      assert.deepEqual(sdk.getPageSize(handle, 0), { width: 300, height: 400 });
+    });
+
+    test("wordBoundary keeps whole words, and a pattern keeps the case", () => {
+      const handle = sdk.openPdf(sheet());
+      assert.equal(sdk.searchText(handle, 0, "or").length, 1);
+      assert.equal(sdk.searchText(handle, 0, "or", { wordBoundary: true }).length, 0);
+      assert.equal(sdk.searchRegex(handle, 0, "[A-Z]ora").length, 1);
+      assert.equal(sdk.searchRegex(handle, 0, "[A-Z]or", { wordBoundary: true }).length, 0);
+    });
+
+    test("signatures are reported", () => {
+      const signed = sdk.getSignatures(sdk.openPdf(fixture("signed-approval.pdf")));
+      assert.equal(signed.signedCount, 1);
+      assert.equal(signed.fields[0].kind, "approval");
+      assert.equal(sdk.getSignatures(sdk.openPdf(sheet())).signedCount, 0);
+    });
+  });
+
+  describe("plan options", () => {
+    test("each kind of target removes what it covers", () => {
+      const { x, y, width, height } = overNora;
+      const points = [
+        { x, y },
+        { x: x + width, y },
+        { x: x + width, y: y + height },
+        { x, y: y + height },
+      ];
+      for (const target of [
+        overNora,
+        { kind: "quad", pageIndex: 0, points },
+        { kind: "quadGroup", pageIndex: 0, quads: [points] },
+      ]) {
+        const { after, report } = redact(sheet(), { targets: [target] });
+        assert.equal(text(after), " Quill\nVale Road", target.kind);
+        assert.equal(report.textGlyphsRemoved, 4);
+      }
+    });
+
+    test("mode decides on the mark and on the rest of the line", () => {
+      const quill = leftOf(sdk.openPdf(sheet()), "Q");
+      const mark = /1\.000 0\.000 0\.000 rg/;
+      const plan = (mode) => ({ targets: [overNora], mode, fillColor: { r: 255, g: 0, b: 0 } });
+
+      const marked = redact(sheet(), plan("redact"));
+      assert.match(marked.raw, mark);
+      assert.ok(Math.abs(leftOf(marked.after, "Q") - quill) < 0.05);
+
+      const erased = redact(sheet(), plan("erase"));
+      assert.doesNotMatch(erased.raw, mark);
+      assert.ok(Math.abs(leftOf(erased.after, "Q") - quill) < 0.05);
+
+      const stripped = redact(sheet(), plan("strip"));
+      assert.doesNotMatch(stripped.raw, mark);
+      assert.ok(Math.abs(leftOf(stripped.after, "Q") - (quill - 21.67)) < 0.05);
+
+      assert.match(redact(sheet(), plan(undefined)).raw, mark, "redact is the default");
+    });
+
+    test("a label of the target wins over overlayText", () => {
+      const vale = { ...overNora, y: 247 };
+      const { after, report } = redact(sheet(), {
+        targets: [{ ...overNora, label: "ONE" }, vale],
+        overlayText: "TWO",
+      });
+      assert.match(text(after), /ONE[^]*TWO/);
+      assert.equal(report.overlayLabelsApplied, 2);
+      assert.deepEqual(report.overlayLabelsClipped, []);
+    });
+
+    test("a label that does not fit is named with its target", () => {
+      const label = "a label far too long for this box";
+      const { report } = redact(sheet(), { targets: [{ ...overNora, label }] });
+      assert.deepEqual(report.overlayLabelsClipped, [{ pageIndex: 0, targetIndex: 0 }]);
+    });
+
+    test("minGlyphOverlap spares the row a loose box grazes", () => {
+      // In 10 pt a letter's box reaches from 2.4 below the baseline to 7.6
+      // above it, so "Vale" ends at 255.6 and this box covers a tenth of it.
+      const loose = { kind: "rect", pageIndex: 0, x: 20, y: 254.6, width: 21.6, height: 15 };
+      const kept = (minGlyphOverlap) =>
+        text(redact(sheet(), { targets: [loose], minGlyphOverlap }).after);
+      assert.doesNotMatch(kept(undefined), /Vale/);
+      assert.doesNotMatch(kept(0.05), /Vale/);
+      assert.equal(kept(0.2), " Quill\nVale Road");
+    });
+
+    test("removeIntersectingAnnotations is on by default", () => {
+      const target = { kind: "rect", pageIndex: 0, x: 199, y: 19, width: 22, height: 22 };
+      const gone = redact(sheetWithComment(), { targets: [target] });
+      assert.equal(gone.report.annotationsRemoved, 1);
+      assert.doesNotMatch(gone.raw, /\/Annot\b/);
+      const kept = redact(sheetWithComment(), {
+        targets: [target],
+        removeIntersectingAnnotations: false,
+      });
+      assert.equal(kept.report.annotationsRemoved, 0);
+      assert.match(kept.raw, /\/Annot\b/);
+    });
+
+    test("stripMetadata, stripAttachments and stripNavigation are off by default", () => {
+      const cases = [
+        ["metadata-attachments.pdf", "stripMetadata", /Metadata Fixture/],
+        ["metadata-attachments.pdf", "stripAttachments", /\/EmbeddedFiles\b/],
+        ["navigation-text.pdf", "stripNavigation", /\/Outlines\b/],
+      ];
+      for (const [name, option, trace] of cases) {
+        assert.match(redact(fixture(name), { targets: [] }).raw, trace, option);
+        assert.doesNotMatch(redact(fixture(name), { targets: [], [option]: true }).raw, trace);
+      }
+    });
+  });
+
+  test("every plan option is met by a test here", () => {
+    const read = (name) => readFileSync(new URL(name, import.meta.url), "utf8");
+    // The engine writes this file, so an option it gains shows up here.
+    const [, plan] = read("engine-samples.ts").match(/const plan = \{([^]*?)\n\} satisfies/);
+    const options = [...plan.matchAll(/^ {2}"(\w+)":/gm)].map(([, name]) => name);
+    assert.ok(options.length >= 12, `${options}`);
+    for (const option of options) assert.ok(read("sdk.test.mjs").includes(option), option);
+  });
+
+  describe("the report", () => {
+    test("says what each target removed", () => {
+      const rule = { kind: "rect", pageIndex: 0, x: 50, y: 95, width: 20, height: 12 };
+      const image = { kind: "rect", pageIndex: 0, x: 210, y: 210, width: 20, height: 20 };
+      const comment = { kind: "rect", pageIndex: 0, x: 199, y: 19, width: 22, height: 22 };
+      const nothing = { kind: "rect", pageIndex: 0, x: 250, y: 280, width: 5, height: 5 };
+      const { report } = redact(sheetWithComment(), {
+        targets: [overNora, rule, image, comment, nothing],
+      });
+      const empty = {
+        glyphsRemoved: 0,
+        removedText: "",
+        pathsRemoved: 0,
+        imagesRemoved: 0,
+        annotationsRemoved: 0,
+      };
+      assert.deepEqual(report.targets, [
+        { ...empty, planIndex: 0, glyphsRemoved: 4, removedText: "Nora" },
+        { ...empty, planIndex: 1, pathsRemoved: 1 },
+        { ...empty, planIndex: 2, imagesRemoved: 1 },
+        { ...empty, planIndex: 3, annotationsRemoved: 1 },
+        { ...empty, planIndex: 4 },
+      ]);
+      assert.deepEqual(report.warnings, ["page 0: target 4 removed nothing"]);
+      assert.equal(report.pagesTouched, 1);
+      assert.equal(report.pathPaintsRemoved, 1);
+      assert.equal(report.imageDrawsMasked, 1);
+      assert.equal(report.annotationsRemoved, 1);
+      assert.deepEqual(report.signaturesRemoved, []);
+    });
+
+    test("counts an image that is covered whole as removed", () => {
+      const { report } = redact(sheet(), {
+        targets: [{ kind: "rect", pageIndex: 0, x: 199, y: 199, width: 82, height: 42 }],
+      });
+      assert.equal(report.imageDrawsRemoved, 1);
+      assert.equal(report.imageDrawsMasked, 0);
+    });
+
+    test("counts the Forms it copied", () => {
+      const bytes = fixture("form-xobject-text.pdf");
+      const handle = sdk.openPdf(bytes);
+      const { width, height } = sdk.getPageSize(handle, 0);
+      const page = { kind: "rect", pageIndex: 0, x: 0, y: 0, width, height };
+      assert.ok(redact(bytes, { targets: [page] }).report.formXObjectsRewritten >= 1);
+    });
+
+    test("warns of removed text that is still said elsewhere, without saying it", () => {
+      const bytes = fixture("navigation-text.pdf");
+      const [match] = sdk.searchText(sdk.openPdf(bytes), 0, "Nora");
+      const targets = [{ kind: "quadGroup", pageIndex: 0, quads: match.quads }];
+      const { report } = redact(bytes, { targets });
+      assert.equal(report.warnings.length, 1);
+      assert.match(report.warnings[0], /still quoted[^]*stripNavigation/);
+      assert.doesNotMatch(report.warnings[0], /Nora/);
+      assert.deepEqual(redact(bytes, { targets, stripNavigation: true }).report.warnings, []);
+    });
+  });
+
+  describe("errors", () => {
+    /** Checks what holds for every refusal, and the class of this one. */
+    function refusal(run, PdfErrorClass, kind) {
+      const error = thrownBy(run);
+      assert.ok(error instanceof PdfErrorClass, `${error}`);
+      assert.ok(error instanceof sdk.PdfError);
+      assert.ok(error instanceof Error);
+      assert.equal(error.kind, kind);
+      assert.equal(error.name, PdfErrorClass.name);
+      const details = error.toJSON();
+      assert.equal(details.kind, kind);
+      assert.equal(details.message, error.message);
+      assert.deepEqual(structuredClone(details), details, "can be posted from a worker");
+      return error;
+    }
+
+    const over = (width, height) => [{ kind: "rect", pageIndex: 0, x: 0, y: 0, width, height }];
+
+    test("parse", () => {
+      const bytes = new TextEncoder().encode("no pdf at all");
+      refusal(() => sdk.openPdf(bytes), sdk.PdfParseError, "parse");
+    });
+
+    test("corrupt", () => {
+      const bytes = pdf([
+        [1, "<< /Type /Catalog /Pages 2 0 R >>"],
+        [2, "<< /Type /Pages /Kids [2 0 R] /Count 1 >>"],
+      ]);
+      refusal(() => sdk.openPdf(bytes), sdk.PdfCorruptError, "corrupt");
+    });
+
+    test("missingObject", () => {
+      const bytes = pdf([[1, "<< /Type /Catalog /Pages 9 0 R >>"]]);
+      refusal(() => sdk.openPdf(bytes), sdk.PdfMissingObjectError, "missingObject");
+    });
+
+    const encrypted = () =>
+      pdf(
+        [
+          [1, "<< /Type /Catalog /Pages 2 0 R >>"],
+          [2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"],
+          [3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>"],
+          [4, stream("", "q Q")],
+          [
+            5,
+            `<< /Filter /Standard /V 1 /R 2 /P -4 /O <${"11".repeat(32)}> /U <${"22".repeat(32)}> >>`,
+          ],
+        ],
+        "/Encrypt 5 0 R /ID [<33> <33>]"
+      );
+
+    test("invalidPassword", () => {
+      const bytes = encrypted();
+      const kind = "invalidPassword";
+      refusal(() => sdk.openPdf(bytes), sdk.PdfPasswordError, kind);
+      refusal(() => sdk.openPdfWithPassword(bytes, "wrong"), sdk.PdfPasswordError, kind);
+    });
+
+    test("invalidPageIndex", () => {
+      const handle = sdk.openPdf(sheet());
+      const calls = [
+        () => sdk.getPageSize(handle, 7),
+        () => sdk.extractText(handle, 7),
+        () => sdk.getPageGlyphs(handle, 7),
+        () => sdk.searchText(handle, 7, "x"),
+        () => sdk.searchRegex(handle, 7, "x"),
+        () => sdk.applyRedactions(handle, { targets: [{ ...overNora, pageIndex: 7 }] }),
+      ];
+      for (const run of calls) {
+        const error = refusal(run, sdk.PdfPageIndexError, "invalidPageIndex");
+        assert.equal(error.pageIndex, 7);
+      }
+    });
+
+    test("unsupportedOption", () => {
+      const handle = sdk.openPdf(sheet());
+      const kind = "unsupportedOption";
+      refusal(() => sdk.searchRegex(handle, 0, "[a"), sdk.PdfOptionError, kind);
+      refusal(() => sdk.searchRegex(handle, 0, "\\n"), sdk.PdfOptionError, kind);
+      const plans = [
+        { targets: [], minGlyphOverlap: 0.21 },
+        { targets: [], minGlyphOverlap: -0.1 },
+        { targets: [], minGlyphOverlap: Number.NaN },
+        { targets: [{ ...overNora, label: "x" }], mode: "erase" },
+        { targets: [overNora], overlayText: "日本" },
+      ];
+      for (const plan of plans) {
+        refusal(() => sdk.applyRedactions(handle, plan), sdk.PdfOptionError, kind);
+      }
+    });
+
+    test("invalidInput", () => {
+      const handle = sdk.openPdf(sheet());
+      const plans = [
+        undefined,
+        {},
+        { targets: [{ kind: "circle", pageIndex: 0 }] },
+        { targets: [], mode: "hide" },
+        { targets: [], fillColor: { r: 256, g: 0, b: 0 } },
+      ];
+      for (const plan of plans) {
+        refusal(() => sdk.applyRedactions(handle, plan), sdk.PdfInputError, "invalidInput");
+      }
+      refusal(
+        () => sdk.searchText(handle, 0, "x", { wordBoundary: "yes" }),
+        sdk.PdfInputError,
+        "invalidInput"
+      );
+    });
+
+    test("unsupported names the feature, and the option that lifts it", () => {
+      const cases = [
+        [fixture("signed-approval.pdf"), "allowInvalidatingSignatures", true, /signature/],
+        [fixture("ocg-hidden-layer.pdf"), "sanitizeHiddenOcgs", true, /Optional Content/],
+        [sheet({ image: "/JPXDecode" }), "unsupportedImageFallback", "remove", /JPXDecode/],
+      ];
+      for (const [bytes, option, value, feature] of cases) {
+        // Over a part of the image, and a corner without anything otherwise.
+        const targets = [{ kind: "rect", pageIndex: 0, x: 210, y: 210, width: 20, height: 20 }];
+        const handle = sdk.openPdf(bytes);
+        const error = refusal(
+          () => sdk.applyRedactions(handle, { targets }),
+          sdk.PdfUnsupportedError,
+          "unsupported"
+        );
+        assert.match(error.feature, feature);
+        assert.equal(error.remedy, option);
+        const report = sdk.applyRedactions(handle, { targets, [error.remedy]: value });
+        if (option === "allowInvalidatingSignatures") {
+          assert.equal(report.signaturesRemoved.length, 1);
+          const [{ kind, fieldName }] = report.signaturesRemoved;
+          assert.deepEqual([kind, fieldName], ["approval", "Signature1"]);
+          assert.equal(sdk.getSignatures(handle).signedCount, 0);
+        }
+        if (option === "unsupportedImageFallback") {
+          assert.equal(report.imageDrawsRemovedUnsupported, 1);
+        }
+      }
+    });
+
+    test("unsupported without a remedy names none", () => {
+      const handle = sdk.openPdf(fixture("inline-image.pdf"));
+      const error = refusal(
+        () => sdk.applyRedactions(handle, { targets: over(612, 792) }),
+        sdk.PdfUnsupportedError,
+        "unsupported"
+      );
+      assert.equal(error.remedy, undefined);
+      assert.equal("remedy" in error.toJSON(), false);
+    });
+
+    test("a certificate for a document with a password is unsupported", () => {
+      const none = new Uint8Array();
+      const error = refusal(
+        () => sdk.openPdfWithCertificate(encrypted(), none, none),
+        sdk.PdfUnsupportedError,
+        "unsupported"
+      );
+      assert.match(error.feature, /requires a password/);
+      // And is not needed for one that is not encrypted.
+      assert.equal(sdk.getPageCount(sdk.openPdfWithCertificate(sheet(), none, none)), 1);
+    });
+
+    test("verificationFailed gives the place, and a target there completes the plan", () => {
+      const handle = sdk.openPdf(sheetWithComment());
+      const before = sdk.savePdf(handle);
+      const error = refusal(
+        () => sdk.applyRedactions(handle, { targets: [overNora] }),
+        sdk.PdfVerificationError,
+        "verificationFailed"
+      );
+      assert.equal(error.check, "residue");
+      assert.equal(error.pageIndex, 0);
+      assert.deepEqual(error.area, { x: 200, y: 20, width: 20, height: 20 });
+      assert.match(error.reason, /comment/);
+      assert.doesNotMatch(error.message, /Nora/);
+      assert.deepEqual(sdk.savePdf(handle), before, "the document is what it was");
+
+      const { pageIndex, area } = error;
+      const targets = [overNora, { kind: "rect", pageIndex, ...area }];
+      const report = sdk.applyRedactions(handle, { targets });
+      assert.equal(report.targets[1].annotationsRemoved, 1);
+      assert.doesNotMatch(unpacked(sdk.savePdf(handle)), /Nora/);
+    });
+
+    test("what the engine did not throw is passed on as it is", () => {
+      const handle = sdk.openPdf(sheet());
+      sdk.freePdf(handle);
+      const error = thrownBy(() => sdk.getPageCount(handle));
+      assert.ok(error instanceof Error);
+      assert.ok(!(error instanceof sdk.PdfError));
+    });
+
+    test("every class is met by a test above", () => {
+      const source = readFileSync(new URL(import.meta.url), "utf8");
+      const classes = Object.keys(sdk).filter((name) => /^Pdf\w+Error$/.test(name));
+      assert.equal(classes.length, 9);
+      for (const name of classes) assert.ok(source.includes(`sdk.${name}`), name);
+    });
+  });
+});

@@ -184,10 +184,10 @@ impl PdfDocument {
     /// browser key-management APIs). Returns
     /// [`pdf_objects::PdfError::InvalidPassword`] when no recipient blob
     /// in the PDF unwraps with the supplied private key. For
-    /// password-encrypted or unencrypted documents this returns
-    /// [`pdf_objects::PdfError::Unsupported`] — use
-    /// [`PdfDocument::open_with_password`] / [`PdfDocument::open`]
-    /// respectively.
+    /// password-encrypted documents this returns
+    /// [`pdf_objects::PdfError::Unsupported`]: use
+    /// [`PdfDocument::open_with_password`]. An unencrypted document
+    /// opens, and the certificate is ignored.
     pub fn open_with_certificate(
         bytes: &[u8],
         cert_der: &[u8],
