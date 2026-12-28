@@ -16,7 +16,7 @@ use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
     decode_stream, document::get_stream, serialize_value,
 };
-use pdf_text::{Glyph, analyze_page_text, form_resources};
+use pdf_text::{Glyph, analyze_page_text};
 
 /// What the sanitizing pass did, for the check of the output.
 #[derive(Default)]
@@ -132,16 +132,12 @@ pub(crate) fn sanitize_hidden_optional_content(
         let stream = get_stream(file, work.stream)?;
         let mut operations = parse_content_stream(&decode_stream(stream)?)?.operations;
         let nothing = PdfDictionary::new();
-        let own = form_resources(file, &stream.dict)?;
+        let resources = plan.resources.unwrap_or(&nothing);
         let dropped = hidden_flags(plan);
-        work.mcids = texts.clean_marks(file, &mut operations, &dropped, own.unwrap_or(&nothing));
+        work.mcids = texts.clean_marks(file, &mut operations, &dropped, resources);
         // One that no page draws by a `Do` is read by itself.
         let codes = work.codes.take().unwrap_or_else(|| {
-            let glyphs = glyphs_of_stream(
-                file,
-                work.stream,
-                plan.resources.cloned().unwrap_or_default(),
-            );
+            let glyphs = glyphs_of_stream(file, work.stream, resources.clone());
             codes_of(&glyphs, plan, None)
         });
         work.content = Some(reduce(operations, &plan.fates, &codes)?);

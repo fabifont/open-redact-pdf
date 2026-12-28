@@ -127,6 +127,8 @@ impl<'a> Survey<'a> {
     /// Looks at the streams that no page draws but that have names of their
     /// own: something can still come to draw them.
     pub(super) fn others(&mut self) -> PdfResult<()> {
+        // What they draw is not shown for it.
+        let shown = std::mem::take(&mut self.shown_draws);
         for (object_ref, object) in &self.file.objects {
             let PdfObject::Stream(stream) = object else {
                 continue;
@@ -138,6 +140,7 @@ impl<'a> Survey<'a> {
                 self.stream(*object_ref, &mut Vec::new(), 0)?;
             }
         }
+        self.shown_draws = shown;
         Ok(())
     }
 

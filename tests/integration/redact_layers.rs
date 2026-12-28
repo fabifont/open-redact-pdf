@@ -556,6 +556,36 @@ fn text_goes_on_after_hidden_text_in_any_stream() {
     }
 }
 
+/// An image that a hidden layer draws leaves the file, also when a Form
+/// that nothing draws has it as well.
+#[test]
+fn a_form_that_nothing_draws_keeps_nothing_hidden() {
+    let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 \
+                 /ColorSpace /DeviceGray";
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources << /XObject << /In 6 0 R \
+                >> /Properties << /M 20 0 R >> >>";
+    let extra = [
+        (6, stream_body(image, "\x40")),
+        (32, stream_body(form, "/In Do")),
+    ];
+    let original = layered(OFF, &[GROUP], "20 0 R", "/Others [32 0 R]", &extra);
+    let mut parsed = parse_pdf(&original).expect("opens");
+    let page = parsed.pages[0].content_refs[0];
+    let data = b"/OC /M BDC /Fm Do EMC BT /F1 20 Tf 40 40 Td (Nine) Tj ET".to_vec();
+    let dict = Default::default();
+    let stream = PdfObject::Stream(PdfStream { dict, data });
+    parsed.file.insert_object(page, stream);
+    let mut document = PdfDocument::open(&serialize_pdf(&parsed.file)).expect("opens");
+    let report = document.apply_redactions(sanitizing(vec![]));
+    assert!(report.expect("applies").warnings.is_empty());
+    let saved = parse_pdf(&document.save().expect("saves")).expect("opens");
+    let has = |number| {
+        let object_ref = ObjectRef::new(number, 0);
+        saved.file.objects.contains_key(&object_ref)
+    };
+    assert!(has(32) && !has(6));
+}
+
 /// An annotation goes with its layer: the note, its pop-up, its text, and
 /// the value of a form field.
 #[test]
