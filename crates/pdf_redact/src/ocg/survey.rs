@@ -35,8 +35,11 @@ pub(super) enum Fate {
 pub(super) struct Plan {
     /// One for each operation, or empty when all of them stay.
     pub(super) fates: Vec<Fate>,
-    /// The Forms and images it goes on drawing, by the index of the `Do`.
-    draws: BTreeMap<usize, ObjectRef>,
+    /// The Forms and images it goes on drawing, with the index of the `Do`,
+    /// in that order.
+    draws: Vec<(usize, ObjectRef)>,
+    /// The sets of names it was looked at with.
+    names: Vec<Vec<usize>>,
 }
 
 impl Plan {
@@ -50,9 +53,11 @@ pub(super) struct Survey<'a> {
     layers: &'a Layers,
     /// Forms, patterns, the groups of masks, and appearances of annotations.
     pub(super) streams: BTreeMap<ObjectRef, Plan>,
-    visited: BTreeSet<(ObjectRef, Vec<usize>)>,
-    /// What hidden content draws, with the first name and page of each.
-    pub(super) hidden_draws: BTreeMap<ObjectRef, (usize, String)>,
+    visits: usize,
+    /// The streams around the one that is looked at.
+    drawing: Vec<ObjectRef>,
+    /// What hidden content draws, with the page and name.
+    pub(super) hidden_draws: Vec<(ObjectRef, usize, String)>,
     /// What is drawn anywhere else.
     pub(super) shown_draws: BTreeSet<ObjectRef>,
     page_index: usize,
@@ -66,8 +71,9 @@ impl<'a> Survey<'a> {
             file,
             layers,
             streams: BTreeMap::new(),
-            visited: BTreeSet::new(),
-            hidden_draws: BTreeMap::new(),
+            visits: 0,
+            drawing: Vec::new(),
+            hidden_draws: Vec::new(),
             shown_draws: BTreeSet::new(),
             page_index: 0,
         }
@@ -225,8 +231,7 @@ impl<'a> Survey<'a> {
                     }
                     if let (Some(drawn), true) = (draws, inside || fate == Fate::Hidden) {
                         let name = name.unwrap_or_default().to_string();
-                        let first = (self.page_index, name);
-                        self.hidden_draws.entry(drawn).or_insert(first);
+                        self.hidden_draws.push((drawn, self.page_index, name));
                     }
                 }
                 _ => {}
@@ -266,6 +271,10 @@ impl<'a> Survey<'a> {
         scopes: &mut Scopes<'a>,
         depth: usize,
     ) -> PdfResult<()> {
+        // One that draws itself draws nothing the second time.
+        if self.drawing.contains(&stream_ref) {
+            return Ok(());
+        }
         // The same names mean the same however often a dictionary is around it.
         let mut names: Vec<usize> = Vec::new();
         for resources in scopes.iter().rev() {
@@ -274,10 +283,14 @@ impl<'a> Survey<'a> {
                 names.push(at);
             }
         }
-        if !self.visited.insert((stream_ref, names)) {
+        let known = self.streams.entry(stream_ref).or_default();
+        if known.names.contains(&names) {
             return Ok(());
         }
-        if depth > MAX_DEPTH || self.visited.len() > MAX_VISITS {
+        let is_first = known.names.is_empty();
+        known.names.push(names);
+        self.visits += 1;
+        if depth > MAX_DEPTH || self.visits > MAX_VISITS {
             return Err(PdfError::Unsupported(
                 "the Forms, masks and patterns of the document draw each other too often to \
                  look for hidden layers in them"
@@ -290,28 +303,29 @@ impl<'a> Survey<'a> {
         };
         let own = form_resources(file, &stream.dict)?;
         scopes.extend(own);
+        self.drawing.push(stream_ref);
         let content = decode_stream(stream).and_then(|data| parse_content_stream(&data));
         let plan = match content {
             Ok(content) => self.content(&content.operations, scopes, depth.max(1)),
             Err(error) if self.are_named_in(scopes) => Err(error),
             Err(_) => Ok(Plan::default()),
         };
+        self.drawing.pop();
         if own.is_some() {
             scopes.pop();
         }
         let plan = plan?;
-        match self.streams.get(&stream_ref) {
-            Some(known) if known.fates != plan.fates => Err(PdfError::Unsupported(
+        let known = self.streams.entry(stream_ref).or_default();
+        if is_first {
+            (known.fates, known.draws) = (plan.fates, plan.draws);
+        } else if known.fates != plan.fates {
+            return Err(PdfError::Unsupported(
                 "a Form without names of its own is drawn where its layer is hidden and where \
                  it is shown"
                     .to_string(),
-            )),
-            Some(_) => Ok(()),
-            None => {
-                self.streams.insert(stream_ref, plan);
-                Ok(())
-            }
+            ));
         }
+        Ok(())
     }
 
     /// Whether hidden content draws `glyph` of a page with this `plan`.
@@ -321,8 +335,9 @@ impl<'a> Survey<'a> {
             if plan.hides(*index) {
                 return true;
             }
-            let form = plan.draws.get(index);
-            match form.and_then(|form| self.streams.get(form)) {
+            let at = plan.draws.partition_point(|(at, _)| at < index);
+            let form = plan.draws.get(at).filter(|(at, _)| at == index);
+            match form.and_then(|(_, form)| self.streams.get(form)) {
                 Some(form) => plan = form,
                 None => return false,
             }
@@ -333,13 +348,13 @@ impl<'a> Survey<'a> {
     /// The changed streams that a page draws through its Forms.
     pub(super) fn changed_forms(&self, plan: &Plan) -> BTreeSet<ObjectRef> {
         let mut met = BTreeSet::new();
-        let mut queue: Vec<ObjectRef> = plan.draws.values().copied().collect();
+        let mut queue: Vec<ObjectRef> = plan.draws.iter().map(|(_, drawn)| *drawn).collect();
         while let Some(form) = queue.pop() {
             let Some(plan) = self.streams.get(&form) else {
                 continue;
             };
             if met.insert(form) {
-                queue.extend(plan.draws.values());
+                queue.extend(plan.draws.iter().map(|(_, drawn)| *drawn));
             }
         }
         met.retain(|form| !self.streams[form].fates.is_empty());

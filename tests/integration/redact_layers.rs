@@ -500,6 +500,46 @@ fn a_layer_is_hidden_when_some_viewer_does_not_show_it() {
 
 const OFF: &str = "/OCGs [20 0 R] /D << /OFF [20 0 R] >>";
 
+/// Streams that are read by themselves, because no page draws them with a
+/// `Do`, and a Form that draws itself.
+#[test]
+fn text_goes_on_after_hidden_text_in_any_stream() {
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 400 300] /Resources << /Font << \
+                /F1 5 0 R >> /XObject << /Me 6 0 R >> /Properties << /M 20 0 R >> >>";
+    let content = "/Me Do BT /F1 20 Tf 40 100 Td /OC /M BDC (Harbor ) Tj EMC (Lane) Tj ET";
+    let extra = [
+        (6, stream_body(form, content)),
+        (30, stream_body(form, content)),
+        (
+            31,
+            "<< /Type /Annot /Subtype /Stamp /Rect [0 0 400 300] /AP << /N 30 0 R >> >>".into(),
+        ),
+    ];
+    let original = layered(OFF, &[GROUP], "20 0 R", "/Annots [31 0 R]", &extra);
+    let mut parsed = parse_pdf(&original).expect("opens");
+    let page = parsed.pages[0].content_refs[0];
+    let data = b"/Fm Do BT /F1 20 Tf 40 40 Td (Nine) Tj ET".to_vec();
+    let dict = Default::default();
+    let stream = PdfObject::Stream(PdfStream { dict, data });
+    parsed.file.insert_object(page, stream);
+    let mut document = PdfDocument::open(&serialize_pdf(&parsed.file)).expect("opens");
+    document
+        .apply_redactions(sanitizing(vec![]))
+        .expect("applies");
+    let after = shown(&document, 0);
+    assert_eq!(text(&after), "LaneNine");
+    assert_begins(&after, "Lane", 40.0 + 66.68);
+    let saved = document.save().expect("saves");
+    assert_absent_from_bytes(&saved, "Harbor");
+    let saved = parse_pdf(&saved).expect("opens");
+    let appearance = saved.file.get_object(ObjectRef::new(30, 0));
+    let Ok(PdfObject::Stream(appearance)) = appearance else {
+        panic!("the appearance is there");
+    };
+    let content = decode_stream(appearance).expect("decodes");
+    assert!(String::from_utf8_lossy(&content).contains("[-3334] TJ"));
+}
+
 /// An annotation goes with its layer: the note, its pop-up, its text, and
 /// the value of a form field.
 #[test]

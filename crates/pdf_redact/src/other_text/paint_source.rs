@@ -14,7 +14,7 @@ use pdf_objects::{
     PdfValue, decode_stream,
 };
 use pdf_targets::{NormalizedPageTarget, targets_select_glyph};
-use pdf_text::{InvocationPath, analyze_page_text};
+use pdf_text::{Glyph, InvocationPath, analyze_page_text};
 
 const MAX_DEPTH: usize = 16;
 
@@ -575,6 +575,17 @@ fn glyphs_of(
             }
         }
     }
+    let glyphs = glyphs_of_stream(file, group_ref, resources)?;
+    Ok(glyphs.into_iter().map(|glyph| glyph.selection).collect())
+}
+
+/// What a content stream that is not a page shows, where its own space puts
+/// it.
+pub(crate) fn glyphs_of_stream(
+    file: &PdfFile,
+    stream_ref: ObjectRef,
+    resources: PdfDictionary,
+) -> PdfResult<Vec<Glyph>> {
     let area = Rect {
         x: 0.0,
         y: 0.0,
@@ -582,7 +593,7 @@ fn glyphs_of(
         height: 1.0,
     };
     let page = PageInfo {
-        page_ref: group_ref,
+        page_ref: stream_ref,
         resources: resources.into(),
         page_box: PageBox {
             media_box: area,
@@ -590,11 +601,10 @@ fn glyphs_of(
             rotate: 0,
             user_unit: 1.0,
         },
-        content_refs: vec![group_ref],
+        content_refs: vec![stream_ref],
         annotation_refs: Vec::new(),
     };
-    let glyphs = analyze_page_text(file, 0, &page)?.glyphs;
-    Ok(glyphs.into_iter().map(|glyph| glyph.selection).collect())
+    Ok(analyze_page_text(file, 0, &page)?.glyphs)
 }
 
 fn is_form(file: &PdfFile, stream: &PdfStream) -> bool {

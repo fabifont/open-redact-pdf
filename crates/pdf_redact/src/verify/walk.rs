@@ -77,7 +77,7 @@ pub(super) struct HiddenLayers<'h> {
     /// Where the operations that are left were in the original. Nothing is
     /// known from it about what had to go.
     pub(super) stripped: &'h Stripped,
-    pub(super) page_index: usize,
+    pub(super) page: ObjectRef,
 }
 
 /// Where in the page a paint is.
@@ -338,9 +338,9 @@ impl<'a> Walker<'a, '_> {
     /// The number an operation of the stream being drawn has in the content
     /// without its hidden layers.
     fn number(&self, index: usize) -> usize {
-        let stripped = self.hidden.and_then(|hidden| match self.drawing.last() {
-            Some(form) => hidden.stripped.forms.get(form),
-            None => hidden.stripped.pages.get(&hidden.page_index),
+        let stripped = self.hidden.and_then(|hidden| {
+            let stream = self.drawing.last().unwrap_or(&hidden.page);
+            hidden.stripped.origins.get(stream)
         });
         let Some(origins) = stripped else {
             return index;

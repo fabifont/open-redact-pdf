@@ -9,7 +9,7 @@ use super::{resolved, show_all_layers};
 use crate::annotations::unlist_annotations;
 use crate::content::{serialize_operations, set_flate_data, write_page_contents_without_removal};
 use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, prune_unreachable_objects};
-use crate::other_text::{StrippedForm, StrippedLayers, each_dictionary};
+use crate::other_text::{StrippedForm, StrippedLayers, each_dictionary, glyphs_of_stream};
 use crate::text_ops::{GlyphByteRef, GlyphRemovalMap};
 use pdf_content::{parse_content_stream, parse_page_contents};
 use pdf_objects::{
@@ -22,10 +22,9 @@ use pdf_text::{Glyph, analyze_page_text, form_resources};
 #[derive(Default)]
 pub(crate) struct Stripped {
     pub(crate) layers: Layers,
-    /// For each page and Form whose content it wrote, the index every
-    /// operation had in the original.
-    pub(crate) pages: BTreeMap<usize, Vec<u32>>,
-    pub(crate) forms: BTreeMap<ObjectRef, Vec<u32>>,
+    /// For each page and Form whose content it wrote, by the object, the
+    /// index every operation had in the original.
+    pub(crate) origins: BTreeMap<ObjectRef, Vec<u32>>,
 }
 
 /// A page with something to write.
@@ -34,6 +33,15 @@ struct PageWork {
     content: Option<Reduced>,
     mcids: MarkedContent,
     forms: Vec<StrippedForm>,
+}
+
+/// The same for a stream that pages draw.
+struct StreamWork {
+    stream: ObjectRef,
+    /// Its hidden codes, once a page that draws it was read.
+    codes: Option<PdfResult<GlyphRemovalMap>>,
+    content: Option<Reduced>,
+    mcids: MarkedContent,
 }
 
 /// The `/MCID`s whose content changed, and all.
@@ -83,7 +91,17 @@ pub(crate) fn sanitize_hidden_optional_content(
 
     let mut texts = StrippedLayers::default();
     let mut work = Vec::new();
-    let mut form_codes: BTreeMap<ObjectRef, PdfResult<GlyphRemovalMap>> = BTreeMap::new();
+    // In the order of their numbers.
+    let changed = survey.streams.iter();
+    let changed = changed.filter(|(_, plan)| !plan.fates.is_empty());
+    let mut streams: Vec<StreamWork> = changed
+        .map(|(stream, _)| StreamWork {
+            stream: *stream,
+            codes: None,
+            content: None,
+            mcids: Default::default(),
+        })
+        .collect();
     for (index, (page, plan)) in pages.iter().zip(&plans).enumerate() {
         let forms = survey.changed_forms(plan);
         if plan.fates.is_empty() && forms.is_empty() {
@@ -100,31 +118,29 @@ pub(crate) fn sanitize_hidden_optional_content(
             );
         }
         let page_codes = codes_of(&glyphs, plan, None);
-        for form in &forms {
-            let codes = codes_of(&glyphs, &survey.streams[form], Some(*form));
-            form_codes.entry(*form).or_insert(codes);
+        for work in streams.iter_mut().filter(|work| work.codes.is_none()) {
+            if forms.contains(&work.stream) {
+                let plan = &survey.streams[&work.stream];
+                work.codes = Some(codes_of(&glyphs, plan, Some(work.stream)));
+            }
         }
         work.push((index, page_codes, forms));
     }
 
-    let mut form_marks: BTreeMap<ObjectRef, MarkedContent> = BTreeMap::new();
-    let mut contents: BTreeMap<ObjectRef, Reduced> = BTreeMap::new();
-    for (form, plan) in &survey.streams {
-        if plan.fates.is_empty() {
-            continue;
-        }
-        let stream = get_stream(file, *form)?;
+    for work in &mut streams {
+        let plan = &survey.streams[&work.stream];
+        let stream = get_stream(file, work.stream)?;
         let mut operations = parse_content_stream(&decode_stream(stream)?)?.operations;
         let nothing = PdfDictionary::new();
         let own = form_resources(file, &stream.dict)?;
         let dropped = hidden_flags(plan);
-        let marks = texts.clean_marks(file, &mut operations, &dropped, own.unwrap_or(&nothing));
-        form_marks.insert(*form, marks);
-        let unread = Err(PdfError::Unsupported(
-            "text goes on after the text of a hidden layer in a stream no page draws".to_string(),
-        ));
-        let codes = form_codes.get(form).unwrap_or(&unread);
-        contents.insert(*form, reduce(operations, &plan.fates, codes)?);
+        work.mcids = texts.clean_marks(file, &mut operations, &dropped, own.unwrap_or(&nothing));
+        // One that no page draws by a `Do` is read by itself.
+        let codes = work.codes.take().unwrap_or_else(|| {
+            let glyphs = glyphs_of_stream(file, work.stream, own.cloned().unwrap_or_default());
+            codes_of(&glyphs, plan, None)
+        });
+        work.content = Some(reduce(operations, &plan.fates, &codes)?);
     }
     let mut pages_to_write = Vec::new();
     for (index, codes, forms) in work {
@@ -137,13 +153,11 @@ pub(crate) fn sanitize_hidden_optional_content(
         } else {
             Some(reduce(operations, &plan.fates, &codes)?)
         };
-        let forms = forms.into_iter().map(|form| {
-            let (changed, defined) = form_marks[&form].clone();
-            StrippedForm {
-                form,
-                changed,
-                defined,
-            }
+        let forms = streams.iter().filter(|work| forms.contains(&work.stream));
+        let forms = forms.map(|work| StrippedForm {
+            form: work.stream,
+            changed: work.mcids.0.clone(),
+            defined: work.mcids.1.clone(),
         });
         pages_to_write.push(PageWork {
             index,
@@ -159,7 +173,7 @@ pub(crate) fn sanitize_hidden_optional_content(
         shown_draws,
         ..
     } = survey;
-    for (object_ref, (page_index, names)) in hidden_draws {
+    for (object_ref, page_index, names) in hidden_draws {
         if shown_draws.contains(&object_ref) {
             continue;
         }
@@ -182,13 +196,16 @@ pub(crate) fn sanitize_hidden_optional_content(
         });
     }
 
-    for (form, content) in contents {
-        if let PdfObject::Stream(stream) = file.get_object_mut(form)? {
-            stream.dict.remove("Length");
-            stream.dict.remove("DecodeParms");
-            set_flate_data(stream, serialize_operations(&content.operations));
-        }
-        stripped.forms.insert(form, content.origins);
+    for work in streams {
+        let (PdfObject::Stream(stream), Some(content)) =
+            (file.get_object_mut(work.stream)?, work.content)
+        else {
+            continue;
+        };
+        stream.dict.remove("Length");
+        stream.dict.remove("DecodeParms");
+        set_flate_data(stream, serialize_operations(&content.operations));
+        stripped.origins.insert(work.stream, content.origins);
     }
     for (index, hidden) in hidden_annotations.into_iter().enumerate() {
         take_annotations(file, &mut pages[index], hidden, displaced)?;
@@ -201,7 +218,8 @@ pub(crate) fn sanitize_hidden_optional_content(
             let old = std::mem::take(&mut pages[index].content_refs);
             displaced.content_removals.extend(old);
             write_page_contents_without_removal(file, pages, index, bytes)?;
-            stripped.pages.insert(index, content.origins);
+            let page_ref = pages[index].page_ref;
+            stripped.origins.insert(page_ref, content.origins);
         }
         texts.finish_page(file, &mut pages[index], page.mcids, page.forms)?;
     }

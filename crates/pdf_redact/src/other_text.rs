@@ -28,7 +28,7 @@ use pdf_text::Glyph;
 use removed_text::RemovedText;
 use structure::{ChangedForm, clean_structure};
 
-pub(crate) use paint_source::{pattern_shows_text, refuse_text_behind_paint};
+pub(crate) use paint_source::{glyphs_of_stream, pattern_shows_text, refuse_text_behind_paint};
 pub(crate) use removed_text::{fold, text_string};
 pub(crate) use structure::PageChanges;
 

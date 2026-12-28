@@ -107,7 +107,7 @@ pub(crate) fn verify_output(
             hidden: has_layer.then_some(HiddenLayers {
                 layers: &layers,
                 stripped,
-                page_index: index,
+                page: old.page_ref,
             }),
         };
         let view = PageView::new(before.file, old)?;
