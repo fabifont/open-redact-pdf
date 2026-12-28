@@ -24,6 +24,12 @@ Parses an unencrypted PDF, or an encrypted PDF whose user password is empty, and
 
 Opens an encrypted PDF using the supplied password. The password is tried first as the user password, then as the owner password; if neither authenticates, the call throws a [`PdfPasswordError`](#errors), as `openPdf` does for a document that needs one. The password is interpreted as UTF-8 bytes. For unencrypted documents the password is ignored.
 
+### `openPdfWithCertificate(input: Uint8Array, certDer: Uint8Array, privateKeyDer: Uint8Array): PdfHandle`
+
+Opens a PDF that was encrypted for the holder of a certificate (`/Filter /Adobe.PubSec`). `certDer` is the X.509 certificate in DER, and `privateKeyDer` its RSA private key as PKCS#8 in DER, which is what `subtle.exportKey("pkcs8", key)` returns; convert PEM and PKCS#12 first. Only RSA recipients are supported.
+
+It throws a [`PdfPasswordError`](#errors) when the key opens none of the recipients of the document, and a `PdfUnsupportedError` when the document needs a password instead, or was encrypted in a way the engine [does not read](../guides/encrypted-pdfs.md#supported-configurations). For an unencrypted document the certificate is ignored. Neither buffer is stored or sent anywhere.
+
 ### `freePdf(handle: PdfHandle): void`
 
 Releases the memory held by a document handle. Call this before replacing a handle (e.g., when reopening a different file) to avoid leaking wasm heap memory.
@@ -500,16 +506,26 @@ What lies under two targets counts for both, so the sums can be larger than the 
 | target N lies outside the visible page area | it was applied; the coordinates may be wrong |
 | characters outside the visible page area stay | text nobody sees is in the file and can be extracted |
 | removed text is still quoted in the outline, destinations or page labels | set `stripNavigation` |
-| removed text is still said elsewhere in the document | a comment, field or description on a page without a target says it |
+| removed text is still said elsewhere in the document | the places are named by their kind: a comment or field on a page without a target, a link, a tooltip, a script, metadata |
+| some removed characters have no Unicode value | nobody could look for them in comments, fields and titles: look yourself |
+| annotation(s) that the plan keeps lie on a target | viewers show them above the mark |
 | comments, fields or a description have a word in common with the removed text | they stay; the first one's place is given |
 | an annotation that no viewer shows said removed text and was removed | |
 | a form field keeps its value | another widget of it was not redacted |
-| ... remains referenced by content that was not redacted | an original is still drawn at another place and is still in the file |
+| ... remains referenced by content that was not redacted | an original image, Form or pattern is still drawn at another place and is still in the file |
+| the original content of a redacted page is also drawn by another page | **the removed text is still in the file**, on that page |
 | a removed annotation is also shown on another page | it is still there |
-| replacement text is still in a shared property list | the file still says it, where only extraction finds it |
-| image removed entirely, or colour-key `/Mask` dropped, or nearest palette entry used | the picture lost more, or looks different, than asked |
+| replacement text of removed content is still in a property list | the file still describes it, where only extraction finds it |
+| the structure tree does not say which element owns some of the removed content | descriptions of other content were removed to be safe |
+| intersecting images were removed at invocation level | they were covered whole |
+| image(s) removed entirely, or colour-key `/Mask` dropped, or nearest palette entry used | the picture lost more, or looks different, than asked |
+| image(s) are covered in part at too many places for a copy each | at the other places they lost what is covered at any |
+| drawn path(s) lost a whole shape | it was covered only in part, and could have been a letter |
+| drawn path(s) painted with a picture in a tiling pattern went whole | the plan allows it by `unsupportedImageFallback` |
+| what is painted through the soft mask is not shown any more | the same, for a picture in the mask |
 | a Form, mask or pattern closed or opened more than it should | the file was faulty and other viewers may now show it differently |
 | the XFA description of the form was removed | it repeats all values |
+| the XFA description of the form stays | it can repeat what the pages say, and was not searched |
 | a hidden layer was removed and what is left could not be checked | look at the page |
 | something only a hidden layer draws stays in the file, because a page that cannot be read has a name for it | the hidden content can still be taken out of the file by whoever looks for it |
 

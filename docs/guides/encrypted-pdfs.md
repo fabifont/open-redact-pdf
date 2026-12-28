@@ -61,6 +61,7 @@ import {
   openPdf,
   openPdfWithPassword,
   openPdfWithCertificate,
+  PdfPasswordError,
 } from "@fabifont/open-redact-pdf";
 
 await initWasm();
@@ -69,7 +70,7 @@ try {
   const handle = openPdf(bytes);
   /* ... */
 } catch (caught) {
-  if (caught instanceof Error && /invalid password/i.test(caught.message)) {
+  if (caught instanceof PdfPasswordError) {
     const handle = openPdfWithPassword(bytes, await promptForPassword());
     /* ... */
   } else {
@@ -89,7 +90,7 @@ The password string is sent to the engine as UTF-8 bytes. Non-ASCII passwords ro
 
 ## Demo flow
 
-The browser demo under `apps/demo-web` shows this pattern end-to-end: when `openPdf` reports `invalid password`, an inline password form appears, and submitting it calls `openPdfWithPassword` with the entered string. A wrong submission re-renders the form with a `Password did not authenticate. Try again.` hint; cancelling returns the app to its initial state.
+The browser demo under `apps/demo-web` shows this pattern end-to-end: when `openPdf` throws a `PdfPasswordError`, an inline password form appears, and submitting it calls `openPdfWithPassword` with the entered string. A wrong submission re-renders the form with a `Password did not authenticate. Try again.` hint; cancelling returns the app to its initial state.
 
 ## Output
 

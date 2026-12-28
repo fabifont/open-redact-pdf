@@ -1,7 +1,7 @@
 // The examples of the documentation: they typecheck, and the ones that start
 // the module run as written.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -86,5 +86,79 @@ describe("the examples of the documentation", () => {
     const imports = `import { ${names} } from "@fabifont/open-redact-pdf";
       import type { ${types} } from "@fabifont/open-redact-pdf";\n`;
     assert.deepEqual(typeErrors(`${imports}${code}\nexport { redact };`), []);
+  });
+
+  test("the example for encrypted documents typechecks", () => {
+    const guide = readFileSync(join(root, "docs/guides/encrypted-pdfs.md"), "utf8");
+    const [, code] = guide.match(/```ts\n([^]*?)```/);
+    const declared = `declare const bytes: Uint8Array;
+      declare const pdfBytes: Uint8Array;
+      declare function promptForPassword(): Promise<string>;\n`;
+    assert.deepEqual(typeErrors(declared + code), []);
+    assert.doesNotMatch(code, /\.message/);
+  });
+});
+
+describe("the reference", () => {
+  const reference = readFileSync(join(root, "docs/reference/ts-sdk.md"), "utf8");
+
+  test("has every function of the package", () => {
+    const functions = Object.entries(sdk).filter(
+      ([, value]) => typeof value === "function" && !/^class /.test(String(value))
+    );
+    assert.ok(functions.length >= 15);
+    for (const [name] of functions) assert.match(reference, new RegExp(`^### \`${name}\\(`, "m"));
+  });
+
+  // What the engine says, and what the table of warnings calls it. A warning
+  // that is not in here has to be written into both.
+  const warnings = [
+    ["removed nothing", "removed nothing"],
+    ["lies outside the visible page area", "lies outside the visible page area"],
+    ["character(s) outside the visible page area", "characters outside the visible page area"],
+    ["still quoted in the document's", "still quoted in the outline"],
+    ["still said elsewhere in the document", "still said elsewhere in the document"],
+    ["have no Unicode value", "have no Unicode value"],
+    ["that the plan keeps lie on a target", "that the plan keeps lie on a target"],
+    ["have a word in common", "have a word in common"],
+    ["has a word in common", "have a word in common"],
+    ["an annotation that no viewer shows", "an annotation that no viewer shows"],
+    ["a form field keeps its value", "a form field keeps its value"],
+    ["remains referenced by content", "remains referenced by content"],
+    ["the original content of a redacted page", "the original content of a redacted page"],
+    ["a removed annotation is also shown", "a removed annotation is also shown"],
+    ["still in a property list", "still in a property list"],
+    ["does not say which element owns", "does not say which element owns"],
+    ["images were removed at invocation level", "images were removed at invocation level"],
+    ["removed entirely instead", "image(s) removed entirely"],
+    ["colour-key /Mask dropped", "colour-key `/Mask` dropped"],
+    ["image(s) {names}: {note}", "nearest palette entry used"],
+    ["covered in part at too many", "covered in part at too many places"],
+    ["lost a whole shape", "lost a whole shape"],
+    ["a picture in a tiling pattern went whole", "a picture in a tiling pattern went whole"],
+    ["painted through the soft mask", "painted through the soft mask"],
+    ["closed or opened more", "closed or opened more"],
+    ["the XFA description of the form was removed", "the XFA description of the form was removed"],
+    ["the XFA description of the form stays", "the XFA description of the form stays"],
+    ["names a hidden layer", "what is left could not be checked"],
+    ["only a hidden layer draws", "only a hidden layer draws"],
+  ];
+
+  test("has every warning of the engine", () => {
+    const folder = join(root, "crates/pdf_redact/src");
+    const said = readdirSync(folder, { recursive: true })
+      .filter((name) => name.endsWith(".rs"))
+      .flatMap((name) => {
+        const code = readFileSync(join(folder, name), "utf8");
+        const pushed = /(?:warnings\s*\.push\(\s*(?:format!\()?|_warning\([^)]*\) -> String \{\s*format!\()\s*"((?:[^"\\]|\\[^])*)"/g;
+        return [...code.matchAll(pushed)].map(([, text]) => text.replace(/\\\n\s*/g, ""));
+      });
+    assert.ok(said.length >= 25, `only ${said.length} found`);
+    const table = reference.slice(reference.indexOf("### Warnings"));
+    for (const text of said) {
+      const known = warnings.find(([part]) => text.includes(part));
+      assert.ok(known, `not in the table of warnings: ${text}`);
+      assert.ok(table.includes(known[1]), `not in the reference: ${known[1]}`);
+    }
   });
 });
