@@ -78,8 +78,11 @@ impl Settings {
 /// for nothing.
 ///
 /// Refuses content of which nobody can say whether it is drawn: a pattern that
-/// a Form after the hidden section may take over from it, or a mask next to
-/// settings that are needed, when another one has taken its place.
+/// a Form after the hidden section may take over from it, and a soft mask that
+/// something visible is drawn with. poppler and pdf.js draw the group of that
+/// one where it is set, so there it is hidden and masks everything away.
+/// Ghostscript goes by the standard. It is refused as well when only other
+/// settings of the same `gs` are needed, because it stays with them.
 pub(super) fn unused_settings(
     content: &Steps,
     fates: &[Fate],
@@ -179,10 +182,12 @@ pub(super) fn unused_settings(
         }
         match needed {
             Needed::No => unused.push(*index),
-            Needed::Perhaps if about(step).is_stream => {
+            how if about(step).is_stream
+                && (how == Needed::Perhaps || matches!(step, Step::State(_))) =>
+            {
                 return Err(PdfError::Unsupported(
-                    "a hidden layer sets a pattern or a soft mask, and whether something visible \
-                     is drawn with it cannot be told"
+                    "a hidden layer sets a pattern or a soft mask that something visible may be \
+                     drawn with"
                         .to_string(),
                 ));
             }
@@ -246,8 +251,9 @@ mod tests {
             ("« 1 0 0 rg » /X Do", Some("")),
             ("« 1 0 0 rg 0 1 0 rg » 0 0 5 5 re f", Some("rg")),
             ("« /G gs 0 0 5 5 re f »", Some("gs")),
-            ("« /G gs » 0 0 5 5 re f", Some("")),
-            ("« /G gs » /Other gs sh", Some("")),
+            ("« /G gs » 0 0 5 5 re f", None),
+            ("« /G gs » /Other gs sh", None),
+            ("q « /G gs » Q sh", Some("gs")),
             ("« /Other gs /Other gs » sh", Some("")),
             ("« /G gs » q Q", Some("gs")),
             // Something else of it could matter, and the mask is over.

@@ -105,7 +105,7 @@ pub(crate) fn sanitize_hidden_optional_content(
         }
         hidden_annotations.push(hidden);
     }
-    survey.others()?;
+    survey.others(pages)?;
 
     let mut texts = StrippedLayers::default();
     let mut work = Vec::new();

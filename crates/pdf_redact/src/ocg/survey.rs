@@ -175,9 +175,10 @@ impl<'a> Survey<'a> {
     }
 
     /// Looks at what no page draws but something can still come to draw: the
-    /// streams with names of their own, the XObjects of hidden layers, and the
-    /// glyphs of Type3 fonts.
-    pub(super) fn others(&mut self) -> PdfResult<()> {
+    /// streams with names of their own, the Forms that have theirs from where
+    /// they are listed, the XObjects of hidden layers, and the glyphs of Type3
+    /// fonts.
+    pub(super) fn others(&mut self, pages: &'a [PageInfo]) -> PdfResult<()> {
         let file = self.file;
         // What they draw is not shown for it.
         let shown = std::mem::take(&mut self.shown);
@@ -202,6 +203,34 @@ impl<'a> Survey<'a> {
                 && !self.streams.contains_key(object_ref)
             {
                 self.stream(*object_ref, &mut Vec::new(), 0)?;
+            }
+        }
+        let mut lists: Vec<&'a PdfDictionary> = pages.iter().map(|page| &*page.resources).collect();
+        lists.extend(file.objects.values().filter_map(|object| match object {
+            PdfObject::Stream(stream) => form_resources(file, &stream.dict).ok().flatten(),
+            PdfObject::Value(_) => None,
+        }));
+        let mut seen = BTreeSet::new();
+        for resources in lists {
+            if !self.are_named_in(&[resources]) {
+                continue;
+            }
+            let names = resolved(file, resources, "XObject").and_then(PdfValue::as_dictionary);
+            let Some(names) = names.filter(|names| {
+                // One list can be in many dictionaries, with other layers.
+                let layers = resolved(file, resources, "Properties");
+                let layers = layers.map(|layers| std::ptr::from_ref(layers).addr());
+                seen.insert((address(names), layers))
+            }) else {
+                continue;
+            };
+            for listed in names.values().filter_map(as_reference) {
+                if self.is_form(listed)
+                    && !self.streams.contains_key(&listed)
+                    && !self.hidden.contains(&listed)
+                {
+                    self.stream(listed, &mut vec![resources], 0)?;
+                }
             }
         }
         for font in fonts {

@@ -732,6 +732,30 @@ fn text_goes_on_after_hidden_text_in_any_stream() {
     }
 }
 
+/// A Form that the page names and does not draw, without names of its own.
+/// Its marks mean what the page says.
+#[test]
+fn a_form_that_is_only_listed_loses_its_layer() {
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 400 300]";
+    let content = "0 0 5 5 re f /OC /M BDC BT /F1 9 Tf (Harbor) Tj ET EMC";
+    let original = layered(
+        OFF,
+        &[GROUP],
+        "20 0 R",
+        "",
+        &[(6, stream_body(form, content))],
+    );
+    let mut document = PdfDocument::open(&original).expect("opens");
+    document
+        .apply_redactions(sanitizing(vec![]))
+        .expect("applies");
+    let saved = document.save().expect("saves");
+    assert_absent_from_bytes(&saved, "Harbor");
+    let saved = parse_pdf(&saved).expect("opens");
+    let left = saved.file.objects.contains_key(&ObjectRef::new(6, 0));
+    assert!(left, "the rest of it stays");
+}
+
 /// An image that a hidden layer draws leaves the file, also when a Form
 /// that nothing draws has it as well.
 #[test]
@@ -939,7 +963,7 @@ fn what_cannot_be_right_is_refused() {
                 form("", "0 0 5 5 re f"),
                 (7, stream_body("/PatternType 1", "0 0 5 5 re f")),
             ],
-            "cannot be told",
+            "may be drawn with",
         ),
         (
             vec![(
