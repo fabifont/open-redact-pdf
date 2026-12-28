@@ -31,7 +31,7 @@ export class PdfError<K extends PdfErrorKind = PdfErrorKind> extends Error {
   }
 }
 
-/** The bytes are no PDF, or a part of it cannot be read. */
+/** The bytes are no PDF, or a part of it cannot be read. Never about the plan. */
 export class PdfParseError extends PdfError<"parse"> {
   override name = "PdfParseError";
 }
@@ -90,7 +90,7 @@ export class PdfPasswordError extends PdfError<"invalidPassword"> {
  * The engine found its own result wrong and dropped it.
  *
  * For the check `"residue"` with an `area`, a comment or form field at that
- * place says the removed text: offer to redact it as well, with
+ * place says the removed text: offer to redact it as well, with a target
  * `{ kind: "rect", pageIndex: error.pageIndex, ...error.area }`. Otherwise it
  * is a fault of the engine, or a file it does not get right.
  */
@@ -116,7 +116,10 @@ export class PdfVerificationError extends PdfError<"verificationFailed"> {
 // LIMITS: the class for a document that asks for too much goes here, and its
 // line into `classes`.
 
-/** The plan or the options are not of the expected shape. */
+/**
+ * The plan, the options or a page index are not of the expected shape. Also for
+ * a name that does not exist, such as `stripAttachment`.
+ */
 export class PdfInputError extends PdfError<"invalidInput"> {
   override name = "PdfInputError";
 }

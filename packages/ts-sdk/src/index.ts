@@ -1,4 +1,5 @@
 import { toPdfError } from "./errors.js";
+import { checkPageIndex, checkPlan, checkSearchOptions } from "./input.js";
 import type {
   ApplyReport,
   DocumentSignatures,
@@ -7,7 +8,9 @@ import type {
   PageText,
   PdfHandle,
   RedactionPlan,
+  RemovedSignature,
   SearchOptions,
+  TextItem,
   TextMatch,
 } from "./types.js";
 import type {
@@ -66,6 +69,13 @@ function call<T>(run: (wasm: WasmModule) => T): T {
   } catch (thrown) {
     throw toPdfError(thrown);
   }
+}
+
+function callForPage<T>(pageIndex: number, run: (wasm: WasmModule) => T): T {
+  return call((wasm) => {
+    checkPageIndex(pageIndex);
+    return run(wasm);
+  });
 }
 
 /**
@@ -127,12 +137,12 @@ export function getPageCount(handle: PdfHandle): number {
 
 /** Returns the normalized page size for a zero-based page index. */
 export function getPageSize(handle: PdfHandle, pageIndex: number): PageSize {
-  return call((wasm) => wasm.getPageSize(handle, pageIndex));
+  return callForPage(pageIndex, (wasm) => wasm.getPageSize(handle, pageIndex));
 }
 
 /** Extracts page text and geometry for the supported subset. */
 export function extractText(handle: PdfHandle, pageIndex: number): PageText {
-  return normalizePageText(call((wasm) => wasm.extractText(handle, pageIndex)));
+  return normalizePageText(callForPage(pageIndex, (wasm) => wasm.extractText(handle, pageIndex)));
 }
 
 /**
@@ -150,7 +160,9 @@ export function extractText(handle: PdfHandle, pageIndex: number): PageText {
  * is actually working on rather than for every page of a document.
  */
 export function getPageGlyphs(handle: PdfHandle, pageIndex: number): Glyph[] {
-  return call((wasm) => wasm.getPageGlyphs(handle, pageIndex)).map(normalizeGlyph);
+  return callForPage(pageIndex, (wasm) => wasm.getPageGlyphs(handle, pageIndex)).map(
+    normalizeGlyph
+  );
 }
 
 /**
@@ -195,7 +207,10 @@ export function searchText(
   query: string,
   options?: SearchOptions
 ): TextMatch[] {
-  return call((wasm) => wasm.searchText(handle, pageIndex, query, options)).map(normalizeTextMatch);
+  return callForPage(pageIndex, (wasm) => {
+    checkSearchOptions(options);
+    return wasm.searchText(handle, pageIndex, query, options);
+  }).map(normalizeTextMatch);
 }
 
 /**
@@ -250,9 +265,10 @@ export function searchRegex(
   pattern: string,
   options?: SearchOptions
 ): TextMatch[] {
-  return call((wasm) => wasm.searchRegex(handle, pageIndex, pattern, options)).map(
-    normalizeTextMatch
-  );
+  return callForPage(pageIndex, (wasm) => {
+    checkSearchOptions(options);
+    return wasm.searchRegex(handle, pageIndex, pattern, options);
+  }).map(normalizeTextMatch);
 }
 
 /**
@@ -279,7 +295,12 @@ export function searchRegex(
  * @throws {@link PdfError} in one of its subclasses.
  */
 export function applyRedactions(handle: PdfHandle, plan: RedactionPlan): ApplyReport {
-  return normalizeApplyReport(call((wasm) => wasm.applyRedactions(handle, plan)));
+  return normalizeApplyReport(
+    call((wasm) => {
+      checkPlan(plan);
+      return wasm.applyRedactions(handle, plan);
+    })
+  );
 }
 
 /**
@@ -308,17 +329,22 @@ export function freePdf(handle: PdfHandle): void {
   (handle as unknown as { free(): void }).free();
 }
 
+/** What an optional field holds must be said, or it would be dropped unseen. */
+type Complete<T> = { [K in keyof Required<T>]: T[K] };
+
 function normalizePageText(raw: RawPageText): PageText {
   return {
     pageIndex: raw.page_index,
     text: raw.text,
-    items: raw.items.map((item) => ({
-      text: item.text,
-      bbox: item.bbox,
-      quad: item.quad ? normalizeQuad(item.quad) : undefined,
-      byteStart: item.byte_start,
-      byteEnd: item.byte_end,
-    })),
+    items: raw.items.map(
+      (item): Complete<TextItem> => ({
+        text: item.text,
+        bbox: item.bbox,
+        quad: item.quad ? normalizeQuad(item.quad) : undefined,
+        byteStart: item.byte_start,
+        byteEnd: item.byte_end,
+      })
+    ),
   };
 }
 
@@ -359,12 +385,14 @@ function normalizeApplyReport(raw: RawApplyReport): ApplyReport {
       pageIndex: clip.page_index,
       targetIndex: clip.target_index,
     })),
-    signaturesRemoved: (raw.signatures_removed ?? []).map((entry) => ({
-      fieldName: entry.field_name ?? undefined,
-      kind: entry.kind,
-      subFilter: entry.sub_filter ?? undefined,
-      widgetsRemoved: entry.widgets_removed,
-    })),
+    signaturesRemoved: (raw.signatures_removed ?? []).map(
+      (entry): Complete<RemovedSignature> => ({
+        fieldName: entry.field_name ?? undefined,
+        kind: entry.kind,
+        subFilter: entry.sub_filter ?? undefined,
+        widgetsRemoved: entry.widgets_removed,
+      })
+    ),
     targets: (raw.targets ?? []).map((target) => ({
       planIndex: target.plan_index,
       glyphsRemoved: target.glyphs_removed,

@@ -31,7 +31,15 @@ try { applyRedactions(handle, plan) } catch (error) {
 
 **Do:** replace `typeof error === "string"` and tests on the beginning of `String(error)`, which now begins with the class name. Code that reads `error instanceof Error ? error.message : String(error)` keeps working, and matching on words of the message does until a message changes. The [table of classes](../reference/ts-sdk.md#errors) has the fields. From a worker, post `error.toJSON()`.
 
-In **Rust**, `PdfError` has a new variant, `VerificationFailed`. An exhaustive `match` needs an arm for it.
+**Also refused now**, with a `PdfInputError`: a name in a plan, a target or search options that does not exist, and a page index that is no whole number from 0. Up to 0.11 `stripAttachment: true` (without the last `s`) was ignored and the attachments stayed, and `extractText(handle, undefined)` read page 0.
+
+**Do:** take data of your own, such as an `id` or a colour for the screen, out of the targets before you pass them:
+
+```ts
+const targets = boxes.map(({ id, ...target }) => target)
+```
+
+In **Rust**, `PdfError` has a new variant, `VerificationFailed`. An exhaustive `match` needs an arm for it. `apply_redactions` reports a target that cannot be used as `UnsupportedOption`, no longer as `Parse`.
 
 ## Nothing or everything
 
@@ -56,6 +64,7 @@ Page space is now what a viewer shows: the size from `getPageSize` equals a PDF.
 
 - **Character and word spacing** after a glyph is no longer part of its box. In letter-spaced text there are gaps between the boxes of `getPageGlyphs`.
 - **Standard fonts without `/Widths`** (Helvetica, Times, Courier, common in generated files) are laid out by their real widths. Up to 0.11 every glyph counted as 0.6 em wide, and boxes were off by whole words.
+- **Mirrored text** (a negative size or scaling) can have the corners of its quad in the other direction of rotation.
 - **Slanted text** has slanted quads. `quads` of a match are parallelograms, no longer always rectangles.
 - A glyph's `text` can be empty: the font does not say what it is. It is still drawn and still removed.
 
@@ -63,7 +72,7 @@ Page space is now what a viewer shows: the size from `getPageSize` equals a PDF.
 
 ## Text and search
 
-`extractText` reads letter-spaced words as words, and joins separate accents, ligature glyphs, Symbol signs and tabs differently. Search finds more than before: ligatures by their letters, accents however they are drawn, quotes and dashes by the keys of a keyboard, both readings of a doubtful gap.
+`extractText` reads letter-spaced words as words, and joins separate accents, ligature glyphs, Symbol signs and tabs differently. Search finds more than before: ligatures by their letters, accents however they are drawn, quotes and dashes by the keys of a keyboard, both readings of a doubtful gap. Text in the Symbol font is found by the signs it shows and no longer by the keys that type them: `α`, not `a`.
 
 **Do:** throw away stored offsets (`byteStart`) into the text. Do not assume that `match.text` equals the query. Write regular expressions in plain spelling, and drop workarounds for the cases above: they can match twice.
 
@@ -90,6 +99,8 @@ Other changes in what goes and what stays:
 | a Form or image drawn at several places | changed everywhere, or the original stayed | changed where a target is |
 | `/ActualText`, `/Alt` and the like | stayed, with the removed text in them | go with what they describe |
 | a form field under a box | the drawing went, the value stayed | both go, and any XFA with them |
+| a comment under a box, with `removeIntersectingAnnotations: false` | stayed as it was | stays without its text |
+| the thumbnail (`/Thumb`) and private application data (`/PieceInfo`) of a page | stayed | go from every page that is changed |
 | removed objects | could stay in the file, unreferenced | nothing unreferenced is written |
 | slanted text beside a box | could go along | stays |
 
@@ -102,11 +113,14 @@ A document that 0.11 took may be refused now. In every case 0.11 gave a wrong or
 | refused | class | what to do |
 |---|---|---|
 | a comment or form field on the page still says the removed text | `PdfVerificationError`, check `"residue"`, with `area` | offer to redact that place as well, see below |
-| the result is wrong for another reason | `PdfVerificationError` without `area` | tell the person it cannot be redacted; report the file |
+| the result is wrong for another reason | `PdfVerificationError` with another check, or without `area` | tell the person it cannot be redacted; report the file |
 | text in a font whose widths the file does not give; vertical writing; Type3 or unmapped codes | `PdfUnsupportedError` when the page is read or redacted | none; other pages work |
 | text in a tiling pattern or soft mask under a target | `PdfUnsupportedError` | a target elsewhere |
 | an image inside a Form under a target, at any place it is drawn; a Form that draws itself | `PdfUnsupportedError` | a target elsewhere |
-| Forms nested more than 16 deep | `PdfUnsupportedError` | none |
+| Forms nested more than 16 deep; soft masks or patterns nested more than 32 deep on a page with a target, in the mode `"redact"` | `PdfUnsupportedError` | none |
+| text of font size 0 with character or word spacing under a target | `PdfUnsupportedError` | a target elsewhere, or the mode `"strip"` |
+| something the file needs was deleted, or given a new generation, by a later revision of it | `PdfMissingObjectError` | none: the file is damaged. Up to 0.11 the old object was used |
+| a file with an object of the highest number there is, 8,388,607, once something was added to it | `PdfUnsupportedError` from `savePdf` | none |
 | numbers PDF does not have, absurd nesting, sizes or object numbers | an error when the document is opened | none: the file is broken or hostile |
 | `minGlyphOverlap` outside 0 to 0.2 | `PdfOptionError` | |
 
@@ -117,7 +131,12 @@ function redact(handle: PdfHandle, plan: RedactionPlan): ApplyReport | Redaction
   try {
     return applyRedactions(handle, plan)
   } catch (error) {
-    if (error instanceof PdfVerificationError && error.area && error.pageIndex !== undefined) {
+    if (
+      error instanceof PdfVerificationError &&
+      error.check === "residue" &&
+      error.area &&
+      error.pageIndex !== undefined
+    ) {
       return { kind: "rect", pageIndex: error.pageIndex, ...error.area } // ask, then add it
     }
     throw error
@@ -131,7 +150,7 @@ Some documents work now that did not: unusual fonts that no page shows, targets 
 
 ## Warnings
 
-There are more of them, and they matter more: removed text that is still said in the outline or on another page, a box that removed nothing, text outside the visible page. They never quote what was removed.
+There are more of them, and they matter more: removed text that is still said in the outline or on another page, a box that removed nothing, text outside the visible page. They never quote what was removed. The warning "fell back to strip mode" is gone, because no apply does that any more.
 
 **Do:** show `report.warnings` to the person who redacts. Do not treat a warning as a failure, and do not match on its words. The kinds are [listed here](../reference/ts-sdk.md#warnings). For the outline there is a new option, `stripNavigation: true`, which removes the outline, named destinations and page labels.
 
@@ -173,7 +192,8 @@ These changed earlier and are easy to miss when you skip versions:
 ## Checklist
 
 - [ ] errors are caught by class or `kind`, not as strings
-- [ ] a verification error with an `area` leads to an offer, and no error leads to the original being sent
+- [ ] targets and plans hold no names of your own
+- [ ] a verification error with the check `"residue"` and an `area` leads to an offer, and no error leads to the original being sent
 - [ ] own corrections for turned or cropped pages are gone, and stored plans for them are made again
 - [ ] `minGlyphOverlap: 0.2` for boxes drawn by hand
 - [ ] `report.targets` and `report.warnings` are shown, and `targets` is in no log

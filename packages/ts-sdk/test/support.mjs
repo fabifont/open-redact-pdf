@@ -69,14 +69,14 @@ export function sheet({ page = "", image = "/ASCIIHexDecode", objects = [] } = {
 }
 
 /**
- * A sheet with a comment at (200, 20) to (220, 40), beside every target, that
- * says "Nora".
+ * A sheet with a comment that says "Nora" at (200, 20) to (220, 40), or in
+ * another rectangle beside every target.
  */
-export function sheetWithComment() {
+export function sheetWithComment(rect = "200 20 220 40") {
   return sheet({
     page: "/Annots [10 0 R]",
     objects: [
-      [10, "<< /Type /Annot /Subtype /Text /Rect [200 20 220 40] /P 3 0 R /Contents (Ask Nora) >>"],
+      [10, `<< /Type /Annot /Subtype /Text /Rect [${rect}] /P 3 0 R /Contents (Ask Nora) >>`],
     ],
   });
 }

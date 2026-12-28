@@ -12,7 +12,7 @@ The browser-facing API lives in `@fabifont/open-redact-pdf`.
 
 Loads the generated wasm module. Call this once before opening PDFs.
 
-The package is an ES module that imports its `.wasm` file, which bundlers and Node 22 or newer understand. In Node a warning says that such imports are experimental.
+The package is an ES module that imports its `.wasm` file. Vite needs `vite-plugin-wasm` for that, webpack 5 before 5.109 `experiments.asyncWebAssembly`, and Node has to be 22.19, 24.5 or newer. See [Loading the module](../guides/browser-integration.md#loading-the-module).
 
 ## Document handle
 
@@ -111,7 +111,12 @@ try {
   if (error instanceof PdfUnsupportedError && error.remedy) {
     return askToAllow(error.remedy)               // "sanitizeHiddenOcgs", ...
   }
-  if (error instanceof PdfVerificationError && error.area && error.pageIndex !== undefined) {
+  if (
+    error instanceof PdfVerificationError &&
+    error.check === "residue" &&
+    error.area &&
+    error.pageIndex !== undefined
+  ) {
     // A comment or form field there says the removed text as well.
     return offerTarget({ kind: "rect", pageIndex: error.pageIndex, ...error.area })
   }
@@ -121,20 +126,20 @@ try {
 
 | class | `kind` | when | more fields |
 |---|---|---|---|
-| `PdfParseError` | `"parse"` | the bytes are no PDF, or a part cannot be read | |
+| `PdfParseError` | `"parse"` | the bytes are no PDF, or a part cannot be read; never about the plan | |
 | `PdfCorruptError` | `"corrupt"` | the file contradicts itself | |
 | `PdfMissingObjectError` | `"missingObject"` | the file refers to something it does not contain | |
 | `PdfPasswordError` | `"invalidPassword"` | the password or certificate does not open it, or one is needed | |
 | `PdfUnsupportedError` | `"unsupported"` | the file, or the place under a target, needs something the engine does not do | `feature`, `remedy?` |
 | `PdfVerificationError` | `"verificationFailed"` | the engine found its own result wrong and dropped it | `check`, `reason`, `pageIndex?`, `area?` |
 | `PdfPageIndexError` | `"invalidPageIndex"` | no such page | `pageIndex` |
-| `PdfOptionError` | `"unsupportedOption"` | a plan value or search pattern that cannot be used | |
-| `PdfInputError` | `"invalidInput"` | a plan or options object of the wrong shape | |
+| `PdfOptionError` | `"unsupportedOption"` | a plan value, a target or a search pattern that cannot be used: a target without an extent, or with a coordinate that is no number or beyond ±10^12 | |
+| `PdfInputError` | `"invalidInput"` | a plan or options object of the wrong shape, one with a name that does not exist, such as `stripAttachment`, or a page index that is no whole number from 0 | |
 
 - `feature` says in words what is not supported. It can name fields and resources of the document.
-- `remedy` is the plan option that lets the apply go ahead: `"allowInvalidatingSignatures"`, `"sanitizeHiddenOcgs"` (both to be set to `true`) or `"unsupportedImageFallback"` (`"remove"`). Each of them removes more than was asked for, so ask the person first. Without `remedy` no option is known to help.
+- `remedy` is the plan option that lets the apply go ahead: `"allowInvalidatingSignatures"`, `"sanitizeHiddenOcgs"` (both to be set to `true`) or `"unsupportedImageFallback"` (`"remove"`). Each of them removes more than was asked for, so ask the person first. Without `remedy` no option is known to help. A signed XFA form is refused with every option and names none.
 - `check` is one of the checks of [Self-verification](../internals/09-redaction-pipeline.md#9b-the-check-of-the-output). `reason` is one of a fixed set of sentences and never quotes the document.
-- `area` is `{ x, y, width, height }` in page space, around the comment or form field the failure is about. With the check `"residue"`, a target there completes the plan. There can be more than one such place, and the next apply then names the next. A verification error without an `area` is a fault of the engine or a file it does not get right: please report it.
+- `area` is `{ x, y, width, height }` in page space, around the comment or form field the failure is about, and at least 1 wide and high. With the check `"residue"`, a target there completes the plan. There can be more than one such place, and the next apply then names the next. A verification error with another check, or without an `area`, is a fault of the engine or a file it does not get right: please report it.
 
 `error.toJSON()` returns all of it as a plain object of type `PdfErrorDetails`. An `Error` that crosses `postMessage` keeps only its message, so post that object from a worker.
 
@@ -227,12 +232,14 @@ type RedactionPlan = {
 | `overlayText` | none | label for targets without their own | |
 | `removeIntersectingAnnotations` | `true` | removes comments, links and form fields a target touches | `false` keeps their appearance, which can show removed text |
 | `stripMetadata` | `false` | removes the document information and XMP | title and author are gone |
-| `stripAttachments` | `false` | removes embedded files | |
+| `stripAttachments` | `false` | removes embedded files, except one that a file attachment annotation on a page without a target also uses | the files are gone |
 | `stripNavigation` | `false` | removes the outline, named destinations and page labels | no bookmarks |
 | `minGlyphOverlap` | `0` | spares letters of the rows above and below a loose box | a letter there that is hidden up to that share stays |
 | `sanitizeHiddenOcgs` | `false` | accepts hidden layers and removes them | the layers are gone |
 | `unsupportedImageFallback` | `"error"` | `"remove"` drops an image that cannot be masked | the whole image is gone |
 | `allowInvalidatingSignatures` | `false` | accepts a signed document and removes the signatures | the signatures are gone |
+
+A name that is not in this list is refused with a `PdfInputError`, in the plan as in a target or in `fillColor`: a misspelled option would otherwise do nothing in silence. Keep data of your own, such as an `id`, beside the target and not in it.
 
 `minGlyphOverlap` takes 0 to 0.2 and is refused outside. By default whatever a target touches goes, so a box with a margin takes letters of the rows above and below along. Set 0.2 for boxes drawn by hand or taken from a viewer's text highlight. Leave it out for targets from `searchText` and `searchRegex`, whose quads need no margin. The [target model](target-model.md#loose-boxes-on-tight-rows) has the exact rule and measurements.
 

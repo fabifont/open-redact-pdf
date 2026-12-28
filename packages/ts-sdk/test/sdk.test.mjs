@@ -330,6 +330,12 @@ describe("with the module loaded", () => {
         { targets: [], minGlyphOverlap: Number.NaN },
         { targets: [{ ...overNora, label: "x" }], mode: "erase" },
         { targets: [overNora], overlayText: "日本" },
+        // The file is fine, so a target that is not may not blame it.
+        { targets: [{ ...overNora, x: Number.NaN }] },
+        { targets: [{ ...overNora, width: Infinity }] },
+        { targets: [{ ...overNora, width: 0 }] },
+        { targets: [{ ...overNora, x: -1e300, width: 2e300 }] },
+        { targets: [{ kind: "quadGroup", pageIndex: 0, quads: [] }] },
       ];
       for (const plan of plans) {
         refusal(() => sdk.applyRedactions(handle, plan), sdk.PdfOptionError, kind);
@@ -344,6 +350,11 @@ describe("with the module loaded", () => {
         { targets: [{ kind: "circle", pageIndex: 0 }] },
         { targets: [], mode: "hide" },
         { targets: [], fillColor: { r: 256, g: 0, b: 0 } },
+        // Names that are not there would otherwise be passed over in silence.
+        { targets: [], stripAttachment: true },
+        { targets: [], strip_metadata: true },
+        { targets: [], fillColor: { r: 0, g: 0, b: 0, a: 0 } },
+        { targets: [{ ...overNora, lable: "x" }] },
       ];
       for (const plan of plans) {
         refusal(() => sdk.applyRedactions(handle, plan), sdk.PdfInputError, "invalidInput");
@@ -353,6 +364,29 @@ describe("with the module loaded", () => {
         sdk.PdfInputError,
         "invalidInput"
       );
+      const unknown = refusal(
+        () => sdk.searchRegex(handle, 0, "x", { wholeWord: true }),
+        sdk.PdfInputError,
+        "invalidInput"
+      );
+      assert.match(unknown.message, /wholeWord/);
+    });
+
+    test("a page index that is none is not taken for page 0", () => {
+      const handle = sdk.openPdf(sheet());
+      const calls = [
+        (page) => sdk.getPageSize(handle, page),
+        (page) => sdk.extractText(handle, page),
+        (page) => sdk.getPageGlyphs(handle, page),
+        (page) => sdk.searchText(handle, page, "x"),
+        (page) => sdk.searchRegex(handle, page, "x"),
+      ];
+      for (const page of [undefined, null, "0", Number.NaN, 0.9, -1, Infinity, 2 ** 32]) {
+        for (const run of calls) {
+          const error = refusal(() => run(page), sdk.PdfInputError, "invalidInput");
+          assert.ok(error.message.includes(String(page)), error.message);
+        }
+      }
     });
 
     test("unsupported names the feature, and the option that lifts it", () => {
@@ -428,6 +462,28 @@ describe("with the module loaded", () => {
       const report = sdk.applyRedactions(handle, { targets });
       assert.equal(report.targets[1].annotationsRemoved, 1);
       assert.doesNotMatch(unpacked(sdk.savePdf(handle)), /Nora/);
+    });
+
+    test("a target at the place completes the plan, whatever the comment's rectangle", () => {
+      for (const rect of [
+        "200 20 200 20",
+        "200 20 200 40",
+        "200 20 220 20",
+        "200.4 20.4 200.6 20.6",
+      ]) {
+        for (const removeIntersectingAnnotations of [true, false]) {
+          const handle = sdk.openPdf(sheetWithComment(rect));
+          const plan = (targets) => ({ targets, removeIntersectingAnnotations });
+          const { check, pageIndex, area } = refusal(
+            () => sdk.applyRedactions(handle, plan([overNora])),
+            sdk.PdfVerificationError,
+            "verificationFailed"
+          );
+          assert.equal(check, "residue");
+          sdk.applyRedactions(handle, plan([overNora, { kind: "rect", pageIndex, ...area }]));
+          assert.doesNotMatch(unpacked(sdk.savePdf(handle)), /Nora/, rect);
+        }
+      }
     });
 
     test("what the engine did not throw is passed on as it is", () => {
