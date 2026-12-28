@@ -82,7 +82,7 @@ This project intentionally targets a narrow, explicit MVP.
 
 ## Limits
 
-A small file can ask for more memory or time than a browser tab has. A call that would pass one of these limits returns `LimitExceeded`, whose message ends with the name of the limit in parentheses. The defaults are at least @@LEAST@@ times what any real document we measured needs, except where noted, and can be changed with `openPdfWithLimits`, `PdfDocument::open_with_limits` or `orp-devtool --limits`.
+A small file can ask for more memory or time than a browser tab has. A call that would pass one of these limits returns `LimitExceeded`, whose message ends with the name of the limit in parentheses. The defaults are 6 to 500 times what the most demanding of the real documents we measured needs, 3.6 times for the image of a page at 720 dpi, and can be changed with `openPdfWithLimits`, `PdfDocument::open_with_limits` or `orp-devtool --limits`.
 
 | Limit | Default |
 |---|---|
@@ -95,7 +95,7 @@ A small file can ask for more memory or time than a browser tab has. A call that
 | `operators` | 1,000,000 on a page |
 | `pathSegments` | 2,000,000 on a page |
 | `glyphs` | 500,000 on a page |
-| `formDraws` | 50,000 on a page |
+| `formDraws` | 100,000 on a page |
 | `fontEntries` | 2,097,152 in the tables of the fonts of a page |
 | `steps` | 100,000,000 for one call, which is a target on each of several thousand pages |
 

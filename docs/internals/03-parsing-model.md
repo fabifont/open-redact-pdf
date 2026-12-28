@@ -308,7 +308,18 @@ The engine runs in a browser tab on files from anyone, and a panic or a failed a
 
 | Field | Counts | Default | Most in a real document | Margin |
 |---|---|---|---|---|
-@@TABLE@@
+| `memory` | bytes of memory held at the same time, estimated | 896 MiB | 151 MB, an image; 66 MB without one | 6 |
+| `file_bytes` | length of the file | 384 MiB | 7.6 MB | 53 |
+| `objects` | indirect objects | 2,000,000 | 29,918 | 66 |
+| `xref_rows` | rows of cross-reference tables and streams, over all revisions | 16,777,216 | 29,919 | 560 |
+| `decoded_bytes` | what the filters of streams make, each filter of a chain by itself, while the file is opened or for a page | 256 MiB | 2.7 MB | 99 |
+| `image_bytes` | samples of one image under a target | 512 MiB | 151 MB, an A4 page that Ghostscript made a picture of at 720 dpi | 3.6 |
+| `operators` | operators of a page | 1,000,000 | 100,051 | 10 |
+| `path_segments` | path segments of a page | 2,000,000 | 96,793 | 20 |
+| `glyphs` | glyphs of a page | 500,000 | 6,884 | 72 |
+| `form_draws` | how often a page draws a Form | 100,000 | 593 | 168 |
+| `font_entries` | entries in the font tables of a page: widths, character maps, encodings | 2,097,152 | 8,539 | 245 |
+| `steps` | steps of work of one call | 100,000,000 | 12.7 million, a target on each of 477 pages | 7.9 |
 
 Fields "of a page" begin at zero for each walk over a page (`limits::page_scope`), and the Forms it draws count as often as they are drawn. The others hold for one call: opening, reading a page, or an apply with all its pages.
 

@@ -180,7 +180,7 @@ limits! {
     /// Glyphs of a page.
     glyphs, Glyphs, "glyphs", "glyphs on a page", Page, GLYPH_BYTES, 500_000;
     /// How often a page draws a Form, directly or through another.
-    form_draws, FormDraws, "formDraws", "Form draws on a page", Page, 0, 50_000;
+    form_draws, FormDraws, "formDraws", "Form draws on a page", Page, 0, 100_000;
     /// Entries of the tables of the fonts a page uses: widths, character maps
     /// and encodings.
     font_entries, FontEntries, "fontEntries", "entries in the font tables of a page", Page, 2 * VALUE_SIZE, 2 << 20;

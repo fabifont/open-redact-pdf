@@ -431,7 +431,7 @@ export type ResourceLimits = {
   pathSegments: number;
   /** Glyphs of a page. Default 500,000. */
   glyphs: number;
-  /** How often a page draws a Form. Default 50,000. */
+  /** How often a page draws a Form. Default 100,000. */
   formDraws: number;
   /** Entries in the tables of the fonts of a page. Default 2,097,152. */
   fontEntries: number;
