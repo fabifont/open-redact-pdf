@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::membership::{Layers, as_reference};
 use super::resolved;
-use super::steps::{Reader, Step, Steps, image_parts, too_much};
+use super::steps::{
+    Reader, Step, Steps, Visit, address, image_parts, number_of, too_much, visit_of,
+};
 use super::unused::{Use, unused_settings};
 use crate::objects::reach;
 use pdf_content::parse_page_contents;
@@ -46,8 +48,9 @@ pub(super) struct Plan<'a> {
     draws: Vec<(usize, ObjectRef)>,
     /// The resources in force in it where it was first met.
     pub(super) resources: Option<&'a PdfDictionary>,
-    /// The sets of names it was looked at with.
-    names: BTreeSet<Names>,
+    /// The sets of names it was looked at with, each after whether that was as
+    /// a part of a glyph.
+    visits: BTreeSet<Visit>,
 }
 
 impl Plan<'_> {
@@ -55,10 +58,6 @@ impl Plan<'_> {
         self.fates.get(index).is_some_and(|fate| fate.is_hidden())
     }
 }
-
-/// Where the dictionaries are that a stream finds its names in, the
-/// innermost first, and whether it is part of a glyph.
-type Names = (Vec<usize>, bool);
 
 type Scopes<'a> = Vec<&'a PdfDictionary>;
 
@@ -82,13 +81,13 @@ pub(super) struct Survey<'a> {
     drawing: Vec<ObjectRef>,
     in_glyph: bool,
     /// The Type3 fonts looked at, with the names around them.
-    fonts: BTreeSet<(usize, Vec<usize>)>,
+    fonts: BTreeSet<Visit>,
     /// Whether a `/Properties` names a layer that matters.
     named: RefCell<BTreeMap<usize, bool>>,
     /// The Forms, images, patterns, masks and graphics states that hidden
     /// content uses, itself or through others of them.
     hidden: BTreeSet<ObjectRef>,
-    hidden_visits: BTreeSet<(ObjectRef, Vec<usize>)>,
+    hidden_visits: BTreeSet<Visit>,
     /// Those that anything else uses.
     shown: BTreeSet<ObjectRef>,
     /// The hidden appearances of annotations that show another one.
@@ -219,8 +218,8 @@ impl<'a> Survey<'a> {
             let Some(names) = names.filter(|names| {
                 // One list can be in many dictionaries, with other layers.
                 let layers = resolved(file, resources, "Properties");
-                let layers = layers.map(|layers| std::ptr::from_ref(layers).addr());
-                seen.insert((address(names), layers))
+                let layers = layers.map_or(0, |layers| std::ptr::from_ref(layers).addr());
+                seen.insert(vec![address(names), layers])
             }) else {
                 continue;
             };
@@ -544,7 +543,7 @@ impl<'a> Survey<'a> {
         depth: usize,
     ) -> PdfResult<()> {
         let file = self.file;
-        if !self.fonts.insert((address(font), names_of(scopes))) {
+        if !self.fonts.insert(visit_of(&[address(font)], scopes)) {
             return Ok(());
         }
         let own = form_resources(file, font)?;
@@ -578,12 +577,12 @@ impl<'a> Survey<'a> {
             return Ok(());
         }
         let known = self.streams.entry(stream_ref).or_default();
-        let names = (names_of(scopes), self.in_glyph);
-        if known.names.contains(&names) {
+        let visit = visit_of(&[usize::from(self.in_glyph)], scopes);
+        if known.visits.contains(&visit) {
             return Ok(());
         }
-        let is_first = known.names.is_empty();
-        known.names.insert(names);
+        let is_first = known.visits.is_empty();
+        known.visits.insert(visit);
         if depth > MAX_DEPTH {
             return Err(too_much());
         }
@@ -654,7 +653,10 @@ impl<'a> Survey<'a> {
             self.hidden.extend(image_parts(file, stream_ref));
             return Ok(());
         }
-        if !self.hidden_visits.insert((stream_ref, names_of(scopes))) {
+        if !self
+            .hidden_visits
+            .insert(visit_of(&number_of(stream_ref), scopes))
+        {
             return Ok(());
         }
         if depth > MAX_DEPTH {
@@ -716,22 +718,6 @@ impl<'a> Survey<'a> {
         met.retain(|form| !self.streams[form].fates.is_empty());
         met
     }
-}
-
-fn address(dict: &PdfDictionary) -> usize {
-    std::ptr::from_ref(dict).addr()
-}
-
-/// The same names mean the same however often a dictionary is around it.
-fn names_of(scopes: &Scopes<'_>) -> Vec<usize> {
-    let mut names: Vec<usize> = Vec::new();
-    for resources in scopes.iter().rev() {
-        let at = address(resources);
-        if !names.contains(&at) {
-            names.push(at);
-        }
-    }
-    names
 }
 
 fn layer_in_glyph() -> PdfError {

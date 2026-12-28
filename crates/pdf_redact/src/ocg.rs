@@ -12,7 +12,7 @@ use crate::objects::{DictLocation, catalog_ref, dict_at_mut};
 use pdf_objects::{ObjectRef, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
 
 pub(crate) use membership::Layers;
-pub(crate) use steps::{Reader, Step, Steps, image_parts};
+pub(crate) use steps::{Reader, Step, Steps, Visit, address, image_parts, number_of, visit_of};
 pub(crate) use strip::{Stripped, sanitize_hidden_optional_content};
 
 /// Rejects documents that hide optional content, which is the path taken

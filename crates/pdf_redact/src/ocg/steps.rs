@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use pdf_content::{Operation, PaintOperator, parse_content_stream};
 use pdf_objects::{
-    ObjectRef, PdfError, PdfFile, PdfObject, PdfResult, PdfValue, decode_stream,
+    ObjectRef, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue, decode_stream,
     document::get_stream,
 };
 
@@ -218,6 +218,34 @@ impl<'a> Reader<'a> {
         self.read.insert(stream_ref, steps.clone());
         Ok(steps)
     }
+}
+
+/// What a stream or a font was looked at with: numbers that say what it is,
+/// and where the dictionaries are that it finds its names in, the innermost
+/// first. The same names mean the same however often a dictionary is there.
+pub(crate) type Visit = Vec<usize>;
+
+pub(crate) fn visit_of(what: &[usize], scopes: &[&PdfDictionary]) -> Visit {
+    let mut visit = what.to_vec();
+    for resources in scopes.iter().rev() {
+        let at = address(resources);
+        if !visit[what.len()..].contains(&at) {
+            visit.push(at);
+        }
+    }
+    visit
+}
+
+pub(crate) fn address(dict: &PdfDictionary) -> usize {
+    std::ptr::from_ref(dict).addr()
+}
+
+/// The numbers of an object.
+pub(crate) fn number_of(object_ref: ObjectRef) -> [usize; 2] {
+    [
+        object_ref.object_number as usize,
+        object_ref.generation as usize,
+    ]
 }
 
 pub(super) fn too_much() -> PdfError {

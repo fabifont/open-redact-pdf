@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Document, LAYERS, failure};
 use crate::objects::reach;
-use crate::ocg::{Layers, Reader, Step, Steps, image_parts};
+use crate::ocg::{Layers, Reader, Step, Steps, Visit, address, image_parts, number_of, visit_of};
 use pdf_content::parse_page_contents;
 use pdf_objects::{ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfValue};
 
@@ -26,8 +26,8 @@ struct Drawing<'a> {
     /// The names of the marks that a hidden layer decides on, by the stream or
     /// page they are in.
     marks: BTreeMap<ObjectRef, BTreeSet<String>>,
-    visited: BTreeSet<(ObjectRef, Vec<usize>, bool)>,
-    fonts: BTreeSet<(usize, Vec<usize>)>,
+    visited: BTreeSet<Visit>,
+    fonts: BTreeSet<Visit>,
 }
 
 /// Fails when the output still has something that only hidden content drew, or
@@ -357,8 +357,7 @@ impl<'a> Drawing<'a> {
         let Some(font) = font.and_then(|font| file.resolve_dict(font).ok()) else {
             return Ok(());
         };
-        let at = std::ptr::from_ref::<PdfDictionary>(font).addr();
-        if !self.fonts.insert((at, names_of(scopes))) {
+        if !self.fonts.insert(visit_of(&[address(font)], scopes)) {
             return Ok(());
         }
         let own = font
@@ -396,9 +395,10 @@ impl<'a> Drawing<'a> {
         if subtype.and_then(PdfValue::as_name) == Some("Image") {
             return Ok(());
         }
-        let names = names_of(scopes);
+        let [number, generation] = number_of(stream_ref);
+        let visit = visit_of(&[number, generation, usize::from(is_hidden)], scopes);
         // A stream that draws itself is not looked at again either.
-        if !self.visited.insert((stream_ref, names, is_hidden)) {
+        if !self.visited.insert(visit) {
             return Ok(());
         }
         let own = stream.dict.get("Resources");
@@ -413,18 +413,6 @@ impl<'a> Drawing<'a> {
         }
         Ok(())
     }
-}
-
-/// Which sets of names are in reach, the innermost first.
-fn names_of(scopes: &[&PdfDictionary]) -> Vec<usize> {
-    let mut names: Vec<usize> = Vec::new();
-    for scope in scopes.iter().rev() {
-        let at = std::ptr::from_ref::<PdfDictionary>(scope).addr();
-        if !names.contains(&at) {
-            names.push(at);
-        }
-    }
-    names
 }
 
 #[cfg(test)]
