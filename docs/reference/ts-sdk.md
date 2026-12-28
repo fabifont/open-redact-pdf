@@ -34,7 +34,7 @@ Returns the page count for the parsed PDF.
 
 ### `openPdfWithLimits(input: Uint8Array, limits: Partial<ResourceLimits>, credential?): PdfHandle`
 
-Opens a PDF under other limits on memory and work than the [defaults](supported-subset.md#limits). Every later call on the handle keeps to them too. `credential` is `{ password }` or `{ certDer, privateKeyDer }`, and is left out for a document that is not encrypted. A certificate without its key throws. A limit that does not exist throws.
+Opens a PDF under other limits on memory and work than the [defaults](supported-subset.md#limits). Every later call on the handle keeps to them too. `credential` is `{ password }` or `{ certDer, privateKeyDer }`, and is left out for a document that is not encrypted. A certificate without its key is a [`PdfInputError`](#errors), and so is a limit that does not exist or is no whole number from 0. A document that passes a limit is a [`PdfLimitError`](#errors), here or in a later call.
 
 ```ts
 const handle = openPdfWithLimits(bytes, { glyphs: 2_000_000 });
@@ -96,7 +96,7 @@ Zero-width matches are dropped, so `a*` returns nothing rather than one empty ma
 
 ### `applyRedactions(handle: PdfHandle, plan: RedactionPlan): ApplyReport`
 
-Applies redactions to the document of the opened handle. It succeeds as a whole or changes nothing: when it throws, the document is what it was before the call, and the handle can be used on. While it runs, the document is in memory twice. The per-page text cache is cleared before the call returns so later `extractText` / `searchText` calls reflect the rewritten content streams.
+Applies redactions to the document of the opened handle. It succeeds as a whole or changes nothing: when it throws, the document is what it was before the call, and the handle can be used on. The per-page text cache is cleared before the call returns so later `extractText` / `searchText` calls reflect the rewritten content streams.
 
 A document carrying a signature that still protects bytes throws a [`PdfUnsupportedError`](#errors). Set `allowInvalidatingSignatures: true` on the plan to redact it anyway, destroying the signatures; what was destroyed comes back in `signaturesRemoved`. `getSignatures` answers which of the two a document needs.
 
@@ -149,6 +149,7 @@ try {
 
 - `feature` says in words what is not supported. It can name fields and resources of the document.
 - `remedy` is the plan option that lets the apply go ahead: `"allowInvalidatingSignatures"`, `"sanitizeHiddenOcgs"` (both to be set to `true`) or `"unsupportedImageFallback"` (`"remove"`). Each of them removes more than was asked for, so ask the person first. Without `remedy` no option is known to help. A signed XFA form is refused with every option and names none.
+- `limit` is the name of a field of `ResourceLimits` ([list](supported-subset.md#limits)) and `allowed` its value, or for `"steps"` in an apply that value with the `pageSteps` on top. [`openPdfWithLimits`](#openpdfwithlimitsinput-uint8array-limits-partialresourcelimits-credential-pdfhandle) raises it.
 - `check` is one of the checks of [Self-verification](../internals/09-redaction-pipeline.md#9b-the-check-of-the-output). `reason` is one of a fixed set of sentences and never quotes the document.
 - `area` is `{ x, y, width, height }` in page space, around the comment or form field the failure is about, and at least 1 wide and high. With the check `"residue"`, a target there completes the plan. There can be more than one such place, and the next apply then names the next. A verification error with another check, or without an `area`, is a fault of the engine or a file it does not get right: please report it.
 
@@ -510,6 +511,7 @@ What lies under two targets counts for both, so the sums can be larger than the 
 | a Form, mask or pattern closed or opened more than it should | the file was faulty and other viewers may now show it differently |
 | the XFA description of the form was removed | it repeats all values |
 | a hidden layer was removed and what is left could not be checked | look at the page |
+| something only a hidden layer draws stays in the file, because a page that cannot be read has a name for it | the hidden content can still be taken out of the file by whoever looks for it |
 
 ### `RemovedSignature`
 

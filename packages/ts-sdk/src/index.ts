@@ -147,6 +147,9 @@ export function openPdfWithCertificate(
  * @param input - Raw PDF bytes.
  * @param limits - The limits to change.
  * @param credential - For an encrypted document.
+ * @throws {@link PdfLimitError} when the document passes one of them, here or
+ * in a later call. {@link PdfInputError} for a limit that does not exist or is
+ * no whole number from 0, and for a certificate without its key.
  */
 export function openPdfWithLimits(
   input: Uint8Array,
@@ -308,8 +311,7 @@ export function searchRegex(
  * It succeeds as a whole or changes nothing. After a throw the document is
  * what it was, and can be saved, read or redacted with another plan. The
  * engine checks its own result first and throws a
- * {@link PdfVerificationError} when it finds it wrong. While this runs the
- * document is in memory twice.
+ * {@link PdfVerificationError} when it finds it wrong.
  *
  * Show {@link ApplyReport.targets} and {@link ApplyReport.warnings} to the
  * person before the result is used: the first says what each box removed, the

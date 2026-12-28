@@ -39,13 +39,13 @@ try { applyRedactions(handle, plan) } catch (error) {
 const targets = boxes.map(({ id, ...target }) => target)
 ```
 
-In **Rust**, `PdfError` has a new variant, `VerificationFailed`. An exhaustive `match` needs an arm for it. `apply_redactions` reports a target that cannot be used as `UnsupportedOption`, no longer as `Parse`.
+In **Rust**, `PdfError` has two new variants, `VerificationFailed` and `LimitExceeded`. An exhaustive `match` needs an arm for each. `apply_redactions` reports a target that cannot be used as `UnsupportedOption`, no longer as `Parse`.
 
 ## Nothing or everything
 
 **Before**, an apply that failed on page 3 could have changed pages 1 and 2 of the open document. **Now** it changes nothing, and the handle can be used on.
 
-**Do:** drop the code that reopens the document after an error. An apply holds the document in memory twice, so on devices with little memory large documents may reach the limit sooner.
+**Do:** drop the code that reopens the document after an error.
 
 ## Coordinates
 
@@ -106,6 +106,24 @@ Other changes in what goes and what stays:
 
 **Do:** update tests that compare saved files, their sizes or object numbers with earlier output. `pathPaintsRemoved` counts paths that lost a part as well, and `formXObjectsRewritten` counts places, not Forms.
 
+## Limits
+
+A small file could ask for all the memory of a tab, which ended it, or keep it busy for minutes. **Now** every call has [limits](../reference/supported-subset.md#limits) on memory and work, and a document that passes one is refused with a `PdfLimitError` that names it. The defaults are far above what the real documents we measured need. One page with more than 1,000,000 operators or 500,000 glyphs, more than 2,000,000 objects, and files above 384 MiB pass them.
+
+**Do:** handle `PdfLimitError` like any other refusal: the document of the handle is unchanged. If your documents are larger, or your devices smaller, set limits of your own:
+
+```ts
+const handle = openPdfWithLimits(bytes, { glyphs: 2_000_000 })
+```
+
+## Hidden layers
+
+`sanitizeHiddenOcgs: true` took hidden layers out of the page itself and then showed all of them. Layers inside Forms, patterns, masks and comments, and images or comments that belong to a layer, **became visible**. Now they are taken out as well, with everything that only hidden content draws.
+
+A document counts as one with hidden layers in more cases: when the usage of a layer hides it on the screen (`/ViewState /OFF`), and when a membership dictionary hides content although no layer is off. Up to 0.11 such documents were redacted without a word about it, and the text you could not see stayed.
+
+**Do:** redact again what was made with this option. Expect the `PdfUnsupportedError` with the remedy `"sanitizeHiddenOcgs"` more often.
+
 ## New refusals
 
 A document that 0.11 took may be refused now. In every case 0.11 gave a wrong or uncertain result without a word.
@@ -122,6 +140,10 @@ A document that 0.11 took may be refused now. In every case 0.11 gave a wrong or
 | something the file needs was deleted, or given a new generation, by a later revision of it | `PdfMissingObjectError` | none: the file is damaged. Up to 0.11 the old object was used |
 | a file with an object of the highest number there is, 8,388,607, once something was added to it | `PdfUnsupportedError` from `savePdf` | none |
 | numbers PDF does not have, absurd nesting, sizes or object numbers | an error when the document is opened | none: the file is broken or hostile |
+| more memory or work than the [limits](#limits) allow | `PdfLimitError` with `limit` and `allowed` | raise that limit for a document you trust |
+| [hidden layers](#hidden-layers) that 0.11 did not notice | `PdfUnsupportedError`, remedy `"sanitizeHiddenOcgs"` | ask, then set the option |
+| with `sanitizeHiddenOcgs`: a layer that begins in a Form, pattern, mask or comment and does not end there; one in the glyphs of a Type3 font; a hidden soft mask or pattern that visible content is drawn with; hidden text that clips | `PdfUnsupportedError` | none |
+| a string, comment or inline image of a page that is cut in two by the end of a content stream | `PdfUnsupportedError` when the page is read, searched or redacted | none: viewers show different things there |
 | `minGlyphOverlap` outside 0 to 0.2 | `PdfOptionError` | |
 
 The first is the one people meet. Offer the place, add the target and apply again; there can be more than one place:
@@ -180,6 +202,7 @@ Files are written without objects nothing refers to, and without linearization (
 ## Rust types
 
 - `ApplyReport`, `RedactionPlan`, `NormalizedRedactionPlan` and `Glyph` have new fields. Build plans with `..Default::default()`.
+- `PdfFile::objects` is an `ObjectTable` and `PdfStream::data` a `StreamData`, which are shared between copies of a document. A map or a `Vec` converts with `.into()`, and `change_each` takes the place of `values_mut`. `ContentStream::decoded` and `ParsedPageContent::bytes` are gone.
 - `PageBox` has `user_unit`, `ExtractedPageText` a private field, and `PageInfo::resources` is a `SharedDictionary`.
 - Names that are not UTF-8 hold private code points (`U+10FE00` and up) where they held `U+FFFD`.
 - `PdfErrorDetails::from(&error)` is new: an error as plain data for JSON.
@@ -198,6 +221,7 @@ These changed earlier and are easy to miss when you skip versions:
 ## Checklist
 
 - [ ] errors are caught by class or `kind`, not as strings
+- [ ] a `PdfLimitError` is handled
 - [ ] targets and plans hold no names of your own
 - [ ] a verification error with the check `"residue"` and an `area` leads to an offer, and no error leads to the original being sent
 - [ ] own corrections for turned or cropped pages are gone, and stored plans for them are made again

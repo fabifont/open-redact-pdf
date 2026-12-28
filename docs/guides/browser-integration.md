@@ -75,7 +75,7 @@ A refused apply has changed nothing, so the person can add a box or tick an opti
 | `PdfUnsupportedError` without one | nothing will help here: say so, and do not send the file as if it were redacted |
 | `PdfVerificationError` with an `area` | mark the place and offer to redact it as well: a comment or form field there says the removed text |
 | `PdfVerificationError` without one | other boxes may work; ask for a report of the file |
-| `PdfLimitError` | nothing here: the document is too large or too complex for a browser |
+| `PdfLimitError` | say that the document is too large or too complex. For one that is known to be that large, open it again with a higher `limit` by [`openPdfWithLimits`](../reference/ts-sdk.md#openpdfwithlimitsinput-uint8array-limits-partialresourcelimits-credential-pdfhandle), never for a file from a stranger |
 | `PdfPasswordError` | ask for the password |
 | `PdfOptionError`, `PdfInputError` | a fault of the application, or a value a person typed, such as a label or a pattern. The document is fine |
 
