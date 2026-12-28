@@ -4,7 +4,11 @@ title: Roadmap
 
 # Roadmap
 
-## Implemented MVP
+## What 0.12 did
+
+0.12 is about correctness. Versions up to 0.11.0 could leave targeted text in the file or damage what no target touched. The known causes are fixed, every apply checks its own result and changes nothing when it fails, the report says what each target removed, and documents have limits on memory and work. A differential suite compares redacted files with poppler, Ghostscript and qpdf. The [changelog](https://github.com/fabifont/open-redact-pdf/blob/main/CHANGELOG.md) and the [migration guide](guides/migrating-to-0.12.md) have the details.
+
+## Implemented
 
 - Classic xref parsing with incremental update chain support (follows `Prev` pointers)
 - Standard Security Handler decryption (V = 1/2 RC4; V = 4 R = 4 with the `/StdCF` crypt filter in `/CFM /V2` or `/CFM /AESV2` mode; V = 5 R = 5 or R = 6 with `/CFM /AESV3`, i.e. AES-256-CBC) under either the user password (including empty) or the owner password — the trailer's `/Encrypt` is consumed at parse time and downstream stages see a plaintext document. R = 6 runs the ISO 32000-2 iterative Algorithm 2.B hash; `/EncryptMetadata false` is honoured on V=4 (Algorithm 2 step-5 `0xFFFFFFFF` suffix and `/Type /Metadata` streams left in plaintext).
@@ -44,7 +48,7 @@ title: Roadmap
 - Typed errors across the wasm boundary, with the plan option that lifts a refusal or the place on the page that is still in the way, and a test that keeps the SDK's types equal to the engine's
 - Demo UI with zoom controls, collapsible pages, search-driven redaction, Form-rewrite count in the report, and in-app error reporting
 - Direction-aware match coalescing: matched glyphs are grouped by the visual line they joined and each run becomes one tight quad in that line's own frame, so a quarter-turn line highlights as a single rotated box instead of one box per glyph and a diagonal line covers 64.8 x 14.4 pt along its baseline instead of a 56.0 x 56.0 pt box across its diagonal. Runs still split on a wide along-baseline gap, and upright output is byte-identical
-- `cargo-release` workspace configuration (`release.toml`) bumps every crate's version, rewrites the inter-crate `path + version` pins and both `package.json` files, tags and pushes — all in a single command; `scripts/check-release-version.mjs` retains its defence-in-depth verification of the same invariants in CI
+- `cargo-release` workspace configuration (`release.toml`) bumps every crate's version and rewrites the inter-crate `path + version` pins and both `package.json` files; tagging and pushing are steps of their own; `scripts/check-release-version.mjs` retains its defence-in-depth verification of the same invariants in CI
 - Hyphenation-aware search index: a soft hyphen is always dropped, a word-internal hyphen at a line break joins the two halves so `Over-` / `flow` is found by `overflow`, and a spaced line-end dash is elided so `Cantabile -` / `Andante` stays two words rather than becoming one. A query that spells the hyphen matches too. Extraction is untouched and still prints every mark the page draws
 - Whole-word search through `SearchOptions { word_boundary }` on every surface, defined over `char::is_alphanumeric` and applied identically to literal and regular-expression matches
 - Regular-expression search (`search_regex` / `searchRegex`) over a case-preserving twin of the same index, so `[A-Z]` matches the capitals the page draws and `(?i)` is how folding is requested. A pattern that cannot compile, compiles too large, or could only ever match text containing a newline is refused with `UnsupportedOption` rather than answered with an empty list
@@ -53,7 +57,14 @@ title: Roadmap
 
 ## Next priorities
 
-The original MVP roadmap is complete. Future improvements that would broaden coverage beyond the MVP scope:
+First, what 0.12 left:
+
+- **Text in Type3 fonts.** Chromium writes emoji and some fonts this way, and so do matplotlib and LaTeX with bitmap fonts. A page that shows such text is refused. The widths are in `/Widths` and `/FontMatrix`, the height in `/FontBBox` or the glyph itself.
+- **A smaller bundle.** A certificate reader that knows only the fields the engine needs, in place of the general DER and CMS crates, saved about 40,000 gzip bytes in a prototype.
+- **Hostile files.** Some take up to 20 seconds before they are refused. The bounds on hidden layers are not part of the limits a caller can raise.
+- **More places to look for removed text:** the appearances of annotations beside the targets, and text on other pages.
+
+Then, to cover more documents:
 
 - Baseline-aware line membership. A superscript or otherwise raised glyph whose offset exceeds 10% of its neighbours' height starts a visual line of its own, so a query spanning it is not found. Measured as six of the thirteen `ING.pdf` gate F pair misses, registered as `KNOWN_PAIR_SEGMENTATION_GAP`. Admitting a glyph whose baseline agrees with the line even when its centre does not would close it.
 - Table-row clustering. Two rows close enough to pass the membership test merge, and the merged reading order splices one row's cells between the halves of the other's. Measured on `Buddy.pdf` and registered as `KNOWN_LINE_CLUSTER_GAP`. Kin to the separating-axis item above: both want a second signal on top of a purely geometric grouping. Fixing either one leaves the other.
@@ -73,7 +84,6 @@ The original MVP roadmap is complete. Future improvements that would broaden cov
 - Unlinking a signature widget from a `/StructTreeRoot`. A tagged document's struct tree reaches the widget through `/K << /Type /OBJR /Obj … >>`, nothing here rewrites struct trees, so the reference keeps the whole signature alive and the strip refuses the apply rather than reporting a removal that did not happen. Safe but coarse, and tagged PDFs are the common case: teaching the strip to unlink the `/OBJR` entry would let them strip instead of refusing. The refusal also fires after mutation has begun, so closing it removes a mid-apply residual as well.
 - Widening the post-strip verification past the signature's own objects. `verify_signatures_removed` checks the field, its `/V` dictionary (which holds the PKCS#7 blob and certificate chain, so the cryptographic material and the signer identity in it are covered), and the widgets are absent from the saved file, but not the objects nested under them, an `/AP` appearance stream or an indirect `/Reference` array. A reference this engine does not rewrite that names one of those nested objects rather than the field or value directly would leave, for example, a rendered "signed by" stamp in a file whose report says removed. The strip sweeps them, so this is only reachable through an unrewritten back-reference into a nested object specifically, but the verification should follow the same subtree the sweep collects.
 - Failing loudly in the differential harness when `orp-devtool info` errors. `tests/differential/conftest.py` warns and drops a PDF whose info call raises, which shrinks the suite without turning it red. Latent rather than live today, all 45 committed fixtures answer `info` cleanly, but a future document that errors the scan would leave the harness quieter rather than redder. Make the drop fatal under `--strict-oracles`.
-- Demo report rows for `imageDrawsMasked` and `imageDrawsRemovedUnsupported`. The demo shows removed image draws only, so a user who opts into `"remove"` learns what happened to unmaskable images from the warning text alone.
 - Object renumbering on save, and dropping unreachable objects from a file that is saved without an apply (an apply drops them).
 - Writing encrypted PDFs (the save path always emits a plaintext rewrite).
 - Linearized output ("fast web view").

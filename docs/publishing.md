@@ -6,12 +6,12 @@ title: Publishing and Documentation Ingestion
 
 ## GitHub Pages
 
-This repository is configured to publish the `docs/` directory through a GitHub Pages workflow using the official Jekyll build action and the official Pages deploy action.
+This repository is configured to publish the `docs/` directory through a GitHub Pages workflow, `.github/workflows/docs.yml`, which builds it with MkDocs.
 
 The Pages workflow:
 
 - treats `docs/` as the site source
-- builds Markdown pages with Jekyll
+- builds the pages with `mkdocs build` and the Material theme
 - deploys the generated site to GitHub Pages
 
 ## Package publishing
@@ -21,9 +21,11 @@ This repository also includes a release workflow at `.github/workflows/release.y
 That workflow is triggered by tags that match `v*`, for example:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag -a vX.Y.Z -m "Release vX.Y.Z"
+git push origin vX.Y.Z
 ```
+
+[Releasing a new version](guides/releasing.md) has everything that comes before the tag.
 
 The workflow:
 
@@ -31,7 +33,7 @@ The workflow:
   - the root `package.json`
   - `packages/ts-sdk/package.json`
   - `Cargo.toml` workspace version
-- runs the release validation build
+- runs the release validation build, with the tests and the check of the bundle size
 - publishes `@fabifont/open-redact-pdf` to npm
 - publishes the Rust crate set to crates.io in dependency order
 
@@ -82,7 +84,7 @@ That structure makes the site suitable for later Context7 ingestion or any other
 
 ## Demo deployment (Cloudflare Pages)
 
-The interactive demo at `apps/demo-web` is deployed separately to Cloudflare Pages via `.github/workflows/deploy-demo.yml`. It is decoupled from the docs deployment because the demo build requires a full Rust/WASM toolchain, while the docs are lightweight Jekyll.
+The interactive demo at `apps/demo-web` is deployed separately to Cloudflare Pages via `.github/workflows/deploy-demo.yml`. It is decoupled from the docs deployment because the demo build requires a full Rust/WASM toolchain, while the docs need only MkDocs.
 
 The workflow:
 
@@ -111,4 +113,4 @@ After the first deployment creates the `open-redact-pdf` project in Cloudflare P
 - `docs/index.md`
 - `.github/workflows/docs.yml`
 - `.github/workflows/deploy-demo.yml`
-- `docs/_config.yml`
+- `mkdocs.yml`

@@ -8,6 +8,14 @@ title: Security Model
 
 For this project, redaction means the output PDF no longer contains the redacted text or content in referenced page content that remains accessible after save. A visible overlay is only valid after the underlying targeted content has been removed or neutralized.
 
+## In short
+
+- What a target touches is taken out of the file, or the apply is refused with a reason and the document stays as it was.
+- The engine checks each result before it returns it. That finds its own mistakes, not those it cannot see: [what it misses](#current-limitations) is listed below.
+- Removed text can stand elsewhere in a document, on another page or in an attachment. The engine cleans the page, warns of the places it searched, and says which it does not search.
+- The report has the removed text, for a person to compare with the page. It is as sensitive as the document.
+- Versions up to 0.11.0 did not keep these promises in many cases. Files they wrote should be redacted again from the original ([migrating to 0.12](guides/migrating-to-0.12.md)).
+
 ## Redaction mode semantics
 
 Three modes are supported; all modes remove or neutralize targeted content before any visual treatment:

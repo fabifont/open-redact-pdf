@@ -4,6 +4,11 @@ A browser-first PDF redaction engine built in Rust and compiled to WebAssembly. 
 
 **[Live demo](https://open-redact-pdf.fabifont.dev)** · **[Documentation](https://fabifont.github.io/open-redact-pdf)**
 
+> [!IMPORTANT]
+> **Upgrade to 0.12, and redact again what matters.** Versions up to 0.11.0 could leave text readable in the file under a painted box, without a warning. A file that an older version wrote is not repaired by an upgrade. The [changelog](CHANGELOG.md) says when this happened, and [migrating to 0.12](https://fabifont.github.io/open-redact-pdf/guides/migrating-to-0.12/) what to change in an application.
+
+**Status:** pre-1.0. A minor version can change behaviour and types, so read the changelog before you upgrade. The engine supports a [subset of PDF](https://fabifont.github.io/open-redact-pdf/reference/supported-subset/) and refuses the rest. No check finds everything: let a person look at the result and at the report before a file is given away.
+
 ---
 
 ## Key properties
@@ -41,7 +46,7 @@ A literal query folds case on both sides and collapses whitespace on both sides,
 
 ## Bundle size
 
-The browser bundle is measured as gzipped bytes and gated by `scripts/wasm-size-budget.json`. Adding the regex engine cost 133,648 gzip bytes and the CCITT fax decoder 4,394; a size-tuned `[profile.release]` landed before either and saved more than both, which brought 0.11.0 to 572,096 against the 599,414 of 0.8.0. The redaction fixes and the check of every result in 0.12 cost about 238,000 more. The way the bundle is built (`scripts/optimize-wasm.mjs`) takes about 168,000 of that back, for about 642,000 in all. The budget is a blocking step in CI, in the demo deploy, and in the release build immediately before the npm publish, so it cannot drift unnoticed. Check it locally with:
+The browser bundle is measured as gzipped bytes and gated by `scripts/wasm-size-budget.json`. Adding the regex engine cost 133,648 gzip bytes and the CCITT fax decoder 4,394; a size-tuned `[profile.release]` landed before either and saved more than both, which brought 0.11.0 to 572,096 against the 599,414 of 0.8.0. The redaction fixes and the check of every result in 0.12 cost about 238,000 more. The way the bundle is built (`scripts/optimize-wasm.mjs`) takes about 168,000 of that back, for about 643,000 in all. The budget is a blocking step in CI, in the demo deploy, and in the release build immediately before the npm publish, so it cannot drift unnoticed. Check it locally with:
 
 ```bash
 just check-wasm-size
@@ -134,7 +139,7 @@ See the [getting started guide](https://fabifont.github.io/open-redact-pdf/getti
 
 ## Releases
 
-Run `cargo release <level>` (after `cargo install cargo-release`). The bundled `release.toml` bumps the workspace version, rewrites every inter-crate pin and the two `package.json` files, commits, tags `vX.Y.Z`, and pushes. The release workflow then publishes both the Rust crates to crates.io and `@fabifont/open-redact-pdf` to npm. See [docs/guides/releasing.md](docs/guides/releasing.md) for details.
+Every version is published from one tag: the Rust crates to crates.io and `@fabifont/open-redact-pdf` to npm. The [changelog](CHANGELOG.md) says what changed, and [docs/guides/releasing.md](docs/guides/releasing.md) has the steps.
 
 ## License
 
