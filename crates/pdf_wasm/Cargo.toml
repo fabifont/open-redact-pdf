@@ -8,6 +8,19 @@ rust-version.workspace = true
 version.workspace = true
 publish = false
 
+# Two settings that make the bundle smaller to download and change nothing it
+# does. Functions sorted by name put the instances of one generic function side
+# by side, where the 32 KiB window of gzip sees them as repetitions. And a
+# function with one caller is only inlined when it is tiny: inlined, its locals
+# get other numbers and its bytes no longer resemble anything. The sorting needs
+# the name section, so do not strip the release profile; wasm-opt drops it.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = [
+    "--reorder-functions-by-name",
+    "-O",
+    "--one-caller-inline-max-function-size=10",
+]
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 
