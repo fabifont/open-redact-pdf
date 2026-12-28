@@ -11,7 +11,10 @@ use crate::forms::{load_xobjects, partition_glyphs, redact_page_forms};
 use crate::images::{preflight_image_support, redact_page_images};
 use crate::objects::Displaced;
 use crate::ocg::{Stripped, reject_hidden_optional_content, sanitize_hidden_optional_content};
-use crate::other_text::{clean_navigation, clean_page, strip_attachments, strip_metadata};
+use crate::other_text::{
+    clean_navigation, clean_page, dropped_lists, settle_paint_sources, strip_attachments,
+    strip_metadata, warn_of_dropped_lists,
+};
 use crate::overlay::{compose_page_content, validate_overlay_labels};
 use crate::removed::{PageRemovals, RemovedContent};
 use crate::signatures::{reject_signed_document, reject_signed_xfa_document, strip_signatures};
@@ -21,7 +24,6 @@ use crate::vector::{PaintState, neutralize_vector_operations};
 use crate::verify::{Document, verify_output};
 use crate::visible_area::warn_outside_visible_area;
 use pdf_content::{operations_memory, parse_page_contents};
-use pdf_graphics::Matrix;
 use pdf_objects::limits::{
     GLYPH_BYTES, Limit, ResourceLimits, allow_pages, charge, for_page, for_step, page_scope, within,
 };
@@ -290,6 +292,7 @@ fn rewrite_document(
             .get(page_index)
             .cloned()
             .ok_or(PdfError::InvalidPageIndex(page_index))?;
+        let page_before = page.clone();
         let page_transform = page.page_box.normalized_transform();
         let extracted = analyze_page_text(file, page_index, &page)?;
         let parsed = parse_page_contents(file, &page)?;
@@ -344,6 +347,12 @@ fn rewrite_document(
         let glyph_removals = &page_removals.page.removals;
         let text_removed = count_removed_glyphs(glyph_removals);
         rewrite_text_operations(&mut operations, glyph_removals, plan.mode)?;
+        if page_removals.have_unknown_characters() {
+            report.warnings.push(format!(
+                "page {page_index}: some removed characters have no Unicode value, so comments, \
+                 form fields, titles and other text could not be searched for them"
+            ));
+        }
         report.text_glyphs_removed += text_removed;
 
         let vector_removed = neutralize_vector_operations(
@@ -352,7 +361,8 @@ fn rewrite_document(
             &mut operations,
             &targets,
             page_transform,
-            PaintState::new(Matrix::identity()),
+            PaintState::on_page(&page),
+            plan.unsupported_image_fallback,
             &mut report.warnings,
             &mut report.targets,
         )?;
@@ -415,6 +425,20 @@ fn rewrite_document(
         displaced.content_removals.extend(old_content_refs);
         write_page_contents_without_removal(file, pages, page_index, content_bytes)?;
         for_page(|| {
+            settle_paint_sources(
+                file,
+                &page_before,
+                &mut pages[page_index],
+                page_index,
+                &parsed.operations,
+                &targets,
+                plan.unsupported_image_fallback,
+                &page_removals.forms,
+                &mut displaced,
+                &mut report.warnings,
+            )
+        })?;
+        for_page(|| {
             clean_page(
                 file,
                 &mut pages[page_index],
@@ -446,7 +470,10 @@ fn rewrite_document(
     }
 
     clean_navigation(file, plan.strip_navigation, &removed, &mut report.warnings)?;
+    displaced.lists = dropped_lists(&removed);
+    displaced.touched = removed.keys().copied().collect();
     displaced.sweep(file, pages, &mut report.warnings)?;
+    warn_of_dropped_lists(file, &removed, &mut report.warnings);
     Ok((report, removed, stripped))
 }
 

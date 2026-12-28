@@ -23,8 +23,8 @@ pub(crate) struct ChangedStream {
     pub(super) mcids: BTreeSet<usize>,
     /// Every `/MCID` the stream uses.
     pub(super) defined: BTreeSet<usize>,
-    /// The named property lists with replacement text that were dropped from
-    /// the stream's resources. Others can share those.
+    /// The named property lists with replacement text that the stream used and
+    /// that were dropped from its resources. Others can share those.
     pub(super) dropped_lists: PdfDictionary,
 }
 
@@ -86,8 +86,12 @@ pub(super) fn clean_stream(
         }
     }
     let silenced = silence_marks(file, after, speaking, resources, removed_text, detached);
-    result.dropped_lists = drop_unused_lists(file, after, resources, detached);
-    let edited = silenced || !result.dropped_lists.is_empty();
+    let mut dropped = drop_unused_lists(file, after, resources, detached);
+    let edited = silenced || !dropped.is_empty();
+    // The others are for content of another page.
+    let used = used_lists(before);
+    dropped.retain(|name, _| used.contains(name.as_str()));
+    result.dropped_lists = dropped;
     (result, edited)
 }
 
@@ -200,18 +204,12 @@ pub(super) fn drop_unused_lists(
 ) -> PdfDictionary {
     let mut kept = named_lists(file, resources);
     let mut dropped = PdfDictionary::new();
-    let mut used: BTreeSet<String> = BTreeSet::new();
-    for operation in operations {
-        if matches!(operation.operator.as_str(), "BDC" | "DP") {
-            let name = operation.operands.get(1).and_then(PdfValue::as_name);
-            used.extend(name.map(str::to_string));
-        }
-    }
+    let used = used_lists(operations);
     for (name, value) in &kept {
         let speaks = file
             .resolve_dict(value)
             .is_ok_and(|list| REPLACEMENT_TEXT.iter().any(|key| list.contains_key(*key)));
-        if speaks && !used.contains(name) {
+        if speaks && !used.contains(name.as_str()) {
             dropped.insert(name.clone(), value.clone());
         }
     }
@@ -220,6 +218,14 @@ pub(super) fn drop_unused_lists(
         detached.extend(resources.insert("Properties".to_string(), PdfValue::Dictionary(kept)));
     }
     dropped
+}
+
+/// The names of the property lists that marks and points use.
+fn used_lists(operations: &[Operation]) -> BTreeSet<&str> {
+    let marks = operations.iter();
+    let marks = marks.filter(|entry| matches!(entry.operator.as_str(), "BDC" | "DP"));
+    let names = marks.filter_map(|entry| entry.operands.get(1).and_then(PdfValue::as_name));
+    names.collect()
 }
 
 /// The marks with a property list that cover nothing painted: every `DP`,

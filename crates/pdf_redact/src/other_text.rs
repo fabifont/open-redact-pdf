@@ -29,7 +29,10 @@ use pdf_text::Glyph;
 use removed_text::RemovedText;
 use structure::{ChangedForm, clean_structure};
 
-pub(crate) use paint_source::{glyphs_of_stream, pattern_shows_text, refuse_text_behind_paint};
+pub(crate) use paint_source::{
+    glyphs_of_content, glyphs_of_stream, look_into_pattern, refuse_text_behind_paint,
+    settle_paint_sources,
+};
 pub(crate) use removed_text::{fold, text_string};
 pub(crate) use structure::PageChanges;
 
@@ -608,13 +611,6 @@ pub(crate) fn clean_navigation(
     }
     let cut = changes.iter().flat_map(|page| &page.detached);
     drop_detached(file, cut.chain(&detached));
-    if keeps_a_dropped_list(file, &changes, &text) {
-        warnings.push(
-            "replacement text of removed content is still in a property list of shared or \
-             inherited resources and is not removed from the file"
-                .to_string(),
-        );
-    }
     if !strip_navigation && !text.is_empty() {
         let kinds = navigation::quoting_navigation(file, &text)?;
         if !kinds.is_empty() {
@@ -628,26 +624,46 @@ pub(crate) fn clean_navigation(
     Ok(())
 }
 
-/// Whether a property list that quotes removed text, and was dropped from the
-/// resources of a page or a Form, is still in the resources of another. That
-/// one can use it for content of its own, so it stays, like an original
-/// image or Form in the same place.
-fn keeps_a_dropped_list(file: &PdfFile, changes: &[&PageChanges], text: &RemovedText) -> bool {
-    let quotes = |list: &PdfValue| {
-        file.resolve_dict(list).is_ok_and(|list| {
-            let mut texts = REPLACEMENT_TEXT.iter().filter_map(|key| list.get(*key));
-            texts.any(|value| text.is_quoted_by_value(file, value))
-        })
-    };
-    let streams = changes.iter().flat_map(|page| page.streams());
-    let dropped = streams.flat_map(|stream| &stream.dropped_lists);
-    let dropped: Vec<_> = dropped.filter(|(_, list)| quotes(list)).collect();
+/// The property lists with replacement text of removed content that are
+/// objects of their own.
+pub(crate) fn dropped_lists(removed: &RemovedContent) -> Vec<ObjectRef> {
+    let changes = removed.values().filter_map(|page| page.changes.get());
+    let streams = changes.flat_map(PageChanges::streams);
+    let lists = streams.flat_map(|stream| stream.dropped_lists.values());
+    let mut found = Vec::new();
+    lists.for_each(|list| push_direct_refs(list, &mut found));
+    found
+}
+
+/// Whether a property list with the replacement text of content that was
+/// removed is still in the resources of another page or Form. That one can use
+/// it for content of its own, so it stays, like an original image or Form in
+/// the same place. What the text says is not asked: the name behind initials,
+/// or the description of a picture, has no letter in common with them.
+///
+/// Called after the sweep, which takes out the lists nobody uses.
+pub(crate) fn warn_of_dropped_lists(
+    file: &PdfFile,
+    removed: &RemovedContent,
+    warnings: &mut Vec<String>,
+) {
+    if keeps_a_dropped_list(file, removed) {
+        warnings.push(
+            "replacement text of removed content is still in a property list of shared or \
+             inherited resources and is not removed from the file"
+                .to_string(),
+        );
+    }
+}
+
+fn keeps_a_dropped_list(file: &PdfFile, removed: &RemovedContent) -> bool {
+    let changes = removed.values().filter_map(|page| page.changes.get());
+    let streams = changes.flat_map(PageChanges::streams);
+    let dropped: Vec<_> = streams.flat_map(|stream| &stream.dropped_lists).collect();
     if dropped.is_empty() {
         return false;
     }
 
-    // The originals of rewritten Forms are still in the file and hold their
-    // lists, but nothing leads to them.
     let mut seen = BTreeSet::new();
     let mut queue: Vec<&PdfValue> = file.trailer.values().collect();
     while let Some(value) = queue.pop() {
@@ -760,7 +776,7 @@ fn drop_detached<'a>(file: &mut PdfFile, detached: impl IntoIterator<Item = &'a 
 
 #[cfg(test)]
 mod tests {
-    use super::pattern_shows_text;
+    use super::look_into_pattern;
     use pdf_objects::{PdfDictionary, PdfError, PdfFile, XrefForm};
 
     #[test]
@@ -772,7 +788,7 @@ mod tests {
             max_object_number: 0,
             xref_form: XrefForm::Classic,
         };
-        match pattern_shows_text(&file, &PdfDictionary::new(), "P1") {
+        match look_into_pattern(&file, &PdfDictionary::new(), "P1") {
             Err(PdfError::Unsupported(message)) => assert!(message.contains("/P1")),
             other => panic!("expected a refusal, got {other:?}"),
         }

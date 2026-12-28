@@ -152,6 +152,7 @@ pub(crate) fn remedy_for(feature: &str) -> Option<Remedy> {
         Some(Remedy::SanitizeHiddenOcgs)
     } else if is_partly_covered_image() == Some(true)
         || feature.starts_with("DCTDecode JPEG decode failed")
+        || feature.contains("set unsupportedImageFallback")
     {
         Some(Remedy::UnsupportedImageFallback)
     } else {

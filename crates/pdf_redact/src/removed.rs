@@ -32,6 +32,18 @@ pub(crate) struct PageRemovals {
 }
 
 impl PageRemovals {
+    /// Whether a removed glyph stands for no character that a string could be
+    /// compared with. The second place of a glyph that viewers draw in two has
+    /// none either, and says so by its code.
+    pub(crate) fn have_unknown_characters(&self) -> bool {
+        let forms = self.forms.iter().map(|form| &form.stream);
+        let mut glyphs = forms.chain([&self.page]).flat_map(|stream| &stream.glyphs);
+        glyphs.any(|glyph| {
+            let is_code = glyph.text.is_control() && !glyph.text.is_whitespace();
+            glyph.text == char::REPLACEMENT_CHARACTER || (glyph.has_text && is_code)
+        })
+    }
+
     /// Lets go of what only the steps on this page need. A plan can take the
     /// text of a thousand pages, and all removals are kept to the end.
     pub(crate) fn forget_glyphs(&mut self) -> PdfResult<()> {

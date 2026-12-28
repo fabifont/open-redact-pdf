@@ -249,7 +249,7 @@ impl FormPass<'_> {
                 // A Form starts with the state at its `Do` (ISO 32000-1
                 // 8.10.1).
                 let mut state = walk.state.clone();
-                state.ctm = form_ctm;
+                state.enter_form(form_ctm);
                 self.redact_form(*object_ref, state, scopes, xobjects)?
             } else {
                 None
@@ -400,6 +400,7 @@ impl FormPass<'_> {
             self.targets,
             self.page_transform,
             state,
+            self.plan.unsupported_image_fallback,
             &mut self.report.warnings,
             &mut self.report.targets,
         )?;
@@ -577,7 +578,7 @@ pub(crate) fn redact_page_forms(
         operations,
         &[&page.resources],
         xobjects,
-        PaintState::new(Matrix::identity()),
+        PaintState::on_page(page),
     )?;
     report.form_xobjects_rewritten += copies.len();
     if !copies.is_empty() {

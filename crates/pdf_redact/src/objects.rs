@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::annotations::{fields_without_widgets, remove_xfa};
+use crate::ocg::allow_all_pages;
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::set_of;
 use pdf_objects::limits::{Limit, charge, spend};
@@ -29,6 +30,10 @@ pub(crate) struct Displaced {
     pub(crate) annotations: Vec<(ObjectRef, ObjectRef)>,
     /// Whether a form field widget is among them.
     pub(crate) form_values: bool,
+    /// Property lists with replacement text of removed content.
+    pub(crate) lists: Vec<ObjectRef>,
+    /// The indices of the rewritten pages.
+    pub(crate) touched: Vec<usize>,
 }
 
 /// One image or Form a page was redacted away from, recorded so the sweep's
@@ -53,6 +58,9 @@ pub(crate) enum DisplacedKind {
     /// page resource name of its own, so it is reported by object
     /// number, under the name of the outer Form that reached it.
     NestedForm,
+    /// The cell of a tiling pattern or the group of a soft mask, with a
+    /// picture in it.
+    PaintSource,
 }
 
 impl Displaced {
@@ -92,6 +100,20 @@ impl Displaced {
         let mut candidates = self.content_removals.clone();
         candidates.extend(self.originals.iter().map(|original| original.original_ref));
         candidates.extend(self.annotations.iter().map(|(_, annotation)| *annotation));
+        candidates.extend(&self.lists);
+        // A copy of what was removed can also be in something the resources of
+        // the page name and no page draws.
+        let mut idle = Vec::new();
+        for index in &self.touched {
+            idle.extend(idle_objects(file, &pages[*index])?);
+        }
+        if !idle.is_empty() {
+            // Whether another page draws them is a question to all pages.
+            allow_all_pages(file);
+            candidates.append(&mut idle);
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
         candidates.retain(|candidate| file.objects.contains_key(candidate));
         if !candidates.is_empty() {
             let used = DrawnObjects::of(file, pages, &candidates);
@@ -150,6 +172,10 @@ fn report_surviving_originals(
             DisplacedKind::Form => {
                 format!("Form XObject(s) {}: original Form object", entry.names)
             }
+            DisplacedKind::PaintSource => format!(
+                "{}: a picture in it ({} {} R)",
+                entry.names, original_ref.object_number, original_ref.generation
+            ),
             DisplacedKind::NestedForm => format!(
                 "Form XObject(s) {}: a nested Form original ({} {} R)",
                 entry.names, original_ref.object_number, original_ref.generation
@@ -163,13 +189,56 @@ fn report_surviving_originals(
     }
 }
 
+/// The XObjects, the cells of patterns, the groups of soft masks and the
+/// property lists that the resources of `page` name and its content does not
+/// use.
+fn idle_objects(file: &PdfFile, page: &PageInfo) -> PdfResult<Vec<ObjectRef>> {
+    let mut named = Vec::new();
+    for category in ["XObject", "Pattern", "Properties"] {
+        for value in entries_of(file, &page.resources, category) {
+            push_direct_refs(value, &mut named);
+        }
+    }
+    for state in entries_of(file, &page.resources, "ExtGState") {
+        let mask = file
+            .resolve_dict(state)
+            .ok()
+            .and_then(|state| state.get("SMask"));
+        let mask = mask.and_then(|mask| file.resolve_dict(mask).ok()?.get("G"));
+        mask.into_iter()
+            .for_each(|group| push_direct_refs(group, &mut named));
+    }
+    named.retain(|object_ref| file.objects.contains_key(object_ref));
+    if named.is_empty() {
+        return Ok(named);
+    }
+    charge(Limit::Steps, named.len())?;
+    let mut used = DrawnObjects::none(file);
+    used.add_page(page, &named, &mut Vec::new());
+    used.use_named();
+    named.retain(|object_ref| !used.contains(*object_ref));
+    Ok(named)
+}
+
+/// The values of one category of a resource dictionary.
+fn entries_of<'a>(
+    file: &'a PdfFile,
+    resources: &'a PdfDictionary,
+    category: &str,
+) -> impl Iterator<Item = &'a PdfValue> {
+    let entries = resources.get(category);
+    let entries = entries.and_then(|entries| file.resolve_dict(entries).ok());
+    entries.into_iter().flat_map(|entries| entries.values())
+}
+
 /// The objects the pages of a document use to draw themselves.
 ///
 /// A resource dictionary often names far more than a page draws, so of the
-/// `/XObject` entries only those a `Do` operator asks for count. For
-/// everything else the answer errs on the side of "used": what a font, a
-/// pattern, a soft mask or an annotation's appearance reaches is taken
-/// whole, and so are the resources of content that cannot be read.
+/// `/XObject` entries only those a `Do` operator asks for count, and of the
+/// patterns, graphics states and property lists those with a name that some
+/// content uses. For everything else the answer errs on the side of "used":
+/// what a font or an annotation's appearance reaches is taken whole, and so are
+/// the resources of content that cannot be read.
 struct DrawnObjects<'a> {
     file: &'a PdfFile,
     /// Objects used with everything they reach.
@@ -186,7 +255,15 @@ struct DrawnObjects<'a> {
     /// Whether some content was not followed, so that `drawn` can lack
     /// something.
     is_incomplete: bool,
+    /// The categories of [`BY_NAME`] in the resources met, with the names of
+    /// them that any content uses. Who uses which is not kept: the same name
+    /// in two dictionaries is a pattern too much that stays, at worst.
+    named: Vec<&'a PdfDictionary>,
+    used_names: BTreeSet<String>,
 }
+
+/// The categories of resources that an operator names, but for `/XObject`.
+const BY_NAME: [&str; 3] = ["Pattern", "ExtGState", "Properties"];
 
 /// What each `/XObject` name draws where a content stream runs: its own
 /// entries, and those of its callers it does not hide.
@@ -227,6 +304,8 @@ impl<'a> DrawnObjects<'a> {
             scopes: BTreeMap::new(),
             names_held: 0,
             is_incomplete: false,
+            named: Vec::new(),
+            used_names: BTreeSet::new(),
         }
     }
 
@@ -237,37 +316,13 @@ impl<'a> DrawnObjects<'a> {
         // Thousands of pages can share the resources of the whole document.
         let mut read: Vec<(*const PdfDictionary, PageResources)> = Vec::new();
         for page in pages {
-            found.drawn.extend(&page.content_refs);
-            for annotation in &page.annotation_refs {
-                found.drawn.insert(*annotation);
-                if let Ok(annotation) = file.get_dictionary(*annotation) {
-                    found.use_whole(["AP", "MK"].iter().filter_map(|key| annotation.get(*key)));
-                }
-            }
-            // Most pages cannot reach a candidate at all, and their content
-            // need not be read.
-            let key = std::ptr::from_ref::<PdfDictionary>(&page.resources);
-            let at = read.binary_search_by_key(&key, |(key, _)| *key);
-            let at = at.unwrap_or_else(|at| {
-                let found = PageResources::of(file, &page.resources, candidates);
-                read.insert(at, (key, found));
-                at
-            });
-            let resources = &mut read[at].1;
-            if !resources.lead_to_a_candidate {
-                continue;
-            }
-            match parse_page_contents(file, page) {
-                Ok(parsed) => {
-                    let scope = resources.scope.get_or_insert_with(|| {
-                        found.use_resources(&page.resources);
-                        found.scope(names_with(file, &page.resources, &XObjectNames::new()))
-                    });
-                    found.walk(&parsed.operations, scope, 0);
-                }
-                Err(_) => reach(file, page.resources.values(), &mut found.whole),
-            }
+            found.add_page(page, candidates, &mut read);
         }
+        // Appearances that a script can give to a button by their name.
+        let catalog = catalog_ref(file).and_then(|catalog| file.get_dictionary(catalog));
+        let names = catalog.ok().and_then(|catalog| catalog.get("Names"));
+        let names = names.and_then(|names| file.resolve_dict(names).ok());
+        found.use_whole(names.and_then(|names| names.get("AP")).into_iter());
         // Pages outside the page tree, such as the templates of a form.
         let in_tree = set_of(pages.iter().map(|page| page.page_ref));
         for (object_ref, object) in &file.objects {
@@ -283,7 +338,61 @@ impl<'a> DrawnObjects<'a> {
                 );
             }
         }
+        found.use_named();
         found
+    }
+
+    /// What one page uses. `read` has the resources of the pages before it.
+    fn add_page(
+        &mut self,
+        page: &'a PageInfo,
+        candidates: &[ObjectRef],
+        read: &mut Vec<(*const PdfDictionary, PageResources)>,
+    ) {
+        let file = self.file;
+        self.drawn.extend(&page.content_refs);
+        for annotation in &page.annotation_refs {
+            self.drawn.insert(*annotation);
+            if let Ok(annotation) = file.get_dictionary(*annotation) {
+                self.use_whole(["AP", "MK"].iter().filter_map(|key| annotation.get(*key)));
+            }
+        }
+        // Most pages cannot reach a candidate at all, and their content
+        // need not be read.
+        let key = std::ptr::from_ref::<PdfDictionary>(&page.resources);
+        let at = read.binary_search_by_key(&key, |(key, _)| *key);
+        let at = at.unwrap_or_else(|at| {
+            let found = PageResources::of(file, &page.resources, candidates);
+            read.insert(at, (key, found));
+            at
+        });
+        let resources = &mut read[at].1;
+        if !resources.lead_to_a_candidate {
+            return;
+        }
+        match parse_page_contents(file, page) {
+            Ok(parsed) => {
+                let scope = resources.scope.get_or_insert_with(|| {
+                    self.use_resources(&page.resources);
+                    self.scope(names_with(file, &page.resources, &XObjectNames::new()))
+                });
+                self.walk(&parsed.operations, scope, 0);
+            }
+            Err(_) => reach(file, page.resources.values(), &mut self.whole),
+        }
+    }
+
+    /// Uses the patterns, graphics states and property lists that some content
+    /// names. Called when all of it was read.
+    fn use_named(&mut self) {
+        for entries in std::mem::take(&mut self.named) {
+            // Content that was not read can use any of them.
+            let used = entries
+                .iter()
+                .filter(|(name, _)| self.is_incomplete || self.used_names.contains(*name));
+            let used: Vec<&PdfValue> = used.map(|(_, value)| value).collect();
+            self.use_whole(used.into_iter());
+        }
     }
 
     fn contains(&self, object_ref: ObjectRef) -> bool {
@@ -294,13 +403,14 @@ impl<'a> DrawnObjects<'a> {
         reach(self.file, values, &mut self.whole);
     }
 
-    fn use_resources(&mut self, resources: &PdfDictionary) {
-        self.use_whole(
-            resources
-                .iter()
-                .filter(|(key, _)| *key != "XObject")
-                .map(|(_, value)| value),
-        );
+    fn use_resources(&mut self, resources: &'a PdfDictionary) {
+        for (category, value) in resources {
+            if BY_NAME.contains(&category.as_str()) {
+                self.named.extend(self.file.resolve_dict(value).ok());
+            } else if category != "XObject" {
+                self.use_whole([value].into_iter());
+            }
+        }
     }
 
     fn scope(&mut self, names: XObjectNames) -> Scope {
@@ -327,6 +437,15 @@ impl<'a> DrawnObjects<'a> {
     ) {
         for operation in operations {
             if operation.operator != "Do" {
+                let name = match operation.operator.as_str() {
+                    "gs" | "scn" | "SCN" | "BDC" | "DP" => operation.operands.last(),
+                    _ => None,
+                };
+                if let Some(name) = name.and_then(PdfValue::as_name) {
+                    if !self.used_names.contains(name) {
+                        self.used_names.insert(name.to_string());
+                    }
+                }
                 continue;
             }
             let Some(object_ref) = operation
@@ -348,7 +467,7 @@ impl<'a> DrawnObjects<'a> {
         }
     }
 
-    fn draw(&mut self, stream: &PdfStream, caller: &Scope, depth: usize) {
+    fn draw(&mut self, stream: &'a PdfStream, caller: &Scope, depth: usize) {
         /// Beyond these the content is not followed but taken whole. Forms
         /// that each hide a name of their callers can make as many scopes as
         /// there are ways through them.
@@ -794,16 +913,44 @@ pub(crate) fn push_direct_refs(value: &PdfValue, queue: &mut Vec<ObjectRef>) {
     }
 }
 
-/// Removes from the dictionary of a redacted copy the entries that can show
-/// or describe the original once more: other versions of an image
-/// (`/Alternates`, ISO 32000-1 8.9.5.4), the file or picture a stream stands
-/// for (`/Ref`, 8.10.4, and `/OPI`, 14.11.7), its metadata (14.3.2) and the
-/// private data of the application that wrote it (`/PieceInfo`, 14.5).
-/// Without them a viewer draws the stream itself.
+/// Leaves in the dictionary of a redacted copy only what ISO 32000-1 says an
+/// image (table 89) or a Form (table 95) is drawn with. The rest can show or
+/// describe the original once more: other versions of an image (`/Alternates`),
+/// the file or picture a stream stands for (`/Ref`, `/OPI`), metadata, private
+/// data (`/PieceInfo`), and what programs add on their own, such as the title
+/// and author of an included document in pdfTeX's `/PTEX.InfoDict`.
 pub(crate) fn drop_retellings(dict: &mut PdfDictionary) {
-    for key in ["Alternates", "Ref", "OPI", "Metadata", "PieceInfo"] {
-        dict.remove(key);
-    }
+    const DRAWN_WITH: &[&str] = &[
+        "Type",
+        "Subtype",
+        "Length",
+        "Filter",
+        "DecodeParms",
+        "Name",
+        "OC",
+        "StructParent",
+        // An image.
+        "Width",
+        "Height",
+        "ColorSpace",
+        "BitsPerComponent",
+        "Intent",
+        "ImageMask",
+        "Mask",
+        "Decode",
+        "Interpolate",
+        "SMask",
+        "SMaskInData",
+        "Matte",
+        // A Form.
+        "FormType",
+        "BBox",
+        "Matrix",
+        "Resources",
+        "Group",
+        "StructParents",
+    ];
+    dict.retain(|key, _| DRAWN_WITH.contains(&key.as_str()));
 }
 
 pub(crate) fn catalog_ref(file: &PdfFile) -> PdfResult<ObjectRef> {

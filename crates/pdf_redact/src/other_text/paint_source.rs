@@ -7,35 +7,47 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::content::matrix_from_operands;
-use pdf_content::{Operation, parse_content_stream};
+use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, write_page_resources_inline};
+use crate::removed::FormRemovals;
+use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::{Matrix, PageBox, Point, Quad, Rect, StateStack};
 use pdf_objects::limits::{Limit, charge, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue, decode_stream,
 };
-use pdf_targets::{NormalizedPageTarget, targets_select_glyph};
+use pdf_targets::{NormalizedPageTarget, UnsupportedImageFallback, targets_select_glyph};
 use pdf_text::{Glyph, InvocationPath, analyze_page_text};
 
 const MAX_DEPTH: usize = 16;
 
-/// Whether the cell of the tiling pattern `name` shows text, following nested
-/// Forms, patterns and soft masks. `Ok(true)` and any error both mean the
-/// caller must refuse; only `Ok(false)` allows it to cut or drop the paint.
+/// What the cell of a pattern or the group of a mask has in it that a target
+/// can be about.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Contents {
+    pub(crate) text: bool,
+    /// An image, or a drawing that is more than rectangles and single lines:
+    /// those are how a page is ruled and hatched, and say nothing.
+    pub(crate) picture: bool,
+}
+
+/// What the cell of the tiling pattern `name` has in it, nested Forms,
+/// patterns and soft masks included. Text and any error both mean the caller
+/// must refuse.
 ///
-/// A shading pattern and a reference to nothing show no text. A name that
+/// A shading pattern and a reference to nothing have nothing. A name that
 /// `resources` does not define is an error, because some renderers find it in
 /// the resources of a caller. [`refuse_text_behind_paint`] knows the callers.
-pub(crate) fn pattern_shows_text(
+pub(crate) fn look_into_pattern(
     file: &PdfFile,
     resources: &PdfDictionary,
     name: &str,
-) -> PdfResult<bool> {
+) -> PdfResult<Contents> {
     let scopes = [resources];
     let answer = match entry(file, &scopes, "Pattern", name) {
         Ok(Some(value)) => match stream_at(file, value) {
-            Some(cell) => shows_text(file, cell, &scopes, &mut BTreeSet::new(), 0),
-            None => Ok(false),
+            Some(cell) => look_into(file, cell, &scopes, &mut BTreeSet::new(), 0),
+            None => Ok(Contents::default()),
         },
         Ok(None) => Err(PdfError::Unsupported("no such resource".to_string())),
         Err(error) => Err(error),
@@ -81,8 +93,250 @@ pub(crate) fn refuse_text_behind_paint(
         read: BTreeMap::new(),
         streams: Vec::new(),
         removed: None,
+        painted: None,
     };
     walk.run(operations, State::new(Matrix::identity()))
+}
+
+/// The cells of patterns and the groups of soft masks a page paints with.
+#[derive(Default)]
+struct Painted {
+    /// With the number of paints that use each.
+    cells: BTreeMap<ObjectRef, usize>,
+    masks: BTreeMap<ObjectRef, usize>,
+    /// The masks with a picture under a target, by the name of the graphics
+    /// state.
+    pictures: BTreeMap<ObjectRef, String>,
+    /// The mask being walked.
+    mask: Option<(ObjectRef, String)>,
+}
+
+impl Painted {
+    fn by(
+        file: &PdfFile,
+        page: &PageInfo,
+        operations: &[Operation],
+        targets: &[&NormalizedPageTarget],
+    ) -> PdfResult<Self> {
+        let mut walk = PaintWalk {
+            file,
+            page,
+            targets,
+            min_glyph_overlap: 0.0,
+            page_transform: page.page_box.normalized_transform(),
+            scopes: vec![&page.resources],
+            drawing: Vec::new(),
+            path: Vec::new(),
+            in_mask: false,
+            read: BTreeMap::new(),
+            streams: Vec::new(),
+            removed: None,
+            painted: Some(Self::default()),
+        };
+        walk.run(operations, State::new(Matrix::identity()))?;
+        Ok(walk.painted.unwrap_or_default())
+    }
+
+    /// Counts one paint in the current colours, through the current mask.
+    fn count(&mut self, state: &State<'_>, fills: bool, strokes: bool) {
+        if self.mask.is_some() {
+            return;
+        }
+        let fill = state.fill.as_ref().filter(|_| fills);
+        let stroke = state.stroke.as_ref().filter(|_| strokes);
+        for tiles in fill.into_iter().chain(stroke) {
+            *self.cells.entry(tiles.cell.0).or_default() += 1;
+        }
+        if let Some(mask) = state.mask {
+            *self.masks.entry(mask).or_default() += 1;
+        }
+    }
+
+    fn found_picture(&mut self) {
+        if let Some((mask, name)) = &self.mask {
+            self.pictures.entry(*mask).or_insert_with(|| name.clone());
+        }
+    }
+}
+
+/// Lets go of the patterns and soft masks whose paint the steps before have
+/// taken off the page. The operator that sets one is still in the content, and
+/// with it the cell or group would stay in the file, with a photograph or a
+/// signature that nobody sees any more. The page and the redacted copies of its
+/// Forms get an empty one under the same name.
+///
+/// A mask that is still in use and has a picture under a target cannot be cut.
+/// It refuses the apply, or, when the plan says that images may go as a whole,
+/// becomes one that lets nothing through.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settle_paint_sources(
+    file: &mut PdfFile,
+    page_before: &PageInfo,
+    page: &mut PageInfo,
+    page_index: usize,
+    operations_before: &[Operation],
+    targets: &[&NormalizedPageTarget],
+    fallback: UnsupportedImageFallback,
+    forms: &[FormRemovals],
+    displaced: &mut Displaced,
+    warnings: &mut Vec<String>,
+) -> PdfResult<()> {
+    if !names_a_paint_stream(file, &page_before.resources) {
+        return Ok(());
+    }
+    let before = Painted::by(file, page_before, operations_before, targets)?;
+    let operations = parse_page_contents(file, page)?.operations;
+    let after = Painted::by(file, page, &operations, targets)?;
+
+    let mut emptied: BTreeSet<ObjectRef> = BTreeSet::new();
+    for (mask, name) in &after.pictures {
+        if !after.masks.contains_key(mask) {
+            continue;
+        }
+        if fallback == UnsupportedImageFallback::Error {
+            return Err(PdfError::Unsupported(format!(
+                "page {page_index}: a picture in the soft mask of graphics state /{name} lies \
+                 under a redaction target and cannot be cut; set unsupportedImageFallback to \
+                 \"remove\" to let go of what is painted through the mask"
+            )));
+        }
+        emptied.insert(*mask);
+        warnings.push(format!(
+            "page {page_index}: what is painted through the soft mask of graphics state /{name} \
+             is not shown any more, because a picture in the mask lies under a redaction target"
+        ));
+    }
+    for (kind, before, after) in [
+        ("tiling pattern", &before.cells, &after.cells),
+        ("soft mask", &before.masks, &after.masks),
+    ] {
+        for (source, uses) in before {
+            let left = after.get(source).copied().unwrap_or(0);
+            if left == 0 {
+                emptied.insert(*source);
+            }
+            // What stays for another place is reported after the sweep.
+            if left < *uses && has_picture(file, *source, page_before) {
+                displaced.originals.push(DisplacedOriginal {
+                    page_index,
+                    names: kind.to_string(),
+                    original_ref: *source,
+                    kind: DisplacedKind::PaintSource,
+                    copy_ref: None,
+                });
+            }
+        }
+    }
+    if emptied.is_empty() {
+        return Ok(());
+    }
+
+    let mut empty_copies: BTreeMap<ObjectRef, ObjectRef> = BTreeMap::new();
+    for source in emptied {
+        if let Some(PdfObject::Stream(stream)) = file.objects.get(&source) {
+            let copy = PdfObject::Stream(empty_copy(stream));
+            let copy_ref = file.allocate_object_ref();
+            file.insert_object(copy_ref, copy);
+            empty_copies.insert(source, copy_ref);
+        }
+    }
+    if let Some(resources) = with_empty_sources(file, &page.resources, &empty_copies) {
+        page.resources = resources.clone().into();
+        write_page_resources_inline(file, page.page_ref, resources)?;
+    }
+    for form in forms {
+        let Some(PdfObject::Stream(stream)) = file.objects.get(&form.copy_ref) else {
+            continue;
+        };
+        let own = own_resources(file, stream)?;
+        let new = own.and_then(|own| with_empty_sources(file, own, &empty_copies));
+        if let (Some(new), PdfObject::Stream(stream)) = (new, file.get_object_mut(form.copy_ref)?) {
+            let new = PdfValue::Dictionary(new);
+            stream.dict.insert("Resources".to_string(), new);
+        }
+    }
+    Ok(())
+}
+
+fn has_picture(file: &PdfFile, source: ObjectRef, page: &PageInfo) -> bool {
+    let Some(PdfObject::Stream(stream)) = file.objects.get(&source) else {
+        return false;
+    };
+    let scopes = [&*page.resources];
+    let contents = look_into(file, (source, stream), &scopes, &mut BTreeSet::new(), 0);
+    contents.map_or(true, |contents| contents.text || contents.picture)
+}
+
+/// The cell or group without its content.
+fn empty_copy(stream: &PdfStream) -> PdfStream {
+    const KEPT: &[&str] = &[
+        "Type",
+        "Subtype",
+        "BBox",
+        "Matrix",
+        "Group",
+        "FormType",
+        // Of a pattern.
+        "PatternType",
+        "PaintType",
+        "TilingType",
+        "XStep",
+        "YStep",
+    ];
+    let mut dict = stream.dict.clone();
+    dict.retain(|key, _| KEPT.contains(&key.as_str()));
+    let none = PdfValue::Dictionary(PdfDictionary::new());
+    dict.insert("Resources".to_string(), none);
+    PdfStream {
+        dict,
+        data: Vec::new().into(),
+    }
+}
+
+/// `resources` with the empty copies in place of their originals, or `None`
+/// when it names none of them.
+fn with_empty_sources(
+    file: &PdfFile,
+    resources: &PdfDictionary,
+    copies: &BTreeMap<ObjectRef, ObjectRef>,
+) -> Option<PdfDictionary> {
+    let entries = |category| {
+        let entries = resources.get(category);
+        entries.and_then(|entries| file.resolve_dict(entries).ok())
+    };
+    let mut new = resources.clone();
+    let mut is_changed = false;
+    if let Some(mut patterns) = entries("Pattern").cloned() {
+        for value in patterns.values_mut() {
+            if let PdfValue::Reference(cell) = value {
+                if let Some(copy) = copies.get(cell) {
+                    *cell = *copy;
+                    is_changed = true;
+                }
+            }
+        }
+        new.insert("Pattern".to_string(), PdfValue::Dictionary(patterns));
+    }
+    if let Some(mut states) = entries("ExtGState").cloned() {
+        for value in states.values_mut() {
+            let group = soft_mask_group(file, value).and_then(|(group, _)| copies.get(&group));
+            let (Some(group), Ok(state)) = (group, file.resolve_dict(value)) else {
+                continue;
+            };
+            // Nothing is opaque in an empty group. By its luminosity it could
+            // be, through a backdrop or a transfer function.
+            let mask = PdfDictionary::from([
+                ("S".to_string(), PdfValue::Name("Alpha".to_string())),
+                ("G".to_string(), PdfValue::Reference(*group)),
+            ]);
+            let mut state = state.clone();
+            state.insert("SMask".to_string(), PdfValue::Dictionary(mask));
+            *value = PdfValue::Dictionary(state);
+            is_changed = true;
+        }
+        new.insert("ExtGState".to_string(), PdfValue::Dictionary(states));
+    }
+    is_changed.then_some(new)
 }
 
 /// Whether a pattern cell or a soft mask can be reached from `resources` at
@@ -127,6 +381,8 @@ struct State<'a> {
     text_mode: i64,
     fill: Option<Rc<Tiles<'a>>>,
     stroke: Option<Rc<Tiles<'a>>>,
+    /// The group of the current soft mask.
+    mask: Option<ObjectRef>,
     /// False inside a Form whose box no target meets: what it paints there
     /// is clipped away.
     in_reach: bool,
@@ -140,6 +396,7 @@ impl State<'_> {
             text_mode: 0,
             fill: None,
             stroke: None,
+            mask: None,
             in_reach: true,
         }
     }
@@ -156,7 +413,7 @@ struct ReadStream {
 /// What a stream shows depends on the resources its names are looked up in.
 struct ReadInScope {
     scopes: Vec<*const PdfDictionary>,
-    shows_text: PdfResult<bool>,
+    contents: PdfResult<Contents>,
     /// Of a mask: its glyphs, in its own space.
     glyphs: Option<Rc<Vec<Quad>>>,
 }
@@ -180,13 +437,17 @@ struct PaintWalk<'a, 'b> {
     streams: Vec<ReadStream>,
     /// The text-showing operations a target takes glyphs from.
     removed: Option<Vec<(InvocationPath, usize)>>,
+    /// Set to find out what the page paints with, and to refuse nothing.
+    painted: Option<Painted>,
 }
 
 impl<'a> PaintWalk<'a, '_> {
     fn run(&mut self, operations: &[Operation], mut state: State<'a>) -> PdfResult<()> {
         let mut saved = StateStack::new();
         let mut path: Option<Rect> = None;
+        let mut shape = Shape::default();
         for (index, operation) in operations.iter().enumerate() {
+            shape.add(&operation.operator);
             let operands = &operation.operands;
             let last_name = operands.last().and_then(PdfValue::as_name);
             let number = || operands.first().and_then(PdfValue::as_number);
@@ -214,8 +475,17 @@ impl<'a> PaintWalk<'a, '_> {
                     if let Some(width) = width.and_then(PdfValue::as_number) {
                         state.line_width = width;
                     }
+                    let mask = self.file.resolve_dict(value).ok();
+                    if mask.is_some_and(|entries| entries.contains_key("SMask")) {
+                        state.mask = None;
+                    }
                     if let Some(group) = soft_mask_group(self.file, value) {
-                        self.mask(group, name, state.ctm)?;
+                        state.mask = Some(group.0);
+                        if self.painted.is_some() {
+                            self.look_for_pictures(group, name, state.ctm)?;
+                        } else {
+                            self.mask(group, name, state.ctm)?;
+                        }
                     }
                 }
                 "m" | "l" | "c" | "v" | "y" | "re" => {
@@ -223,7 +493,22 @@ impl<'a> PaintWalk<'a, '_> {
                     path = with_points(path, &operation.operator, operands, to_page);
                 }
                 operator @ ("f" | "F" | "f*" | "S" | "s" | "B" | "B*" | "b" | "b*" | "n") => {
+                    let is_drawing = std::mem::take(&mut shape).is_drawing;
                     let Some(area) = path.take() else { continue };
+                    if self.painted.is_some() {
+                        let fills = !matches!(operator, "S" | "s" | "n");
+                        let strokes = !matches!(operator, "f" | "F" | "f*" | "n");
+                        let is_met = is_drawing
+                            && (fills || strokes)
+                            && self.meets(&state, stroked(area, &state, self.page_transform));
+                        if let Some(painted) = &mut self.painted {
+                            painted.count(&state, fills, strokes);
+                            if is_met {
+                                painted.found_picture();
+                            }
+                        }
+                        continue;
+                    }
                     if !matches!(operator, "S" | "s" | "n") && self.meets(&state, area) {
                         self.refuse_tiles(state.fill.as_deref())?;
                     }
@@ -231,6 +516,26 @@ impl<'a> PaintWalk<'a, '_> {
                         && self.meets(&state, stroked(area, &state, self.page_transform))
                     {
                         self.refuse_tiles(state.stroke.as_deref())?;
+                    }
+                }
+                "Tj" | "TJ" | "'" | "\"" if self.painted.is_some() => {
+                    if let Some(painted) = &mut self.painted {
+                        if operands.iter().any(holds_codes) {
+                            painted.count(&state, true, true);
+                        }
+                    }
+                }
+                "BI" | "sh" => {
+                    let square = UNIT_SQUARE.to_quad();
+                    let to_page = state.ctm.multiply(self.page_transform);
+                    let is_met = operation.operator == "BI"
+                        && state.in_reach
+                        && self.meets_quad(&square.transform(to_page));
+                    if let Some(painted) = &mut self.painted {
+                        painted.count(&state, true, false);
+                        if is_met {
+                            painted.found_picture();
+                        }
                     }
                 }
                 "Tj" | "TJ" | "'" | "\"" => {
@@ -286,9 +591,9 @@ impl<'a> PaintWalk<'a, '_> {
 
     fn refuse_tiles(&mut self, tiles: Option<&Tiles<'a>>) -> PdfResult<()> {
         let Some(tiles) = tiles else { return Ok(()) };
-        match self.in_scope(tiles.cell, &tiles.scopes).shows_text.clone() {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(PdfError::Unsupported(format!(
+        match self.in_scope(tiles.cell, &tiles.scopes).contents.clone() {
+            Ok(Contents { text: false, .. }) => Ok(()),
+            Ok(_) => Err(PdfError::Unsupported(format!(
                 "text in tiling pattern /{} is painted under a redaction target and cannot be \
                  removed",
                 tiles.name
@@ -321,7 +626,7 @@ impl<'a> PaintWalk<'a, '_> {
                     .iter()
                     .map(|scope| std::ptr::from_ref(*scope))
                     .collect(),
-                shows_text: shows_text(file, stream, scopes, &mut BTreeSet::new(), 0),
+                contents: look_into(file, stream, scopes, &mut BTreeSet::new(), 0),
                 glyphs: None,
             });
         }
@@ -364,23 +669,21 @@ impl<'a> PaintWalk<'a, '_> {
             return Ok(());
         };
         if !is_form(self.file, stream) {
-            let square = Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 1.0,
-                height: 1.0,
-            };
-            let quad = square
-                .to_quad()
-                .transform(state.ctm.multiply(self.page_transform));
+            let to_page = state.ctm.multiply(self.page_transform);
+            let quad = UNIT_SQUARE.to_quad().transform(to_page);
+            let is_met = state.in_reach && self.meets_quad(&quad);
+            if let Some(painted) = &mut self.painted {
+                painted.count(state, true, false);
+                if is_met {
+                    painted.found_picture();
+                }
+                return Ok(());
+            }
             let is_stencil = stream
                 .dict
                 .get("ImageMask")
                 .map(|value| self.file.resolve(value));
-            if matches!(is_stencil, Some(Ok(PdfValue::Bool(true))))
-                && state.in_reach
-                && self.meets_quad(&quad)
-            {
+            if matches!(is_stencil, Some(Ok(PdfValue::Bool(true)))) && is_met {
                 self.refuse_tiles(state.fill.as_deref())?;
             }
             return Ok(());
@@ -434,7 +737,7 @@ impl<'a> PaintWalk<'a, '_> {
         }
         let file = self.file;
         let read = self.in_scope(group, &scopes);
-        if !read.shows_text.clone().map_err(refused)? {
+        if !read.contents.clone().map_err(refused)?.text {
             return Ok(());
         }
         let glyphs = match &read.glyphs {
@@ -467,6 +770,60 @@ impl<'a> PaintWalk<'a, '_> {
             result?;
         }
         Ok(())
+    }
+}
+
+impl<'a> PaintWalk<'a, '_> {
+    /// Looks for pictures under a target in a soft mask, with the content of
+    /// the mask placed as in [`PaintWalk::mask`].
+    fn look_for_pictures(&mut self, group: StreamAt<'a>, name: &str, ctm: Matrix) -> PdfResult<()> {
+        let is_known =
+            |painted: &Painted| painted.mask.is_some() || painted.pictures.contains_key(&group.0);
+        if self.painted.as_ref().is_none_or(is_known) || self.targets.is_empty() {
+            return Ok(());
+        }
+        let scopes = self.scopes.clone();
+        let contents = self.in_scope(group, &scopes).contents.clone();
+        if !contents.is_ok_and(|contents| contents.picture) {
+            return Ok(());
+        }
+        if let Some(painted) = &mut self.painted {
+            painted.mask = Some((group.0, name.to_string()));
+        }
+        let ctm = group_matrix(self.file, group.1)?.multiply(ctm);
+        let result = self.enter(group, State::new(ctm));
+        if let Some(painted) = &mut self.painted {
+            painted.mask = None;
+        }
+        result
+    }
+}
+
+const UNIT_SQUARE: Rect = Rect {
+    x: 0.0,
+    y: 0.0,
+    width: 1.0,
+    height: 1.0,
+};
+
+/// Whether a path is a drawing, see [`Contents::picture`].
+#[derive(Default)]
+struct Shape {
+    lines: usize,
+    is_drawing: bool,
+}
+
+impl Shape {
+    fn add(&mut self, operator: &str) {
+        match operator {
+            "m" | "re" => self.lines = 0,
+            "l" => {
+                self.lines += 1;
+                self.is_drawing |= self.lines > 1;
+            }
+            "c" | "v" | "y" => self.is_drawing = true,
+            _ => {}
+        }
     }
 }
 
@@ -592,6 +949,15 @@ pub(crate) fn glyphs_of_stream(
     stream_ref: ObjectRef,
     resources: PdfDictionary,
 ) -> PdfResult<Vec<Glyph>> {
+    glyphs_of_content(file, vec![stream_ref], resources)
+}
+
+/// The same for content in several parts.
+pub(crate) fn glyphs_of_content(
+    file: &PdfFile,
+    content_refs: Vec<ObjectRef>,
+    resources: PdfDictionary,
+) -> PdfResult<Vec<Glyph>> {
     let area = Rect {
         x: 0.0,
         y: 0.0,
@@ -599,7 +965,10 @@ pub(crate) fn glyphs_of_stream(
         height: 1.0,
     };
     let page = PageInfo {
-        page_ref: stream_ref,
+        page_ref: content_refs
+            .first()
+            .copied()
+            .unwrap_or(ObjectRef::new(0, 0)),
         resources: resources.into(),
         page_box: PageBox {
             media_box: area,
@@ -607,7 +976,7 @@ pub(crate) fn glyphs_of_stream(
             rotate: 0,
             user_unit: 1.0,
         },
-        content_refs: vec![stream_ref],
+        content_refs,
         annotation_refs: Vec::new(),
     };
     Ok(analyze_page_text(file, 0, &page)?.glyphs)
@@ -672,15 +1041,17 @@ fn soft_mask_group<'a>(file: &'a PdfFile, value: &'a PdfValue) -> Option<StreamA
     stream_at(file, file.resolve_dict(mask).ok()?.get("G")?)
 }
 
-fn shows_text<'a>(
+/// It ends at the first text: that is refused whatever else there is.
+fn look_into<'a>(
     file: &'a PdfFile,
     (stream_ref, stream): StreamAt<'a>,
     callers: &[&'a PdfDictionary],
     seen: &mut BTreeSet<ObjectRef>,
     depth: usize,
-) -> PdfResult<bool> {
+) -> PdfResult<Contents> {
+    let mut found = Contents::default();
     if !seen.insert(stream_ref) {
-        return Ok(false);
+        return Ok(found);
     }
     if depth > MAX_DEPTH {
         return Err(PdfError::Unsupported(format!(
@@ -689,29 +1060,50 @@ fn shows_text<'a>(
     }
     let mut scopes = callers.to_vec();
     scopes.extend(own_resources(file, stream)?);
+    let mut shape = Shape::default();
     for operation in parse_content_stream(&decode_stream(stream)?)?.operations {
         let resource = |category| match operation.operands.last() {
             Some(PdfValue::Name(name)) => entry(file, &scopes, category, name),
             _ => Ok(None),
         };
+        shape.add(&operation.operator);
         let inner = match operation.operator.as_str() {
             "Tj" | "TJ" | "'" | "\"" if operation.operands.iter().any(holds_codes) => {
-                return Ok(true);
+                found.text = true;
+                return Ok(found);
             }
-            "Do" => resource("XObject")?
-                .and_then(|value| stream_at(file, value))
-                .filter(|(_, stream)| is_form(file, stream)),
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+                found.picture |= std::mem::take(&mut shape).is_drawing;
+                None
+            }
+            "n" => {
+                shape = Shape::default();
+                None
+            }
+            "BI" => {
+                found.picture = true;
+                None
+            }
+            "Do" => {
+                let drawn = resource("XObject")?.and_then(|value| stream_at(file, value));
+                let form = drawn.filter(|(_, stream)| is_form(file, stream));
+                found.picture |= drawn.is_some() && form.is_none();
+                form
+            }
             "scn" | "SCN" => resource("Pattern")?.and_then(|value| stream_at(file, value)),
             "gs" => resource("ExtGState")?.and_then(|value| soft_mask_group(file, value)),
             _ => None,
         };
         if let Some(inner) = inner {
-            if shows_text(file, inner, &scopes, seen, depth + 1)? {
-                return Ok(true);
+            let inner = look_into(file, inner, &scopes, seen, depth + 1)?;
+            found.picture |= inner.picture;
+            if inner.text {
+                found.text = true;
+                return Ok(found);
             }
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 fn holds_codes(operand: &PdfValue) -> bool {

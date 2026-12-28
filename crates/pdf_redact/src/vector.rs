@@ -6,19 +6,19 @@
 mod cut;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::content::{matrix_from_operands, operand_number};
-use crate::other_text::pattern_shows_text;
+use crate::other_text::look_into_pattern;
 use crate::redact::TargetReport;
 use crate::target_report::credit;
 use cut::{Blade, Pen, Segment, Stroke, bounds};
 use pdf_content::{Operation, operations_memory};
 use pdf_graphics::{Matrix, Point, Quad, Rect, StateStack};
 use pdf_objects::limits::{Limit, charge, charge_values, page_scope, spend};
-use pdf_objects::{PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
-use pdf_targets::NormalizedPageTarget;
+use pdf_objects::{PageInfo, PdfDictionary, PdfError, PdfFile, PdfResult, PdfValue};
+use pdf_targets::{NormalizedPageTarget, UnsupportedImageFallback};
 
 /// From this share of its bounding box on, a shape that is no rectangle goes
 /// whole. A letter drawn as an outline is such a shape, and what sticks out
@@ -48,6 +48,7 @@ pub(crate) fn neutralize_vector_operations<'a>(
     targets: &[&NormalizedPageTarget],
     page_transform: Matrix,
     state: PaintState<'a>,
+    fallback: UnsupportedImageFallback,
     warnings: &mut Vec<String>,
     reports: &mut [TargetReport],
 ) -> PdfResult<usize> {
@@ -56,10 +57,11 @@ pub(crate) fn neutralize_vector_operations<'a>(
         .flat_map(|target| target.quads.iter().map(|quad| (target.plan_index, *quad)))
         .collect();
     let mut walk = PaintWalk::new(state);
-    let textless = RefCell::default();
+    let known_patterns = RefCell::default();
     let mut path = Path::default();
     let mut changed = 0usize;
     let mut reaches_outside = 0usize;
+    let mut pictures = 0usize;
     // The operations of a changed path, and what the last one becomes.
     let mut rewrites: Vec<(Vec<usize>, Vec<Operation>)> = Vec::new();
 
@@ -86,15 +88,24 @@ pub(crate) fn neutralize_vector_operations<'a>(
             operator: &operation.operator,
             page_transform,
             targets: &targets,
-            textless: &textless,
+            fallback,
+            known_patterns: &known_patterns,
         };
-        if let Some(outcome) = job.redact(&path)? {
+        let outcome = job.redact(&path)?;
+        if path.clip.is_some() {
+            let to_page = walk.state.ctm.multiply(page_transform);
+            let area = clip_area(&path.subpaths, to_page);
+            let both = walk.state.clip.zip(area);
+            walk.state.clip = both.map(|(clip, area)| common_area(&clip, &area));
+        }
+        if let Some(outcome) = outcome {
             if operation.operator != "n" {
                 changed += 1;
                 credit(reports, outcome.met_by, |report| &mut report.paths_removed);
             }
             charge(Limit::Memory, operations_memory(&outcome.operations))?;
             reaches_outside += usize::from(outcome.reaches_outside);
+            pictures += usize::from(outcome.had_a_picture);
             rewrites.push((path.operations, outcome.operations));
         }
     }
@@ -133,12 +144,39 @@ pub(crate) fn neutralize_vector_operations<'a>(
             "{reaches_outside} drawn path(s) lost a whole shape that a target covers only in part"
         ));
     }
+    if pictures > 0 {
+        warnings.push(format!(
+            "{pictures} drawn path(s) painted with a picture in a tiling pattern went whole, \
+             because the picture cannot be cut"
+        ));
+    }
     Ok(changed)
 }
 
+/// What clipping to the path leaves, on the page, when that is an upright
+/// rectangle.
+fn clip_area(subpaths: &[Subpath], to_page: Matrix) -> Option<Rect> {
+    let [subpath] = subpaths else { return None };
+    let Matrix { a, b, c, d, .. } = to_page;
+    let is_upright = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
+    let area = bounds(&subpath.segments).filter(|_| is_upright && subpath.is_rectangle())?;
+    Some(to_page.transform_rect(area))
+}
+
+fn common_area(one: &Rect, other: &Rect) -> Rect {
+    let (x, y) = (one.x.max(other.x), one.y.max(other.y));
+    Rect {
+        x,
+        y,
+        width: (one.max_x().min(other.max_x()) - x).max(0.0),
+        height: (one.max_y().min(other.max_y()) - y).max(0.0),
+    }
+}
+
 /// Where a pattern comes from: its name, and the resources to look the name
-/// up in, which inside a Form can be those of a caller.
-type Source<'a> = Option<(&'a PdfDictionary, Rc<str>)>;
+/// up in, which inside a Form can be those of a caller. The matrix places it:
+/// the one its content stream begins with (ISO 32000-1 8.7.3.1).
+type Source<'a> = Option<(&'a PdfDictionary, Rc<str>, Matrix)>;
 
 /// The graphics state a path is painted in, as far as it decides what the
 /// paint covers. A Form starts with the state at its `Do` (ISO 32000-1
@@ -156,9 +194,33 @@ pub(crate) struct PaintState<'a> {
     dash: Option<(Rc<[PdfValue]>, f64)>,
     fill_pattern: Source<'a>,
     stroke_pattern: Source<'a>,
+    /// The part of the page where paint is seen for certain, or `None` when
+    /// that is not known.
+    clip: Option<Rect>,
+    /// The matrix the stream began with.
+    base: Matrix,
 }
 
 impl PaintState<'_> {
+    /// The state a page begins with.
+    pub(crate) fn on_page(page: &PageInfo) -> Self {
+        let size = page.page_box.size();
+        Self {
+            clip: Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: size.width,
+                height: size.height,
+            }),
+            ..Self::new(Matrix::identity())
+        }
+    }
+
+    /// Goes on in a Form that is drawn with `ctm`. Its box clips.
+    pub(crate) fn enter_form(&mut self, ctm: Matrix) {
+        (self.ctm, self.base, self.clip) = (ctm, ctm, None);
+    }
+
     pub(crate) fn new(ctm: Matrix) -> Self {
         Self {
             ctm,
@@ -169,6 +231,8 @@ impl PaintState<'_> {
             dash: None,
             fill_pattern: None,
             stroke_pattern: None,
+            clip: None,
+            base: ctm,
         }
     }
 
@@ -231,8 +295,14 @@ impl<'a> PaintWalk<'a> {
             "d" => state.set_dash(operation.operands.first(), operation.operands.get(1)),
             "g" | "rg" | "k" | "cs" | "sc" => state.fill_pattern = None,
             "G" | "RG" | "K" | "CS" | "SC" => state.stroke_pattern = None,
-            "scn" => state.fill_pattern = named("Pattern"),
-            "SCN" => state.stroke_pattern = named("Pattern"),
+            "scn" | "SCN" => {
+                let pattern = named("Pattern").map(|(scope, name)| (scope, name, state.base));
+                if operation.operator == "scn" {
+                    state.fill_pattern = pattern;
+                } else {
+                    state.stroke_pattern = pattern;
+                }
+            }
             "gs" => {
                 let Some((resources, name)) = named("ExtGState") else {
                     return Ok(());
@@ -242,6 +312,9 @@ impl<'a> PaintWalk<'a> {
                 };
                 let entry = |key: &str| entries.get(key).and_then(|value| file.resolve(value).ok());
                 let number = |key: &str| entry(key).and_then(PdfValue::as_number);
+                if entry("SMask").is_some_and(|mask| mask.as_dictionary().is_some()) {
+                    state.clip = None;
+                }
                 if let Some(width) = number("LW") {
                     state.line_width = width;
                 }
@@ -497,9 +570,10 @@ struct PaintJob<'a> {
     page_transform: Matrix,
     /// Each with the plan index of its target.
     targets: &'a [(usize, Quad)],
-    /// The patterns found to show no text. Many paths can use one, and its
-    /// cell can be long.
-    textless: &'a RefCell<BTreeSet<(*const PdfDictionary, String)>>,
+    fallback: UnsupportedImageFallback,
+    /// The patterns found to show no text, and whether they have a picture.
+    /// Many paths can use one, and its cell can be long.
+    known_patterns: &'a RefCell<BTreeMap<(*const PdfDictionary, String), bool>>,
 }
 
 impl PaintJob<'_> {
@@ -638,7 +712,9 @@ impl PaintJob<'_> {
         if !fill_met && !stroke_met && !in_clip.contains(&true) {
             return Ok(None);
         }
-        self.refuse_text(fill_met, stroke_met)?;
+        let fill_picture = self.has_picture(&self.state.fill_pattern, fill_met)?
+            && !self.shows_a_tile(&outlines, even_odd, matrix, area, &near)?;
+        let stroke_picture = self.has_picture(&self.state.stroke_pattern, stroke_met)?;
         if !fill_met && !in_clip.contains(&true) {
             met_by.clear();
         }
@@ -678,6 +754,10 @@ impl PaintJob<'_> {
                     }
                 }
             }
+            if fill_picture && !painted.is_empty() {
+                self.let_go_of_picture(&self.state.fill_pattern, &mut outcome)?;
+                painted.clear();
+            }
             outcome.write_path(&painted, if even_odd { "f*" } else { "f" });
         }
         if strokes {
@@ -698,6 +778,10 @@ impl PaintJob<'_> {
                     Some(cut) => pieces.extend(cut),
                     None => kept.push(subpath.clone()),
                 }
+            }
+            if stroke_picture && !(kept.is_empty() && pieces.is_empty()) {
+                self.let_go_of_picture(&self.state.stroke_pattern, &mut outcome)?;
+                (kept, pieces) = (Vec::new(), Vec::new());
             }
             outcome.write_strokes(kept, pieces, blades.grid, self.state.dash.as_ref());
         }
@@ -723,34 +807,157 @@ impl PaintJob<'_> {
         Ok(Some(outcome))
     }
 
-    /// Fails when a pattern painted under a target shows text of its own, or
-    /// cannot be checked for it: a cut would leave that text in the file.
-    /// The text of soft masks is looked at before any step changes the page,
-    /// see [`crate::other_text::refuse_text_behind_paint`].
-    fn refuse_text(&self, fill_met: bool, stroke_met: bool) -> PdfResult<()> {
-        for (met, pattern) in [
-            (fill_met, &self.state.fill_pattern),
-            (stroke_met, &self.state.stroke_pattern),
-        ] {
-            let Some((resources, name)) = pattern.as_ref().filter(|_| met) else {
-                continue;
-            };
-            let key = (std::ptr::from_ref(*resources), name.to_string());
-            if self.textless.borrow().contains(&key) {
-                continue;
-            }
-            let kind = named_resource(self.file, resources, "Pattern", name)
-                .and_then(|pattern| self.file.resolve(pattern.get("PatternType")?).ok())
-                .and_then(PdfValue::as_number);
-            // A shading has no content stream.
-            if kind != Some(2.0) && pattern_shows_text(self.file, resources, name)? {
-                return Err(PdfError::Unsupported(format!(
-                    "tiling pattern /{name} shows text under a redaction target"
-                )));
-            }
-            self.textless.borrow_mut().insert(key);
+    /// Whether a pattern painted under a target has a picture in it. Fails
+    /// when it shows text of its own, or cannot be checked for it: a cut would
+    /// leave that text in the file. The text of soft masks is looked at before
+    /// any step changes the page, see
+    /// [`crate::other_text::refuse_text_behind_paint`].
+    fn has_picture(&self, pattern: &Source<'_>, met: bool) -> PdfResult<bool> {
+        let Some((resources, name, _)) = pattern.as_ref().filter(|_| met) else {
+            return Ok(false);
+        };
+        let key = (std::ptr::from_ref(*resources), name.to_string());
+        if let Some(has_picture) = self.known_patterns.borrow().get(&key) {
+            return Ok(*has_picture);
         }
+        let kind = named_resource(self.file, resources, "Pattern", name)
+            .and_then(|pattern| self.file.resolve(pattern.get("PatternType")?).ok())
+            .and_then(PdfValue::as_number);
+        // A shading has no content stream.
+        let contents = if kind == Some(2.0) {
+            Default::default()
+        } else {
+            look_into_pattern(self.file, resources, name)?
+        };
+        if contents.text {
+            return Err(PdfError::Unsupported(format!(
+                "tiling pattern /{name} shows text under a redaction target"
+            )));
+        }
+        self.known_patterns
+            .borrow_mut()
+            .insert(key, contents.picture);
+        Ok(contents.picture)
+    }
+
+    /// What stays of the paint keeps the whole cell in the file, so with a
+    /// picture in it the paint goes whole or the apply is refused.
+    fn let_go_of_picture(&self, pattern: &Source<'_>, outcome: &mut Outcome) -> PdfResult<()> {
+        if self.fallback == UnsupportedImageFallback::Error {
+            let name = pattern.as_ref().map_or("", |(_, name, _)| name);
+            return Err(PdfError::Unsupported(format!(
+                "a picture in tiling pattern /{name} lies partly under a redaction target and \
+                 cannot be cut; set unsupportedImageFallback to \"remove\" to let go of what is \
+                 painted with the pattern"
+            )));
+        }
+        outcome.had_a_picture = true;
         Ok(())
+    }
+
+    /// Whether the fill shows one whole tile of its pattern beside all
+    /// targets. Then its cell has nothing in it that stays hidden: a texture
+    /// behind the text, or a repeated logo.
+    fn shows_a_tile(
+        &self,
+        outlines: &[Vec<Segment>],
+        even_odd: bool,
+        matrix: Matrix,
+        area: Rect,
+        near: &[Quad],
+    ) -> PdfResult<bool> {
+        /// Of more tiles than these the first ones are looked at.
+        const MOST_TILES: usize = 1024;
+        let Some((resources, name, base)) = &self.state.fill_pattern else {
+            return Ok(false);
+        };
+        let cell = named_resource(self.file, resources, "Pattern", name);
+        let numbers = |key: &str| {
+            let value = self.file.resolve(cell?.get(key)?).ok()?;
+            let values = value.as_array().unwrap_or(std::slice::from_ref(value));
+            let values = values
+                .iter()
+                .map(|value| self.file.resolve(value).ok()?.as_number());
+            values.collect::<Option<Vec<f64>>>()
+        };
+        let number = |key: &str| numbers(key)?.first().copied();
+        let own = match numbers("Matrix").as_deref() {
+            Some([a, b, c, d, e, f]) => Matrix {
+                a: *a,
+                b: *b,
+                c: *c,
+                d: *d,
+                e: *e,
+                f: *f,
+            },
+            _ => Matrix::identity(),
+        };
+        let to_page = own.multiply(*base).multiply(self.page_transform);
+        let (Some(clip), Some(from_page), Some(to_path)) =
+            (self.state.clip, to_page.inverse(), matrix.inverse())
+        else {
+            return Ok(false);
+        };
+        let (Some(corners), Some(x_step), Some(y_step)) =
+            (numbers("BBox"), number("XStep"), number("YStep"))
+        else {
+            return Ok(false);
+        };
+        let [x, y, right, top] = corners[..] else {
+            return Ok(false);
+        };
+        let tile = Rect {
+            x,
+            y,
+            width: right - x,
+            height: top - y,
+        }
+        .normalize();
+        let (x_step, y_step) = (x_step.abs(), y_step.abs());
+        let seen = common_area(&clip, &area);
+        let reach = from_page.transform_rect(seen);
+        // The numbers of the steps at which a tile lies in `reach`.
+        let steps = |from: f64, to: f64, start: f64, end: f64, step: f64| {
+            let (first, last) = (((from - start) / step).ceil(), ((to - end) / step).floor());
+            (first.is_finite() && last.is_finite() && first <= last)
+                .then(|| (0..MOST_TILES).map(move |index| first + index as f64))
+                .into_iter()
+                .flatten()
+                .take_while(move |index| *index <= last)
+        };
+        let rows = steps(reach.y, reach.max_y(), tile.y, tile.max_y(), y_step);
+        let columns = || steps(reach.x, reach.max_x(), tile.x, tile.max_x(), x_step);
+        let places = rows.flat_map(|row| columns().map(move |column| (column, row)));
+        let segments = outlines.iter().map(Vec::len).sum::<usize>();
+        for (column, row) in places.take(MOST_TILES) {
+            charge(Limit::Steps, 1 + segments)?;
+            let place = Rect {
+                x: tile.x + column * x_step,
+                y: tile.y + row * y_step,
+                ..tile
+            };
+            let place = place.to_quad().transform(to_page);
+            let around = place.bounding_rect();
+            let slack = 1e-6 * (seen.width + seen.height);
+            let is_seen = around.x >= seen.x - slack
+                && around.y >= seen.y - slack
+                && around.max_x() <= seen.max_x() + slack
+                && around.max_y() <= seen.max_y() + slack;
+            if !is_seen || near.iter().any(|target| target.intersects_quad(&place)) {
+                continue;
+            }
+            let (tile, _) = Blade::pair(&place, to_path);
+            let (mut has_edge, mut turns) = (false, 0);
+            for outline in outlines {
+                let (edge, around) = tile.probe(outline);
+                has_edge |= edge;
+                turns += around;
+            }
+            if !has_edge && turns != 0 && !(even_odd && turns % 2 == 0) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -831,6 +1038,8 @@ struct Outcome {
     operations: Vec<Operation>,
     /// Whether a shape went whole although a part of it was in the clear.
     reaches_outside: bool,
+    /// Whether paint went whole for the picture in its pattern.
+    had_a_picture: bool,
     /// The plan indices of the targets that took something of the paint.
     met_by: BTreeSet<usize>,
 }
@@ -1006,6 +1215,7 @@ mod tests {
     use pdf_content::parse_content_stream;
     use pdf_graphics::{Matrix, Rect};
     use pdf_objects::{PdfDictionary, parse_pdf};
+    use pdf_targets::UnsupportedImageFallback;
 
     #[test]
     fn a_form_is_cut_with_the_state_its_caller_hands_on() {
@@ -1035,6 +1245,7 @@ mod tests {
                 &[&place],
                 Matrix::identity(),
                 state,
+                UnsupportedImageFallback::Error,
                 &mut Vec::new(),
                 &mut [],
             )

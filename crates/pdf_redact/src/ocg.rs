@@ -13,7 +13,7 @@ use pdf_objects::{ObjectRef, PdfDictionary, PdfError, PdfFile, PdfObject, PdfRes
 
 pub(crate) use membership::Layers;
 pub(crate) use steps::{Reader, Step, Steps, Visit, address, image_parts, number_of, visit_of};
-pub(crate) use strip::{Stripped, sanitize_hidden_optional_content};
+pub(crate) use strip::{Stripped, allow_all_pages, sanitize_hidden_optional_content};
 
 /// Rejects documents that hide optional content, which is the path taken
 /// unless the caller opts in via `sanitizeHiddenOcgs`. Hidden content is not
