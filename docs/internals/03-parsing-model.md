@@ -337,7 +337,7 @@ Fields "of a page" begin at zero for each walk over a page (`limits::page_scope`
 
 What a walk over a page took is given back when it ends. A document takes no second share while it is redacted: the copy an apply works on shares every object and every stream with it (`ObjectTable`, `StreamData`).
 
-The default is 896 MiB, natively and in wasm. Natively, no file we could build needs more than one gigabyte of address space. In wasm the structures take half, and the largest accepted document peaks at @@WASM@@ of the 4,096 MB a tab can have.
+The default is 896 MiB, natively and in wasm. Natively, no file we could build needs more than one gigabyte of address space. In wasm the structures take half, and the largest accepted document we could build peaks at 1,489 MB, 36% of the 4,096 a tab can have.
 
 ### Time
 
