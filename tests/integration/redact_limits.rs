@@ -968,9 +968,10 @@ fn clearing_codes_cost_no_more_than_others() {
         dict: [("Filter".to_string(), PdfValue::Name("LZWDecode".into()))].into(),
         data: pack_codes(&vec![(256, 9); 8_000_000]).into(),
     };
-    let start = std::time::Instant::now();
+    let start = common::cpu_time();
     assert_eq!(decode_stream(&stream), Ok(Vec::new()));
-    assert!(start.elapsed() < Duration::from_secs(10));
+    let taken = common::cpu_time() - start;
+    assert!(taken.as_secs() < 10, "{taken:?}");
 }
 
 /// All of them lifted is how a caller says that there should be none.
@@ -1084,4 +1085,242 @@ fn a_plan_over_many_ordinary_pages_is_accepted() {
         .0;
         assert_eq!(limit_of(&error.expect_err(name)), "steps");
     }
+}
+
+/// One value of the file, or one token of a page, as long as compression lets
+/// it be. What the engine makes of a byte can take four, and is made more
+/// than once.
+#[test]
+fn one_long_value_takes_no_more_than_the_limit() {
+    // A part of the defaults, and files a part as long as would do.
+    let defaults = ResourceLimits::default();
+    let limits = ResourceLimits {
+        memory: defaults.memory / 32,
+        decoded_bytes: defaults.decoded_bytes / 32,
+        steps: defaults.steps / 32,
+        page_steps: defaults.page_steps / 32,
+        ..defaults
+    };
+    /// What stands before the run, the byte, its length in MB, and what
+    /// stands behind.
+    type Run = (&'static str, u8, usize, &'static str);
+    // Made in one piece, because the test has no more memory than the engine.
+    let data = |before: &str, (open, byte, megabytes, close): Run, after: &str| {
+        let mut data = Vec::with_capacity(megabytes * MB + 200);
+        data.extend_from_slice(before.as_bytes());
+        data.extend_from_slice(open.as_bytes());
+        data.resize(data.len() + megabytes * MB, byte);
+        data.extend_from_slice(close.as_bytes());
+        data.extend_from_slice(after.as_bytes());
+        data
+    };
+    // In an object stream the value itself is compressed as well.
+    let in_file = |run: Run| {
+        let data = data("6 0 << /Old ", run, " >>");
+        let more = vec![
+            b"null".to_vec(),
+            packed("/Type /ObjStm /N 1 /First 4", &data),
+        ];
+        let resources = "/Properties << /P 6 0 R >>";
+        with_xref_stream(
+            &page_with(HELVETICA, resources, LINE.as_bytes(), more),
+            6,
+            7,
+        )
+    };
+    let on_page = |run: Run| {
+        page_with(
+            HELVETICA,
+            "",
+            &data("BX ", run, &format!(" EX {LINE}")),
+            vec![],
+        )
+    };
+    let string = |byte, megabytes| ("(", byte, megabytes, ")");
+    type File<'f> = &'f dyn Fn(Run) -> Vec<u8>;
+    let cases: [(&str, File, Run, bool); 10] = [
+        ("a short string", &in_file, string(0, 1), true),
+        ("a string", &in_file, string(0, 6), false),
+        ("a string of text", &in_file, string(b'a', 6), true),
+        ("a name", &in_file, ("/", 0xFF, 6, ""), false),
+        ("a number", &in_file, ("", b'7', 6, ""), false),
+        ("an operator", &on_page, ("", 0xFF, 8, ""), false),
+        ("a name on the page", &on_page, ("/", 0xFF, 8, ""), false),
+        ("a number on the page", &on_page, ("", b'0', 8, ""), false),
+        ("a string on the page", &on_page, string(0, 1), true),
+        ("a longer string on the page", &on_page, string(0, 8), false),
+    ];
+    for (what, file, run, is_accepted) in cases {
+        let original = file(run);
+        assert!(original.len() < 150_000, "{what}: {} bytes", original.len());
+        let (error, most) = refusal(original, limits);
+        assert_eq!(error.is_none(), is_accepted, "{what}: {error:?}");
+        assert!(most <= 32 * MB, "{what}: held {} MB", most / MB);
+    }
+}
+
+/// `original`, a classic file, with object `packed` in the object stream
+/// `container`: the table becomes a cross-reference stream.
+fn with_xref_stream(original: &[u8], packed: usize, container: usize) -> Vec<u8> {
+    let table = original.windows(6).rposition(|part| part == b"\nxref\n");
+    let body = table.expect("a table") + 1;
+    let mut output = original[..body].to_vec();
+    let own = container + 1;
+    let mut rows = vec![[0u8; 5]];
+    for number in 1..=container {
+        let marker = format!("\n{number} 0 obj\n");
+        let at = output
+            .windows(marker.len())
+            .position(|part| part == marker.as_bytes())
+            .expect("the object")
+            + 1;
+        let mut row = [1, 0, 0, 0, 0];
+        row[1..4].copy_from_slice(&(at as u32).to_be_bytes()[1..]);
+        if number == packed {
+            row = [2, 0, 0, container as u8, 0];
+        }
+        rows.push(row);
+    }
+    let mut row = [1, 0, 0, 0, 0];
+    row[1..4].copy_from_slice(&(body as u32).to_be_bytes()[1..]);
+    rows.push(row);
+    let data = rows.concat();
+    output.extend_from_slice(
+        format!(
+            "{own} 0 obj\n<< /Type /XRef /Size {} /W [1 3 1] /Root 1 0 R /Length {} >>\nstream\n",
+            own + 1,
+            data.len()
+        )
+        .as_bytes(),
+    );
+    output.extend_from_slice(&data);
+    output.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{body}\n%%EOF\n").as_bytes());
+    output
+}
+
+/// A document with `catalog` entries, `annotations` on its page and more
+/// objects from 6 on.
+fn document_with(catalog: &str, annotations: &str, more: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut objects = vec![
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>").into_bytes(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> /Annots [{annotations}] >>"
+        )
+        .into_bytes(),
+        packed("", LINE.as_bytes()),
+        HELVETICA.as_bytes().to_vec(),
+    ];
+    objects.extend(more);
+    assemble(&objects)
+}
+
+/// A name that stands for a destination is replaced by it. A destination that
+/// has a name in it again was replaced without end.
+#[test]
+fn a_destination_is_copied_only_when_it_is_one() {
+    let link = "<< /Subtype /Link /Rect [0 0 9 9] /Dest /a >>";
+    let doubling: String = (0..40)
+        .map(|step| {
+            let next = format!("<< /S /GoTo /D /n{} >>", step + 1);
+            format!("/n{step} [3 0 R {next} {next}] ")
+        })
+        .collect();
+    let numbers = format!("/a [3 0 R /XYZ {}]", "0 ".repeat(100_000));
+    let cases = [
+        (
+            "one that names itself",
+            "/a [3 0 R << /S /GoTo /D /a >>]".to_string(),
+            1,
+        ),
+        ("ones that name the next twice", doubling, 1),
+        ("a long one", numbers, 20_000),
+        (
+            "an ordinary one",
+            "/a [3 0 R /XYZ 0 700 null]".to_string(),
+            1_000,
+        ),
+    ];
+    for (what, destinations, links) in cases {
+        let original = document_with(
+            &format!("/Dests << {destinations} >>"),
+            &link.repeat(links),
+            vec![],
+        );
+        let mut document = PdfDocument::open(&original).expect("opens");
+        let plan = RedactionPlan {
+            strip_navigation: Some(true),
+            ..secret()
+        };
+        let (report, most) = held::during(|| document.apply_redactions(plan));
+        report.unwrap_or_else(|error| panic!("{what}: {error}"));
+        assert!(most < 100 * MB, "{what}: held {} MB", most / MB);
+        let saved = document.save().expect("saves");
+        let is_kept = saved.windows(16).any(|part| part == b"[3 0 R /XYZ 0 70");
+        assert_eq!(is_kept, what == "an ordinary one", "{what}");
+    }
+}
+
+fn steps_of(original: &[u8], plan: RedactionPlan) -> u64 {
+    let parsed = parse_pdf(original).expect("parses");
+    let sizes: Vec<_> = parsed
+        .pages
+        .iter()
+        .map(|page| page.page_box.size())
+        .collect();
+    let plan = normalize_plan(plan, &sizes).expect("a plan");
+    let (mut file, mut pages) = (parsed.file, parsed.pages);
+    let (result, most) = limits::measured(&ResourceLimits::default(), || {
+        pdf_redact::apply_redactions(&mut file, &mut pages, &plan)
+    });
+    result.expect("applies");
+    most.steps
+}
+
+const SIGNATURE: &str = "<< /Type /Sig /ByteRange [0 1 2 3] /Contents (x) /Reference 6 0 R >>";
+
+/// A field has the names of all those above it.
+#[test]
+fn the_names_of_signature_fields_are_paid_for() {
+    let kids: String = (8..5_008).map(|number| format!("{number} 0 R ")).collect();
+    let parent = format!("<< /FT /Sig /T ({}) /Kids [{kids}] >>", "n".repeat(MB));
+    let mut more = vec![b"null".to_vec(), parent.into_bytes()];
+    more.resize(5_002, b"<< /T (a) /Parent 7 0 R >>".to_vec());
+    let original = document_with("/AcroForm << /Fields [7 0 R] >>", "", more);
+    let document = PdfDocument::open(&original).expect("opens");
+    let (signatures, most) = held::during(|| document.signatures());
+    assert_eq!(limit_of(&signatures.expect_err("too much")), "memory");
+    assert!(most < 950 * MB, "held {} MB", most / MB);
+}
+
+/// Four times the signatures may not take sixteen times the work, neither to
+/// find them on the page nor to take out what they share.
+#[test]
+fn many_signatures_cost_what_they_are() {
+    let form = |count: usize| {
+        let fields: String = (7..7 + count)
+            .map(|number| format!("{number} 0 R "))
+            .collect();
+        let shared = format!("[{fields}]");
+        let mut more = vec![shared.into_bytes()];
+        let field = |number: usize| {
+            format!("<< /FT /Sig /T (s{number}) /Subtype /Widget /Rect [0 0 1 1] /V {SIGNATURE} >>")
+        };
+        more.extend((0..count).map(|number| field(number).into_bytes()));
+        document_with(
+            &format!("/AcroForm << /Fields [{fields}] >>"),
+            &fields,
+            more,
+        )
+    };
+    let steps = |count: usize| {
+        let plan = RedactionPlan {
+            allow_invalidating_signatures: Some(true),
+            ..secret()
+        };
+        steps_of(&form(count), plan)
+    };
+    let (few, many) = (steps(250), steps(1_000));
+    assert!(many < 8 * few, "{few} and {many} steps");
 }

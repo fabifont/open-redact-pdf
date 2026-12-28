@@ -1402,6 +1402,16 @@ fn ledger_a_path_or_an_image_beside_the_targets_is_gone_or_moved() {
         .expect("applies");
 }
 
+/// The writer would write a file that nobody can open.
+#[test]
+fn references_the_page_tree_is_gone() {
+    let case = Case::new(RedactionMode::Erase, vec![over_nora()]);
+    case.refused("references", |file, _| {
+        dictionary(file, ObjectRef::new(1, 0)).remove("Pages");
+        file.objects.remove(&ObjectRef::new(2, 0));
+    });
+}
+
 #[test]
 fn references_the_page_is_out_of_the_page_tree() {
     let case = Case::new(RedactionMode::Erase, vec![over_nora()]);
@@ -1526,8 +1536,9 @@ fn an_image_drawn_many_times_is_looked_at_once() {
         });
         let target = rect(0, 90.0, 10.0, 60.0, 110.0);
         let case = Case::new(RedactionMode::Erase, vec![target]).on(original);
-        let started = std::time::Instant::now();
+        let started = common::cpu_time();
         case.apply(|_, _| {}).expect("applies");
-        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        let taken = common::cpu_time() - started;
+        assert!(taken.as_secs() < 20, "{taken:?}");
     }
 }

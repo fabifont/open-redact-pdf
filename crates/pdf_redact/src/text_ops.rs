@@ -259,9 +259,9 @@ pub(crate) fn count_removed_glyphs(removals: &GlyphRemovalMap) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{GlyphByteRef, GlyphRemovalMap, rewrite_text_operations};
+    use crate::test_targets::cpu_time;
     use pdf_content::parse_content_stream;
     use pdf_targets::RedactionMode;
-    use std::time::{Duration, Instant};
 
     /// `'` becomes two operations and `"` four. Done one at a time in the
     /// middle of the list, these take minutes.
@@ -287,10 +287,10 @@ mod tests {
                 ]
             })
             .collect();
-        let started = Instant::now();
+        let started = cpu_time();
         let removed = rewrite_text_operations(&mut operations, &removals, RedactionMode::Erase)
             .expect("rewrites");
-        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!((cpu_time() - started).as_secs() < 20);
         assert_eq!(removed, 2 * lines);
         assert_eq!(operations.len(), 7 * lines);
         for line in operations.chunks(7) {

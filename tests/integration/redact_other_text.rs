@@ -756,9 +756,58 @@ fn text_in_a_pattern_is_refused_for_every_way_to_paint_with_it() {
 fn a_pattern_is_read_once_for_all_its_fills() {
     let content = format!("/Pattern cs /P1 scn {}", "40 140 120 60 re f ".repeat(3000));
     let original = painted(&content, &"0 0 5 5 re f ".repeat(20_000));
-    let start = std::time::Instant::now();
+    let start = common::cpu_time();
     apply(&original, plan(vec![rect(0, 60.0, 150.0, 20.0, 10.0)]));
-    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    let taken = common::cpu_time() - start;
+    assert!(taken.as_secs() < 60, "{taken:?}");
+}
+
+/// An apply over the whole page took the page tree for an annotation and out
+/// of the file.
+#[test]
+fn a_page_that_lists_the_page_tree_as_its_annotation_keeps_it() {
+    for entry in ["1 0 R", "2 0 R", "3 0 R"] {
+        let page = format!("/Annots [{entry}]");
+        let sheet = Sheet {
+            page: &page,
+            ..Sheet::default()
+        };
+        let all = vec![rect(0, 0.0, 0.0, 400.0, 300.0)];
+        let (report, saved) = apply(&sheet.build(), plan(all));
+        assert_eq!(report.annotations_removed, 0);
+        assert_eq!(PdfDocument::open(&saved).expect("opens").page_count(), 1);
+    }
+}
+
+/// Errors end up in logs. Where a table is wrong the parser reads the text of
+/// a page as a number, and it used to say what it read.
+#[test]
+fn an_error_does_not_quote_the_page() {
+    let page = |content: &str| {
+        let sheet = Sheet {
+            content,
+            ..Sheet::default()
+        };
+        sheet.build()
+    };
+    let read = |original: &[u8]| {
+        let document = PdfDocument::open(original);
+        let text = document.and_then(|document| document.extract_text(0));
+        text.expect_err("a refusal").to_string()
+    };
+    let mut wrong = String::from_utf8(page("BT /F1 9 Tf (Nora Quill) Tj ET")).expect("text");
+    let quill = wrong.find("Quill").expect("the word");
+    let row = wrong.find("\n1 1\n").expect("the row of the catalog") + 5;
+    wrong.replace_range(row..row + 10, &format!("{quill:010}"));
+    for error in [
+        read(wrong.as_bytes()),
+        read(&page("12345678901234567890123 Tc")),
+        read(&page("1234567890.12.3 Tc")),
+        refusal(&page("Quillenfeather"), plan(vec![over_name(0, 1.0)])),
+    ] {
+        let quotes = error.contains("Quill") || error.contains("1234");
+        assert!(!quotes, "{error}");
+    }
 }
 
 // The structure tree.

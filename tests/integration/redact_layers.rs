@@ -528,7 +528,7 @@ fn forms_around(count: u32, inner: &str) -> Vec<u8> {
 /// time costs seconds here in a debug build.
 #[test]
 fn a_stream_with_many_callers_is_read_once() {
-    let started = std::time::Instant::now();
+    let started = common::cpu_time();
     let original = forms_around(400, &"q Q ".repeat(50_000));
     let mut document = PdfDocument::open(&original).expect("opens");
     document
@@ -541,14 +541,15 @@ fn a_stream_with_many_callers_is_read_once() {
     let error = document.apply_redactions(sanitizing(vec![]));
     let error = error.expect_err("takes too long");
     assert!(error.to_string().contains("too often"), "{error}");
-    assert!(started.elapsed().as_secs() < 40, "{:?}", started.elapsed());
+    let taken = common::cpu_time() - started;
+    assert!(taken.as_secs() < 40, "{taken:?}");
 }
 
 /// Headers and stamps with a layer, shared by all pages of a report.
 #[test]
 fn pages_that_share_many_forms_are_read_once() {
     let (forms, pages) = (30, 200);
-    let started = std::time::Instant::now();
+    let started = common::cpu_time();
     let form = "/Type /XObject /Subtype /Form /BBox [0 0 400 300] /Resources << /Font << /F1 5 0 R \
                 >> /Properties << /M 20 0 R >> >>";
     let mut objects = vec![
@@ -592,7 +593,8 @@ fn pages_that_share_many_forms_are_read_once() {
         .expect("applies");
     assert_begins(&shown(&document, 199), "Lane", 20.0 + 9.0 * 3.334);
     // It is some 6000 readings of a page if each Form asks for its own.
-    assert!(started.elapsed().as_secs() < 40, "{:?}", started.elapsed());
+    let taken = common::cpu_time() - started;
+    assert!(taken.as_secs() < 40, "{taken:?}");
 }
 
 #[test]

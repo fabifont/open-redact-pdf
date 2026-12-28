@@ -680,7 +680,7 @@ fn a_content_number_too_long_to_hold_is_refused() {
         .extract_text(0)
         .expect_err("the number is infinite")
         .to_string();
-    assert!(error.contains("invalid content number"), "{error}");
+    assert!(error.contains("invalid number at byte"), "{error}");
 }
 
 /// The content stream is object 3,000,000. A row for every number up to it

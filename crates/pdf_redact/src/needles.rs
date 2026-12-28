@@ -370,6 +370,7 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::{Needles, Prose};
+    use crate::test_targets::cpu_time;
     use pdf_graphics::Point;
 
     /// `text` in 10 pt type of 5 pt a character, with a gap for each space
@@ -465,11 +466,11 @@ mod tests {
     #[test]
     fn a_long_line_is_found_and_costs_little() {
         let line: String = (0..20_000).map(|word| format!("w{word} ")).collect();
-        let started = std::time::Instant::now();
+        let started = cpu_time();
         assert!(says(&line, "", &line));
         assert!(!says(&line, &line, &line));
         let same = "a ".repeat(20_000);
         assert!(!says(&same, "", "aaab"));
-        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert!((cpu_time() - started).as_secs() < 20);
     }
 }
