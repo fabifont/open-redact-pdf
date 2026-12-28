@@ -3,6 +3,8 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
+import { optimizeWasm } from "./optimize-wasm.mjs";
+
 const repoRoot = resolve(import.meta.dirname, "..");
 const cacheRoot = join(homedir(), ".cache", ".wasm-pack");
 const cachedBindgenDir = findCachedBindgenDir(cacheRoot);
@@ -72,6 +74,7 @@ function run(args, env) {
 }
 
 function normalizeWasmOutput() {
+  optimizeWasm(join(outDir, "pdf_wasm_bg.wasm"), cacheRoot);
   for (const relativePath of [".gitignore", "package.json"]) {
     const path = join(outDir, relativePath);
     if (existsSync(path)) {

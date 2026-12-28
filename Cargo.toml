@@ -82,9 +82,8 @@ wasm-bindgen-test = "0.3"
 # the profile in isolation and are kept as the historical measurement of what
 # it buys; the bundle shipping today is larger because it also carries regex
 # (1,401,866 raw / 545,110 gzip), and the enforced number is the budget in
-# scripts/wasm-size-budget.json, not anything here. wasm-pack runs
-# wasm-opt on top, with the arguments in crates/pdf_wasm/Cargo.toml; do not add
-# -Oz, it shrinks raw but grows gzip.
+# scripts/wasm-size-budget.json, not anything here. scripts/optimize-wasm.mjs
+# runs wasm-opt on top.
 # The cost is native speed: opt-level "z" is about 1.7x slower than opt-level 3
 # on native extraction, which only affects the dev-only orp-devtool harness.
 # `scripts/check-wasm-size.mjs` guards the result against regressions.
