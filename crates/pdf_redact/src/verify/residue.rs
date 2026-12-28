@@ -7,7 +7,7 @@ use super::{TouchedPage, annotation, rounded};
 use crate::needles::{Needles, REPLACEMENT_TEXT};
 use crate::objects::catalog_ref;
 use crate::other_text::glyphs_of_content;
-use pdf_graphics::Rect;
+use pdf_graphics::{Rect, set_of};
 use pdf_objects::limits::{Limit, charge};
 use pdf_objects::{ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfValue};
 
@@ -259,13 +259,14 @@ pub(super) fn has_xfa(file: &PdfFile) -> bool {
 /// Whether a page that no reader turns to says removed text: the template of a
 /// form (ISO 32000-1 12.7.6). One that cannot be read says nothing.
 fn outside_page_says(file: &PdfFile, pages: &[PageInfo], needles: &Needles) -> PdfResult<bool> {
+    let in_tree = set_of(pages.iter().map(|page| page.page_ref));
     for (object_ref, object) in file.objects.iter() {
         let PdfObject::Value(PdfValue::Dictionary(entries)) = object else {
             continue;
         };
         let kind = entries.get("Type").and_then(PdfValue::as_name);
         if !matches!(kind, Some("Page" | "Template"))
-            || pages.iter().any(|page| page.page_ref == *object_ref)
+            || in_tree.contains(object_ref)
         {
             continue;
         }

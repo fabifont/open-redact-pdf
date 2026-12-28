@@ -1374,3 +1374,30 @@ fn what_an_apply_returns_can_be_saved() {
         assert_eq!(document.save().is_ok(), is_accepted, "{megabytes} MB");
     }
 }
+
+/// The check asks of every page whether it is one of the page tree.
+#[test]
+fn a_document_of_many_pages_is_not_looked_through_for_each() {
+    let count = 40_000;
+    let kids: String = (6..6 + count)
+        .map(|number| format!("{number} 0 R "))
+        .collect();
+    let tree = format!(
+        "<< /Type /Pages /Count {} /Kids [3 0 R {kids}] /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F1 5 0 R >> >> >>",
+        count + 1
+    );
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        tree.into_bytes(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+        packed("", LINE.as_bytes()),
+        HELVETICA.as_bytes().to_vec(),
+    ];
+    objects.resize(5 + count, b"<< /Type /Page /Parent 2 0 R >>".to_vec());
+    let mut document = PdfDocument::open(&assemble(&objects)).expect("opens");
+    let started = common::cpu_time();
+    document.apply_redactions(secret()).expect("applies");
+    let taken = common::cpu_time() - started;
+    assert!(taken.as_secs() < 10, "{taken:?}");
+}
