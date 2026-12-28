@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use crate::objects::{
     DictLocation, catalog_ref, collect_reachable_refs, dict_at, dict_at_mut,
-    prune_unreachable_objects, remove_catalog_key, remove_ref_from_array,
+    prune_unreachable_objects, remove_catalog_key, remove_ref_from_array, remove_refs_from_array,
 };
 use crate::redact::RemovedSignature;
 use pdf_objects::signatures::{SignatureEntry, SignatureKind, SignatureScan};
@@ -31,20 +31,16 @@ use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfResult, PdfValue};
 const SIGNATURE_OUTWARD_KEYS: [&str; 3] = ["P", "Parent", "Data"];
 
 /// Adds everything a signature structure owns, reached from `value`, to
-/// the sweep candidate set.
+/// the sweep candidate set. Many signatures can share what they use, and what
+/// is in `followed` was looked at for another one.
 fn collect_signature_candidates(
     file: &PdfFile,
     value: &PdfValue,
     candidates: &mut BTreeSet<ObjectRef>,
+    followed: &mut BTreeSet<ObjectRef>,
 ) {
     let mut refs = Vec::new();
-    collect_reachable_refs(
-        file,
-        value,
-        &mut refs,
-        &mut BTreeSet::new(),
-        &SIGNATURE_OUTWARD_KEYS,
-    );
+    collect_reachable_refs(file, value, &mut refs, followed, &SIGNATURE_OUTWARD_KEYS);
     candidates.extend(refs);
 }
 
@@ -89,12 +85,14 @@ pub(crate) fn reject_signed_xfa_document(scan: &SignatureScan) -> PdfResult<()> 
 /// that has no field at all) is listed by what it is, so the list never
 /// shows an empty slot.
 fn signed_entry_list(scan: &SignatureScan) -> String {
-    scan.entries
-        .iter()
-        .filter(|entry| entry.signed)
-        .map(describe_signature)
-        .collect::<Vec<_>>()
-        .join(", ")
+    /// A form can have thousands.
+    const MOST_NAMED: usize = 10;
+    let signed = || scan.entries.iter().filter(|entry| entry.signed);
+    let mut names: Vec<String> = signed().take(MOST_NAMED).map(describe_signature).collect();
+    if signed().nth(MOST_NAMED).is_some() {
+        names.push("...".to_string());
+    }
+    names.join(", ")
 }
 
 /// One signature structure, named the way a reader can act on: its
@@ -103,7 +101,8 @@ fn signed_entry_list(scan: &SignatureScan) -> String {
 /// `/Perms` signature that has no field at all.
 fn describe_signature(entry: &SignatureEntry) -> String {
     match &entry.name {
-        Some(name) => name.clone(),
+        // A name can be as long as its writer liked.
+        Some(name) => name.chars().take(100).collect(),
         None => format!("<unnamed {} signature>", kind_label(entry.kind)),
     }
 }
@@ -152,19 +151,36 @@ pub(crate) fn strip_signatures(
 
     let mut removed = Vec::new();
     let mut candidates: BTreeSet<ObjectRef> = BTreeSet::new();
+    let mut followed: BTreeSet<ObjectRef> = BTreeSet::new();
     let mut widgets: BTreeSet<ObjectRef> = BTreeSet::new();
+    let mut fields: BTreeSet<ObjectRef> = BTreeSet::new();
 
     for entry in scan.entries.iter().filter(|entry| entry.signed) {
         if let Some(value_ref) = entry.value_ref {
-            collect_signature_candidates(file, &PdfValue::Reference(value_ref), &mut candidates);
+            collect_signature_candidates(
+                file,
+                &PdfValue::Reference(value_ref),
+                &mut candidates,
+                &mut followed,
+            );
         }
         for widget_ref in &entry.widget_refs {
             widgets.insert(*widget_ref);
-            collect_signature_candidates(file, &PdfValue::Reference(*widget_ref), &mut candidates);
+            collect_signature_candidates(
+                file,
+                &PdfValue::Reference(*widget_ref),
+                &mut candidates,
+                &mut followed,
+            );
         }
         if let Some(field_ref) = entry.field_ref {
-            collect_signature_candidates(file, &PdfValue::Reference(field_ref), &mut candidates);
-            unlink_field(file, acroform_at, entry, field_ref, &mut candidates)?;
+            collect_signature_candidates(
+                file,
+                &PdfValue::Reference(field_ref),
+                &mut candidates,
+                &mut followed,
+            );
+            unlink_field(file, entry, field_ref, &mut candidates, &mut fields)?;
         }
         removed.push(RemovedSignature {
             field_name: entry.name.clone(),
@@ -174,8 +190,11 @@ pub(crate) fn strip_signatures(
         });
     }
 
+    remove_refs_from_array(file, acroform_at, "Fields", &|field| {
+        fields.contains(&field)
+    })?;
     unlink_widgets(file, pages, &widgets)?;
-    clear_catalog_signature_entries(file, catalog_ref, &mut candidates)?;
+    clear_catalog_signature_entries(file, catalog_ref, &mut candidates, &mut followed)?;
     clear_form_signature_state(
         file,
         catalog_ref,
@@ -235,13 +254,14 @@ fn verify_signatures_removed(file: &PdfFile, scan: &SignatureScan) -> PdfResult<
 /// parent whose `/Kids` empties is an inheritance carrier with nothing
 /// left to inherit to, so it is unlinked in turn. A parent that still
 /// has other kids stops the walk, which is what keeps a signed field's
-/// unsigned siblings in the form.
+/// unsigned siblings in the form. What the form itself may list goes to
+/// `fields`, for the caller to take out together.
 fn unlink_field(
     file: &mut PdfFile,
-    acroform_at: DictLocation,
     entry: &SignatureEntry,
     field_ref: ObjectRef,
     candidates: &mut BTreeSet<ObjectRef>,
+    fields: &mut BTreeSet<ObjectRef>,
 ) -> PdfResult<()> {
     candidates.insert(field_ref);
     // Unconditionally, before the `/Kids` walk. A field listed in both
@@ -253,7 +273,7 @@ fn unlink_field(
     // The scan refuses that document earlier, as a field reachable
     // twice, which is why no test drives this line: it is depth, so a
     // later loosening of the scan cannot silently open the hole.
-    remove_ref_from_array(file, acroform_at, "Fields", field_ref)?;
+    fields.insert(field_ref);
     // The scan's parent is authoritative for the first hop: it is the
     // field that actually listed this one in its `/Kids`, which a
     // `/Parent` back-reference is only supposed to agree with.
@@ -288,7 +308,7 @@ fn unlink_field(
         match field_parent(file, parent) {
             Some(grandparent) => parent = grandparent,
             None => {
-                remove_ref_from_array(file, acroform_at, "Fields", child)?;
+                fields.insert(child);
                 return Ok(());
             }
         }
@@ -317,25 +337,17 @@ fn unlink_widgets(
         return Ok(());
     }
     for page in pages.iter_mut() {
-        let doomed: Vec<ObjectRef> = page
+        if !page
             .annotation_refs
             .iter()
-            .copied()
-            .filter(|annotation_ref| widgets.contains(annotation_ref))
-            .collect();
-        if doomed.is_empty() {
+            .any(|entry| widgets.contains(entry))
+        {
             continue;
         }
         page.annotation_refs
-            .retain(|annotation_ref| !widgets.contains(annotation_ref));
-        for widget_ref in doomed {
-            remove_ref_from_array(
-                file,
-                DictLocation::Object(page.page_ref),
-                "Annots",
-                widget_ref,
-            )?;
-        }
+            .retain(|entry| !widgets.contains(entry));
+        let at = DictLocation::Object(page.page_ref);
+        remove_refs_from_array(file, at, "Annots", &|entry| widgets.contains(&entry))?;
     }
     Ok(())
 }
@@ -350,6 +362,7 @@ fn clear_catalog_signature_entries(
     file: &mut PdfFile,
     catalog_ref: ObjectRef,
     candidates: &mut BTreeSet<ObjectRef>,
+    followed: &mut BTreeSet<ObjectRef>,
 ) -> PdfResult<()> {
     let (perms_ref, has_perms, dss_value) = {
         let catalog = file.get_dictionary(catalog_ref)?;
@@ -364,7 +377,7 @@ fn clear_catalog_signature_entries(
     };
 
     if let Some(dss_value) = dss_value {
-        collect_signature_candidates(file, &dss_value, candidates);
+        collect_signature_candidates(file, &dss_value, candidates, followed);
         remove_catalog_key(file, catalog_ref, "DSS")?;
     }
 
@@ -384,7 +397,7 @@ fn clear_catalog_signature_entries(
         })
         .unwrap_or_default();
     for value in &named {
-        collect_signature_candidates(file, value, candidates);
+        collect_signature_candidates(file, value, candidates, followed);
     }
     let emptied = match dict_at_mut(file, perms_at) {
         Some(perms) => {

@@ -586,6 +586,10 @@ pub(crate) fn collect_reachable_refs(
     while let Some(value) = queue.pop() {
         match value {
             PdfValue::Reference(object_ref) => {
+                // The call fails when the steps are used up.
+                if !spend(1) {
+                    return;
+                }
                 if !visited.insert(*object_ref) {
                     continue;
                 }
@@ -660,6 +664,16 @@ pub(crate) fn remove_ref_from_array(
     key: &str,
     target: ObjectRef,
 ) -> PdfResult<Option<usize>> {
+    remove_refs_from_array(file, at, key, &|entry| entry == target)
+}
+
+/// The same for every reference `is_target` picks, in one pass.
+pub(crate) fn remove_refs_from_array(
+    file: &mut PdfFile,
+    at: DictLocation,
+    key: &str,
+    is_target: &dyn Fn(ObjectRef) -> bool,
+) -> PdfResult<Option<usize>> {
     let (array_ref, entries) = {
         let Some(dictionary) = dict_at(file, at) else {
             return Ok(None);
@@ -679,7 +693,7 @@ pub(crate) fn remove_ref_from_array(
     charge(Limit::Steps, entries.len() / 4)?;
     let kept: Vec<PdfValue> = entries
         .into_iter()
-        .filter(|entry| !matches!(entry, PdfValue::Reference(entry_ref) if *entry_ref == target))
+        .filter(|entry| !matches!(entry, PdfValue::Reference(entry_ref) if is_target(*entry_ref)))
         .collect();
     let remaining = kept.len();
     match array_ref {

@@ -15,13 +15,15 @@
 //! widget, or with no widget at all, protects exactly as much as one
 //! that draws a stamp.
 
-use std::collections::BTreeSet;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pdf_graphics::Rect;
 use serde::{Deserialize, Serialize};
 
 use crate::document::PageInfo;
 use crate::error::{PdfError, PdfResult};
+use crate::limits::{Limit, charge, spend};
 use crate::types::{ObjectRef, PdfDictionary, PdfFile, PdfValue};
 
 /// Maximum nesting accepted in the `/AcroForm` field tree, matching the
@@ -166,12 +168,16 @@ pub fn scan_signatures(file: &PdfFile, pages: &[PageInfo]) -> PdfResult<Signatur
                 .resolve(fields_value)?
                 .as_array()
                 .ok_or_else(|| PdfError::Corrupt("AcroForm Fields is not an array".to_string()))?;
+            let pages = WidgetPages {
+                pages,
+                page_at: OnceCell::new(),
+            };
             let mut visited = BTreeSet::new();
             for field in fields {
                 let field_ref = as_reference(field, "AcroForm Fields")?;
                 walk_field(
                     file,
-                    pages,
+                    &pages,
                     &permissions,
                     FieldContext {
                         field_ref,
@@ -311,7 +317,7 @@ struct FieldContext<'a> {
 
 fn walk_field<'a>(
     file: &'a PdfFile,
-    pages: &[PageInfo],
+    pages: &WidgetPages<'_>,
     permissions: &Permissions<'_>,
     context: FieldContext<'a>,
     visited: &mut BTreeSet<ObjectRef>,
@@ -331,6 +337,7 @@ fn walk_field<'a>(
             "cycle detected in field tree: a field is reachable twice".to_string(),
         ));
     }
+    charge(Limit::Steps, 1)?;
     let dictionary = file.get_dictionary(context.field_ref)?;
 
     // ISO 32000-1 § 12.7.3.1: /FT is inheritable, so a terminal
@@ -345,11 +352,17 @@ fn walk_field<'a>(
         .get("T")
         .and_then(|value| file.resolve(value).ok())
         .and_then(|value| match value {
-            PdfValue::String(string) => Some(string.to_lossy_string()),
+            PdfValue::String(string) => Some(string),
             _ => None,
         });
+    // Every field below has all of it once more. A byte becomes three where
+    // it is no UTF-8.
+    let length =
+        context.name_prefix.map_or(0, str::len) + own_name.map_or(0, |name| 3 * name.0.len());
+    charge(Limit::Memory, length)?;
+    let own_name = own_name.map(|name| name.to_lossy_string());
     let qualified_name = match (context.name_prefix, own_name) {
-        (Some(prefix), Some(own)) => Some(format!("{prefix}.{own}")),
+        (Some(prefix), Some(own)) => Some([prefix, ".", &own].concat()),
         (None, own @ Some(_)) => own,
         (Some(prefix), None) => Some(prefix.to_string()),
         (None, None) => None,
@@ -365,6 +378,7 @@ fn walk_field<'a>(
             .resolve(kids_value)?
             .as_array()
             .ok_or_else(|| PdfError::Corrupt("field Kids is not an array".to_string()))?;
+        charge(Limit::Steps, kids.len())?;
         for kid in kids {
             let kid_ref = as_reference(kid, "field Kids")?;
             if is_widget_only(file, file.get_dictionary(kid_ref)?) {
@@ -446,7 +460,7 @@ fn walk_field<'a>(
         }
     };
 
-    let (page_index, bbox) = locate_widget(file, pages, &widget_refs);
+    let (page_index, bbox) = pages.locate(file, &widget_refs);
     output.push(SignatureEntry {
         field_ref: Some(context.field_ref),
         parent_ref: context.parent_ref,
@@ -697,32 +711,43 @@ fn contents_state(file: &PdfFile, signature: &PdfDictionary) -> ContentsState {
     }
 }
 
-/// Matches the field's widgets against the page annotation lists. The
-/// first widget that appears on a page decides both the page and the
-/// box, and its `/Rect` is normalized into that page's space so the
-/// result shares the frame with every other geometry the engine
-/// exposes. A widget no page lists has no page box to normalize
-/// against, so it reports neither (see [`SignatureEntry::bbox`]).
-fn locate_widget(
-    file: &PdfFile,
-    pages: &[PageInfo],
-    widget_refs: &[ObjectRef],
-) -> (Option<usize>, Option<Rect>) {
-    for widget_ref in widget_refs {
-        if let Some(index) = pages
-            .iter()
-            .position(|page| page.annotation_refs.contains(widget_ref))
-        {
-            let bbox = widget_rect(file, *widget_ref).map(|rect| {
-                pages[index]
-                    .page_box
-                    .normalized_transform()
-                    .transform_rect(rect)
-            });
-            return (Some(index), bbox);
-        }
+/// The pages by the annotations they list, put together when the first
+/// signature asks: a form can have as many fields as a page has annotations.
+struct WidgetPages<'a> {
+    pages: &'a [PageInfo],
+    page_at: OnceCell<BTreeMap<ObjectRef, usize>>,
+}
+
+impl WidgetPages<'_> {
+    /// Matches the field's widgets against the page annotation lists. The
+    /// first widget that appears on a page decides both the page and the
+    /// box, and its `/Rect` is normalized into that page's space so the
+    /// result shares the frame with every other geometry the engine
+    /// exposes. A widget no page lists has no page box to normalize
+    /// against, so it reports neither (see [`SignatureEntry::bbox`]).
+    fn locate(&self, file: &PdfFile, widget_refs: &[ObjectRef]) -> (Option<usize>, Option<Rect>) {
+        let page_at = self.page_at.get_or_init(|| {
+            let mut page_at = BTreeMap::new();
+            for (index, page) in self.pages.iter().enumerate() {
+                // The call fails when they are used up, whatever this finds.
+                if !spend(page.annotation_refs.len()) {
+                    break;
+                }
+                for annotation in &page.annotation_refs {
+                    page_at.entry(*annotation).or_insert(index);
+                }
+            }
+            page_at
+        });
+        let mut widgets = widget_refs.iter();
+        let found = widgets.find_map(|widget| Some((*widget, *page_at.get(widget)?)));
+        let Some((widget_ref, index)) = found else {
+            return (None, None);
+        };
+        let to_page = self.pages[index].page_box.normalized_transform();
+        let bbox = widget_rect(file, widget_ref).map(|rect| to_page.transform_rect(rect));
+        (Some(index), bbox)
     }
-    (None, None)
 }
 
 /// Reads a widget's raw `/Rect`. This does not reuse
