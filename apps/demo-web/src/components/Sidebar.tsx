@@ -230,9 +230,19 @@ export function Sidebar({
             <span className="report-value">{applyReport.pathPaintsRemoved}</span>
           </div>
           <div className="report-row">
-            <span className="report-label">Image draws</span>
+            <span className="report-label">Images removed</span>
             <span className="report-value">{applyReport.imageDrawsRemoved}</span>
           </div>
+          <div className="report-row">
+            <span className="report-label">Images masked in part</span>
+            <span className="report-value">{applyReport.imageDrawsMasked}</span>
+          </div>
+          {applyReport.imageDrawsRemovedUnsupported > 0 ? (
+            <div className="report-row">
+              <span className="report-label">Images removed whole, not maskable</span>
+              <span className="report-value">{applyReport.imageDrawsRemovedUnsupported}</span>
+            </div>
+          ) : null}
           <div className="report-row">
             <span className="report-label">Forms rewritten</span>
             <span className="report-value">{applyReport.formXObjectsRewritten}</span>

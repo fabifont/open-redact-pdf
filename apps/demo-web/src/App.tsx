@@ -43,6 +43,7 @@ type UiTextMatch = {
 export function App() {
   const [status, setStatus] = useState("Load a PDF to start.");
   const [error, setError] = useState<string | null>(null);
+  const [fileName, setFileName] = useState<string | null>(null);
   const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null);
   const [pdfPassword, setPdfPassword] = useState<string | null>(null);
   const [handle, setHandle] = useState<PdfHandle | null>(null);
@@ -76,6 +77,7 @@ export function App() {
   // When opening an encrypted PDF fails with PdfError::InvalidPassword we
   // stash the bytes here so the user can enter a password and retry.
   const [pendingEncryptedBytes, setPendingEncryptedBytes] = useState<Uint8Array | null>(null);
+  const [pendingFileName, setPendingFileName] = useState<string | null>(null);
   const [passwordInput, setPasswordInput] = useState("");
 
   useEffect(() => {
@@ -113,12 +115,11 @@ export function App() {
     setRefusal(null);
     setStatus("Initializing WebAssembly...");
     await initWasm();
-    if (handle) {
-      freePdf(handle);
-      setHandle(null);
-    }
+    // First, so that the document before it stays whole when this one does not
+    // open.
     const input = Uint8Array.from(bytes);
     const nextHandle = password === null ? openPdf(input) : openPdfWithPassword(input, password);
+    if (handle) freePdf(handle);
     const pageCount = getPageCount(nextHandle);
     const sizes = Array.from({ length: pageCount }, (_, pageIndex) =>
       getPageSize(nextHandle, pageIndex)
@@ -160,6 +161,27 @@ export function App() {
     }
   }
 
+  /**
+   * Called when the person has opened another document. What they agreed to
+   * lose was asked for the one before: its signatures, its hidden layers, its
+   * images. The reload after an apply is the same document and does not count.
+   */
+  function beginDocument(name: string | null) {
+    setFileName(name);
+    setSanitizeHiddenOcgs(false);
+    setRemoveUnsupportedImages(false);
+    setAllowInvalidatingSignatures(false);
+    setPendingEncryptedBytes(null);
+    setPendingFileName(null);
+    setPasswordInput("");
+  }
+
+  /** What a file that did not open leaves: the document before it, if any. */
+  function reportUnopened(caught: unknown) {
+    setError(explain(caught).text);
+    setStatus(fileName ? `${fileName} is still open.` : "Failed to load PDF.");
+  }
+
   async function onFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -173,17 +195,17 @@ export function App() {
     }
     try {
       await loadPdfBytes(bytes);
+      beginDocument(file.name);
+    } catch (caught) {
       setPendingEncryptedBytes(null);
       setPasswordInput("");
-    } catch (caught) {
       if (caught instanceof PdfPasswordError) {
         setPendingEncryptedBytes(bytes);
-        setPasswordInput("");
-        setStatus("Enter the password to open this encrypted PDF.");
+        setPendingFileName(file.name);
+        setStatus(`Enter the password to open ${file.name}.`);
         setError(null);
       } else {
-        setError(explain(caught).text);
-        setStatus("Failed to load PDF.");
+        reportUnopened(caught);
       }
     }
   }
@@ -193,14 +215,12 @@ export function App() {
     if (!pendingEncryptedBytes) return;
     try {
       await loadPdfBytes(pendingEncryptedBytes, passwordInput);
-      setPendingEncryptedBytes(null);
-      setPasswordInput("");
+      beginDocument(pendingFileName);
     } catch (caught) {
       if (caught instanceof PdfPasswordError) {
         setError("Password did not authenticate. Try again.");
       } else {
-        setError(explain(caught).text);
-        setStatus("Failed to load PDF.");
+        reportUnopened(caught);
         setPendingEncryptedBytes(null);
         setPasswordInput("");
       }
@@ -210,7 +230,7 @@ export function App() {
   function cancelPasswordPrompt() {
     setPendingEncryptedBytes(null);
     setPasswordInput("");
-    setStatus("Load a PDF to start.");
+    setStatus(fileName ? `${fileName} is still open.` : "Load a PDF to start.");
     setError(null);
   }
 
@@ -348,6 +368,7 @@ export function App() {
     <div className="app">
       <Toolbar
         onFileChange={onFileChange}
+        fileName={fileName}
         status={status}
         error={error}
         zoom={zoom}

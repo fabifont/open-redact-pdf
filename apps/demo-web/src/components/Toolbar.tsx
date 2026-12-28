@@ -3,13 +3,21 @@ import { ZOOM_LEVELS } from "../App";
 
 type ToolbarProps = {
   onFileChange: (event: ChangeEvent<HTMLInputElement>) => void;
+  fileName: string | null;
   status: string;
   error: string | null;
   zoom: number;
   onZoomChange: (zoom: number) => void;
 };
 
-export function Toolbar({ onFileChange, status, error, zoom, onZoomChange }: ToolbarProps) {
+export function Toolbar({
+  onFileChange,
+  fileName,
+  status,
+  error,
+  zoom,
+  onZoomChange,
+}: ToolbarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   return (
@@ -27,6 +35,11 @@ export function Toolbar({ onFileChange, status, error, zoom, onZoomChange }: Too
         className="file-input-hidden"
         onChange={onFileChange}
       />
+      {fileName ? (
+        <span className="toolbar-file" title={fileName}>
+          {fileName}
+        </span>
+      ) : null}
       <div className="zoom-controls">
         <button
           type="button"
