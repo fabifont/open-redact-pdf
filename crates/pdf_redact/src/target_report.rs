@@ -35,14 +35,7 @@ pub(crate) fn report_text(
     reports: &mut [TargetReport],
 ) -> Needles {
     let (mut gone, mut left) = (Prose::default(), Prose::default());
-    let add_to = |prose: &mut Prose, glyph: &Glyph| {
-        let [start, end, _, top] = glyph.quad.points;
-        // The quad is 0.8 em high.
-        let em = (top.x - start.x).hypot(top.y - start.y) / 0.8;
-        if glyph.has_text {
-            prose.push(glyph.text.encode_utf8(&mut [0; 4]), start, end, em);
-        }
-    };
+    let add_to = |prose: &mut Prose, glyph: &Glyph| prose.push_glyph(glyph);
     // Pairs of a glyph and a target that removes it, in the order of the
     // glyphs.
     let mut removed: Vec<(usize, usize)> = Vec::new();

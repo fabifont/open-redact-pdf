@@ -10,6 +10,7 @@ use crate::other_text::{fold, text_string};
 use pdf_graphics::Point;
 use pdf_objects::limits::spend;
 use pdf_objects::{PdfDictionary, PdfFile, PdfObject, PdfString, PdfValue, decode_stream};
+use pdf_text::Glyph;
 
 /// Shorter pieces say too little to be looked for.
 const LEAST_CHARACTERS: usize = 4;
@@ -48,6 +49,16 @@ impl Prose {
         self.pen = Some(end);
     }
 
+    /// The same for a glyph of extraction. One without a text adds nothing.
+    pub(crate) fn push_glyph(&mut self, glyph: &Glyph) {
+        let [start, end, _, top] = glyph.quad.points;
+        // The quad is 0.8 em high.
+        let em = (top.x - start.x).hypot(top.y - start.y) / 0.8;
+        if glyph.has_text {
+            self.push(glyph.text.encode_utf8(&mut [0; 4]), start, end, em);
+        }
+    }
+
     pub(crate) fn end_run(&mut self) {
         if self.pen.take().is_some() {
             self.text.push('\n');
@@ -82,12 +93,16 @@ impl Needles {
         for text in [removed].into_iter().chain(by_target) {
             for line in text.text.lines() {
                 for run in pieces(line) {
-                    let is_long = run.chars().count() >= LEAST_CHARACTERS;
-                    if is_long && run.len() <= LONGEST_PIECE && !left.says(&run) {
-                        needles.longest = needles.longest.max(run.len());
-                        needles.runs.insert(run);
-                    }
+                    needles.look_for(run, &left);
                 }
+            }
+        }
+        // A word divided at the end of a line is written whole elsewhere, and
+        // search finds it whole.
+        let lines: Vec<&str> = removed.text.lines().collect();
+        for pair in lines.windows(2) {
+            if let Some(word) = divided_word(pair[0], pair[1]) {
+                needles.look_for(word, &left);
             }
         }
         let removed = WordIndex::new(&removed.text);
@@ -95,6 +110,15 @@ impl Needles {
             needles.pages.push(Rc::new((removed, left)));
         }
         needles
+    }
+
+    /// Adds a run unless it is too short, or the page says it still.
+    fn look_for(&mut self, run: String, left: &WordIndex) {
+        let is_long = run.chars().count() >= LEAST_CHARACTERS;
+        if is_long && run.len() <= LONGEST_PIECE && !left.says(&run) {
+            self.longest = self.longest.max(run.len());
+            self.runs.insert(run);
+        }
     }
 
     pub(crate) fn add(&mut self, other: &Self) {
@@ -158,8 +182,17 @@ impl Needles {
                 .any(|page| page.0.says(&piece) && !page.1.says(&piece))
     }
 
-    fn are_in_string(&self, string: &PdfString) -> bool {
+    pub(crate) fn are_in_string(&self, string: &PdfString) -> bool {
         self.are_in_text(&text_string(string))
+    }
+
+    /// Whether what `glyphs` show, in that order, says removed text.
+    pub(crate) fn are_shown_by(&self, glyphs: &[Glyph]) -> bool {
+        let mut shown = Prose::default();
+        for glyph in glyphs {
+            shown.push_glyph(glyph);
+        }
+        shown.text.lines().any(|line| self.are_said_by(line))
     }
 
     fn are_in_text(&self, text: &str) -> bool {
@@ -205,7 +238,7 @@ impl Needles {
     }
 
     /// The value of a field can be a stream, and rich text can be either.
-    fn are_in_long_text(&self, file: &PdfFile, value: Option<&PdfValue>) -> bool {
+    pub(crate) fn are_in_long_text(&self, file: &PdfFile, value: Option<&PdfValue>) -> bool {
         let Some(value) = value.filter(|_| !self.is_empty()) else {
             return false;
         };
@@ -235,16 +268,44 @@ impl Needles {
             return Some("removed text is still in the comment of an annotation");
         }
         // A widget has the value itself or from a field above it.
+        let (mut value, mut options) = (None, None);
         let mut field = Some(annotation);
         for _ in 0..32 {
-            let entries = field?;
+            let Some(entries) = field else { break };
             if self.are_in_field(file, entries) {
                 return Some("removed text is still the value of a form field");
             }
+            value = value.or(entries.get("V"));
+            options = options.or(entries.get("Opt"));
             let parent = entries.get("Parent");
             field = parent.and_then(|parent| file.resolve_dict(parent).ok());
         }
-        None
+        let is_chosen = self.are_in_choice(file, value?, options?);
+        is_chosen.then_some("removed text is still the chosen value of a form field")
+    }
+
+    /// The value of a list can be a code, and what the reader sees is the text
+    /// that `/Opt` has beside it (ISO 32000-1 12.7.4.4).
+    fn are_in_choice(&self, file: &PdfFile, value: &PdfValue, options: &PdfValue) -> bool {
+        let array = |value: &PdfValue| match file.resolve(value) {
+            Ok(PdfValue::Array(items)) => items.clone(),
+            Ok(other) => vec![other.clone()],
+            Err(_) => Vec::new(),
+        };
+        let string = |value: &PdfValue| match file.resolve(value) {
+            Ok(PdfValue::String(string)) => Some(text_string(string)),
+            _ => None,
+        };
+        let chosen: Vec<_> = array(value).iter().filter_map(string).collect();
+        array(options)
+            .iter()
+            .any(|option| match &array(option)[..] {
+                [code, shown] => {
+                    string(code).is_some_and(|code| chosen.contains(&code))
+                        && self.are_in(file, Some(shown))
+                }
+                _ => false,
+            })
     }
 }
 
@@ -362,6 +423,16 @@ fn pieces(line: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
+/// The word that begins at the end of `line`, before a hyphen, and goes on in
+/// the `next`.
+fn divided_word(line: &str, next: &str) -> Option<String> {
+    let begun = line.trim_end().strip_suffix(['-', '\u{AD}', '\u{2010}'])?;
+    let last = words(begun).last()?;
+    let first = words(next).next()?;
+    // Neither may have something in between.
+    (begun.ends_with(last) && next.trim_start().starts_with(first)).then(|| [last, first].concat())
+}
+
 fn words(text: &str) -> impl Iterator<Item = &str> {
     let words = text.split(|c: char| !c.is_alphanumeric());
     words.filter(|word| !word.is_empty())
@@ -442,6 +513,25 @@ mod tests {
         assert!(!needles.are_in_text("Call Nora"));
         assert!(needles.by_word().are_in_text("Call Nora"));
         assert!(!needles.by_word().are_in_text("Call Mr. Quill now"));
+    }
+
+    #[test]
+    fn a_word_divided_at_the_end_of_a_line_is_found_whole() {
+        let both = "Nora Quillen-\nfeather today";
+        for hyphen in ["-", "\u{ad}", "\u{2010}"] {
+            let removed = both.replace('-', hyphen);
+            assert!(
+                says(&removed, "", "Call Quillenfeather today"),
+                "{hyphen:?}"
+            );
+        }
+        assert!(says(both, "", "Quillen-feather"));
+        assert!(!says(
+            "Nora Quillen\nfeather today",
+            "",
+            "Mr. Quillenfeather"
+        ));
+        assert!(!says(both, "a Quillenfeather", "Mr. Quillenfeather"));
     }
 
     #[test]
