@@ -2,6 +2,7 @@
 //! placement of a Form that meets a redaction target a redacted copy of its
 //! own.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Bound::{Included, Unbounded};
 
@@ -20,7 +21,7 @@ use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text
 use crate::vector::{PaintState, PaintWalk, neutralize_vector_operations};
 use pdf_content::Operation;
 use pdf_graphics::{Matrix, Rect};
-use pdf_objects::limits::{Limit, charge, dictionary_cost};
+use pdf_objects::limits::{Limit, charge, dictionary_cost, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue,
@@ -172,6 +173,9 @@ fn form_bbox(file: &PdfFile, dict: &PdfDictionary) -> Option<Rect> {
 /// every text it finds can be redacted.
 const MAX_FORM_REDACTION_DEPTH: usize = 16;
 
+/// What copying one name in reach costs, or comparing it, in steps.
+const NAME_STEPS: usize = 8;
+
 /// What rewriting a Form for one placement costs whatever is in it, in steps:
 /// it is read, written, compared with the original and read again.
 const FORM_COPY_STEPS: usize = 1024;
@@ -299,6 +303,8 @@ impl FormPass<'_> {
         operations: &[Operation],
         xobjects: &BTreeMap<String, XObjectKind>,
     ) -> bool {
+        // The call fails when they are used up, whatever this answers.
+        let _ = spend(NAME_STEPS * xobjects.len());
         let mut names = XObjectNames::new();
         for (name, kind) in xobjects {
             if let Some(object_ref) = kind.object_ref() {
@@ -352,17 +358,19 @@ impl FormPass<'_> {
                 )));
             }
         };
-        // The names in reach are copied for each placement, and compared.
-        charge(Limit::Steps, 16 * caller_xobjects.len())?;
         let own_resources = form_resources(self.file, &original.dict)?;
         charge(
             Limit::Steps,
             own_resources.map_or(0, dictionary_cost) + FORM_COPY_STEPS,
         )?;
         let own_resources = own_resources.cloned();
-        let mut xobjects = caller_xobjects.clone();
+        // Most Forms name none of their own. The page can name ten thousand.
+        let mut xobjects = Cow::Borrowed(caller_xobjects);
         if let Some(own) = &own_resources {
-            add_xobjects(self.file, own, &mut xobjects)?;
+            if xobject_entries(self.file, own)?.is_some_and(|entries| !entries.is_empty()) {
+                charge(Limit::Steps, NAME_STEPS * caller_xobjects.len())?;
+                add_xobjects(self.file, own, xobjects.to_mut())?;
+            }
         }
         let mut scopes = callers.to_vec();
         scopes.extend(&own_resources);
