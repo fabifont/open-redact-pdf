@@ -6,7 +6,7 @@ use flate2::write::ZlibEncoder;
 
 use crate::error::{PdfError, PdfResult};
 use crate::limits::{
-    Limit, Output, ResourceLimits, charge_decoded, for_page, left, part_of_page, within,
+    Limit, Output, ResourceLimits, charge, charge_decoded, for_page, left, part_of_page, within,
 };
 use crate::types::{PdfStream, PdfValue};
 
@@ -26,6 +26,10 @@ pub fn flate_encode(data: &[u8]) -> PdfResult<Vec<u8>> {
 /// How many filters a stream may chain. Two or three occur; each one more is
 /// a pass over up to [`Limit::DecodedBytes`].
 const MAX_FILTERS: usize = 16;
+
+/// What setting a filter up costs in steps, before its first byte. A Form is
+/// decoded each time it is drawn, and most are short.
+const FILTER_STEPS: usize = 192;
 
 /// Decodes a stream, paying for what each of its filters makes
 /// ([`Limit::DecodedBytes`]). The last result says little about the work: 250
@@ -56,6 +60,7 @@ fn decode_within(stream: &PdfStream, kind: Limit) -> PdfResult<Vec<u8>> {
     let mut decoded: Option<Vec<u8>> = None;
     for (index, filter_name) in filter_names.iter().enumerate() {
         let is_last = index + 1 == filter_names.len();
+        charge(Limit::Steps, FILTER_STEPS)?;
         let data = decoded.as_deref().unwrap_or(&stream.data);
         let next = match filter_name.as_str() {
             // LZW needs `DecodeParms /EarlyChange`; every other filter ignores
@@ -66,6 +71,8 @@ fn decode_within(stream: &PdfStream, kind: Limit) -> PdfResult<Vec<u8>> {
                 } else {
                     true
                 };
+                // Each code is a string to copy, and can stand for one byte.
+                charge(Limit::Steps, data.len() / 4)?;
                 lzw_decode(data, early_change, kind)?
             }
             // CCITT needs its DecodeParms and the stream dictionary: the

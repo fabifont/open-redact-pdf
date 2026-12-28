@@ -174,7 +174,7 @@ fn form_bbox(file: &PdfFile, dict: &PdfDictionary) -> Option<Rect> {
 const MAX_FORM_REDACTION_DEPTH: usize = 16;
 
 /// What copying one name in reach costs, or comparing it, in steps.
-const NAME_STEPS: usize = 8;
+const NAME_STEPS: usize = 16;
 
 /// What rewriting a Form for one placement costs whatever is in it, in steps:
 /// it is read, written, compared with the original and read again.
@@ -367,8 +367,9 @@ impl FormPass<'_> {
         // Most Forms name none of their own. The page can name ten thousand.
         let mut xobjects = Cow::Borrowed(caller_xobjects);
         if let Some(own) = &own_resources {
-            if xobject_entries(self.file, own)?.is_some_and(|entries| !entries.is_empty()) {
-                charge(Limit::Steps, NAME_STEPS * caller_xobjects.len())?;
+            let entries = xobject_entries(self.file, own)?.map_or(0, PdfDictionary::len);
+            if entries > 0 {
+                charge(Limit::Steps, NAME_STEPS * (entries + caller_xobjects.len()))?;
                 add_xobjects(self.file, own, xobjects.to_mut())?;
             }
         }

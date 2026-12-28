@@ -304,7 +304,7 @@ impl<'a> DrawnObjects<'a> {
 
     fn scope(&mut self, names: XObjectNames) -> Scope {
         // The call fails when they are used up, whatever this answers.
-        let _ = spend(8 * names.len());
+        let _ = spend(16 * names.len());
         let text = names_as_text(&names);
         let next = self.scopes.len();
         let number = *self.scopes.entry(text).or_insert(next);
@@ -424,7 +424,7 @@ pub(crate) fn names_with(
     let entries = resources
         .get("XObject")
         .and_then(|value| file.resolve_dict(value).ok());
-    if !spend(callers.len() + entries.map_or(0, PdfDictionary::len)) {
+    if !spend(4 * (callers.len() + entries.map_or(0, PdfDictionary::len))) {
         return XObjectNames::new();
     }
     let mut names = callers.clone();

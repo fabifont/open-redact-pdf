@@ -319,7 +319,8 @@ The engine runs in a browser tab on files from anyone, and a panic or a failed a
 | `glyphs` | glyphs of a page | 500,000 | 6,884 | 72 |
 | `form_draws` | how often a page draws a Form | 100,000 | 593 | 168 |
 | `font_entries` | entries in the font tables of a page: widths, character maps, encodings | 2,097,152 | 8,539 | 245 |
-| `steps` | steps of work of one call | 100,000,000 | 12.7 million, a target on each of 477 pages | 7.9 |
+| `steps` | steps of work of one call | 60,000,000 | see [Time](#time) | |
+| `page_steps` | what an apply gets on top of `steps` for each page with targets | 40,000,000 | 9.4 million, an A4 page that Ghostscript made a picture of at 720 dpi | 4.2 |
 
 Fields "of a page" begin at zero for each walk over a page (`limits::page_scope`), and the Forms it draws count as often as they are drawn. The others hold for one call: opening, reading a page, or an apply with all its pages. The four that count bytes are never more than half of what the platform can address, whatever a caller sets, because no buffer can be longer. In the browser that is 2 GiB.
 
@@ -337,11 +338,27 @@ Fields "of a page" begin at zero for each walk over a page (`limits::page_scope`
 
 What a walk over a page took is given back when it ends. A document takes no second share while it is redacted: the copy an apply works on shares every object and every stream with it (`ObjectTable`, `StreamData`).
 
-The default is 896 MiB, natively and in wasm. Natively, no file we could build needs more than one gigabyte of address space. In wasm the structures take half, and the largest accepted document we could build peaks at 1,489 MB, 36% of the 4,096 a tab can have.
+The default is 896 MiB, natively and in wasm. Natively, no file we could build needs more than one gigabyte of address space. In wasm the structures take half, but the heap also holds the file as JavaScript passes it in and the one it gets back, and a list that grows is there twice while it is copied. So `memory` is an estimate of what the engine holds and not the size of the wasm memory, which never shrinks. The most we measured for an accepted document is 1,737 MB, for a file of 380 MB, 42% of the 4,096 a tab can have. For a small file it is 1,549 MB.
 
 ### Time
 
 `steps` bounds it: about one for an operator, a glyph or 32 decoded bytes, and one for each comparison where two lists of the file meet, such as the codes of a text and the ranges of a CMap, or the titles of an outline and the removed words. A list that is looked through for each element of another has to charge for it, or a file with both of them long takes hours.
+
+A step is 50 to 150 ns of a desktop processor. Work that is dearer than its count charges for more than one: setting up a filter 192, a byte of a fax image, which is eight pixels, a quarter, a code of LZW, a name copied for a Form, a curve that is cut.
+
+An apply may take `steps` and `page_steps` for each page with targets, all in one sum. The work on a page of an ordinary document is the same however many pages there are, so a total for the call refused a scan of 31 pages. How many pages there are targets on is decided by the caller and not by the file. One page may take a hundred million steps, which is some ten seconds. What ordinary pages take, with one target on each:
+
+| Page | Steps | Below `page_steps` |
+|---|---|---|
+| dense text | 23,000 | 1,700 times |
+| fax, A4 at 300 dpi | 345,000 | 116 times |
+| JPEG in colour, A4 at 150 dpi | 510,000 | 78 times |
+| JPEG in grey, A4 at 300 dpi | 690,000 | 58 times |
+| Flate in colour, A4 at 300 dpi | 1,640,000 | 24 times |
+| JPEG in colour, A4 at 300 dpi | 2,050,000 | 20 times |
+| progressive JPEG, A4 at 300 dpi | 3,900,000 | 10 times |
+| progressive JPEG, A4 at 600 dpi | 15,500,000 | 2.6 times |
+| progressive JPEG, A3 at 600 dpi | 31,000,000 | 1.3 times |
 
 ### Limits that are not fields
 

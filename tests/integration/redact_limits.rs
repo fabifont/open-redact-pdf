@@ -349,18 +349,23 @@ fn every_limit_is_kept_to_the_unit() {
             continue;
         }
         checked += 1;
-        let mut limits = ResourceLimits::default();
+        // What the pages bring on top is no limit of its own.
+        let mut limits = ResourceLimits {
+            page_steps: 0,
+            ..ResourceLimits::default()
+        };
         limits.set(name, count);
         assert_eq!(run(&limits).0, Ok(()), "{name} at {count}");
         limits.set(name, count - 1);
         let error = run(&limits).0.expect_err(name);
         assert_eq!(limit_of(&error), name);
     }
-    // This document has no path and no image.
-    assert_eq!(checked, NAMES.len() - 2, "{used}");
+    // This document has no path and no image, and what the pages bring is
+    // not counted by itself.
+    assert_eq!(checked, NAMES.len() - 3, "{used}");
 }
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 13] = [
     "memory",
     "fileBytes",
     "objects",
@@ -373,6 +378,7 @@ const NAMES: [&str; 12] = [
     "formDraws",
     "fontEntries",
     "steps",
+    "pageSteps",
 ];
 
 /// Work between two lists of the file. Each of these took minutes, or would
@@ -381,6 +387,7 @@ const NAMES: [&str; 12] = [
 fn lists_that_meet_are_paid_for_in_steps() {
     let few = ResourceLimits {
         steps: 3_000_000,
+        page_steps: 0,
         ..ResourceLimits::default()
     };
     // Each glyph is written along another direction, so none can share a row.
@@ -428,6 +435,7 @@ fn lists_that_meet_are_paid_for_in_steps() {
 fn lists_that_need_not_meet_do_not() {
     let steps = ResourceLimits {
         steps: 2_000_000,
+        page_steps: 0,
         ..ResourceLimits::default()
     };
     let nested = format!(
@@ -576,6 +584,7 @@ fn a_chain_of_objects_that_empty_each_other_is_paid_for() {
     };
     let steps = ResourceLimits {
         steps: 1_000_000,
+        page_steps: 0,
         ..ResourceLimits::default()
     };
     assert_eq!(refusal(chain(20), steps).0, None);
@@ -783,4 +792,106 @@ fn limits_at_their_highest_are_none() {
     }
     let original = page_with(HELVETICA, "", LINE.as_bytes(), vec![]);
     assert_eq!(refusal(original, limits).0, None);
+}
+
+/// Work that is honest grows with the pages a plan names, and so does what is
+/// allowed: a scan of 150 pages was refused where one of 29 was accepted.
+#[test]
+fn a_plan_over_many_ordinary_pages_is_accepted() {
+    let scan = |filter: &str, data: Vec<u8>| {
+        let image = format!(
+            "<< /Type /XObject /Subtype /Image /Width 1240 /Height 1754 /BitsPerComponent 8 \
+             /ColorSpace /DeviceRGB /Filter /{filter} /Length {} >>\nstream\n",
+            data.len()
+        );
+        (
+            "q 595 0 0 842 0 0 cm /X Do Q".to_string(),
+            [image.as_bytes(), &data, b"\nendstream"].concat(),
+        )
+    };
+    let text: String = (0..60)
+        .map(|row| {
+            let words = "Some words of an ordinary line that fills the page from left to right";
+            format!(
+                "BT /F1 9 Tf 40 {} Td ({words} {row}) Tj ET\n",
+                800 - row * 13
+            )
+        })
+        .collect();
+    // A4 at 150 dpi, in colour. A flat picture costs what any other does: the
+    // samples are counted and not what is in them.
+    let pixels = vec![200u8; 1240 * 1754 * 3];
+    let mut jpeg = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 75);
+    encoder.set_progressive(true);
+    encoder
+        .encode(&pixels, 1240, 1754, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    let kinds = [
+        ("text", (text, b"null".to_vec())),
+        ("jpeg", scan("DCTDecode", jpeg)),
+        (
+            "flate",
+            scan("FlateDecode", pdf_objects::flate_encode(&pixels).unwrap()),
+        ),
+    ];
+    for (name, (content, image)) in kinds {
+        let run = |count: usize, limits: ResourceLimits| {
+            let kids: String = (0..count)
+                .map(|page| format!("{} 0 R ", 6 + page))
+                .collect();
+            let mut objects = vec![
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                format!(
+                    "<< /Type /Pages /Count {count} /Kids [{kids}] /MediaBox [0 0 595 842] \
+                     /Resources << /Font << /F1 4 0 R >> /XObject << /X 5 0 R >> >> >>"
+                )
+                .into_bytes(),
+                packed("", content.as_bytes()),
+                HELVETICA.as_bytes().to_vec(),
+                image.clone(),
+            ];
+            for _ in 0..count {
+                objects.push(b"<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>".to_vec());
+            }
+            let mut document = PdfDocument::open(&assemble(&objects)).unwrap();
+            let plan = RedactionPlan {
+                targets: (0..count)
+                    .map(|page| rect(page, 60.0, 690.0, 200.0, 14.0))
+                    .collect(),
+                ..Default::default()
+            };
+            limits::measured(&limits, || document.apply_redactions(plan))
+        };
+        let defaults = ResourceLimits::default();
+        let (result, used) = run(4, defaults);
+        result.expect(name);
+        // Far below the allowance of a page, at 300 dpi too.
+        assert!(
+            used.steps / 4 <= defaults.page_steps / 32,
+            "{name}: {} steps a page",
+            used.steps / 4
+        );
+        // And it is the pages that bring it: with nothing else to draw on,
+        // two pages are given twice as much as one.
+        let little = ResourceLimits {
+            steps: 0,
+            page_steps: used.steps / 4 + used.steps / 40,
+            ..defaults
+        };
+        for count in [2, 5] {
+            run(count, little).0.unwrap_or_else(|error| {
+                panic!("{name}, {count} pages: {error}");
+            });
+        }
+        let error = run(
+            2,
+            ResourceLimits {
+                page_steps: 0,
+                ..little
+            },
+        )
+        .0;
+        assert_eq!(limit_of(&error.expect_err(name)), "steps");
+    }
 }

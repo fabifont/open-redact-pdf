@@ -212,8 +212,9 @@ impl PdfDocument {
     /// A document that passes one is refused with
     /// [`PdfError::LimitExceeded`], which names the limit. Raise the ones a
     /// known document needs; lower them where less memory is there than the
-    /// defaults count on, which is one gigabyte natively and half of that in
-    /// WebAssembly. An unencrypted document takes any credential.
+    /// defaults count on. That is one gigabyte natively. The memory of the
+    /// WebAssembly module was measured to grow to 1.75 GB, for a document of
+    /// 380 MB. An unencrypted document takes any credential.
     pub fn open_with_limits(
         bytes: &[u8],
         credential: PdfCredential<'_>,

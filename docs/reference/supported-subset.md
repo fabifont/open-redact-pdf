@@ -82,7 +82,7 @@ This project intentionally targets a narrow, explicit MVP.
 
 ## Limits
 
-A small file can ask for more memory or time than a browser tab has. A call that would pass one of these limits returns `LimitExceeded`, whose message ends with the name of the limit in parentheses. The defaults are 6 to 500 times what the most demanding of the real documents we measured needs, 3.6 times for the image of a page at 720 dpi, and can be changed with `openPdfWithLimits`, `PdfDocument::open_with_limits` or `orp-devtool --limits`.
+A small file can ask for more memory or time than a browser tab has. A call that would pass one of these limits returns `LimitExceeded`, whose message ends with the name of the limit in parentheses. The defaults are 6 to 500 times what the most demanding of the real documents we measured needs, about 4 times for the image of a page at 720 dpi, and can be changed with `openPdfWithLimits`, `PdfDocument::open_with_limits` or `orp-devtool --limits`.
 
 | Limit | Default |
 |---|---|
@@ -97,7 +97,8 @@ A small file can ask for more memory or time than a browser tab has. A call that
 | `glyphs` | 500,000 on a page |
 | `formDraws` | 100,000 on a page |
 | `fontEntries` | 2,097,152 in the tables of the fonts of a page |
-| `steps` | 100,000,000 for one call, which is a target on each of several thousand pages |
+| `steps` | 60,000,000 for one call |
+| `pageSteps` | 40,000,000 on top of `steps` for each page an apply has targets on; a page scanned in colour at 300 dpi takes 2 to 4 million |
 
 How they work is in [§9 of the parsing model](../internals/03-parsing-model.md#9-what-a-file-may-cost).
 

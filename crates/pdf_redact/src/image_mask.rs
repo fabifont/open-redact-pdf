@@ -358,7 +358,8 @@ impl<'a> Jpeg<'a> {
     /// The header says how many there are, in four bytes, so they are paid
     /// for before the decoder reserves them. It holds each component by
     /// itself as well, and the coefficients of a progressive one, two bytes
-    /// each. Every scan goes over all of the picture, whatever is in it.
+    /// each. Every scan goes over all of the picture, whatever is in it, but
+    /// takes a quarter of the time that making the samples does.
     fn decode(&mut self) -> PdfResult<Vec<u8>> {
         let samples = usize::from(self.info.width)
             .saturating_mul(usize::from(self.info.height))
@@ -372,7 +373,7 @@ impl<'a> Jpeg<'a> {
             for_page(|| {
                 charge_decoded(Limit::ImageBytes, samples)?;
                 charge(Limit::Memory, samples.saturating_mul(copies))?;
-                charge(Limit::Steps, (samples / 32).saturating_mul(scans.count()))?;
+                charge(Limit::Steps, (samples / 128).saturating_mul(scans.count()))?;
                 self.decoder.decode().map_err(unreadable_jpeg)
             })
         })

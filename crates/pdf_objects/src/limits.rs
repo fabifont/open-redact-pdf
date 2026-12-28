@@ -187,7 +187,12 @@ limits! {
     /// Steps of work in one call: about one for an operator, a glyph or 32
     /// decoded bytes, and one for each comparison where two lists of the file
     /// meet. This is what bounds the time.
-    steps, Steps, "steps", "steps of work", Call, 0, 100_000_000;
+    steps, Steps, "steps", "steps of work", Call, 0, 60_000_000;
+    /// How many `steps` an apply gets on top for each page that the plan has
+    /// targets on. The work on a page of an ordinary document is the same
+    /// however many of them there are, and the plan is the caller's and not
+    /// the file's.
+    page_steps, PageSteps, "pageSteps", "steps of work for a page", Call, 0, 40_000_000;
 }
 
 /// What extraction keeps of a glyph: its record, in a list that grows, and
@@ -389,6 +394,17 @@ pub fn keep(bytes: usize) -> bool {
         }
     });
     pay(Limit::Memory, bytes)
+}
+
+/// Allows the steps of an apply that has targets on `count` pages.
+pub fn allow_pages(count: usize) {
+    with_meter(|meter| {
+        if let Some(meter) = meter {
+            let more = meter.limits[Limit::PageSteps as usize].saturating_mul(count as u64);
+            let steps = &mut meter.limits[Limit::Steps as usize];
+            *steps = steps.saturating_add(more);
+        }
+    });
 }
 
 /// Pays for steps where no error can be returned. The call fails all the same
@@ -680,10 +696,32 @@ mod tests {
     fn no_limit_is_one_that_a_length_can_say() {
         let none = ResourceLimits::from([u64::MAX; COUNT]);
         let result = within(&none, || {
+            allow_pages(usize::MAX);
             assert_eq!(left(Limit::Steps), u64::MAX);
             Ok([Limit::Memory, Limit::DecodedBytes, Limit::ImageBytes].map(left))
         });
         assert_eq!(result, Ok([isize::MAX as u64; 3]));
+    }
+
+    #[test]
+    fn each_page_of_a_plan_brings_steps() {
+        let limits = ResourceLimits {
+            page_steps: 10,
+            ..limits()
+        };
+        let run = |steps| {
+            within(&limits, || {
+                allow_pages(3);
+                charge(Limit::Steps, steps)
+            })
+        };
+        assert_eq!(run(130), Ok(()));
+        let error = run(131).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "resource limit exceeded: more than 130 steps of work (steps)"
+        );
+        assert!(within(&limits, || charge(Limit::Steps, 101)).is_err());
     }
 
     #[test]

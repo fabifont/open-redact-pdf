@@ -454,7 +454,7 @@ impl Blade {
         hits: &mut Vec<(f64, f64)>,
     ) {
         let part = curve.between(from, to);
-        if !spend(8) || !self.is_near(&part, reach) {
+        if !spend(16) || !self.is_near(&part, reach) {
             return;
         }
         if depth == 0 || part.points.iter().all(|point| self.holds(*point)) {

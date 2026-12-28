@@ -131,6 +131,8 @@ pub(crate) fn ccitt_decode(
     }
     // Fits usize on every target after the bound above.
     let expected_len = expected_len as usize;
+    // A byte is eight pixels, and each of them comes by itself.
+    charge(Limit::Steps, expected_len / 4)?;
 
     let settings = DecodeSettings {
         columns,

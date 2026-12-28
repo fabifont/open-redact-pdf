@@ -23,7 +23,7 @@ use crate::visible_area::warn_outside_visible_area;
 use pdf_content::{operations_memory, parse_page_contents};
 use pdf_graphics::Matrix;
 use pdf_objects::limits::{
-    GLYPH_BYTES, Limit, ResourceLimits, charge, for_page, page_scope, within,
+    GLYPH_BYTES, Limit, ResourceLimits, allow_pages, charge, for_page, page_scope, within,
 };
 use pdf_objects::signatures::{SignatureKind, scan_signatures};
 use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfResult};
@@ -226,6 +226,7 @@ fn rewrite_document(
         ..ApplyReport::default()
     };
     let page_targets = group_targets(plan);
+    allow_pages(page_targets.len());
 
     // Scanned once, before anything is decided, and reused by both the
     // refusal and the strip. The walk is a catalog lookup plus a field

@@ -15,7 +15,7 @@ This page documents the current known limitations of the engine, organized by su
 
 - **Numbers with an exponent, `inf` and `nan` are refused:** PDF has none of them (ISO 32000-1 §7.3.3) and viewers read them differently, so one anywhere in the document fails the open, also in an object no page uses. In page content `1e5` is the number 1 and an unknown operator `e5`, which fails that page.
 - **Size limits:** see §9 of `03-parsing-model.md`. Among those that cannot be raised is the highest object number, 8,388,607. A document whose numbers end right below it has none left for the objects a redaction adds, and saving it afterwards is `Unsupported`.
-- **Very large documents are refused with the default limits:** a document whose objects take more than 896 MiB of memory, a page with more than a million operators or 500,000 glyphs, or an apply over so many pages that it takes more than a hundred million steps. `openPdfWithLimits` and `open_with_limits` raise them. The time a step takes differs, so the limit bounds the time to seconds and not to a number of them.
+- **Very large documents are refused with the default limits:** a document whose objects take more than 896 MiB of memory, a page with more than a million operators or 500,000 glyphs, or an apply that takes more than sixty million steps and forty million for each page with targets. Ordinary scans and text stay below that however many pages they have. `openPdfWithLimits` and `open_with_limits` raise them. The time a step takes differs, so the limit bounds the time to seconds and not to a number of them.
 
 ### Font System
 
