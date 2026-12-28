@@ -125,9 +125,15 @@ pub fn parse_page_contents(file: &PdfFile, page: &PageInfo) -> PdfResult<ParsedP
     // `/Contents` may name one stream as often as it likes. It is decoded the
     // first time, and `decoded` says where in `bytes` the result is.
     let mut decoded: BTreeMap<ObjectRef, Range<usize>> = BTreeMap::new();
+    // Where each part but the first begins, and where a line break that no
+    // part has was put in front of one.
+    let (mut joints, mut added) = (Vec::new(), Vec::new());
     let left = Cell::new(limit);
     for content_ref in &page.content_refs {
         let start = bytes.len();
+        if start > 0 {
+            joints.push(start);
+        }
         if let Some(range) = decoded.get(content_ref) {
             if bytes.len() + range.len() > limit {
                 return Err(too_large());
@@ -141,14 +147,18 @@ pub fn parse_page_contents(file: &PdfFile, page: &PageInfo) -> PdfResult<ParsedP
             bytes.extend_from_slice(&part);
             decoded.insert(*content_ref, start..bytes.len());
         }
-        if bytes[start..].last() != Some(&b'\n') {
+        // The parts are one content, divided between two tokens (ISO 32000-1
+        // 7.8.2), so white space belongs here. A line that ends by itself
+        // needs none, and then a comment at its end is over.
+        if !matches!(bytes[start..].last(), Some(b'\n' | b'\r')) {
             bytes.push(b'\n');
+            added.push(bytes.len());
         }
         if bytes.len() > limit {
             return Err(too_large());
         }
     }
-    let stream = parse_content_stream(&bytes)?;
+    let stream = parse_parts(&bytes, &joints, &added)?;
     Ok(ParsedPageContent {
         bytes,
         operations: stream.operations,
@@ -167,7 +177,21 @@ const MAX_SAVED_STATES: usize = 1 << 16;
 const STRING_BYTE_COST: usize = 20;
 
 pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
+    parse_parts(bytes, &[], &[])
+}
+
+/// Parses content that was put together from the parts of a page's
+/// `/Contents`, see [`parse_page_contents`].
+///
+/// A part may only end between two tokens. Nothing tells a number, a name or
+/// an operator that was cut in two from two of them, so those are read as
+/// two, as the rule has it. A string, a comment or the data of an inline image
+/// that runs on in the next part is a mistake for certain, and viewers draw
+/// different pages then. That is an error: what the engine would say about
+/// the page is not what its reader sees.
+fn parse_parts(bytes: &[u8], joints: &[usize], added: &[usize]) -> PdfResult<ContentStream> {
     let mut parser = ContentParser::new(bytes);
+    (parser.joints, parser.added) = (joints, added);
     let mut operations = Vec::new();
     let mut operands = Vec::new();
     let mut saved_states = 0usize;
@@ -226,6 +250,9 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
             operands: std::mem::take(&mut operands),
         });
     }
+    if parser.comment_is_cut {
+        return Err(cut_in_two("a comment"));
+    }
     if !operands.is_empty() {
         return Err(PdfError::Parse(
             "content stream ended with dangling operands".to_string(),
@@ -235,6 +262,13 @@ pub fn parse_content_stream(bytes: &[u8]) -> PdfResult<ContentStream> {
         decoded: bytes.to_vec(),
         operations,
     })
+}
+
+fn cut_in_two(what: &str) -> PdfError {
+    PdfError::Unsupported(format!(
+        "{what} on the page begins in one content stream and ends in the next: viewers \
+         read that in different ways"
+    ))
 }
 
 /// How many operands an operator takes (ISO 32000-1 annex A), or `None` when
@@ -262,6 +296,11 @@ struct ContentParser<'a> {
     depth: usize,
     /// What the operands and operators to come may cost.
     cost_left: usize,
+    /// Where a part of the content begins that was a stream of its own.
+    joints: &'a [usize],
+    /// Those of them behind a line break that is not in the document.
+    added: &'a [usize],
+    comment_is_cut: bool,
 }
 
 impl<'a> ContentParser<'a> {
@@ -271,6 +310,9 @@ impl<'a> ContentParser<'a> {
             position: 0,
             depth: 0,
             cost_left: MAX_CONTENT_COST,
+            joints: &[],
+            added: &[],
+            comment_is_cut: false,
         }
     }
 
@@ -293,9 +335,36 @@ impl<'a> ContentParser<'a> {
                             break;
                         }
                     }
+                    self.comment_is_cut |= self.line_runs_on();
                 }
                 _ => break,
             }
+        }
+    }
+
+    /// Whether the line that ends here goes on, with something in it, in the
+    /// next part for viewers that put nothing between the parts.
+    fn line_runs_on(&self) -> bool {
+        let mut position = self.position;
+        while self.added.binary_search(&position).is_ok() {
+            let rest = &self.bytes[position..];
+            let end = rest.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+            let line = &rest[..end.unwrap_or(rest.len())];
+            if !line.iter().all(|byte| is_whitespace(*byte)) {
+                return true;
+            }
+            position += line.len() + 1;
+        }
+        false
+    }
+
+    /// Fails when one of the parts begins inside the token that began at
+    /// `start` and ends here.
+    fn is_in_one_part(&self, start: usize) -> PdfResult<()> {
+        let next = self.joints.partition_point(|joint| *joint <= start);
+        match self.joints.get(next) {
+            Some(joint) if *joint < self.position => Err(cut_in_two("a string")),
+            _ => Ok(()),
         }
     }
 
@@ -400,6 +469,7 @@ impl<'a> ContentParser<'a> {
     }
 
     fn parse_literal_string(&mut self) -> PdfResult<PdfValue> {
+        let start = self.position;
         self.position += 1;
         let mut output = Vec::new();
         let mut depth = 1usize;
@@ -451,6 +521,7 @@ impl<'a> ContentParser<'a> {
                 b')' => {
                     depth -= 1;
                     if depth == 0 {
+                        self.is_in_one_part(start)?;
                         return Ok(PdfValue::String(PdfString(output)));
                     }
                     output.push(byte);
@@ -472,6 +543,7 @@ impl<'a> ContentParser<'a> {
         }
         let raw = String::from_utf8_lossy(&self.bytes[start..self.position]);
         self.position += 1;
+        self.is_in_one_part(start - 1)?;
         // Read off the text as it is: a list of its digits would take four
         // times the memory of a string that may be 256 MiB long.
         let mut digits = raw
@@ -609,6 +681,8 @@ impl<'a> ContentParser<'a> {
             }
         }
 
+        let data = self.position;
+
         // Now scan for EI preceded by whitespace
         // PDF spec: EI must be preceded by a whitespace byte and followed by
         // whitespace or EOF
@@ -624,6 +698,15 @@ impl<'a> ContentParser<'a> {
                     .unwrap_or(true)
             // EOF after EI is fine
             {
+                // Between the data and its `EI` is a place like any other.
+                let is_inside = |joint: &usize| {
+                    let rest = bytes.get(*joint..self.position).unwrap_or_default();
+                    (*joint > data || self.added.contains(joint) && *joint == data)
+                        && !rest.iter().all(|byte| is_whitespace(*byte))
+                };
+                if self.joints.iter().any(is_inside) {
+                    return Err(cut_in_two("an inline image"));
+                }
                 self.position += 2; // skip "EI"
                 return Ok(&bytes[start..self.position]);
             }
@@ -659,7 +742,7 @@ fn hex_digit(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_content_stream;
+    use super::{PdfResult, parse_content_stream, parse_parts};
     use pdf_objects::{PdfString, PdfValue, serialize_value};
 
     #[test]
@@ -777,5 +860,62 @@ mod tests {
             .map(|operation| operation.operator.as_str())
             .collect();
         assert_eq!(operators, ["{", "Tj", "}"]);
+    }
+
+    /// The operators of `parts`, put together the way a page is.
+    fn operators(parts: &[&str]) -> PdfResult<Vec<String>> {
+        let (mut bytes, mut joints, mut added) = (Vec::new(), Vec::new(), Vec::new());
+        for part in parts {
+            if !bytes.is_empty() {
+                joints.push(bytes.len());
+            }
+            bytes.extend_from_slice(part.as_bytes());
+            if !part.ends_with(['\n', '\r']) {
+                bytes.push(b'\n');
+                added.push(bytes.len());
+            }
+        }
+        let content = parse_parts(&bytes, &joints, &added)?;
+        let operations = content.operations.into_iter();
+        Ok(operations.map(|operation| operation.operator).collect())
+    }
+
+    #[test]
+    fn a_part_can_end_between_any_two_tokens() {
+        for parts in [
+            &["q", "Q"][..],
+            &["[(a) 5", "(b)] TJ"],
+            &["(a)", "Tj"],
+            &["/Span <</MCID", "0", ">> BDC"],
+            &["(a) Tj % said\n", "(b) Tj"],
+            &["(a) Tj % said\r", "(b) Tj"],
+            &["(a) Tj % said", "\n(b) Tj"],
+            &["(a) Tj % said", "", " \r(b) Tj"],
+            &["(a) Tj % said", ""],
+            &["BI /W 1", "/H 1 ID x EI"],
+            &["BI /W 1 /H 1 ID x", " EI Q"],
+            &["BI /W 1 /H 1 ID x EI", "Q"],
+        ] {
+            assert!(operators(parts).is_ok(), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_cut_in_two_for_certain_is_an_error() {
+        for (parts, what) in [
+            (&["(a", "b) Tj"][..], "a string"),
+            (&["(a\n", "b) Tj"], "a string"),
+            (&["(a\\", "103) Tj"], "a string"),
+            (&["[(x) (a", "", "b)] TJ"], "a string"),
+            (&["<41", "42> Tj"], "a string"),
+            (&["q % said", "Q\nq"], "a comment"),
+            (&["q % said", "", "Q"], "a comment"),
+            (&["[1 % said", "2] 0 d"], "a comment"),
+            (&["BI /W 2 /H 1 ID x", "y EI"], "an inline image"),
+            (&["BI /W 2 /H 1 ID", "xy EI"], "an inline image"),
+        ] {
+            let error = operators(parts).expect_err("cut in two").to_string();
+            assert!(error.contains(what), "{parts:?}: {error}");
+        }
     }
 }

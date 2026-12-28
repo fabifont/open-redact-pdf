@@ -85,7 +85,9 @@ Extracts all glyphs from the page with their page-space positions and dimensions
 
 ### Step 2: `parse_page_contents`
 
-Parses the page content stream into a structured list of PDF operators and their operands.
+Parses the page content into a structured list of PDF operators and their operands. The parts of a `/Contents` array are one content (ISO 32000-1 7.8.2): they are joined before anything is parsed, so an operation, a `BT ... ET`, a `q ... Q`, a marked-content sequence or a path can begin in one part and end in another. Everything that reads a page goes through this function.
+
+The parts may only be divided between two tokens, so white space is put between them, as poppler and Ghostscript do. A number, name or operator that was cut in two is therefore read as two tokens, and an operator that is none is refused in the next step. A string, a comment or the data of an inline image that runs on in the next part is an error: viewers draw different pages from it. pdf.js puts nothing between the parts, so two numbers divided without white space are one number there.
 
 ### Step 3: `ensure_supported_operators`
 
