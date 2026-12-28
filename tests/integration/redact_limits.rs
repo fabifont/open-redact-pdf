@@ -581,3 +581,58 @@ fn a_chain_of_objects_that_empty_each_other_is_paid_for() {
     let (error, _) = refusal(chain(2_000), steps);
     assert_eq!(limit_of(&error.expect("2,000 rounds")), "steps");
 }
+
+/// Each redacted placement of a Form is an object of its own, with the
+/// resources of the original written out in it. They stay when the page is
+/// done, so each page has less memory left than the one before.
+#[test]
+fn what_an_apply_adds_to_the_document_is_paid_for() {
+    let names: String = (0..2_000).map(|name| format!("/N{name} 6 0 R ")).collect();
+    let form = packed(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+             /Resources << /XObject << {names} >> >>"
+        ),
+        b"100 602 9 9 re f",
+    );
+    let pages = 60;
+    let kids: String = (0..pages)
+        .map(|page| format!("{} 0 R ", 7 + page))
+        .collect();
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!(
+            "<< /Type /Pages /Count {pages} /Kids [{kids}] /MediaBox [0 0 612 792] \
+             /Resources << /XObject << /X 6 0 R >> >> >>"
+        )
+        .into_bytes(),
+        b"null".to_vec(),
+        packed("", b"/X Do"),
+        b"null".to_vec(),
+        form,
+    ];
+    for _ in 0..pages {
+        objects.push(b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec());
+    }
+    let original = assemble(&objects);
+    let limits = ResourceLimits {
+        memory: 10 * MB as u64,
+        ..ResourceLimits::default()
+    };
+    let plan = |pages: usize| RedactionPlan {
+        targets: (0..pages)
+            .map(|page| rect(page, 98.0, 600.0, 20.0, 20.0))
+            .collect(),
+        mode: Some(RedactionMode::Erase),
+        ..Default::default()
+    };
+    let apply = |pages: usize| {
+        let credential = PdfCredential::Password(b"");
+        let mut document = PdfDocument::open_with_limits(&original, credential, limits).unwrap();
+        held::during(|| document.apply_redactions(plan(pages)).map(|_| ()))
+    };
+    assert_eq!(apply(5).0, Ok(()));
+    let (result, most) = apply(pages);
+    assert_eq!(limit_of(&result.expect_err("60 copies")), "memory");
+    assert!(most < 16 * MB, "held {} MB", most / MB);
+}

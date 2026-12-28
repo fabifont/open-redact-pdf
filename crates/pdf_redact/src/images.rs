@@ -333,8 +333,7 @@ fn mask_image(
         };
         drop_retellings(&mut alpha_stream.dict);
         let alpha_ref = file.allocate_object_ref();
-        file.objects
-            .insert(alpha_ref, PdfObject::Stream(alpha_stream));
+        file.insert_object(alpha_ref, PdfObject::Stream(alpha_stream));
         masked
             .new_dict
             .insert(key.to_string(), PdfValue::Reference(alpha_ref));
@@ -345,7 +344,7 @@ fn mask_image(
         data: masked.new_data.into(),
     };
     let new_ref = file.allocate_object_ref();
-    file.objects.insert(new_ref, PdfObject::Stream(new_stream));
+    file.insert_object(new_ref, PdfObject::Stream(new_stream));
     Ok(new_ref)
 }
 

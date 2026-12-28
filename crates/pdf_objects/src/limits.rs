@@ -203,6 +203,8 @@ struct Meter {
     /// The most that was spent of each, over all pages.
     most: Counts,
     exceeded: Option<Limit>,
+    /// Memory taken for what stays when the walk that made it ends.
+    kept: u64,
     /// Whether the counts of a page belong to a walk that [`page_scope`] began.
     in_page: bool,
 }
@@ -227,6 +229,7 @@ impl Session {
             spent: [0; COUNT],
             most: [0; COUNT],
             exceeded: None,
+            kept: 0,
             in_page: false,
         };
         Self(METER.with(|current| current.borrow_mut().replace(meter)))
@@ -282,14 +285,25 @@ fn exceeded() -> Option<PdfError> {
 /// While this is there, the counts of a page begin at zero. When it is
 /// dropped they are what they were, and so is the memory.
 #[must_use]
-pub struct PageScope(Option<(Counts, bool)>);
+pub struct PageScope(Option<Before>);
+
+/// What the meter said when a walk began.
+struct Before {
+    spent: Counts,
+    kept: u64,
+    in_page: bool,
+}
 
 /// Begins one walk over a page.
 #[inline(never)]
 pub fn page_scope() -> PageScope {
     PageScope(with_meter(|meter| {
         meter.map(|meter| {
-            let before = (meter.spent, meter.in_page);
+            let before = Before {
+                spent: meter.spent,
+                kept: meter.kept,
+                in_page: meter.in_page,
+            };
             for (spent, entry) in meter.spent.iter_mut().zip(&ENTRIES) {
                 if entry.span == Span::Page {
                     *spent = 0;
@@ -305,14 +319,15 @@ impl Drop for PageScope {
     #[inline(never)]
     fn drop(&mut self) {
         with_meter(|meter| {
-            if let (Some(meter), Some((before, in_page))) = (meter, self.0.take()) {
+            if let (Some(meter), Some(before)) = (meter, self.0.take()) {
                 meter.most = larger(meter.most, &meter.spent);
                 for (at, entry) in ENTRIES.iter().enumerate() {
                     if entry.span != Span::Call {
-                        meter.spent[at] = before[at];
+                        meter.spent[at] = before.spent[at];
                     }
                 }
-                meter.in_page = in_page;
+                meter.spent[Limit::Memory as usize] += meter.kept - before.kept;
+                meter.in_page = before.in_page;
             }
         });
     }
@@ -350,6 +365,18 @@ pub fn charge(limit: Limit, amount: usize) -> PdfResult<()> {
         return Ok(());
     }
     exceeded().map_or(Ok(()), Err)
+}
+
+/// Pays for memory that stays until the call ends: an object that becomes a
+/// part of the document. Says whether there is as much.
+#[inline(never)]
+pub fn keep(bytes: usize) -> bool {
+    with_meter(|meter| {
+        if let Some(meter) = meter {
+            meter.kept = meter.kept.saturating_add(bytes as u64);
+        }
+    });
+    pay(Limit::Memory, bytes)
 }
 
 /// Pays for steps where no error can be returned. The call fails all the same
@@ -546,6 +573,21 @@ mod tests {
             charge(Limit::Memory, 1)
         });
         assert_eq!((result, most.memory), (Ok(()), 117));
+    }
+
+    #[test]
+    fn what_stays_is_held_when_the_page_ends() {
+        let (result, most) = measured(&ResourceLimits::default(), || {
+            for _ in 0..3 {
+                for_page(|| {
+                    assert!(keep(100));
+                    for_page(|| assert!(keep(10)));
+                    charge(Limit::Memory, 5)
+                })?;
+            }
+            Ok(())
+        });
+        assert_eq!((result, most.memory), (Ok(()), 335));
     }
 
     #[test]

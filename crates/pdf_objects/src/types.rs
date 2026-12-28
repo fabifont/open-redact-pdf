@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PdfError, PdfResult};
-use crate::limits::{Limit, charge, dictionary_cost, memory_of, page_scope};
+use crate::limits::{Limit, charge, dictionary_cost, keep, memory_of, page_scope};
 
 pub type PdfDictionary = BTreeMap<String, PdfValue>;
 
@@ -209,7 +209,7 @@ impl ObjectTable {
     /// limit on memory, which the call then fails with.
     pub fn get_mut(&mut self, object_ref: &ObjectRef) -> Option<&mut PdfObject> {
         let object = self.0.get_mut(object_ref)?;
-        if Arc::get_mut(object).is_none() && !may_copy(object) {
+        if Arc::get_mut(object).is_none() && !keep(copy_memory(object)) {
             return None;
         }
         Some(Arc::make_mut(object))
@@ -244,13 +244,15 @@ impl ObjectTable {
                 continue;
             }
             // One object at a time, but one can be most of the document.
+            let memory = copy_memory(object);
             let _scope = page_scope();
-            if !may_copy(object) {
+            if charge(Limit::Memory, memory).is_err() {
                 return;
             }
             let mut copy = PdfObject::clone(object);
             change(*object_ref, &mut copy);
             if copy != **object {
+                keep(memory);
                 *object = Arc::new(copy);
             }
         }
@@ -275,13 +277,12 @@ impl<'a> IntoIterator for &'a ObjectTable {
     }
 }
 
-/// Pays for a copy of `object`.
-fn may_copy(object: &PdfObject) -> bool {
-    let memory = match object {
+/// What a copy of `object` takes, which shares the data of a stream.
+fn copy_memory(object: &PdfObject) -> usize {
+    match object {
         PdfObject::Value(value) => memory_of(value),
         PdfObject::Stream(stream) => dictionary_cost(&stream.dict) * size_of::<PdfValue>(),
-    };
-    charge(Limit::Memory, memory).is_ok()
+    }
 }
 
 impl Index<&ObjectRef> for ObjectTable {
@@ -412,7 +413,7 @@ impl PdfFile {
         change: impl FnOnce(&mut Self, &mut PdfObject) -> T,
     ) -> Option<T> {
         let shared = self.objects.0.get(&object_ref)?;
-        if Arc::strong_count(shared) > 1 && !may_copy(shared) {
+        if Arc::strong_count(shared) > 1 && !keep(copy_memory(shared)) {
             return None;
         }
         let shared = self.objects.0.remove(&object_ref)?;
@@ -429,7 +430,16 @@ impl PdfFile {
         Some(result)
     }
 
+    /// Makes `object` a part of the file. A call that has no memory left for
+    /// it fails, see [`crate::limits`].
     pub fn insert_object(&mut self, object_ref: ObjectRef, object: PdfObject) {
+        let data = match &object {
+            PdfObject::Stream(stream) => stream.data.len(),
+            PdfObject::Value(_) => 0,
+        };
+        if !keep(copy_memory(&object) + data) {
+            return;
+        }
         self.max_object_number = self.max_object_number.max(object_ref.object_number);
         self.objects.insert(object_ref, object);
     }
