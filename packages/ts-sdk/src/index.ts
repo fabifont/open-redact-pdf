@@ -5,6 +5,7 @@ import type {
   PageSize,
   PageText,
   RedactionPlan,
+  ResourceLimits,
   SearchOptions,
   SignatureKind,
   TextMatch,
@@ -20,6 +21,7 @@ export type {
   RedactionPlan,
   RedactionTarget,
   RemovedSignature,
+  ResourceLimits,
   SearchOptions,
   SignatureField,
   SignatureKind,
@@ -39,6 +41,13 @@ type WasmModule = {
     input: Uint8Array,
     certDer: Uint8Array,
     privateKeyDer: Uint8Array
+  ): PdfHandle;
+  openPdfWithLimits(
+    input: Uint8Array,
+    limits: Partial<ResourceLimits>,
+    password?: string,
+    certDer?: Uint8Array,
+    privateKeyDer?: Uint8Array
   ): PdfHandle;
   getPageCount(handle: PdfHandle): number;
   getPageSize(handle: PdfHandle, pageIndex: number): PageSize;
@@ -168,6 +177,28 @@ export function openPdfWithCertificate(
   privateKeyDer: Uint8Array
 ): PdfHandle {
   return requireWasm().openPdfWithCertificate(input, certDer, privateKeyDer);
+}
+
+/**
+ * Opens a PDF under other limits than the defaults on the memory and work it
+ * may take. Every later call on the handle keeps to them as well.
+ *
+ * The defaults keep the engine under a gigabyte, far from the four a tab has.
+ * Raise the limit a refusal names for a document that is known to be that
+ * large; lower them where less memory is there. A field that does not exist
+ * throws.
+ *
+ * @param input - Raw PDF bytes.
+ * @param limits - The limits to change.
+ * @param credential - For an encrypted document.
+ */
+export function openPdfWithLimits(
+  input: Uint8Array,
+  limits: Partial<ResourceLimits>,
+  credential: { password?: string; certDer?: Uint8Array; privateKeyDer?: Uint8Array } = {}
+): PdfHandle {
+  const { password, certDer, privateKeyDer } = credential;
+  return requireWasm().openPdfWithLimits(input, limits, password, certDer, privateKeyDer);
 }
 
 /** Returns the number of pages in the opened PDF. */

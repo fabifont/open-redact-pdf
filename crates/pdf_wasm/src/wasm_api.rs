@@ -1,6 +1,9 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
-use open_redact_pdf::{PdfDocument, RedactionPlan, SearchOptions};
+use open_redact_pdf::{
+    PdfCredential, PdfDocument, PdfError, RedactionPlan, ResourceLimits, SearchOptions,
+};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -33,6 +36,45 @@ pub fn open_pdf_with_certificate(
 ) -> Result<PdfHandle, JsValue> {
     let document = PdfDocument::open_with_certificate(&input, &cert_der, &private_key_der)
         .map_err(to_js_error)?;
+    Ok(PdfHandle {
+        document: RefCell::new(document),
+    })
+}
+
+/// Opens a PDF under limits of the caller's choice on the memory and work it
+/// may take. `limits` is an object with some of the fields of
+/// `ResourceLimits` in camel case; those left out keep their defaults.
+///
+/// The certificate counts when there is one, and the password otherwise. A
+/// document that is not encrypted needs neither.
+#[wasm_bindgen(js_name = openPdfWithLimits)]
+pub fn open_pdf_with_limits(
+    input: Vec<u8>,
+    limits: JsValue,
+    password: Option<String>,
+    cert_der: Option<Vec<u8>>,
+    private_key_der: Option<Vec<u8>>,
+) -> Result<PdfHandle, JsValue> {
+    // Through a map, because a struct is only asked for the fields it has: a
+    // misspelled one would be ignored without a word.
+    let fields: BTreeMap<String, u64> = serde_wasm_bindgen::from_value(limits)
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    let mut limits = ResourceLimits::default();
+    for (name, value) in fields {
+        if !limits.set(&name, value) {
+            let error = PdfError::UnsupportedOption(format!("there is no limit {name}"));
+            return Err(to_js_error(error));
+        }
+    }
+    let credential = match (&cert_der, &private_key_der) {
+        (Some(cert_der), Some(private_key_der)) => PdfCredential::Certificate {
+            cert_der,
+            private_key_der,
+        },
+        _ => PdfCredential::Password(password.as_deref().unwrap_or("").as_bytes()),
+    };
+    let document =
+        PdfDocument::open_with_limits(&input, credential, limits).map_err(to_js_error)?;
     Ok(PdfHandle {
         document: RefCell::new(document),
     })
@@ -167,6 +209,6 @@ pub fn save_pdf(handle: &PdfHandle) -> Result<Vec<u8>, JsValue> {
     handle.document.borrow().save().map_err(to_js_error)
 }
 
-fn to_js_error(error: open_redact_pdf::PdfError) -> JsValue {
+fn to_js_error(error: PdfError) -> JsValue {
     JsValue::from_str(&error.to_string())
 }
