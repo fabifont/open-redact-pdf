@@ -138,7 +138,7 @@ export default function ({ writeFixture }) {
   const drawPhoto = (x, y) => `q 60 0 0 40 ${x} ${y} cm /Im1 Do Q\n`;
   const tiled = (x, y) => `/Pattern cs /P1 scn ${x} ${y} 60 40 re f\n`;
   const masked = "q /G1 gs 0 g 180 160 60 40 re f Q\n";
-  const all = `${LINE}${tiled(60, 160)}${masked}${drawPhoto(300, 160)}`;
+  const all = `${LINE}${tiled(60, 160)}0 g ${masked}${drawPhoto(300, 160)}`;
   const through = (id) => ({ SMask: { Type: "/Mask", S: "/Luminosity", G: ref(id) } });
   const group = { Group: { S: "/Transparency", CS: "/DeviceGray" } };
   const shared = {
@@ -190,7 +190,7 @@ export default function ({ writeFixture }) {
     {
       objects: [
         photo(10),
-        form(11, "BT /T3 40 Tf 0 0 Td (a) Tj ET\n", {
+        form(11, "BT /T3 40 Tf 0 0 Td ( ) Tj ET\n", {
           BBox: [0, 0, 60, 40],
           Resources: {
             Font: {
@@ -199,10 +199,10 @@ export default function ({ writeFixture }) {
                 Subtype: "/Type3",
                 FontBBox: [0, 0, 1500, 1000],
                 FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
-                CharProcs: { a: ref(12) },
-                Encoding: { Differences: [97, "/a"] },
-                FirstChar: 97,
-                LastChar: 97,
+                CharProcs: { space: ref(12) },
+                Encoding: { Differences: [32, "/space"] },
+                FirstChar: 32,
+                LastChar: 32,
                 Widths: [1500],
               },
             },

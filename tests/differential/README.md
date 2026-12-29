@@ -63,6 +63,20 @@ Useful options:
 - `--local-corpus DIR`: where the gitignored PDFs are, when it is not the
   repository root, as in a second worktree. They are only read.
 
+## What else changed
+
+`test_damage.py` is gate D, the opposite question to gate R: with every mode
+and every option that strips something, is anything outside the targets drawn
+differently, is a word moved, does `qpdf --check` complain, does this build
+refuse what another applied? `damage.py` runs it by hand on any files:
+
+```bash
+python3 tests/differential/damage.py --devtool PATH --reference PATH FILE_OR_DIR...
+ORP_REFERENCE_DEVTOOL=PATH just test-diff -k gate_d
+```
+
+What it does not see is in `docs/guides/testing-and-fixtures.md`.
+
 ## Redaction correctness
 
 ```bash

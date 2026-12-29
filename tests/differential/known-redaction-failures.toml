@@ -56,6 +56,13 @@ search = { graphics = 2 }
 cause = "design: an underscore that the character map calls \"a\" is tested with the box of an \"a\", and Ghostscript's stand-in for Helvetica draws it wholly below that"
 tight = { ink_left = 1, text = 1, text_gs = 1 }
 
+["layers-named-like-text.pdf"]
+cause = "design: the name of a layer is what a reader switches it by, so it stays, with a warning"
+tight = { bytes = 1 }
+loose = { bytes = 1 }
+pair = { bytes = 1 }
+search = { bytes = 1 }
+
 ["letter-spacing-rotate-270.pdf"]
 cause = "oracle: poppler reads the L and E of a spaced VALE as one word when the A before them is gone; unread is the accent, as in accents-over-letters"
 tight = { lost = 2 }
