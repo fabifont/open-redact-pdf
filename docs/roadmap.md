@@ -61,7 +61,7 @@ First, what 0.12 left:
 
 - **Text in Type3 fonts.** Chromium writes emoji and some fonts this way, and so do matplotlib and LaTeX with bitmap fonts. A page that shows such text is refused. The widths are in `/Widths` and `/FontMatrix`, the height in `/FontBBox` or the glyph itself.
 - **A smaller bundle.** A certificate reader that knows only the fields the engine needs, in place of the general DER and CMS crates, saved about 40,000 gzip bytes in a prototype.
-- **Hostile files.** Some take 30 to 55 seconds before they are refused or done. The bounds on hidden layers are not part of the limits a caller can raise.
+- **Hostile files.** Some take 30 to 50 seconds of processor time before they are refused or done. The bounds on hidden layers are not part of the limits a caller can raise.
 - **More places to look for removed text:** the appearances of annotations beside the targets, and text on other pages.
 
 Then, to cover more documents:

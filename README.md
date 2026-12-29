@@ -107,7 +107,7 @@ const removed = report.targets.map((target) => target.removedText);
 const warnings = report.warnings;
 ```
 
-`applyRedactions` succeeds as a whole or throws a typed `PdfError` and changes nothing. A file made to be expensive can take many seconds, up to a minute in our tests, before it is refused or done: for files from strangers, run the engine in a worker with a time limit. The [getting started guide](https://fabifont.github.io/open-redact-pdf/getting-started/) goes on from here, and [migrating to 0.12](https://fabifont.github.io/open-redact-pdf/guides/migrating-to-0.12/) is for applications on an older version.
+`applyRedactions` succeeds as a whole or throws a typed `PdfError` and changes nothing. A file made to be expensive can take many seconds, up to a minute of processor time in our tests, before it is refused or done: for files from strangers, run the engine in a worker with a time limit. The [getting started guide](https://fabifont.github.io/open-redact-pdf/getting-started/) goes on from here, and [migrating to 0.12](https://fabifont.github.io/open-redact-pdf/guides/migrating-to-0.12/) is for applications on an older version.
 
 ## Working on the engine
 
