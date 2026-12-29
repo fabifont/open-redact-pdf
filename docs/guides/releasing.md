@@ -46,10 +46,12 @@ Pushing the tag publishes, and a public tag cannot be taken back, so everything 
 
 7. Put the introduction of the section into the GitHub release. When files made with older versions can still have the text that was to go, consider a security advisory.
 
-The tag starts `.github/workflows/release.yml`, which tests again and then publishes both targets in parallel:
+The tag starts `.github/workflows/release.yml`, which tests again, then publishes the npm package, and after it the crates, because a crate version cannot be taken back:
 
 - **npm**: `packages/ts-sdk` is built and pushed as `@fabifont/open-redact-pdf`, with the licence texts that `scripts/copy-licences.mjs` puts into it.
 - **crates.io**: `scripts/publish-crates.sh` publishes the eight Rust crates in topological order, and tries again when crates.io is slow to know a crate.
+
+A run that failed can be repeated: what is already published is skipped. The npm token is checked before anything is public, but a `CARGO_REGISTRY_TOKEN` that has expired is only found when the npm package is out. Replace it and repeat the run.
 
 `pdf_wasm` is not on crates.io (`publish = false` in its `Cargo.toml`): it is the wasm-bindgen wrapper inside the npm package.
 

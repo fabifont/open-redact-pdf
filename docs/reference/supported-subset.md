@@ -24,7 +24,7 @@ This project intentionally targets a narrow, explicit MVP.
 - Inline images (`BI`/`ID`/`EI`) are captured whole during content stream parsing and re-emitted verbatim, so a redaction elsewhere on the page leaves them intact. An inline image intersecting a redaction target is refused with `Unsupported` under every fallback policy: its samples live in the content stream itself, so neither partial masking nor invocation-level removal can reach them. Inline images inside a Form XObject that has to be rewritten are refused the same way.
 - `/Contents` as an array: its streams are read as one content, and anything but a single token can begin in one and end in the next. A page on which a string, a comment or the data of an inline image does so is refused, because viewers disagree about it
 - Dictionary operands in content streams (e.g., `BDC` with `<</MCID 0>>`)
-- Operators with more operands than they take: the last ones count, as in poppler, Ghostscript and pdf.js, and the others are dropped
+- Operators with more operands than they take: the last ones count, as in poppler, Ghostscript and pdf.js, and the others are dropped. That goes for the operators of text, graphics state, paths, `Do`, and of gray, RGB and CMYK. What stands too many before others, such as those that take none (`n`, `q`), `sc`, `scn` and the marks (`BMC`, `BDC`), and before unknown ones between `BX` and `EX`, stays in the content; no viewer shows it, and a string there is [not searched](../security-model.md#current-limitations) for removed text
 - Common text operators
 - Common path, paint, and graphics-state operators (`q`, `Q`, `cm`, `gs`, `w`, `J`, `j`, `M`, `d`, `ri`, `i`)
 - Clipping path operators (`W`, `W*`)

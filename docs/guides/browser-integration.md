@@ -89,7 +89,7 @@ A box has a margin, and on tight lines it touches the letters above and below, w
 
 ## In a worker
 
-An apply can take seconds, a hostile file half a minute, and every call is synchronous. For files from strangers run the engine in a worker, and call `worker.terminate()` when it takes longer than you allow. In a worker, which needs [a setting](#loading-the-module), post `error.toJSON()` to the page: an `Error` loses its class and fields on the way.
+An apply can take seconds, a hostile file the better part of a minute, and every call is synchronous. For files from strangers run the engine in a worker, and call `worker.terminate()` when it takes longer than you allow. In a worker, which needs [a setting](#loading-the-module), post `error.toJSON()` to the page: an `Error` loses its class and fields on the way.
 
 ## Signed documents
 
