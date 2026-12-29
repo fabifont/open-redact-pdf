@@ -1615,8 +1615,8 @@ fn a_picture_behind_a_soft_mask_goes_like_one_in_it() {
     }
 }
 
-/// Appearances, soft masks and glyph procedures without resources of their own
-/// use those of the page, and then the page does not draw what they name.
+/// Appearances and soft masks without resources of their own use those of the
+/// page, and then the page does not draw what they name.
 #[test]
 fn what_only_inheriting_content_names_is_in_use() {
     let original = fixture("inherited-resources.pdf");
@@ -1632,9 +1632,56 @@ fn what_only_inheriting_content_names_is_in_use() {
         let counts = ["XObject", "Pattern", "ExtGState"].map(named);
         assert_eq!(counts, [1, 1, 1]);
     }
-    for number in [12, 15, 16, 17] {
+    for number in [12, 15, 16] {
         assert!(has_object(&parsed, number), "{number}");
     }
+}
+
+/// The glyph procedures of a Type3 font on another page, which has no target.
+#[test]
+fn what_only_a_glyph_draws_is_in_use() {
+    let photo = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 \
+         /ColorSpace /DeviceGray",
+        "@Pp@",
+    );
+    let resources = "<< /Font << /F1 5 0 R /T3 12 0 R >> /XObject << /Im1 14 0 R >> >>";
+    let sheet = Sheet {
+        content: &nora(240),
+        objects: vec![
+            (
+                10,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 11 0 R \
+                 /Resources 15 0 R >>"
+                    .to_string(),
+            ),
+            (11, stream("", "BT /T3 40 Tf 40 60 Td (a) Tj ET")),
+            (
+                12,
+                "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+                 /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 13 0 R >> \
+                 /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 \
+                 /Widths [1000] >>"
+                    .to_string(),
+            ),
+            (13, stream("", "1000 0 d0 q 900 0 0 900 0 0 cm /Im1 Do Q")),
+            (14, photo),
+            (15, resources.to_string()),
+        ],
+        ..Sheet::default()
+    };
+    let built = String::from_utf8(sheet.build()).unwrap();
+    // Both pages have the same resources.
+    let own = "/Resources << /Font << /F1 5 0 R >>  >>";
+    assert!(built.contains(own));
+    let built = built.replacen(own, "/Resources 15 0 R", 1);
+    let built = built.replacen("/Count 1 /Kids [3 0 R]", "/Count 2 /Kids [3 0 R 10 0 R]", 1);
+    let (report, saved) = apply(&with_new_offsets(&built), plan(vec![over_name(0, 240.0)]));
+    assert_eq!(report.warnings, Vec::<String>::new());
+    let parsed = parse_pdf(&saved).unwrap();
+    assert!(has_object(&parsed, 14));
+    let named = &parsed.pages[1].resources["XObject"];
+    assert!(parsed.file.resolve_dict(named).unwrap().contains_key("Im1"));
 }
 
 /// What a Form that is drawn lists and does not draw, and what the page lists

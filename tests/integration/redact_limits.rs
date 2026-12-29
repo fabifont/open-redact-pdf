@@ -1588,6 +1588,40 @@ fn what_all_pages_lead_to_is_not_gone_through_for_each() {
     assert!(many < 2 * few, "{few} and {many} steps");
 }
 
+/// The same for pages that share one long dictionary, whether it leads to
+/// something the apply displaces or not.
+#[test]
+fn resources_that_all_pages_share_are_gone_through_once() {
+    let steps = |entries: usize, used: &str| {
+        let states: String = (0..entries)
+            .map(|state| format!("/s{state} 6 0 R "))
+            .collect();
+        let resources =
+            format!("/Resources << /Font << /F1 5 0 R >> /Other << {states} >> {used} >>");
+        let count = 2_000;
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!(
+                "<< /Type /Pages /Count {count} /Kids [{}] /MediaBox [0 0 612 792] {resources} >>",
+                references(8, count)
+            )
+            .into_bytes(),
+            b"null".to_vec(),
+            packed("", LINE.as_bytes()),
+            HELVETICA.as_bytes().to_vec(),
+            b"<< /CA 1 >>".to_vec(),
+            packed("/Type /XObject /Subtype /Form /BBox [0 0 9 9]", b""),
+        ];
+        let page = b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec();
+        objects.resize(7 + count, page);
+        steps_of(&assemble(&objects), secret())
+    };
+    for used in ["", "/XObject << /X1 7 0 R >>"] {
+        let (few, many) = (steps(100, used), steps(4_100, used));
+        assert!(many < few + 200_000, "{used}: {few} and {many} steps");
+    }
+}
+
 /// Annotations that a plan keeps are looked at for text, each appearance once.
 #[test]
 fn shared_appearances_are_read_once() {

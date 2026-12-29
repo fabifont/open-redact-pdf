@@ -44,8 +44,7 @@
 // - inherited-resources.pdf: names that content without resources of its own
 //   finds in those of the page. The page draws none of them. At y = 60 the
 //   appearance of a stamp draws a photo, that of a second one is painted with
-//   a pattern, and a soft mask draws a photo; on the second page a glyph of a
-//   Type3 font does.
+//   a pattern, and a soft mask draws a photo.
 // - undrawn-in-forms.pdf: "Pay Nora", and a Form beside it that is drawn. Its
 //   resources have a copy of the name in a Form nobody draws. Those of the page
 //   have two more, as the pattern /P0 and the graphics state /G0. The Form
@@ -565,7 +564,7 @@ export default function ({ writeFixture }) {
     return object;
   };
   const inherited = {
-    Font: { ...FONTS, T3: ref(18) },
+    Font: FONTS,
     XObject: { Im1: ref(15) },
     Pattern: { P1: ref(16) },
     ExtGState: { G1: through(12) },
@@ -577,10 +576,6 @@ export default function ({ writeFixture }) {
       {
         content: `${pay(240)}${name(240, "Nora")}q /G1 gs 0 g 240 60 60 40 re f Q\n`,
         page: { Resources: ref(20), Annots: [ref(13), ref(14)] },
-      },
-      {
-        content: "BT /T3 40 Tf 40 60 Td (a) Tj ET\n",
-        page: { Resources: ref(20) },
       },
     ],
     {
@@ -600,21 +595,6 @@ export default function ({ writeFixture }) {
         })),
         photo,
         tile(16, [1, 0, 0, 1, 0, 0], "0.5 g 0 0 30 40 re f\n"),
-        { id: 17, stream: { dict: {}, data: "1000 0 d0 q 900 0 0 900 0 0 cm /Im1 Do Q\n" } },
-        {
-          id: 18,
-          value: {
-            Type: "/Font",
-            Subtype: "/Type3",
-            FontBBox: [0, 0, 1000, 1000],
-            FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
-            CharProcs: { a: ref(17) },
-            Encoding: { Type: "/Encoding", Differences: [97, "/a"] },
-            FirstChar: 97,
-            LastChar: 97,
-            Widths: [1000],
-          },
-        },
         { id: 20, value: inherited },
       ],
     },
