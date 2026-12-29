@@ -72,7 +72,7 @@ This project intentionally targets a narrow, explicit MVP.
 - A target that removes something from a Form XObject that draws itself is rejected explicitly.
 - Redaction targets that intersect an Image XObject invoked inside a Form XObject are rejected explicitly. Page-level Image XObjects retain the documented full-removal and partial-mask behavior; nested Form resources do not yet support the copy-on-write rewrite required to remove the recoverable original raster bytes
 - Text in the cell of a tiling pattern that a path, a line, a letter or a stencil is painted with under a target, and text in a soft mask that lies under one, on the page or in any Form it draws. The error names the pattern or the graphics state
-- A picture in the cell of a tiling pattern, when a target covers the paint only in part and no whole tile is seen beside it, and a picture in a soft mask that lies under a target, also one that the mask shows through a pattern or a mask of its own. `unsupportedImageFallback: "remove"` lets go of all that is painted with it, such as a whole background. A picture is an image, or a drawing that is more than rectangles and single lines
+- A picture in the cell of a tiling pattern, when a target covers the paint only in part and no whole tile is seen beside it, and a picture in a soft mask that lies under a target when something painted through the mask does as well, also one that the mask shows through a pattern or a mask of its own. `unsupportedImageFallback: "remove"` lets go of all that is painted with it, such as a whole background. A picture is an image, or a drawing that is more than rectangles and single lines
 - Forms nested more than 16 deep are rejected explicitly, by extraction and by redaction (`MAX_FORM_REDACTION_DEPTH`)
 - Bidirectional reordering. Line clustering is angle-agnostic, but within a line the reading model is "advance direction, start to end", so a right-to-left script comes back in logical-position order rather than in bidi display order
 - Text in a Type3 font. A page is refused when it shows text with one, not when its resources merely name one; the same goes for every font named below
@@ -99,7 +99,7 @@ A small file can ask for more memory or time than a browser tab has. A call that
 | `glyphs` | 500,000 on a page |
 | `formDraws` | 100,000 on a page |
 | `fontEntries` | 2,097,152 in the tables of the fonts of a page |
-| `steps` | 60,000,000 for one call. A small file made for it can take several seconds of a desktop processor until it is refused: run the engine in a worker with a time limit |
+| `steps` | 60,000,000 for one call. A small file made for it can take many seconds of a desktop processor until it is refused: run the engine in a worker with a time limit |
 | `pageSteps` | 40,000,000 on top of `steps` for each page an apply has targets on, once more for the search beside the pages, and with `sanitizeHiddenOcgs` for each MiB of content; a page scanned in colour at 300 dpi takes 2 to 4 million |
 
 The saved file counts too: an apply or a save whose result would pass `fileBytes` or `decodedBytes` is refused, because it could not be opened again.
