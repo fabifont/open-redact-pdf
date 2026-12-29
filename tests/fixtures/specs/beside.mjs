@@ -20,6 +20,15 @@
 // - marks-in-forms.pdf: a Form nobody aims at, with marks that say "Nora" as a
 //   replacement text and under a key of their own, and a mark of the page that
 //   says it two levels deep.
+// - masked-drawings.pdf: three pages with a Form that paints through a soft mask
+//   of its own. On page 1 the mask is a rounded rectangle, as Figma exports one,
+//   and the drawing has nothing where the name is. On page 2 the mask is two
+//   Forms deep and shows a photo through a pattern, as Chromium prints
+//   mask-image, with the same drawing. On page 3 the Form paints a field under
+//   the name through a photo.
+// - mark-like-a-layer.pdf: a mark around the name, with a property list written
+//   in the content that calls itself a layer and has the name as a replacement
+//   text.
 
 const ref = (id) => ({ ref: [id, 0] });
 
@@ -80,9 +89,9 @@ const stamp = (id, x, appearance) => ({
 
 export default function ({ writeFixture }) {
   // Object 1 is the catalog, 2 the page tree, 3 and 4 the page and its content,
-  // 5 the font. A second page is 6 and 7.
+  // 5 the font. A second page is 6 and 7, a third 8 and 9.
   const write = (file, pages, { catalog = {}, tree = {}, objects = [], trailer = {} } = {}) => {
-    const ids = [3, 6].slice(0, pages.length);
+    const ids = [3, 6, 8].slice(0, pages.length);
     const all = [
       { id: 1, value: { Type: "/Catalog", Pages: ref(2), ...catalog } },
       { id: 2, value: { Type: "/Pages", Count: ids.length, Kids: ids.map(ref), ...tree } },
@@ -281,4 +290,60 @@ export default function ({ writeFixture }) {
       ],
     },
   );
+
+  const transparent = { Group: { S: "/Transparency" } };
+  const alpha = (id) => ({
+    G1: { SMask: { Type: "/Mask", S: "/Alpha", G: ref(id) } },
+    G2: { SMask: "/None" },
+  });
+  const drawing =
+    "0.2 g 30 215 40 60 re f\n" +
+    "280 245 m 280 256 271 265 260 265 c 249 265 240 256 240 245 c\n" +
+    "240 234 249 225 260 225 c 271 225 280 234 280 245 c f\n";
+  const rounded =
+    "0 g 30 205 m 330 205 l 336 205 340 209 340 215 c 340 275 l 340 281 336 285 330 285 c\n" +
+    "30 285 l 24 285 20 281 20 275 c 20 215 l 20 209 24 205 30 205 c f\n";
+  const pageWith = (id) => ({
+    content: `${LINE}/X1 Do\n`,
+    page: { Resources: { Font: FONTS, XObject: { X1: ref(id) } } },
+  });
+  const throughMask = "/G1 gs\n/X2 Do\n/G2 gs\n";
+  write("masked-drawings.pdf", [pageWith(10), pageWith(13), pageWith(18)], {
+    objects: [
+      form(10, throughMask, {
+        ...transparent,
+        Resources: { ExtGState: alpha(12), XObject: { X2: ref(11) } },
+      }),
+      form(11, drawing, { ...transparent, Resources: {} }),
+      form(12, rounded, { ...transparent, Resources: {} }),
+      form(13, "/X2 Do\n", { ...transparent, Resources: { XObject: { X2: ref(14) } } }),
+      form(14, throughMask, {
+        ...transparent,
+        Resources: { ExtGState: alpha(15), XObject: { X2: ref(11) } },
+      }),
+      form(15, "/Pattern cs /P1 scn 20 205 320 80 re f\n", {
+        ...transparent,
+        Resources: { Pattern: { P1: ref(16) } },
+      }),
+      cell(16, drawPhoto(0, 0), { XObject: { Im1: ref(17) } }),
+      photo(17),
+      form(18, "q /G1 gs 0.5 g 70 230 80 30 re f Q\n", {
+        ...transparent,
+        Resources: { ExtGState: alpha(19) },
+      }),
+      form(19, "q 80 0 0 30 70 230 cm /Im1 Do Q\n", {
+        ...transparent,
+        Resources: { XObject: { Im1: ref(20) } },
+      }),
+      photo(20),
+    ],
+  });
+
+  const name = "BT /F1 20 Tf 80.02 240 Td (Nora) Tj ET\n";
+  write("mark-like-a-layer.pdf", [
+    {
+      content: LINE.replace(name, `/Span << /Type /OCG /ActualText (Nora) >> BDC\n${name}EMC\n`),
+      page: { Resources: { Font: FONTS } },
+    },
+  ]);
 }

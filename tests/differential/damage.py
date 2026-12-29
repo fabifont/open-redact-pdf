@@ -77,6 +77,7 @@ OPTIONS = (
     {"stripAttachments": True},
     {"stripNavigation": True},
     {"sanitizeHiddenOcgs": True},
+    {"unsupportedImageFallback": "remove"},
 )
 # What the report says of something that went beside the targets.
 TOLD = (

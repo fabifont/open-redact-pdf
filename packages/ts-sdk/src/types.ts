@@ -166,9 +166,10 @@ export type RedactionPlan = {
    * warning.
    *
    * The same holds for a picture in a tiling pattern that a target covers in
-   * part, and for one in a soft mask under a target. With `"remove"` all that
-   * is painted with that pattern there goes, such as a whole background, or
-   * all that is shown through the mask.
+   * part, and for one in a soft mask under a target that touches something
+   * painted through the mask. With `"remove"` all that is painted with that
+   * pattern there goes, such as a whole background, or all that is shown
+   * through the mask.
    */
   unsupportedImageFallback?: "error" | "remove";
   /**

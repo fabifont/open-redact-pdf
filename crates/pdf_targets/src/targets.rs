@@ -31,9 +31,10 @@ pub enum RedactionMode {
 ///   warning.
 ///
 /// It decides the same for a picture in a tiling pattern that a target covers
-/// in part, and for one in a soft mask under a target. With `Remove` all that
-/// the path paints with the pattern goes, such as a whole background, or all
-/// that is shown through the mask.
+/// in part, and for one in a soft mask under a target that touches something
+/// painted through the mask. With `Remove` all that the path paints with the
+/// pattern goes, such as a whole background, or all that is shown through the
+/// mask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UnsupportedImageFallback {

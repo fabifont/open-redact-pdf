@@ -9,10 +9,10 @@ use std::rc::Rc;
 use crate::borrowed_names::{BorrowedNames, Named, is_form};
 use crate::content::matrix_from_operands;
 use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, write_page_resources_inline};
-use crate::removed::FormRemovals;
+use crate::removed::FormStep;
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::{Matrix, PageBox, Point, Quad, Rect, StateStack};
-use pdf_objects::limits::{Limit, charge, dictionary_memory, memory_of, spend};
+use pdf_objects::limits::{Limit, charge, dictionary_memory, for_step, memory_of, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue, SharedDictionary, decode_stream,
@@ -111,6 +111,12 @@ struct Painted {
     /// The masks with a picture under a target, by the name of the graphics
     /// state.
     pictures: BTreeMap<ObjectRef, String>,
+    /// The masks through which something was painted that the apply changed, or
+    /// that lies under a target on the page itself.
+    changed: BTreeSet<ObjectRef>,
+    /// The largest object number before the apply: a Form with a larger one is
+    /// a redacted copy.
+    last_object_before: u32,
     /// The mask being walked.
     mask: Option<(ObjectRef, String)>,
     /// The groups met inside masks. One that is met in the same way again
@@ -134,6 +140,7 @@ impl Painted {
         page: &PageInfo,
         operations: &[Operation],
         targets: &[&NormalizedPageTarget],
+        last_object_before: u32,
     ) -> PdfResult<Self> {
         let mut walk = PaintWalk {
             file,
@@ -148,14 +155,24 @@ impl Painted {
             read: BTreeMap::new(),
             streams: Vec::new(),
             removed: None,
-            painted: Some(Self::default()),
+            painted: Some(Self {
+                last_object_before,
+                ..Self::default()
+            }),
         };
         walk.run(operations, State::new(Matrix::identity()))?;
         Ok(walk.painted.unwrap_or_default())
     }
 
-    /// Counts one paint in the current colours, through the current mask.
-    fn count(&mut self, state: &State<'_>, fills: bool, strokes: bool) {
+    /// Counts one paint in the current colours, through the current mask. It is
+    /// in `form`, or on the page itself, and `is_met` by a target.
+    fn count(
+        &mut self,
+        state: &State<'_>,
+        [fills, strokes]: [bool; 2],
+        form: Option<&ObjectRef>,
+        is_met: bool,
+    ) {
         if self.mask.is_some() {
             return;
         }
@@ -166,6 +183,10 @@ impl Painted {
         }
         if let Some(mask) = state.mask {
             *self.masks.entry(mask).or_default() += 1;
+            // A Form that lost nothing has no copy.
+            if form.map_or(is_met, |form| form.object_number > self.last_object_before) {
+                self.changed.insert(mask);
+            }
         }
     }
 
@@ -187,8 +208,10 @@ impl Painted {
 /// picture stays.
 ///
 /// A mask that is still in use and has a picture under a target cannot be cut.
-/// It refuses the apply, or, when the plan says that images may go as a whole,
-/// becomes one that lets nothing through.
+/// When something under a target was painted through it, it refuses the apply,
+/// or, when the plan says that images may go as a whole, becomes one that lets
+/// nothing through. Otherwise nothing of the picture was to be seen there: it
+/// stays as it is, and the report says so.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_paint_sources(
     file: &mut PdfFile,
@@ -198,7 +221,7 @@ pub(crate) fn settle_paint_sources(
     operations_before: &[Operation],
     targets: &[&NormalizedPageTarget],
     fallback: UnsupportedImageFallback,
-    forms: &[FormRemovals],
+    forms: &FormStep,
     borrowed: &BorrowedNames,
     displaced: &mut Displaced,
     warnings: &mut Vec<String>,
@@ -206,13 +229,28 @@ pub(crate) fn settle_paint_sources(
     if !names_a_paint_stream(file, &page_before.resources) {
         return Ok(());
     }
-    let before = Painted::by(file, page_before, operations_before, targets)?;
+    let last_before = forms.last_object_before;
+    let before = Painted::by(file, page_before, operations_before, targets, last_before)?;
     let operations = parse_page_contents(file, page)?.operations;
-    let after = Painted::by(file, page, &operations, targets)?;
+    let after = Painted::by(file, page, &operations, targets, last_before)?;
 
     let mut emptied: BTreeSet<ObjectRef> = BTreeSet::new();
+    // The masks that have to change although something is still painted
+    // through them.
+    let mut closed: BTreeSet<ObjectRef> = BTreeSet::new();
     for (mask, name) in &after.pictures {
-        if !after.masks.contains_key(mask) {
+        let Some(uses) = after.masks.get(mask) else {
+            continue;
+        };
+        let is_changed = before.changed.contains(mask)
+            || after.changed.contains(mask)
+            || before.masks.get(mask) != Some(uses);
+        if !is_changed {
+            warnings.push(format!(
+                "page {page_index}: a picture in the soft mask of graphics state /{name} lies \
+                 under a redaction target and is not removed from the file; nothing that a target \
+                 touches is painted through the mask"
+            ));
             continue;
         }
         if fallback == UnsupportedImageFallback::Error {
@@ -223,6 +261,7 @@ pub(crate) fn settle_paint_sources(
             )));
         }
         emptied.insert(*mask);
+        closed.insert(*mask);
         warnings.push(format!(
             "page {page_index}: what is painted through the soft mask of graphics state /{name} \
              is not shown any more, because a picture in the mask lies under a redaction target"
@@ -238,7 +277,8 @@ pub(crate) fn settle_paint_sources(
                 emptied.insert(*source);
             }
             // What stays for another place is reported after the sweep.
-            if left < *uses && has_picture(file, *source, page_before) {
+            if (left < *uses || closed.contains(source)) && has_picture(file, *source, page_before)
+            {
                 displaced.originals.push(DisplacedOriginal {
                     page_index,
                     names: kind.to_string(),
@@ -268,7 +308,7 @@ pub(crate) fn settle_paint_sources(
         page.resources = resources.clone().into();
         write_page_resources_inline(file, page.page_ref, resources)?;
     }
-    for form in forms {
+    for form in forms.iter() {
         let Some(PdfObject::Stream(stream)) = file.objects.get(&form.copy_ref) else {
             continue;
         };
@@ -284,16 +324,17 @@ pub(crate) fn settle_paint_sources(
         }
     }
     // The mask can also be set where it was not replaced.
-    if !after.pictures.is_empty() {
+    if !closed.is_empty() {
         let operations = parse_page_contents(file, page)?.operations;
-        let left = Painted::by(file, page, &operations, targets)?;
+        let left = Painted::by(file, page, &operations, targets, last_before)?;
         let mut pictures = left.pictures.iter();
-        if let Some((_, name)) = pictures.find(|(mask, _)| left.masks.contains_key(mask)) {
+        let is_open = |mask| closed.contains(mask) && left.masks.contains_key(mask);
+        if let Some((_, name)) = pictures.find(|(mask, _)| is_open(*mask)) {
             return Err(PdfError::Unsupported(format!(
                 "page {page_index}: a picture in the soft mask of graphics state /{name} lies \
                  under a redaction target, and the mask cannot be let go of, because other \
-                 content is drawn with it as well; move the target off the picture, or over all \
-                 that is painted through the mask"
+                 content is drawn with it as well, or may be; move the target off the picture, or \
+                 over all that is painted through the mask"
             )));
         }
     }
@@ -420,8 +461,13 @@ fn masked_by(file: &PdfFile, state: &PdfValue, group: ObjectRef) -> PdfResult<Pd
 /// all. Most pages have none, and need no walk.
 fn names_a_paint_stream(file: &PdfFile, resources: &PdfDictionary) -> bool {
     let mut seen = BTreeSet::new();
+    // Thousands of Forms can share one dictionary, which lists them all.
+    let mut gone_through: BTreeSet<*const PdfDictionary> = BTreeSet::new();
     let mut queue = vec![resources];
     while let Some(resources) = queue.pop() {
+        if !gone_through.insert(std::ptr::from_ref(resources)) {
+            continue;
+        }
         let values = |category| {
             let entries = resources.get(category);
             let entries = entries.and_then(|entries| file.resolve_dict(entries).ok());
@@ -583,11 +629,12 @@ impl<'a> PaintWalk<'a, '_> {
                         let strokes = !matches!(operator, "f" | "F" | "f*");
                         let is_picture =
                             is_drawing || self.paints_a_picture(&state, fills, strokes);
-                        let is_met = is_picture
+                        let is_met = (is_picture || state.mask.is_some())
                             && self.meets(&state, stroked(area, &state, self.page_transform));
+                        let form = self.drawing.last();
                         if let Some(painted) = &mut self.painted {
-                            painted.count(&state, fills, strokes);
-                            if is_met {
+                            painted.count(&state, [fills, strokes], form, is_met);
+                            if is_picture && is_met {
                                 painted.found_picture();
                             }
                         }
@@ -606,8 +653,9 @@ impl<'a> PaintWalk<'a, '_> {
                     if operands.iter().any(holds_codes) {
                         // Where its letters are is not worked out here.
                         let is_met = state.in_reach && self.paints_a_picture(&state, true, true);
+                        let form = self.drawing.last();
                         if let Some(painted) = &mut self.painted {
-                            painted.count(&state, true, true);
+                            painted.count(&state, [true, true], form, true);
                             if is_met {
                                 painted.found_picture();
                             }
@@ -617,12 +665,15 @@ impl<'a> PaintWalk<'a, '_> {
                 "BI" | "sh" => {
                     let square = UNIT_SQUARE.to_quad();
                     let to_page = state.ctm.multiply(self.page_transform);
-                    let is_met = operation.operator == "BI"
-                        && state.in_reach
-                        && self.meets_quad(&square.transform(to_page));
+                    let is_image = operation.operator == "BI";
+                    let is_met = state.in_reach
+                        && (!is_image || self.meets_quad(&square.transform(to_page)));
+                    // No step cuts a shading, so in a Form too it goes by the
+                    // place.
+                    let form = self.drawing.last().filter(|_| is_image);
                     if let Some(painted) = &mut self.painted {
-                        painted.count(&state, true, false);
-                        if is_met {
+                        painted.count(&state, [true, false], form, is_met);
+                        if is_image && is_met {
                             painted.found_picture();
                         }
                     }
@@ -782,8 +833,9 @@ impl<'a> PaintWalk<'a, '_> {
             let is_stencil = stream.dict.get("ImageMask");
             let is_stencil = is_stencil.map(|value| self.file.resolve(value));
             let is_stencil = matches!(is_stencil, Some(Ok(PdfValue::Bool(true))));
+            let form = self.drawing.last();
             if let Some(painted) = &mut self.painted {
-                painted.count(state, is_stencil, false);
+                painted.count(state, [is_stencil, false], form, is_met);
                 if is_met {
                     painted.found_picture();
                 }
@@ -853,7 +905,8 @@ impl<'a> PaintWalk<'a, '_> {
         let glyphs = match &read.glyphs {
             Some(known) => Rc::clone(known),
             None => {
-                let found = Rc::new(glyphs_of(file, group, &scopes).map_err(refused)?);
+                let found = for_step(|| glyphs_of(file, group, &scopes));
+                let found = Rc::new(found.map_err(refused)?);
                 read.glyphs = Some(Rc::clone(&found));
                 found
             }
@@ -1061,6 +1114,7 @@ fn glyphs_of(
         let memory = entries.as_ref();
         let memory = memory.map_or_else(|_| memory_of(value), |entries| dictionary_memory(entries));
         charge(Limit::Steps, memory / 32)?;
+        charge(Limit::Memory, memory)?;
         let known = resources.get_mut(category);
         match (known, entries) {
             (Some(PdfValue::Dictionary(known)), Ok(entries)) => known.extend(entries.clone()),
