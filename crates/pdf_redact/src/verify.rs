@@ -174,11 +174,14 @@ pub(crate) fn verify_output(
                 .to_string(),
         );
     }
+    let names_more = residue::names_scripts_or_files(after.file);
     // The report has already said so about these.
     let is_known = |kind: &str| {
         let (said, what) = match kind {
             "titles of the outline" => ("removed text is still quoted", "outline titles"),
-            "names of destinations, scripts and files" => {
+            "prefixes of page labels" => ("removed text is still quoted", "page labels"),
+            // Nobody has said that of a script or a file.
+            "names of destinations, scripts and files" if !names_more => {
                 ("removed text is still quoted", "destination names")
             }
             "replacement text" => ("replacement text of removed content is still", ""),
@@ -647,8 +650,8 @@ impl PageCheck<'_> {
                     }
                 }
                 Event::List(list) => {
-                    if expected.needles.are_in_list(file, list) {
-                        let reason = "removed text is still in the replacement text of a mark";
+                    if expected.needles.are_in_mark(file, list) {
+                        let reason = "removed text is still in the property list of a mark";
                         self.fail(RESIDUE, reason)
                     } else {
                         has_word = has_word || words.are_in_list(file, list);

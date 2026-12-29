@@ -1,7 +1,8 @@
 //! Removed text that the document still says in another place than the
 //! content of its pages.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use super::{TouchedPage, annotation, rounded};
 use crate::needles::{Needles, REPLACEMENT_TEXT};
@@ -101,6 +102,8 @@ fn page_of(file: &PdfFile, element: &PdfDictionary) -> Option<ObjectRef> {
 /// What the strings are that a dictionary has under a key, for the keys where
 /// that can be said. What is not in here is another entry of the document.
 const KINDS: &[(&str, &str)] = &[
+    (ITEM, "titles of the outline"),
+    (LABEL, "prefixes of page labels"),
     ("URI", "targets of links"),
     ("JS", "scripts"),
     ("TU", "names of form fields"),
@@ -127,21 +130,16 @@ const KINDS: &[(&str, &str)] = &[
     ("D", "names of destinations, scripts and files"),
 ];
 
-/// Keys that are looked at by themselves, or by the step that cleans the
-/// navigation.
-const KNOWN: &[&str] = &[
-    "ActualText",
-    "Alt",
-    "E",
-    "Phoneme",
-    "Contents",
-    "RC",
-    "V",
-    "DV",
-    "RV",
-    "Title",
-    "P",
-];
+/// What is behind these keys is looked at by itself wherever it is.
+const KNOWN: &[&str] = &["ActualText", "Alt", "E", "Phoneme", "Contents", "RC"];
+
+/// A key that no kind has.
+const OTHER: &str = "";
+
+/// Stand for the title of an outline item and the prefix of a page label, whose
+/// keys mean something else in other places.
+const ITEM: &str = "an item";
+const LABEL: &str = "a label";
 
 /// The kinds of places anywhere in the document that say removed text. The
 /// strings of the document are all looked at, whatever their key; of its
@@ -155,25 +153,42 @@ pub(super) fn anywhere(
         file,
         needles,
         kinds: Vec::new(),
+        arrays: BTreeMap::new(),
+        queue: Vec::new(),
     };
     if needles.is_empty() {
         return Ok(search.kinds);
     }
-    for (object_ref, object) in file.objects.iter() {
-        match object {
-            PdfObject::Value(value) => search.look(value, None),
-            PdfObject::Stream(stream) => search.look_in(&stream.dict, None),
-        }
-        // The document information hangs off the trailer.
-        if file.trailer.get("Info") == Some(&PdfValue::Reference(*object_ref)) {
-            if let PdfObject::Value(PdfValue::Dictionary(entries)) = object {
+    // The document information hangs off the trailer, which is no object.
+    let info = file.trailer.get("Info");
+    for (key, value) in &file.trailer {
+        match (key.as_str(), file.resolve(value)) {
+            ("Info", Ok(PdfValue::Dictionary(entries))) => {
                 let strings = entries.values();
                 strings.for_each(|value| search.look(value, Some("Info")));
             }
+            // It identifies the file.
+            ("ID", _) => {}
+            _ => search.look(value, Some(OTHER)),
         }
     }
-    if title_says(file, needles) {
-        search.kinds.push("titles of the outline");
+    let mut arrays = Vec::new();
+    for (object_ref, object) in file.objects.iter() {
+        match object {
+            _ if info == Some(&PdfValue::Reference(*object_ref)) => {}
+            PdfObject::Value(PdfValue::Array(_)) => arrays.push(*object_ref),
+            PdfObject::Value(value) => search.look(value, None),
+            PdfObject::Stream(stream) => search.look_in(&stream.dict, None),
+        }
+    }
+    // What an array is about is said by the key that leads to it.
+    search.look_at_arrays();
+    for array in arrays {
+        if let Entry::Vacant(new) = search.arrays.entry(array) {
+            new.insert(Some(OTHER));
+            search.queue.push(array);
+            search.look_at_arrays();
+        }
     }
     if outside_page_says(file, pages, needles)? {
         search.kinds.push("content of pages outside the page tree");
@@ -185,43 +200,70 @@ struct Search<'a> {
     file: &'a PdfFile,
     needles: &'a Needles,
     kinds: Vec<&'static str>,
+    /// The arrays met that are objects of their own, with the first key that
+    /// led to them. Each is looked at once.
+    arrays: BTreeMap<ObjectRef, Option<&'static str>>,
+    queue: Vec<ObjectRef>,
 }
 
-impl Search<'_> {
+/// The key as [`KINDS`] has it.
+fn kind_key(key: &str) -> &'static str {
+    let known = KINDS.iter().find(|(known, _)| *known == key);
+    known.map_or(OTHER, |(known, _)| known)
+}
+
+impl<'a> Search<'a> {
     fn note(&mut self, kind: &'static str, is_there: impl FnOnce(&Self) -> bool) {
         if !self.kinds.contains(&kind) && is_there(self) {
             self.kinds.push(kind);
         }
     }
 
-    fn look_in(&mut self, entries: &PdfDictionary, key: Option<&str>) {
+    fn look_at_arrays(&mut self) {
+        while let Some(array) = self.queue.pop() {
+            let key = self.arrays.get(&array).copied().flatten();
+            if let Ok(value) = self.file.get_value(array) {
+                self.look(value, key);
+            }
+        }
+    }
+
+    fn look_in(&mut self, entries: &'a PdfDictionary, key: Option<&'static str>) {
         let file = self.file;
         self.note("replacement text", |s| s.needles.are_in_list(file, entries));
         self.note("comments of annotations", |s| {
             s.needles.are_in_comment(file, entries)
         });
         // The keys of a field are names of other things elsewhere.
-        let is_field = ["FT", "T", "Parent"]
-            .iter()
-            .any(|key| entries.contains_key(*key));
+        let has = |keys: &[&str]| keys.iter().any(|key| entries.contains_key(*key));
+        let is_field = has(&["FT", "T", "Parent"]);
         self.note("values of form fields", |s| {
             is_field && s.needles.are_in_field(file, entries)
         });
+        // An item of the outline, and the label of some pages.
+        let is_item = has(&["Parent"]) && has(&["Dest", "A", "Next", "Prev", "First"]);
+        let is_label = entries
+            .keys()
+            .all(|key| ["Type", "S", "P", "St"].contains(&key.as_str()));
         for (own, value) in entries {
-            if KNOWN.contains(&own.as_str()) {
-                self.look(value, None);
-                continue;
-            }
-            // What /MK has inside is of its kind.
-            let has_kind = KINDS.iter().any(|(known, _)| known == own);
-            let key = key.filter(|key| *key == "MK" && !has_kind).unwrap_or(own);
-            self.look(value, Some(key));
+            let kind = match own.as_str() {
+                "V" | "DV" | "RV" if is_field => None,
+                "Title" if is_item => Some(ITEM),
+                "P" if is_label => Some(LABEL),
+                own if KNOWN.contains(&own) => None,
+                // What /MK has inside is of its kind.
+                own => match (kind_key(own), key) {
+                    (OTHER, Some("MK")) => key,
+                    (own, _) => Some(own),
+                },
+            };
+            self.look(value, kind);
         }
     }
 
     /// `key` is what the value stands under. A reference is followed when a
-    /// string is behind it, or a stream that is known to be text.
-    fn look(&mut self, value: &PdfValue, key: Option<&str>) {
+    /// string or an array is behind it, or a stream that is known to be text.
+    fn look(&mut self, value: &'a PdfValue, key: Option<&'static str>) {
         let kind = || {
             let known = KINDS.iter().find(|(known, _)| Some(*known) == key);
             known.map_or("other entries of the document", |(_, kind)| *kind)
@@ -234,6 +276,12 @@ impl Search<'_> {
                 Some(PdfObject::Value(PdfValue::String(string))) if key.is_some() => {
                     self.note(kind(), |s| s.needles.are_in_string(string));
                 }
+                Some(PdfObject::Value(PdfValue::Array(_))) => {
+                    if let Entry::Vacant(new) = self.arrays.entry(*object_ref) {
+                        new.insert(key);
+                        self.queue.push(*object_ref);
+                    }
+                }
                 Some(PdfObject::Stream(_)) if matches!(key, Some("JS" | "Metadata")) => {
                     let file = self.file;
                     self.note(kind(), |s| s.needles.are_in_long_text(file, Some(value)));
@@ -245,6 +293,18 @@ impl Search<'_> {
             _ => {}
         }
     }
+}
+
+/// Whether the document has names for scripts or attached files.
+pub(super) fn names_scripts_or_files(file: &PdfFile) -> bool {
+    let catalog = catalog_ref(file).and_then(|catalog| file.get_dictionary(catalog));
+    let names = catalog.ok().and_then(|catalog| catalog.get("Names"));
+    let names = names.and_then(|names| file.resolve_dict(names).ok());
+    names.is_some_and(|names| {
+        ["JavaScript", "EmbeddedFiles"]
+            .iter()
+            .any(|key| names.contains_key(*key))
+    })
 }
 
 /// Whether the document has the XFA description of its form, whose values and
@@ -274,44 +334,25 @@ fn outside_page_says(file: &PdfFile, pages: &[PageInfo], needles: &Needles) -> P
             .get("Contents")
             .map(|value| (value, file.resolve(value)))
         {
-            Some((_, Ok(PdfValue::Array(parts)))) => parts.clone(),
-            Some((content, _)) => vec![content.clone()],
+            Some((_, Ok(PdfValue::Array(parts)))) => &parts[..],
+            Some((content, _)) => std::slice::from_ref(content),
             None => continue,
         };
+        charge(Limit::Steps, contents.len())?;
         let contents = contents.iter().filter_map(|part| match part {
             PdfValue::Reference(part) => Some(*part),
             _ => None,
         });
         let contents = contents.collect();
-        let glyphs = glyphs_of_content(file, contents, resources.cloned().unwrap_or_default());
+        let glyphs = glyphs_of_content(
+            file,
+            contents,
+            resources.map(annotation::copied).unwrap_or_default(),
+        );
         if glyphs.is_ok_and(|glyphs| needles.are_shown_by(&glyphs)) {
             return Ok(true);
         }
         charge(Limit::Steps, 0)?;
     }
     Ok(false)
-}
-
-fn title_says(file: &PdfFile, needles: &Needles) -> bool {
-    let catalog = catalog_ref(file).and_then(|catalog| file.get_dictionary(catalog));
-    let Ok(catalog) = catalog else {
-        return false;
-    };
-    let mut seen = BTreeSet::new();
-    let mut queue = vec![catalog.get("Outlines")];
-    while let Some(item) = queue.pop() {
-        if let Some(PdfValue::Reference(item)) = item {
-            if !seen.insert(*item) {
-                continue;
-            }
-        }
-        let Some(Ok(item)) = item.map(|item| file.resolve_dict(item)) else {
-            continue;
-        };
-        if needles.are_in(file, item.get("Title")) {
-            return true;
-        }
-        queue.extend([item.get("First"), item.get("Next")]);
-    }
-    false
 }

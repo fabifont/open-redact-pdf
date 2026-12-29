@@ -11,7 +11,7 @@ use super::{REPLACEMENT_TEXT, detach};
 use crate::needles::Needles;
 use pdf_content::Operation;
 use pdf_graphics::set_of;
-use pdf_objects::limits::spend;
+use pdf_objects::limits::{Limit, charge, dictionary_memory, spend};
 use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfValue};
 
 /// What the apply changed in the marked content of one stream.
@@ -80,12 +80,20 @@ pub(super) fn clean_stream(
     for (index, operation) in after.iter().enumerate() {
         let list = property_list(file, &lists, operation);
         if matches!(operation.operator.as_str(), "BDC" | "DP")
-            && list.is_some_and(|list| needles.are_in_list(file, list))
+            && list.is_some_and(|list| needles.are_in_mark(file, list))
         {
             speaking.insert(index);
         }
     }
-    let silenced = silence_marks(file, after, speaking, resources, removed_text, detached);
+    let silenced = silence_marks(
+        file,
+        after,
+        speaking,
+        resources,
+        removed_text,
+        needles,
+        detached,
+    );
     let mut dropped = drop_unused_lists(file, after, resources, detached);
     let edited = silenced || !dropped.is_empty();
     // The others are for content of another page.
@@ -137,7 +145,16 @@ pub(super) fn clean_dropped(
     let marks = operations.iter().filter(|mark| mark.operator == "BDC");
     let defined = marks.filter_map(mcid).collect();
     let found = found.into_iter().collect();
-    silence_marks(file, operations, found, resources, removed_text, detached);
+    let needles = Needles::default();
+    silence_marks(
+        file,
+        operations,
+        found,
+        resources,
+        removed_text,
+        &needles,
+        detached,
+    );
     (mcids, defined)
 }
 
@@ -168,15 +185,23 @@ fn silence_marks(
     indices: BTreeSet<usize>,
     resources: &PdfDictionary,
     removed_text: &RemovedText,
+    needles: &Needles,
     detached: &mut Vec<PdfValue>,
 ) -> bool {
     let lists = named_lists(file, resources);
     let mut edited = false;
     for index in indices {
-        let Some(mut list) = property_list(file, &lists, &operations[index]).cloned() else {
+        let Some(list) = property_list(file, &lists, &operations[index]) else {
             continue; // BMC
         };
-        let quotes = |value: &PdfValue| removed_text.is_quoted_by_value(file, value);
+        // Any number of marks can use one list, and each gets its own.
+        if charge(Limit::Memory, dictionary_memory(list)).is_err() {
+            break;
+        }
+        let mut list = list.clone();
+        let quotes = |value: &PdfValue| {
+            removed_text.is_quoted_by_value(file, value) || needles.are_in(file, Some(value))
+        };
         let quoting = list.iter().filter(|(_, value)| quotes(value));
         let quoting: Vec<String> = quoting.map(|(key, _)| key.clone()).collect();
         let quoting: Vec<&str> = quoting.iter().map(String::as_str).collect();
