@@ -90,7 +90,8 @@ export type RedactionPlan = {
   /**
    * When `false`, keep the annotations a target touches: comments, links and
    * form fields. One that lies on removed text then loses its comment text,
-   * but not its appearance, which can still show what was removed.
+   * but not its appearance. The apply is refused when the text of that
+   * appearance shows what was removed; a picture in it is not looked at.
    *
    * @defaultValue `true`
    */
@@ -98,7 +99,7 @@ export type RedactionPlan = {
   /**
    * When `true`, remove the document information and the XMP metadata of the
    * document, its pages, images, Forms and fonts. By default they stay, and
-   * nothing checks whether they repeat removed text: a title often does.
+   * the report has a warning when they say removed text: a title often does.
    *
    * @defaultValue `false`
    */
@@ -163,6 +164,11 @@ export type RedactionPlan = {
    * later. Either way the document is unchanged.
    * `"remove"` drops each such image invocation entirely and records a
    * warning.
+   *
+   * The same holds for a picture in a tiling pattern that a target covers in
+   * part, and for one in a soft mask under a target. With `"remove"` all that
+   * is painted with that pattern there goes, such as a whole background, or
+   * all that is shown through the mask.
    */
   unsupportedImageFallback?: "error" | "remove";
   /**

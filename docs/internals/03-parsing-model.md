@@ -343,7 +343,7 @@ The default is 896 MiB, natively and in wasm. Natively, no file we could build n
 
 ### Time
 
-`steps` bounds it: three for an operator, about one for a glyph or 32 decoded bytes, and one for each comparison where two lists of the file meet, such as the codes of a text and the ranges of a CMap, or the titles of an outline and the removed words. A list that is looked through for each element of another has to charge for it, or a file with both of them long takes hours.
+`steps` bounds it: three for an operator, about one for a glyph or 32 decoded bytes, and one for each comparison where two lists of the file meet, such as the codes of a text and the ranges of a CMap, or the titles of an outline and the removed words. A list that is looked through for each element of another has to charge for it, or a file with both of them long takes hours. Following a reference (`PdfFile::get_value`) costs one, and more for a long array, dictionary or string, because a file can name one object any number of times; a walk that a file leads in circles ends that way with the call. A string that is compared with removed text costs one for each byte, however short it is.
 
 A step is 50 to 150 ns of a desktop processor. Work that is dearer than its count charges for more than one: setting up a filter 192, a byte of a fax image, which is eight pixels, a quarter, a code of LZW, a name copied for a Form, a curve that is cut.
 

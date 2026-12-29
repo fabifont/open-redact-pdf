@@ -134,15 +134,15 @@ A document that 0.11 took may be refused now. In every case 0.11 gave a wrong or
 | the result is wrong for another reason | `PdfVerificationError` with another check, or without `area` | tell the person it cannot be redacted; report the file |
 | text in a font whose widths the file does not give; vertical writing; Type3 or unmapped codes | `PdfUnsupportedError` when the page is read or redacted | none; other pages work |
 | text in a tiling pattern or soft mask under a target | `PdfUnsupportedError` | a target elsewhere |
-| a picture in a tiling pattern under a target that covers only a part of the paint; a picture in a soft mask under a target | `PdfUnsupportedError`, remedy `"unsupportedImageFallback"` | a target over all of it, or ask, then set the option: all of that paint goes |
+| a picture in a tiling pattern under a target that covers only a part of the paint, unless a whole tile is seen beside it; a picture in a soft mask under a target, also one that the mask shows through a pattern or a mask of its own, as Chromium prints `mask-image` | `PdfUnsupportedError`, remedy `"unsupportedImageFallback"` | a target over all of it, or ask, then set the option: all of that paint goes, a whole background too |
 | with `removeIntersectingAnnotations: false`: a kept annotation on a target shows removed text | `PdfVerificationError`, check `"residue"`, with `area` | let it be removed |
 | an image inside a Form under a target, at any place it is drawn; a Form that draws itself | `PdfUnsupportedError` | a target elsewhere |
 | Forms nested more than 16 deep; soft masks or patterns nested more than 32 deep on a page with a target, in the mode `"redact"` | `PdfUnsupportedError` | none |
 | text of font size 0 with character or word spacing under a target | `PdfUnsupportedError` | a target elsewhere, or the mode `"strip"` |
 | something the file needs was deleted, or given a new generation, by a later revision of it | `PdfMissingObjectError` | none: the file is damaged. Up to 0.11 the old object was used |
 | a file with an object of the highest number there is, 8,388,607, once something was added to it | `PdfUnsupportedError` from `savePdf` | none |
-| numbers PDF does not have, absurd nesting, sizes or object numbers | an error when the document is opened | none: the file is broken or hostile |
-| more memory or work than the [limits](#limits) allow | `PdfLimitError` with `limit` and `allowed` | raise that limit for a document you trust |
+| numbers PDF does not have, absurd nesting, sizes or object numbers, a name of more than 65,536 bytes, a number or an operator of more than 1,024 | an error when the document is opened, or the page is read | none: the file is broken or hostile |
+| more memory or work than the [limits](#limits) allow, or a result that is too large to be opened again with them | `PdfLimitError` with `limit` and `allowed` | raise that limit for a document you trust |
 | [hidden layers](#hidden-layers) that 0.11 did not notice | `PdfUnsupportedError`, remedy `"sanitizeHiddenOcgs"` | ask, then set the option |
 | with `sanitizeHiddenOcgs`: a layer that begins in a Form, pattern, mask or comment and does not end there; one in the glyphs of a Type3 font; a hidden soft mask or pattern that visible content is drawn with; hidden text that clips; text after hidden text whose width is not known, or in a Form that is drawn with different fonts or spacings; a template page with a hidden layer; streams that draw each other more than 32 deep or too often | `PdfUnsupportedError` | none |
 | a string, comment or inline image of a page that is cut in two by the end of a content stream | `PdfUnsupportedError` when the page is read, searched or redacted | none: viewers show different things there |
@@ -174,7 +174,7 @@ Some documents work now that did not: unusual fonts that no page shows, targets 
 
 ## Warnings
 
-There are more of them, and they matter more: removed text that is still said in the outline or on another page, a box that removed nothing, text outside the visible page. They never quote what was removed. The warning "fell back to strip mode" is gone, because no apply does that any more.
+There are more of them, and they matter more: removed text that is still said in the outline, or in a comment or form field of another page, a box that removed nothing, text outside the visible page. They never quote what was removed. **The text of other pages is not searched**: look for a name on every page. The warning "fell back to strip mode" is gone, because no apply does that any more.
 
 **Do:** show `report.warnings` to the person who redacts. Do not treat a warning as a failure, and do not match on its words. All of them are [listed here](../reference/ts-sdk.md#warnings). For the outline there is a new option, `stripNavigation: true`, which removes the outline, named destinations and page labels.
 

@@ -34,17 +34,18 @@ The workflow:
   - `packages/ts-sdk/package.json`
   - `Cargo.toml` workspace version
 - runs the release validation build, with the tests and the check of the bundle size
+- asks npm who the token belongs to, so that an expired one stops the release before anything is public
 - publishes `@fabifont/open-redact-pdf` to npm
-- publishes the Rust crate set to crates.io in dependency order
+- then publishes the Rust crate set to crates.io in dependency order. A crate version cannot be taken back, so it goes last
 
-If you need to retry an existing release, you can also run the workflow manually with the `release_tag` input set to a tag like `v0.1.0`. The workflow checks out that tag directly instead of using the branch you launched the run from.
+If you need to retry an existing release, you can also run the workflow manually with the `release_tag` input set to a tag like `v0.1.0`. The workflow checks out that tag directly instead of using the branch you launched the run from. What an earlier run has published already is skipped, on npm and on crates.io, so a run that stopped half way is finished by repeating it.
 
 ## Required repository secrets
 
 Set these GitHub Actions secrets before using the release workflow:
 
-- `NPM_TOKEN`: npm automation token with publish access for the `@fabifont` scope
-- `CARGO_REGISTRY_TOKEN`: crates.io API token with publish access
+- `NPM_TOKEN`: a granular access token of npm with read and write access to the `@fabifont` scope, allowed to publish without a second factor. Such a token expires after at most 90 days, so look at its date before each release and replace it when needed. The classic automation tokens do not work any more
+- `CARGO_REGISTRY_TOKEN`: crates.io API token with publish access. It can have an expiry date as well
 
 Before the first npm release, make sure the token owner can publish to the `@fabifont` scope. If the token cannot publish to that scope, `npm publish` commonly fails with `E404` on the scoped package URL.
 
