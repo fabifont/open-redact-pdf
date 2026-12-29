@@ -222,6 +222,8 @@ impl Borrowed {
             }
         }
         places.follow_appearances(file);
+        // What the Forms of one page took does not count here.
+        let steps = std::mem::take(&mut known.steps);
 
         let mut found = Self::default();
         let mut streams = std::mem::take(&mut places.streams);
@@ -232,6 +234,7 @@ impl Borrowed {
         if names.any(|(kind, _)| *kind == Named::XObject) && !found.is_incomplete {
             found.read_streams(file, known, forms_among(file, file.objects.keys()));
         }
+        known.steps = steps;
         found
     }
 

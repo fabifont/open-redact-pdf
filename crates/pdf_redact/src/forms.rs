@@ -21,7 +21,9 @@ use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text
 use crate::vector::{PaintState, PaintWalk, neutralize_vector_operations, upright_area};
 use pdf_content::Operation;
 use pdf_graphics::{Matrix, Rect};
-use pdf_objects::limits::{Limit, charge, charge_values, dictionary_cost, for_step, keep, spend};
+use pdf_objects::limits::{
+    GLYPH_BYTES, Limit, charge, charge_values, dictionary_cost, for_step, keep, spend,
+};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue,
@@ -251,8 +253,14 @@ impl FormPass<'_> {
                 let mut state = walk.state.clone();
                 let to_page = form_ctm.multiply(self.page_transform);
                 state.enter_form(form_ctm, bbox.and_then(|area| upright_area(area, to_page)));
-                // What it copies is held while the Forms inside it are read.
-                for_step(|| self.redact_form(*object_ref, state, scopes, xobjects))?
+                // What it copies is held while the Forms inside it are read, and
+                // the removed glyphs until the page is done.
+                let known = self.removed.len();
+                let copy = for_step(|| self.redact_form(*object_ref, state, scopes, xobjects))?;
+                let removed = self.removed[known..].iter();
+                let glyphs: usize = removed.map(|form| form.stream.glyphs.len()).sum();
+                charge(Limit::Memory, glyphs * GLYPH_BYTES)?;
+                copy
             } else {
                 None
             };
