@@ -29,16 +29,17 @@ They could also damage what nobody asked for: table lines and fills went whole, 
 - **Names** in a plan, a target or options that do not exist are refused. Keep an `id` of your own out of the targets.
 - **The report** has the removed text of each target in `targets`. Show it to the person who redacts, and never log it.
 - **New warnings** say where removed text is still quoted, which box removed nothing, and what was kept. Show them, and do not match on their words.
-- **Removed along**: the form field and value behind a widget, descriptions of what goes, the thumbnail and private data of a changed page, and what no page draws.
+- **Removed along**: the form field and value behind a widget, descriptions of what goes, and the thumbnail and private data of a changed page.
+- **Left alone**: what no box touches. A copy of the removed text in a Form beside the box, in something a page lists and does not show, or in the name of a layer gives a warning and stays.
 - **Rust types**: new fields in `Glyph`, `ApplyReport`, `RedactionPlan`, `NormalizedRedactionPlan` and `PageBox`; `PdfFile::objects`, `PdfStream::data` and `PageInfo::resources` are shared types; `save_document` returns a `Result`; `ContentStream::decoded` and `ParsedPageContent::bytes` are gone.
 
-**What is refused now**, always with a reason: a comment or form field that still says removed text, or a kept annotation on a target that shows it (the error has its place, so you can offer to redact it too); fonts whose widths the file does not give, vertical writing and unmapped codes; text or pictures in a tiling pattern or soft mask under a target; layers hidden in ways 0.11 did not notice; numbers PDF does not have; and documents beyond the limits, or whose redacted file would be.
+**What is refused now**, always with a reason: a comment or form field that still says removed text, or a kept annotation on a target that shows it (the error has its place, so you can offer to redact it too); fonts whose widths the file does not give, vertical writing and unmapped codes; text or pictures in a tiling pattern or soft mask under a target, also with `unsupportedImageFallback` when a stamp is drawn with the same mask; layers hidden in ways 0.11 did not notice; numbers PDF does not have; and documents beyond the limits, or whose redacted file would be.
 
-**New options.** `minGlyphOverlap` (0 to 0.2, default 0) spares letters that a loose box only touches from the row above or below. `stripNavigation` removes the outline, named destinations and page labels. `openPdfWithLimits` and `open_with_limits` change the [limits on memory and work](docs/reference/supported-subset.md#limits); one that is passed is a `PdfLimitError`.
+**New options.** `minGlyphOverlap` (0 to 0.2, default 0) spares letters that a loose box only touches from the row above or below. `stripNavigation` removes the outline, named destinations and page labels. `openPdfWithLimits` and `open_with_limits` change the [limits on memory and work](docs/reference/supported-subset.md#limits); one that is passed is a `PdfLimitError`. A file made for it can take several seconds until then: run the engine in a worker that you can end.
 
 **What it still cannot do**: text in Type3 fonts and images inside Forms under a target are refused, and scans cannot be searched. Text on other pages, in attached files and in the names of tags and fonts is not looked at. [Known limitations](docs/internals/13-limitations.md) has the full list.
 
-**The browser bundle grew** from 572,096 to about 651,000 bytes gzipped. The fixes, the check of every result and the limits cost more than that; a better build took the rest back.
+**The browser bundle grew** from 572,096 to about 657,000 bytes gzipped. The fixes, the check of every result and the limits cost more than that; a better build took the rest back.
 
 A `fix` below can also be about something that no released version had.
 
@@ -179,6 +180,10 @@ A `fix` below can also be about something that no released version had.
 - **redact**: Search arrays of their own, a direct document information and every string of a mark
 - **redact**: Keep what appearances, masks and glyphs find in the resources of the page
 - **redact**: Take no resources of another page for an annotation or a form field
+- **objects**: Take a widget that the catalog names for an annotation
+- **redact**: See a whole tile that begins a rounding error outside its path
+- **redact**: Change nothing that content beside the targets shares
+- **redact**: Say what helps against a mask that something else borrows
 
 ### Performance
 
@@ -201,6 +206,7 @@ A `fix` below can also be about something that no released version had.
 - **wasm**: Drop the messages of panics, which nobody can read
 - **redact**: Find a page outside the page tree without going through all pages
 - **redact**: Ask once what the resources that all pages share lead to
+- **redact**: Compare no resources when they are read again after a strip
 
 ### Changed
 
