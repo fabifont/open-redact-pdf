@@ -74,10 +74,7 @@ pub(crate) fn neutralize_vector_operations<'a>(
             continue;
         }
         path.operations.push(index);
-        if !matches!(
-            operation.operator.as_str(),
-            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n"
-        ) {
+        if !ends_path(&operation.operator) {
             continue;
         }
         let mut path = std::mem::take(&mut path);
@@ -92,12 +89,7 @@ pub(crate) fn neutralize_vector_operations<'a>(
             known_patterns: &known_patterns,
         };
         let outcome = job.redact(&path)?;
-        if path.clip.is_some() {
-            let to_page = walk.state.ctm.multiply(page_transform);
-            let area = clip_area(&path.subpaths, to_page);
-            let both = walk.state.clip.zip(area);
-            walk.state.clip = both.map(|(clip, area)| common_area(&clip, &area));
-        }
+        walk.clip_to(&path, page_transform);
         if let Some(outcome) = outcome {
             if operation.operator != "n" {
                 changed += 1;
@@ -153,14 +145,26 @@ pub(crate) fn neutralize_vector_operations<'a>(
     Ok(changed)
 }
 
+fn ends_path(operator: &str) -> bool {
+    matches!(
+        operator,
+        "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n"
+    )
+}
+
 /// What clipping to the path leaves, on the page, when that is an upright
 /// rectangle.
 fn clip_area(subpaths: &[Subpath], to_page: Matrix) -> Option<Rect> {
     let [subpath] = subpaths else { return None };
+    let area = bounds(&subpath.segments).filter(|_| subpath.is_rectangle())?;
+    upright_area(area, to_page)
+}
+
+/// Where a rectangle is on the page, when it is an upright one there too.
+pub(crate) fn upright_area(area: Rect, to_page: Matrix) -> Option<Rect> {
     let Matrix { a, b, c, d, .. } = to_page;
     let is_upright = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
-    let area = bounds(&subpath.segments).filter(|_| is_upright && subpath.is_rectangle())?;
-    Some(to_page.transform_rect(area))
+    is_upright.then(|| to_page.transform_rect(area))
 }
 
 fn common_area(one: &Rect, other: &Rect) -> Rect {
@@ -216,9 +220,12 @@ impl PaintState<'_> {
         }
     }
 
-    /// Goes on in a Form that is drawn with `ctm`. Its box clips.
-    pub(crate) fn enter_form(&mut self, ctm: Matrix) {
-        (self.ctm, self.base, self.clip) = (ctm, ctm, None);
+    /// Goes on in a Form that is drawn with `ctm`. `area` is what its box
+    /// leaves of the page, when that is known.
+    pub(crate) fn enter_form(&mut self, ctm: Matrix, area: Option<Rect>) {
+        let both = self.clip.zip(area);
+        self.clip = both.map(|(clip, area)| common_area(&clip, &area));
+        (self.ctm, self.base) = (ctm, ctm);
     }
 
     pub(crate) fn new(ctm: Matrix) -> Self {
@@ -252,6 +259,8 @@ impl PaintState<'_> {
 pub(crate) struct PaintWalk<'a> {
     pub(crate) state: PaintState<'a>,
     saved: StateStack<PaintState<'a>>,
+    /// The path that [`PaintWalk::follow_clip`] is at.
+    path: Path,
 }
 
 impl<'a> PaintWalk<'a> {
@@ -259,6 +268,29 @@ impl<'a> PaintWalk<'a> {
         Self {
             state,
             saved: StateStack::new(),
+            path: Path::default(),
+        }
+    }
+
+    /// Takes the clipping of a stream into the state where nobody needs its
+    /// paths. Called for each operation, after [`PaintWalk::step`].
+    pub(crate) fn follow_clip(
+        &mut self,
+        operation: &Operation,
+        page_transform: Matrix,
+    ) -> PdfResult<()> {
+        if self.path.build(operation)? && ends_path(&operation.operator) {
+            let path = std::mem::take(&mut self.path);
+            self.clip_to(&path, page_transform);
+        }
+        Ok(())
+    }
+
+    fn clip_to(&mut self, path: &Path, page_transform: Matrix) {
+        if path.clip.is_some() {
+            let area = clip_area(&path.subpaths, self.state.ctm.multiply(page_transform));
+            let both = self.state.clip.zip(area);
+            self.state.clip = both.map(|(clip, area)| common_area(&clip, &area));
         }
     }
 
@@ -295,6 +327,8 @@ impl<'a> PaintWalk<'a> {
             "d" => state.set_dash(operation.operands.first(), operation.operands.get(1)),
             "g" | "rg" | "k" | "cs" | "sc" => state.fill_pattern = None,
             "G" | "RG" | "K" | "CS" | "SC" => state.stroke_pattern = None,
+            // Text that clips.
+            "Tr" if number().is_some_and(|mode| mode >= 4.0) => state.clip = None,
             "scn" | "SCN" => {
                 let pattern = named("Pattern").map(|(scope, name)| (scope, name, state.base));
                 if operation.operator == "scn" {
@@ -847,8 +881,8 @@ impl PaintJob<'_> {
             let name = pattern.as_ref().map_or("", |(_, name, _)| name);
             return Err(PdfError::Unsupported(format!(
                 "a picture in tiling pattern /{name} lies partly under a redaction target and \
-                 cannot be cut; set unsupportedImageFallback to \"remove\" to let go of what is \
-                 painted with the pattern"
+                 cannot be cut; set unsupportedImageFallback to \"remove\" to let go of all that \
+                 this path paints with the pattern, such as a whole background"
             )));
         }
         outcome.had_a_picture = true;

@@ -18,7 +18,7 @@ use crate::other_text::refuse_text_behind_paint;
 use crate::redact::ApplyReport;
 use crate::removed::{FormRemovals, FormStep};
 use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text_operations};
-use crate::vector::{PaintState, PaintWalk, neutralize_vector_operations};
+use crate::vector::{PaintState, PaintWalk, neutralize_vector_operations, upright_area};
 use pdf_content::Operation;
 use pdf_graphics::{Matrix, Rect};
 use pdf_objects::limits::{Limit, charge, dictionary_cost, spend};
@@ -228,6 +228,7 @@ impl FormPass<'_> {
         let mut walk = PaintWalk::new(state);
         for (index, operation) in operations.iter_mut().enumerate() {
             walk.step(self.file, scopes, operation)?;
+            walk.follow_clip(operation, self.page_transform)?;
             if operation.operator != "Do" {
                 continue;
             }
@@ -249,7 +250,8 @@ impl FormPass<'_> {
                 // A Form starts with the state at its `Do` (ISO 32000-1
                 // 8.10.1).
                 let mut state = walk.state.clone();
-                state.enter_form(form_ctm);
+                let to_page = form_ctm.multiply(self.page_transform);
+                state.enter_form(form_ctm, bbox.and_then(|area| upright_area(area, to_page)));
                 self.redact_form(*object_ref, state, scopes, xobjects)?
             } else {
                 None

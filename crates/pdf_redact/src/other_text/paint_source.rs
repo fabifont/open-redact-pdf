@@ -443,6 +443,8 @@ struct PaintWalk<'a, 'b> {
 
 impl<'a> PaintWalk<'a, '_> {
     fn run(&mut self, operations: &[Operation], mut state: State<'a>) -> PdfResult<()> {
+        // A stream can be walked for each place that uses it.
+        charge(Limit::Steps, operations.len())?;
         let mut saved = StateStack::new();
         let mut path: Option<Rect> = None;
         let mut shape = Shape::default();
@@ -496,10 +498,15 @@ impl<'a> PaintWalk<'a, '_> {
                     let is_drawing = std::mem::take(&mut shape).is_drawing;
                     let Some(area) = path.take() else { continue };
                     if self.painted.is_some() {
-                        let fills = !matches!(operator, "S" | "s" | "n");
-                        let strokes = !matches!(operator, "f" | "F" | "f*" | "n");
-                        let is_met = is_drawing
-                            && (fills || strokes)
+                        // What the apply took the paint of uses nothing.
+                        if operator == "n" {
+                            continue;
+                        }
+                        let fills = !matches!(operator, "S" | "s");
+                        let strokes = !matches!(operator, "f" | "F" | "f*");
+                        let is_picture =
+                            is_drawing || self.paints_a_picture(&state, fills, strokes);
+                        let is_met = is_picture
                             && self.meets(&state, stroked(area, &state, self.page_transform));
                         if let Some(painted) = &mut self.painted {
                             painted.count(&state, fills, strokes);
@@ -519,9 +526,14 @@ impl<'a> PaintWalk<'a, '_> {
                     }
                 }
                 "Tj" | "TJ" | "'" | "\"" if self.painted.is_some() => {
-                    if let Some(painted) = &mut self.painted {
-                        if operands.iter().any(holds_codes) {
+                    if operands.iter().any(holds_codes) {
+                        // Where its letters are is not worked out here.
+                        let is_met = state.in_reach && self.paints_a_picture(&state, true, true);
+                        if let Some(painted) = &mut self.painted {
                             painted.count(&state, true, true);
+                            if is_met {
+                                painted.found_picture();
+                            }
                         }
                     }
                 }
@@ -587,6 +599,24 @@ impl<'a> PaintWalk<'a, '_> {
         self.targets
             .iter()
             .any(|target| target.intersects_quad(quad))
+    }
+
+    /// Whether what is painted in a soft mask shows a picture that is in the
+    /// cell of a pattern. One that cannot be read may have any.
+    fn paints_a_picture(&mut self, state: &State<'a>, fills: bool, strokes: bool) -> bool {
+        if self
+            .painted
+            .as_ref()
+            .is_none_or(|painted| painted.mask.is_none())
+        {
+            return false;
+        }
+        let fill = state.fill.as_deref().filter(|_| fills);
+        let stroke = state.stroke.as_deref().filter(|_| strokes);
+        fill.into_iter().chain(stroke).any(|tiles| {
+            let contents = &self.in_scope(tiles.cell, &tiles.scopes).contents;
+            contents.as_ref().map_or(true, |contents| contents.picture)
+        })
     }
 
     fn refuse_tiles(&mut self, tiles: Option<&Tiles<'a>>) -> PdfResult<()> {
@@ -690,12 +720,16 @@ impl<'a> PaintWalk<'a, '_> {
         }
         let mut inner = state.clone();
         inner.ctm = group_matrix(self.file, stream)?.multiply(state.ctm);
-        inner.in_reach = state.in_reach
-            && box_corners(self.file, stream).is_none_or(|area| {
-                let to_page = inner.ctm.multiply(self.page_transform);
-                self.meets_quad(&area.to_quad().transform(to_page))
-            });
+        inner.in_reach = state.in_reach && self.is_in_reach(stream, inner.ctm);
         self.enter((stream_ref, stream), inner)
+    }
+
+    /// Whether a target meets the box of a Form or a group.
+    fn is_in_reach(&self, stream: &PdfStream, ctm: Matrix) -> bool {
+        box_corners(self.file, stream).is_none_or(|area| {
+            let to_page = ctm.multiply(self.page_transform);
+            self.meets_quad(&area.to_quad().transform(to_page))
+        })
     }
 
     /// Walks the content of a Form or of a mask.
@@ -775,10 +809,13 @@ impl<'a> PaintWalk<'a, '_> {
 
 impl<'a> PaintWalk<'a, '_> {
     /// Looks for pictures under a target in a soft mask, with the content of
-    /// the mask placed as in [`PaintWalk::mask`].
+    /// the mask placed as in [`PaintWalk::mask`]. A mask inside a mask counts
+    /// as a part of the outer one.
     fn look_for_pictures(&mut self, group: StreamAt<'a>, name: &str, ctm: Matrix) -> PdfResult<()> {
-        let is_known =
-            |painted: &Painted| painted.mask.is_some() || painted.pictures.contains_key(&group.0);
+        let is_known = |painted: &Painted| match &painted.mask {
+            Some((outer, _)) => painted.pictures.contains_key(outer),
+            None => painted.pictures.contains_key(&group.0),
+        };
         if self.painted.as_ref().is_none_or(is_known) || self.targets.is_empty() {
             return Ok(());
         }
@@ -787,13 +824,16 @@ impl<'a> PaintWalk<'a, '_> {
         if !contents.is_ok_and(|contents| contents.picture) {
             return Ok(());
         }
+        let outer = self.painted.as_ref().and_then(|p| p.mask.clone());
         if let Some(painted) = &mut self.painted {
-            painted.mask = Some((group.0, name.to_string()));
+            let mask = || (group.0, name.to_string());
+            painted.mask = Some(outer.clone().unwrap_or_else(mask));
         }
-        let ctm = group_matrix(self.file, group.1)?.multiply(ctm);
-        let result = self.enter(group, State::new(ctm));
+        let mut state = State::new(group_matrix(self.file, group.1)?.multiply(ctm));
+        state.in_reach = self.is_in_reach(group.1, state.ctm);
+        let result = self.enter(group, state);
         if let Some(painted) = &mut self.painted {
-            painted.mask = None;
+            painted.mask = outer;
         }
         result
     }
