@@ -189,6 +189,7 @@ A `fix` below can also be about something that no released version had.
 - **redact**: Do not call text unseen that can be seen beside the target
 - **redact**: Count the glyphs removed from Forms until the page is done
 - **redact**: Charge for looking up long names what it takes
+- **redact**: Read a Form again for its names once it was cleaned
 
 ### Performance
 
