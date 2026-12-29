@@ -33,7 +33,7 @@ They could also damage what nobody asked for: table lines and fills went whole, 
 - **Left alone**: what no box touches. A copy of the removed text in a Form beside the box, in something the page lists, such as a pattern beside the box, or in the name of a layer gives a warning and stays. So does a picture in a soft mask when nothing that a box touches is painted through the mask.
 - **Rust types**: new fields in `Glyph`, `ApplyReport`, `RedactionPlan`, `NormalizedRedactionPlan` and `PageBox`; `PdfFile::objects`, `PdfStream::data` and `PageInfo::resources` are shared types; `save_document` returns a `Result`; `ContentStream::decoded` and `ParsedPageContent::bytes` are gone.
 
-**What is refused now**, always with a reason: a comment or form field that still says removed text, or a kept annotation on a target that shows it (the error has its place, so you can offer to redact it too); fonts whose widths the file does not give, vertical writing and unmapped codes; text or pictures in a tiling pattern or soft mask that a target takes paint from, also with `unsupportedImageFallback` when a stamp is drawn with the same mask; layers hidden in ways 0.11 did not notice; numbers PDF does not have; and documents beyond the limits, or whose redacted file would be.
+**What is refused now**, always with a reason: a comment or form field that still says removed text, or a kept annotation on a target that shows it (the error has its place, so you can offer to redact it too); fonts whose widths the file does not give, composite fonts without `/Encoding` or with a CMap based on another one, vertical writing and unmapped codes; text or pictures in a tiling pattern or soft mask that a target takes paint from, also with `unsupportedImageFallback` when a stamp is drawn with the same mask; layers hidden in ways 0.11 did not notice; numbers PDF does not have; and documents beyond the limits, or whose redacted file would be.
 
 **New options.** `minGlyphOverlap` (0 to 0.2, default 0) spares letters that a loose box only touches from the row above or below. `stripNavigation` removes the outline, named destinations and page labels. `openPdfWithLimits` and `open_with_limits` change the [limits on memory and work](docs/reference/supported-subset.md#limits); one that is passed is a `PdfLimitError`. A file made for it can take many seconds until then: run the engine in a worker that you can end.
 
@@ -190,6 +190,7 @@ A `fix` below can also be about something that no released version had.
 - **redact**: Count the glyphs removed from Forms until the page is done
 - **redact**: Charge for looking up long names what it takes
 - **redact**: Read a Form again for its names once it was cleaned
+- **redact**: End the search beside the pages after a million steps
 
 ### Performance
 
@@ -285,6 +286,7 @@ A `fix` below can also be about something that no released version had.
 - **release**: The changelog says what breaks, and a tag needs it
 - Run all tests although one fails
 - **release**: Check the npm token first, and publish the crates after the package
+- **wasm**: Keep the paths of the machine out of the bundle
 
 ## [0.11.0] — 2026-08-04
 
