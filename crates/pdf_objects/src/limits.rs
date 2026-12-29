@@ -552,6 +552,28 @@ pub fn memory_of(value: &PdfValue) -> usize {
     whole_cost(value) * VALUE_SIZE
 }
 
+/// The same for a dictionary.
+pub fn dictionary_memory(dictionary: &PdfDictionary) -> usize {
+    dictionary_cost(dictionary) * VALUE_SIZE
+}
+
+/// Whether `limit` allows `amount` at all, whatever was spent of it.
+pub(crate) fn allows(limit: Limit, amount: usize) -> bool {
+    with_meter(|meter| meter.is_none_or(|meter| amount as u64 <= meter.limits[limit as usize]))
+}
+
+/// Fails with `limit` when it does not allow `amount`.
+pub(crate) fn demand(limit: Limit, amount: usize) -> PdfResult<()> {
+    if !allows(limit, amount) {
+        with_meter(|meter| {
+            if let Some(meter) = meter {
+                meter.exceeded = meter.exceeded.or(Some(limit));
+            }
+        });
+    }
+    exceeded().map_or(Ok(()), Err)
+}
+
 /// How much more of `limit` there is.
 pub fn left(limit: Limit) -> u64 {
     let of = |limit: Limit| {

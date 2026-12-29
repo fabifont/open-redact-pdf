@@ -1,7 +1,7 @@
 //! [`PdfError`] as plain data, for callers on the other side of JSON or wasm.
 
 use pdf_graphics::Rect;
-use pdf_objects::PdfError;
+use pdf_objects::{PdfError, shortened};
 use serde::{Deserialize, Serialize};
 
 /// A [`PdfError`] with a stable `kind` and its parts in fields of their own.
@@ -43,8 +43,8 @@ pub enum PdfErrorDetails {
     /// unchanged.
     VerificationFailed {
         message: String,
-        /// One of `ledger`, `stillness`, `emptiness`, `mark`, `references`
-        /// and `residue`.
+        /// One of `ledger`, `stillness`, `emptiness`, `mark`, `references`,
+        /// `residue` and `layers`.
         check: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page_index: Option<usize>,
@@ -88,7 +88,7 @@ impl From<&PdfError> for PdfErrorDetails {
             PdfError::Corrupt(_) => Self::Corrupt { message },
             PdfError::Unsupported(feature) => Self::Unsupported {
                 message,
-                feature: feature.clone(),
+                feature: shortened(feature),
                 remedy: remedy_for(feature),
             },
             PdfError::InvalidPageIndex(page_index) => Self::InvalidPageIndex {

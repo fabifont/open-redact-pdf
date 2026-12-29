@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use pdf_graphics::Size;
 use pdf_objects::limits::{Limit, within};
 use pdf_objects::{
-    PageInfo, ParsedDocument, PdfResult, parse_pdf_with_credential, scan_signatures,
+    PageInfo, ParsedDocument, PdfResult, parse_pdf_with_credential, scan_signatures, shortened,
 };
 use pdf_redact::apply_redactions;
 use pdf_targets::{NormalizedRedactionPlan, normalize_plan};
@@ -464,7 +464,10 @@ impl PdfDocument {
             limits::charge(Limit::Memory, self.held)?;
             apply_redactions(file, pages, &normalized)
         });
-        let report = result.map_err(|error| self.without_a_vain_remedy(error))?;
+        let mut report = result.map_err(|error| self.without_a_vain_remedy(error))?;
+        for warning in &mut report.warnings {
+            *warning = shortened(warning);
+        }
         self.held = self.parsed.memory();
         // Content streams have been rewritten, so any cached extraction
         // from before the plan applied is stale.

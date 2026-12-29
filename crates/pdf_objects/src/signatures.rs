@@ -15,7 +15,7 @@
 //! widget, or with no widget at all, protects exactly as much as one
 //! that draws a stamp.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use pdf_graphics::Rect;
@@ -211,6 +211,9 @@ struct Permissions<'a> {
     doc_mdp: Option<&'a PdfDictionary>,
     ur3_ref: Option<ObjectRef>,
     ur3: Option<&'a PdfDictionary>,
+    /// What each `/Reference` that is an object of its own says: any number
+    /// of signatures can share one.
+    transforms: RefCell<BTreeMap<ObjectRef, TransformInfo>>,
 }
 
 fn read_permissions<'a>(
@@ -222,6 +225,7 @@ fn read_permissions<'a>(
         doc_mdp: None,
         ur3_ref: None,
         ur3: None,
+        transforms: RefCell::default(),
     };
     let Some(perms_value) = catalog.get("Perms") else {
         return Ok(permissions);
@@ -283,7 +287,7 @@ fn append_permission_entries(
         // /Contents: a permissions dictionary that names a range is
         // covering bytes.
         let state = classify_value(file, dictionary, false)?;
-        let transform = read_transform(file, dictionary)?;
+        let transform = read_transform(file, dictionary, permissions)?;
         scan.entries.push(SignatureEntry {
             field_ref: None,
             parent_ref: None,
@@ -445,7 +449,7 @@ fn walk_field<'a>(
         None => (SignatureKind::Unsigned, false, None, None),
         Some(value) => {
             let state = classify_value(file, value, true)?;
-            let transform = read_transform(file, value)?;
+            let transform = read_transform(file, value, permissions)?;
             let kind = if state == ValueState::Reservation {
                 SignatureKind::Placeholder
             } else {
@@ -511,16 +515,18 @@ fn as_reference(value: &PdfValue, what: &str) -> PdfResult<ObjectRef> {
     }
 }
 
+/// The name of the format. Any number of fields can share one that is as long
+/// as a name can be, so only its beginning is taken.
 fn sub_filter(file: &PdfFile, signature: &PdfDictionary) -> Option<String> {
     signature
         .get("SubFilter")
         .and_then(|value| file.resolve(value).ok())
         .and_then(PdfValue::as_name)
-        .map(str::to_string)
+        .map(|name| name.chars().take(100).collect())
 }
 
 /// What a signature dictionary's `/Reference` array declares about it.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct TransformInfo {
     doc_mdp: bool,
     usage_rights: bool,
@@ -528,14 +534,35 @@ struct TransformInfo {
     permissions: Option<i64>,
 }
 
-fn read_transform(file: &PdfFile, signature: &PdfDictionary) -> PdfResult<TransformInfo> {
-    let mut info = TransformInfo::default();
+fn read_transform(
+    file: &PdfFile,
+    signature: &PdfDictionary,
+    permissions: &Permissions<'_>,
+) -> PdfResult<TransformInfo> {
     let Some(value) = signature.get("Reference") else {
-        return Ok(info);
+        return Ok(TransformInfo::default());
     };
+    let PdfValue::Reference(object_ref) = value else {
+        return read_references(file, value);
+    };
+    let known = permissions.transforms.borrow().get(object_ref).copied();
+    if let Some(info) = known {
+        return Ok(info);
+    }
+    let info = read_references(file, value)?;
+    permissions
+        .transforms
+        .borrow_mut()
+        .insert(*object_ref, info);
+    Ok(info)
+}
+
+fn read_references(file: &PdfFile, value: &PdfValue) -> PdfResult<TransformInfo> {
+    let mut info = TransformInfo::default();
     let Some(entries) = file.resolve(value)?.as_array() else {
         return Ok(info);
     };
+    charge(Limit::Steps, entries.len())?;
     for entry in entries {
         let Ok(entry) = file.resolve_dict(entry) else {
             continue;
@@ -569,7 +596,7 @@ fn signature_kind(
     permissions: &Permissions<'_>,
 ) -> SignatureKind {
     let is_timestamp = name_entry(file, signature, "Type") == Some("DocTimeStamp")
-        || sub_filter(file, signature).as_deref() == Some("ETSI.RFC3161");
+        || name_entry(file, signature, "SubFilter") == Some("ETSI.RFC3161");
     let named_by = |perms_ref: Option<ObjectRef>| {
         value_ref.is_some() && perms_ref.is_some() && perms_ref == value_ref
     };
@@ -660,6 +687,9 @@ fn byte_range_state(file: &PdfFile, signature: &PdfDictionary) -> PdfResult<Byte
     let Some(entries) = file.resolve(value)?.as_array() else {
         return Ok(ByteRangeState::Malformed);
     };
+    if entries.len() != 4 {
+        return Ok(ByteRangeState::Malformed);
+    }
     let numbers: Option<Vec<i64>> = entries
         .iter()
         .map(|entry| file.resolve(entry).ok().and_then(PdfValue::as_integer))
@@ -667,9 +697,6 @@ fn byte_range_state(file: &PdfFile, signature: &PdfDictionary) -> PdfResult<Byte
     let Some(numbers) = numbers else {
         return Ok(ByteRangeState::Malformed);
     };
-    if numbers.len() != 4 {
-        return Ok(ByteRangeState::Malformed);
-    }
     // Checked before the well-formedness test, which an all-zero
     // reservation also fails: the two mean different things.
     if numbers.iter().all(|number| *number == 0) {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PdfError, PdfResult};
-use crate::limits::{Limit, charge, dictionary_cost, keep, memory_of, page_scope};
+use crate::limits::{Limit, charge, dictionary_memory, keep, memory_of, page_scope};
 
 pub type PdfDictionary = BTreeMap<String, PdfValue>;
 
@@ -277,11 +277,23 @@ impl<'a> IntoIterator for &'a ObjectTable {
     }
 }
 
+/// The steps of following a reference to `value`: whoever does it goes over
+/// what is there, and a file can name one large object any number of times.
+fn following_cost(value: &PdfValue) -> usize {
+    1 + match value {
+        PdfValue::Array(items) => items.len() / 8,
+        PdfValue::Dictionary(entries) => entries.len() / 8,
+        PdfValue::String(PdfString(bytes)) => bytes.len() / 32,
+        PdfValue::Name(name) => name.len() / 32,
+        _ => 0,
+    }
+}
+
 /// What a copy of `object` takes, which shares the data of a stream.
 fn copy_memory(object: &PdfObject) -> usize {
     match object {
         PdfObject::Value(value) => memory_of(value),
-        PdfObject::Stream(stream) => dictionary_cost(&stream.dict) * size_of::<PdfValue>(),
+        PdfObject::Stream(stream) => dictionary_memory(&stream.dict),
     }
 }
 
@@ -366,9 +378,14 @@ impl PdfFile {
         })
     }
 
+    /// Pays for what is behind the reference, so that a walk over references
+    /// ends with the call when one object is named without end.
     pub fn get_value(&self, object_ref: ObjectRef) -> PdfResult<&PdfValue> {
         match self.get_object(object_ref)? {
-            PdfObject::Value(value) => Ok(value),
+            PdfObject::Value(value) => {
+                charge(Limit::Steps, following_cost(value))?;
+                Ok(value)
+            }
             PdfObject::Stream(_) => Err(PdfError::Corrupt(format!(
                 "expected value object at {} {}",
                 object_ref.object_number, object_ref.generation

@@ -12,7 +12,7 @@ pub mod token;
 pub mod types;
 
 pub use document::{DocumentCatalog, PageInfo, ParsedDocument};
-pub use error::{PdfError, PdfResult};
+pub use error::{PdfError, PdfResult, shortened};
 pub use limits::{Limit, ResourceLimits};
 pub use parser::{
     PdfCredential, parse_pdf, parse_pdf_with_certificate, parse_pdf_with_credential,

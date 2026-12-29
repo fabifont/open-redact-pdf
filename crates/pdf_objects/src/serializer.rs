@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use crate::error::PdfResult;
-use crate::limits::{Limit, charge, charge_save, grow};
+use crate::limits::{Limit, allows, charge, charge_save, demand, grow};
 use crate::parser::MAX_OBJECT_NUMBER;
 use crate::stream::{FlateEncoder, flate_encode};
 use crate::token::is_delimiter;
@@ -65,30 +65,64 @@ const PACKED_BYTES_PER_STEP: usize = 8;
 ///
 /// A byte of a string can take four in the file, and one of a name three, so a
 /// document that fits into memory need not do so when it is written. An apply
-/// asks this too: its result has to be one that can be saved.
+/// asks this too: its result has to be one that can be saved, and opened again.
 pub fn charge_for_saving(file: &PdfFile) -> PdfResult<()> {
     let packs = file.xref_form == XrefForm::Stream && has_numbers_for_streams(file);
     let of_dictionary =
         |dictionary: &PdfDictionary| dictionary.iter().map(written_entry).fold([0; 2], add);
     let mut direct = of_dictionary(&file.trailer)[0];
-    let mut packed = 0usize;
+    let (mut packed, mut compressed, mut data) = (0usize, 0usize, 0usize);
     for (object_ref, object) in file.objects.iter() {
         match object {
-            PdfObject::Value(value) if packs && object_ref.generation == 0 => {
+            PdfObject::Value(value) => {
                 let [written, held] = written_length(value);
-                packed = packed.saturating_add(written);
-                // The digits that stand for a byte are compressed to little
-                // more than that byte.
-                direct = direct.saturating_add(written.min(held.saturating_mul(2)));
+                if packs && is_packed(*object_ref, value) {
+                    packed = packed.saturating_add(written);
+                    // The digits that stand for a byte are compressed to little
+                    // more than that byte.
+                    compressed = compressed.saturating_add(written.min(held.saturating_mul(2)));
+                } else {
+                    direct = direct.saturating_add(written);
+                }
             }
-            PdfObject::Value(value) => direct = direct.saturating_add(written_length(value)[0]),
             PdfObject::Stream(stream) => {
                 direct = direct.saturating_add(of_dictionary(&stream.dict)[0]);
+                data = data.saturating_add(stream.data.len());
             }
         }
     }
-    charge_save(packed / PACKED_BYTES_PER_STEP + direct / 32)?;
-    charge(Limit::Memory, direct)
+    let direct_or_compressed = direct.saturating_add(compressed);
+    charge_save(packed / PACKED_BYTES_PER_STEP + direct_or_compressed / 32)?;
+    charge(Limit::Memory, direct_or_compressed)?;
+
+    // Whoever opens the file has the same limits. The lengths above are the
+    // most that can be, so they are measured before they refuse anything.
+    let measured = |is_wanted: &dyn Fn(ObjectRef, &PdfValue) -> bool| {
+        let mut length = 0;
+        for (object_ref, object) in file.objects.iter() {
+            if let PdfObject::Value(value) = object
+                && is_wanted(*object_ref, value)
+            {
+                write_packed(&[(*object_ref, value)], &mut |_| {}, &mut |end| {
+                    length += end
+                });
+            }
+        }
+        length
+    };
+    if !allows(Limit::DecodedBytes, packed) {
+        demand(Limit::DecodedBytes, measured(&is_packed))?;
+    }
+    if !allows(Limit::FileBytes, data.saturating_add(direct)) {
+        let written = measured(&|object_ref, value| !(packs && is_packed(object_ref, value)));
+        demand(Limit::FileBytes, data.saturating_add(written))?;
+    }
+    Ok(())
+}
+
+/// Whether an object goes into an object stream in a file that has them.
+fn is_packed(object_ref: ObjectRef, value: &PdfValue) -> bool {
+    object_ref.generation == 0 && !must_stay_direct(value)
 }
 
 fn add([a, b]: [usize; 2], [c, d]: [usize; 2]) -> [usize; 2] {
@@ -317,7 +351,7 @@ fn serialize_with_xref_stream(file: &PdfFile) -> Vec<u8> {
     let mut compressible: Vec<(ObjectRef, &PdfValue)> = Vec::new();
     for (object_ref, object) in file.objects.iter() {
         match object {
-            PdfObject::Value(value) if object_ref.generation == 0 && !must_stay_direct(value) => {
+            PdfObject::Value(value) if is_packed(*object_ref, value) => {
                 compressible.push((*object_ref, value));
             }
             _ => direct.push((*object_ref, object)),

@@ -96,26 +96,26 @@ fn build_within(mut file: PdfFile) -> PdfResult<ParsedDocument> {
         pages_ref,
     };
 
-    let mut pages = Vec::new();
-    let mut visited = std::collections::BTreeSet::new();
-    let mut copies = Copies::default();
-    collect_pages(
-        &file,
-        pages_ref,
-        &mut pages,
-        InheritedAttributes::default(),
-        0,
-        &mut visited,
-        &mut copies,
-    )?;
+    let (mut pages, tree) = pages_below(&file, pages_ref)?;
 
+    // An apply takes annotations out of the file, so what the document is made
+    // of is none, whatever a page lists.
+    let mut parts = tree.clone();
+    parts.insert(root_ref);
+    let mut add = |value: &PdfValue| {
+        if let PdfValue::Reference(part) = value {
+            parts.insert(*part);
+        }
+    };
+    file.get_dictionary(root_ref)?.values().for_each(&mut add);
+    for node in &tree {
+        let entries = file.get_dictionary(*node)?;
+        let keys = ["Resources", "Contents"].iter();
+        keys.filter_map(|key| entries.get(*key)).for_each(&mut add);
+    }
     for page in &mut pages {
         page.annotation_refs = annotation_refs(&mut file, page.page_ref)?;
-        // An apply takes annotations out of the file, so what the document is
-        // made of is none, whatever a page lists.
-        let is_structure =
-            |annotation: &ObjectRef| *annotation == root_ref || visited.contains(annotation);
-        page.annotation_refs.retain(|entry| !is_structure(entry));
+        page.annotation_refs.retain(|entry| !parts.contains(entry));
     }
 
     Ok(ParsedDocument {
@@ -123,6 +123,27 @@ fn build_within(mut file: PdfFile) -> PdfResult<ParsedDocument> {
         catalog,
         pages,
     })
+}
+
+/// The pages below a node of the page tree, without their annotations, and all
+/// nodes of the tree. This is how a document is opened, so whatever fails here
+/// cannot be opened again.
+pub fn pages_below(
+    file: &PdfFile,
+    pages_ref: ObjectRef,
+) -> PdfResult<(Vec<PageInfo>, BTreeSet<ObjectRef>)> {
+    let mut pages = Vec::new();
+    let mut visited = BTreeSet::new();
+    collect_pages(
+        file,
+        pages_ref,
+        &mut pages,
+        InheritedAttributes::default(),
+        0,
+        &mut visited,
+        &mut Copies::default(),
+    )?;
+    Ok((pages, visited))
 }
 
 const MAX_PAGE_TREE_DEPTH: usize = 64;
@@ -376,9 +397,12 @@ fn annotation_refs(file: &mut PdfFile, page_ref: ObjectRef) -> PdfResult<Vec<Obj
     for entry in &mut entries {
         match entry {
             PdfValue::Reference(object_ref) => {
-                if let Some(PdfObject::Value(PdfValue::Dictionary(_)) | PdfObject::Stream(_)) =
-                    file.objects.get(object_ref)
-                {
+                let entries = match file.objects.get(object_ref) {
+                    Some(PdfObject::Value(PdfValue::Dictionary(entries))) => entries,
+                    Some(PdfObject::Stream(stream)) => &stream.dict,
+                    _ => continue,
+                };
+                if is_annotation(entries) {
                     refs.push(*object_ref);
                 }
             }
@@ -406,6 +430,19 @@ fn annotation_refs(file: &mut PdfFile, page_ref: ObjectRef) -> PdfResult<Vec<Obj
         }
     }
     Ok(refs)
+}
+
+/// Whether a dictionary that `/Annots` lists is an annotation, or could be one
+/// to some viewer. Without a place or a kind it is none: a wrong number there
+/// can name the font or the resources of another page, which an apply must not
+/// take out of the file.
+pub fn is_annotation(entries: &PdfDictionary) -> bool {
+    let name = |key: &str| entries.get(key).and_then(PdfValue::as_name);
+    // An XObject has a kind as well.
+    let is_drawn = matches!(name("Subtype"), None | Some("Form" | "Image"));
+    let is_typed = matches!(name("Type"), None | Some("Annot"));
+    entries.contains_key("Rect")
+        || (entries.contains_key("Subtype") && is_typed && (!is_drawn || name("Type").is_some()))
 }
 
 /// The content streams of a page, whose `/Contents` may also be a reference
