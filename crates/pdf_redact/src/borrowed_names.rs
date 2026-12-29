@@ -101,9 +101,8 @@ struct Known {
 }
 
 impl Known {
-    /// Comparing long names takes time.
     fn number(&self, name: &str) -> Option<u32> {
-        let is_paid = spend(1 + name.len() / 32);
+        let is_paid = spend(1 + looking_up(name));
         self.numbers.get(name).copied().filter(|_| is_paid)
     }
 
@@ -155,7 +154,7 @@ impl Known {
             return Defined::Not;
         };
         let name = &self.names[name as usize];
-        if !spend(name.len() / 32) {
+        if !spend(looking_up(name)) {
             return Defined::Not;
         }
         match entries.get(&**name) {
@@ -172,6 +171,12 @@ impl Known {
             Some(_) => Defined::Here,
         }
     }
+}
+
+/// What finding a long name among others takes, in steps. It is compared with
+/// about ten of them, and those can be alike to the last byte.
+fn looking_up(name: &str) -> usize {
+    name.len() / 32 * 8
 }
 
 /// What a name means in the resources of the stream that uses it.
