@@ -126,6 +126,8 @@ pub(crate) fn strip_attachments(file: &mut PdfFile) -> PdfResult<()> {
 
 /// Reads the resources of the pages again, after a step that changed them in
 /// the file: a page can name metadata, attached files or destinations there.
+/// Pages that share theirs go on sharing them. Nothing is compared: thousands of
+/// pages can have one long dictionary.
 pub(crate) fn reread_resources(file: &PdfFile, pages: &mut [PageInfo]) -> PdfResult<()> {
     let catalog = file.get_dictionary(catalog_ref(file)?)?;
     let Some(PdfValue::Reference(root)) = catalog.get("Pages") else {
@@ -133,7 +135,7 @@ pub(crate) fn reread_resources(file: &PdfFile, pages: &mut [PageInfo]) -> PdfRes
     };
     let (written, _) = pages_below(file, *root)?;
     for (page, written) in pages.iter_mut().zip(written) {
-        if page.page_ref == written.page_ref && *page.resources != *written.resources {
+        if page.page_ref == written.page_ref {
             page.resources = written.resources;
         }
     }

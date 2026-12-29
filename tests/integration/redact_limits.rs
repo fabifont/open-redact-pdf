@@ -1622,6 +1622,38 @@ fn resources_that_all_pages_share_are_gone_through_once() {
     }
 }
 
+/// Reading them again after a step that strips something compares nothing.
+#[test]
+fn stripping_a_document_of_many_pages_costs_little() {
+    let count = 10_000;
+    let states = names(5_000, "[0 1 2 3]");
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!(
+            "<< /Type /Pages /Count {count} /Kids [{}] /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F1 5 0 R >> /Other << {states} >> >> >>",
+            references(6, count)
+        )
+        .into_bytes(),
+        b"null".to_vec(),
+        packed("", LINE.as_bytes()),
+        HELVETICA.as_bytes().to_vec(),
+    ];
+    let page = b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec();
+    objects.resize(5 + count, page);
+    let mut document = PdfDocument::open(&assemble(&objects)).expect("opens");
+    let plan = RedactionPlan {
+        strip_metadata: Some(true),
+        strip_attachments: Some(true),
+        strip_navigation: Some(true),
+        ..secret()
+    };
+    let started = common::cpu_time();
+    document.apply_redactions(plan).expect("applies");
+    let taken = common::cpu_time() - started;
+    assert!(taken.as_secs() < 20, "{taken:?}");
+}
+
 /// Annotations that a plan keeps are looked at for text, each appearance once.
 #[test]
 fn shared_appearances_are_read_once() {
