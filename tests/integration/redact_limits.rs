@@ -1358,7 +1358,7 @@ fn what_an_apply_returns_can_be_saved() {
         page_steps: 1_000_000,
         ..ResourceLimits::default()
     };
-    for (megabytes, is_accepted) in [(2, true), (5, false)] {
+    for (megabytes, is_accepted) in [(1, true), (5, false)] {
         let data = [b"6 0 ".to_vec(), object(megabytes)].concat();
         let more = vec![
             b"null".to_vec(),
@@ -1400,4 +1400,267 @@ fn a_document_of_many_pages_is_not_looked_through_for_each() {
     document.apply_redactions(secret()).expect("applies");
     let taken = common::cpu_time() - started;
     assert!(taken.as_secs() < 10, "{taken:?}");
+}
+
+fn references(first: usize, count: usize) -> String {
+    let numbers = first..first + count;
+    numbers.map(|number| format!("{number} 0 R ")).collect()
+}
+
+/// Nodes of a tree that are written in an array can stand in it any number of
+/// times, and an array can lead to itself. An apply reads the names of
+/// destinations, the page labels and the owners of marks from such trees.
+#[test]
+fn a_tree_that_repeats_its_nodes_is_read_once() {
+    let itself = vec![b"[<< /Kids 6 0 R >>]".to_vec()];
+    let twice = |next: usize| format!("[<< /Kids {next} 0 R >> << /Kids {next} 0 R >>]");
+    let doubling = (7..56).map(|next| twice(next).into_bytes());
+    let doubling = doubling.chain([b"[]".to_vec()]).collect();
+    let node = "<< /Names 7 0 R /Nums 7 0 R >>";
+    let fanned = vec![
+        format!("[{}]", node.repeat(3_000)).into_bytes(),
+        format!("[{}]", "(a) null ".repeat(20_000)).into_bytes(),
+    ];
+    let shapes: [(&str, Vec<Vec<u8>>); 3] = [
+        ("itself", itself),
+        ("the next twice", doubling),
+        ("one list of names", fanned),
+    ];
+    for (shape, objects) in shapes {
+        for catalog in [
+            "/Names << /Dests << /Kids 6 0 R >> >>",
+            "/PageLabels << /Kids 6 0 R >>",
+            "/StructTreeRoot << /ParentTree << /Kids 6 0 R >> /K [] >>",
+        ] {
+            let original = document_with(catalog, "", objects.clone());
+            let (error, most) = refusal(original, ResourceLimits::default());
+            assert_eq!(error, None, "{shape} in {catalog}");
+            assert!(most < 50 * MB, "{shape} in {catalog}: {} MB", most / MB);
+        }
+    }
+}
+
+/// One object that many places name costs something at each of them, whether it
+/// is copied there or only read. The files are a part as large as would do with
+/// the limits that everybody has.
+#[test]
+fn what_many_places_share_is_paid_for_at_each() {
+    let defaults = ResourceLimits::default();
+    let limits = ResourceLimits {
+        memory: defaults.memory / 8,
+        steps: defaults.steps / 32,
+        page_steps: defaults.page_steps / 32,
+        ..defaults
+    };
+    let string = |length: usize, byte: u8| [vec![b'('], vec![byte; length], vec![b')']].concat();
+    let array = |item: &str, count: usize| format!("[{}]", item.repeat(count)).into_bytes();
+    let fields = "/AcroForm << /Fields 6 0 R >>";
+    let signed = |value: &str, shared: Vec<u8>| {
+        let mut more = vec![
+            format!("[{}]", references(9, 4_000)).into_bytes(),
+            format!("<< /Type /Sig {value} >>").into_bytes(),
+            shared,
+        ];
+        more.resize(4_003, b"<< /FT /Sig /T (a) /V 7 0 R >>".to_vec());
+        document_with(fields, "", more)
+    };
+    let choice = |options: Vec<u8>, values: Vec<u8>, shared: Vec<u8>| {
+        let widget = "<< /Type /Annot /Subtype /Widget /Rect [0 0 9 9] /FT /Ch /T (x) /V 7 0 R \
+                      /Opt 8 0 R >>";
+        let more = vec![widget.as_bytes().to_vec(), values, options, shared];
+        document_with("", "6 0 R", more)
+    };
+    let marks = {
+        let mark = "/Span /L BDC 1 0 0 1 72 600 Tm (Secret) Tj EMC ";
+        let content = format!("BT /F1 24 Tf {} ET", mark.repeat(300));
+        let numbers = "0 ".repeat(100_000);
+        page_with(
+            HELVETICA,
+            "/Properties << /L 6 0 R >>",
+            content.as_bytes(),
+            vec![format!("<< /ActualText (x) /X [{numbers}] >>").into_bytes()],
+        )
+    };
+    let templates = {
+        let entries: String = (0..3_000).map(|number| format!("/a{number} 0 ")).collect();
+        let mut more = vec![
+            format!("[{}]", references(8, 4_000)).into_bytes(),
+            format!("<< {entries} >>").into_bytes(),
+        ];
+        let template = "<< /Type /Template /Contents 4 0 R /Resources 7 0 R >>";
+        more.resize(4_002, template.as_bytes().to_vec());
+        document_with("/X 6 0 R", "", more)
+    };
+    let cases = [
+        (
+            "the name of 3,000 destinations",
+            document_with(
+                "/Names << /Dests << /Names 6 0 R >> >>",
+                "",
+                vec![array("7 0 R null ", 3_000), string(1 << 16, 0xFF)],
+            ),
+            Some("memory"),
+        ),
+        (
+            "a string below 4 KB in a long array",
+            document_with(
+                "/X 6 0 R",
+                "",
+                vec![array("7 0 R ", 20_000), string(4_000, b'a')],
+            ),
+            Some("steps"),
+        ),
+        (
+            "the values of a list",
+            choice(
+                b"[[(q) (z)]]".to_vec(),
+                array("9 0 R ", 20_000),
+                string(4_000, b'a'),
+            ),
+            Some("steps"),
+        ),
+        (
+            "long values of a list",
+            choice(
+                b"[[(q) (z)]]".to_vec(),
+                array("9 0 R ", 3_000),
+                string(MB, 0xFF),
+            ),
+            Some("steps"),
+        ),
+        ("the property list of 300 marks", marks, Some("memory")),
+        ("the resources of 4,000 templates", templates, Some("steps")),
+        (
+            "the contents of 4,000 signatures",
+            signed("/ByteRange [0 1 2 3] /Contents 8 0 R", string(MB, 0)),
+            Some("steps"),
+        ),
+    ];
+    for (what, original, expected) in cases {
+        let (error, most) = refusal(original, limits);
+        assert_eq!(error.as_ref().map(limit_of), expected, "{what}: {error:?}");
+        assert!(most < 130 * MB, "{what}: held {} MB", most / MB);
+    }
+    // These are read once, or only as far as anybody needs them.
+    for (what, value, shared) in [
+        (
+            "a format",
+            "/SubFilter 8 0 R",
+            format!("/{}", "a".repeat(60_000)).into_bytes(),
+        ),
+        ("references", "/Reference 8 0 R", array("0 ", 1_000_000)),
+        ("a range", "/ByteRange 8 0 R", array("0 ", 4_000)),
+    ] {
+        let document = PdfDocument::open_with_limits(
+            &signed(&format!("{value} /Contents (x)"), shared),
+            PdfCredential::Password(b""),
+            defaults,
+        )
+        .expect("opens");
+        let (signatures, most) = held::during(|| document.signatures());
+        let signatures = signatures.unwrap_or_else(|error| panic!("{what}: {error}"));
+        assert_eq!(signatures.fields.len(), 4_000, "{what}");
+        assert!(most < 60 * MB, "{what}: held {} MB", most / MB);
+    }
+}
+
+/// Pages with resources of their own that all lead to one large object: what
+/// leads to something is worked out once for the document.
+#[test]
+fn what_all_pages_lead_to_is_not_gone_through_for_each() {
+    let build = |count: usize| {
+        let kids = references(7, count);
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                    /Resources << /Font << /F1 5 0 R >> /X [6 0 R] >> >>";
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Count {count} /Kids [{kids}] >>").into_bytes(),
+            b"null".to_vec(),
+            packed("", LINE.as_bytes()),
+            HELVETICA.as_bytes().to_vec(),
+            format!("[{}]", "[0] ".repeat(300_000)).into_bytes(),
+        ];
+        objects.resize(6 + count, page.as_bytes().to_vec());
+        assemble(&objects)
+    };
+    let steps = |count: usize| steps_of(&build(count), secret());
+    let (few, many) = (steps(100), steps(400));
+    assert!(many < 2 * few, "{few} and {many} steps");
+}
+
+/// Annotations that a plan keeps are looked at for text, each appearance once.
+#[test]
+fn shared_appearances_are_read_once() {
+    let states = |next: usize| {
+        let states = (0..1_000).map(|state| format!("/s{state} {next} 0 R "));
+        format!("<< {} >>", states.collect::<String>()).into_bytes()
+    };
+    let stamp = "<< /Type /Annot /Subtype /Stamp /Rect [72 600 200 620] /AP 6 0 R >> ";
+    let more = vec![states(7), states(8), states(9), b"<< >>".to_vec()];
+    let original = document_with("", &stamp.repeat(20), more);
+    let plan = RedactionPlan {
+        remove_intersecting_annotations: Some(false),
+        ..secret()
+    };
+    let steps = steps_of(&original, plan);
+    assert!(steps < 1_000_000, "{steps} steps");
+}
+
+/// What an apply returns can be opened with the same limits. A byte of a
+/// string can take four in the file, and a signature is not compressed.
+#[test]
+fn what_an_apply_returns_can_be_opened() {
+    let limits = ResourceLimits {
+        decoded_bytes: 6 << 20,
+        file_bytes: 6 << 20,
+        ..ResourceLimits::default()
+    };
+    let object = |entries: &str, length: usize| {
+        let mut object = format!("6 0 << {entries} /Old (").into_bytes();
+        object.resize(object.len() + length, 0xFF);
+        object.extend_from_slice(b") >>");
+        object
+    };
+    for (entries, length, expected) in [
+        ("", MB, None),
+        ("", 2 * MB, Some("decodedBytes")),
+        ("/ByteRange [0 0]", MB, None),
+        ("/ByteRange [0 0]", 2 * MB, Some("fileBytes")),
+    ] {
+        let more = vec![
+            b"null".to_vec(),
+            packed("/Type /ObjStm /N 1 /First 4", &object(entries, length)),
+        ];
+        let original = page_with(HELVETICA, "/Other << /P 6 0 R >>", LINE.as_bytes(), more);
+        let original = with_xref_stream(&original, 6, 7);
+        let open = |bytes: &[u8]| {
+            PdfDocument::open_with_limits(bytes, PdfCredential::Password(b""), limits)
+        };
+        let mut document = open(&original).expect("opens");
+        let applied = document.apply_redactions(secret());
+        let error = applied.as_ref().err().map(limit_of);
+        assert_eq!(error, expected, "{entries} {length}: {applied:?}");
+        if applied.is_ok() {
+            open(&document.save().expect("saves")).expect("opens again");
+        }
+    }
+}
+
+/// A name in the file can have 65,536 bytes, and messages go to logs.
+#[test]
+fn a_message_shows_the_beginning_of_a_name() {
+    let name = "Zz".repeat(30_000);
+    let font = format!("<< /Type /Font /Subtype /{name} /BaseFont /{name} >>");
+    let original = page_with(&font, "", LINE.as_bytes(), vec![]);
+    let (error, _) = refusal(original, ResourceLimits::default());
+    let error = error.expect("an unknown kind of font");
+    let details = open_redact_pdf::PdfErrorDetails::from(&error);
+    let open_redact_pdf::PdfErrorDetails::Unsupported {
+        message, feature, ..
+    } = details
+    else {
+        panic!("{details:?}");
+    };
+    assert!(message.contains("Zz") && message.chars().count() < 1_300);
+    assert!(feature.chars().count() < 1_300);
 }

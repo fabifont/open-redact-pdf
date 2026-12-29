@@ -35,6 +35,21 @@ describe("with the module loaded", () => {
   const leftOf = (handle, letter) =>
     sdk.getPageGlyphs(handle, 0).find((glyph) => glyph.text === letter).bbox.x;
 
+  test("a choice of a form that says the name is warned of behind a reference", () => {
+    const field =
+      "<< /Type /Annot /Subtype /Widget /FT /Ch /T (a) /Rect [9 9 29 29] /Opt 11 0 R >>";
+    const bytes = sheet({
+      page: "/Annots [10 0 R]",
+      objects: [
+        [10, field],
+        [11, "[(Otto Vale) (Nora Quill)]"],
+      ],
+    });
+    const { report } = redact(bytes, { targets: [overNora] });
+    assert.match(report.warnings.join(), /choices of form fields/);
+    assert.doesNotMatch(report.warnings.join(), /Quill/);
+  });
+
   describe("reading", () => {
     test("page size, text, glyphs and search share one space", () => {
       const handle = sdk.openPdf(sheet());
@@ -417,6 +432,67 @@ describe("with the module loaded", () => {
           assert.equal(report.imageDrawsRemovedUnsupported, 1);
         }
       }
+    });
+
+    test("a picture behind a soft mask is refused, and the option lets it go", () => {
+      // In a pattern of the mask, in a mask of its own, in a line of the mask.
+      for (const x of [45, 145, 245]) {
+        const targets = [{ kind: "rect", pageIndex: 0, x, y: 145, width: 30, height: 20 }];
+        const handle = sdk.openPdf(fixture("pictures-behind-masks.pdf"));
+        const error = refusal(
+          () => sdk.applyRedactions(handle, { targets }),
+          sdk.PdfUnsupportedError,
+          "unsupported"
+        );
+        assert.match(error.feature, /a picture in the soft mask/);
+        assert.equal(error.remedy, "unsupportedImageFallback");
+        const report = sdk.applyRedactions(handle, { targets, [error.remedy]: "remove" });
+        assert.match(report.warnings.join(), /soft mask .* is not shown any more/);
+      }
+    });
+
+    test("a tree that leads to itself ends, and a name shared too often is refused", () => {
+      const names = (objects) => {
+        const catalog = "<< /Type /Catalog /Pages 2 0 R /Names << /Dests 11 0 R >> >>";
+        const page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R";
+        return pdf([
+          [1, catalog],
+          [2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"],
+          [3, `${page} /Resources << /Font << /F1 5 0 R >> >> >>`],
+          [4, stream("", "BT /F1 10 Tf 20 260 Td (Nora Quill) Tj ET")],
+          [5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"],
+          ...objects,
+        ]);
+      };
+      const loop = names([
+        [11, "<< /Kids 12 0 R >>"],
+        [12, "[<< /Kids 12 0 R >>]"],
+      ]);
+      const { report } = redact(loop, { targets: [overNora] });
+      assert.deepEqual(report.warnings, []);
+      const shared = names([
+        [11, `<< /Names [${"12 0 R null ".repeat(20_000)}] >>`],
+        [12, `(${"\xff".repeat(65_536)})`],
+      ]);
+      const limited = sdk.openPdfWithLimits(shared, { memory: 64 << 20 });
+      const error = refusal(
+        () => sdk.applyRedactions(limited, { targets: [overNora] }),
+        sdk.PdfLimitError,
+        "limitExceeded"
+      );
+      assert.equal(error.limit, "memory");
+    });
+
+    test("a message shows only the beginning of a long name", () => {
+      const page = sheet({ image: `/${"Zz".repeat(30_000)}` });
+      const targets = [{ kind: "rect", pageIndex: 0, x: 210, y: 210, width: 20, height: 20 }];
+      const error = refusal(
+        () => sdk.applyRedactions(sdk.openPdf(page), { targets }),
+        sdk.PdfUnsupportedError,
+        "unsupported"
+      );
+      assert.match(error.message, /ZzZz/);
+      assert.ok(error.message.length < 1500 && error.feature.length < 1500);
     });
 
     test("unsupported without a remedy names none", () => {

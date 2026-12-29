@@ -37,6 +37,19 @@
 // - pictures-in-paint.pdf: 60 x 40 areas. At y = 240 a photo (x = 40) and a
 //   signature (x = 140) in the only tile of a pattern, and at (240, 200) two by
 //   two tiles of a photo. At y = 140 a photo and a signature in a soft mask.
+// - pictures-behind-masks.pdf: 60 x 40 areas at y = 140, painted through a soft
+//   mask that has its picture one step further away: as the only tile of a
+//   pattern (x = 40), in a mask of its own (x = 140), and in a pattern that a
+//   line of the mask is drawn with (x = 240).
+// - inherited-resources.pdf: names that content without resources of its own
+//   finds in those of the page. The page draws none of them. At y = 60 the
+//   appearance of a stamp draws a photo, that of a second one is painted with
+//   a pattern, and a soft mask draws a photo; on the second page a glyph of a
+//   Type3 font does.
+// - undrawn-in-forms.pdf: "Pay Nora", and a Form beside it that is drawn. Its
+//   resources have a copy of the name in a Form nobody draws. Those of the page
+//   have two more, as the pattern /P0 and the graphics state /G0. The Form
+//   uses a /P0 and a /G0 of its own.
 
 // Helvetica AFM advances of codes 32 to 126.
 const HELVETICA = [
@@ -506,6 +519,132 @@ export default function ({ writeFixture }) {
           Group: { S: "/Transparency", CS: "/DeviceGray" },
         }),
         photo,
+      ],
+    },
+  );
+
+  const through = (id) => ({ SMask: { Type: "/Mask", S: "/Luminosity", G: ref(id) } });
+  const group = (id, data, resources) =>
+    form(id, data, {
+      Group: { S: "/Transparency", CS: "/DeviceGray" },
+      Resources: resources,
+    });
+
+  write(
+    "pictures-behind-masks.pdf",
+    [
+      {
+        content: [
+          "q /G1 gs 0 g 40 140 60 40 re f Q\n",
+          "q /G2 gs 0 g 140 140 60 40 re f Q\n",
+          "q /G3 gs 0 g 240 140 60 40 re f Q\n",
+          pay(40),
+        ].join(""),
+        resources: { ExtGState: { G1: through(10), G2: through(11), G3: through(12) } },
+      },
+    ],
+    {
+      objects: [
+        group(10, "/Pattern cs /P1 scn 40 140 60 40 re f\n", { Pattern: { P1: ref(16) } }),
+        group(11, "/G4 gs 1 g 140 140 60 40 re f\n", { ExtGState: { G4: through(13) } }),
+        group(12, "/Pattern CS /P1 SCN 40 w 240 160 m 300 160 l S\n", {
+          Pattern: { P1: ref(17) },
+        }),
+        group(13, "q 60 0 0 40 140 140 cm /Im1 Do Q\n", { XObject: { Im1: ref(15) } }),
+        photo,
+        tile(16, [1, 0, 0, 1, 40, 140], drawnPhoto),
+        tile(17, [1, 0, 0, 1, 240, 140], drawnPhoto),
+      ],
+    },
+  );
+
+  // Without /Resources.
+  const bare = (id, data, dict = {}) => {
+    const object = form(id, data, dict);
+    delete object.stream.dict.Resources;
+    return object;
+  };
+  const inherited = {
+    Font: { ...FONTS, T3: ref(18) },
+    XObject: { Im1: ref(15) },
+    Pattern: { P1: ref(16) },
+    ExtGState: { G1: through(12) },
+  };
+  const drawnAt = (x) => `q 60 0 0 40 ${x} 60 cm /Im1 Do Q\n`;
+  write(
+    "inherited-resources.pdf",
+    [
+      {
+        content: `${pay(240)}${name(240, "Nora")}q /G1 gs 0 g 240 60 60 40 re f Q\n`,
+        page: { Resources: ref(20), Annots: [ref(13), ref(14)] },
+      },
+      {
+        content: "BT /T3 40 Tf 40 60 Td (a) Tj ET\n",
+        page: { Resources: ref(20) },
+      },
+    ],
+    {
+      objects: [
+        bare(10, "q 60 0 0 40 0 0 cm /Im1 Do Q\n", { BBox: [0, 0, 60, 40] }),
+        bare(11, "/Pattern cs /P1 scn 0 0 60 40 re f\n", { BBox: [0, 0, 60, 40] }),
+        bare(12, drawnAt(240), { Group: { S: "/Transparency", CS: "/DeviceGray" } }),
+        ...[13, 14].map((id, index) => ({
+          id,
+          value: {
+            Type: "/Annot",
+            Subtype: "/Stamp",
+            Rect: [40 + 100 * index, 60, 100 + 100 * index, 100],
+            F: 4,
+            AP: { N: ref(10 + index) },
+          },
+        })),
+        photo,
+        tile(16, [1, 0, 0, 1, 0, 0], "0.5 g 0 0 30 40 re f\n"),
+        { id: 17, stream: { dict: {}, data: "1000 0 d0 q 900 0 0 900 0 0 cm /Im1 Do Q\n" } },
+        {
+          id: 18,
+          value: {
+            Type: "/Font",
+            Subtype: "/Type3",
+            FontBBox: [0, 0, 1000, 1000],
+            FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
+            CharProcs: { a: ref(17) },
+            Encoding: { Type: "/Encoding", Differences: [97, "/a"] },
+            FirstChar: 97,
+            LastChar: 97,
+            Widths: [1000],
+          },
+        },
+        { id: 20, value: inherited },
+      ],
+    },
+  );
+
+  write(
+    "undrawn-in-forms.pdf",
+    [
+      {
+        content: `${pay(240)}${name(240, "Nora")}/X1 Do\n`,
+        resources: {
+          XObject: { X1: ref(10) },
+          Pattern: { P0: ref(12) },
+          ExtGState: { G0: through(13) },
+        },
+      },
+    ],
+    {
+      objects: [
+        form(10, "/G0 gs /Pattern cs /P0 scn 40 60 120 40 re f\n", {
+          Resources: {
+            XObject: { Old: ref(11) },
+            Pattern: { P0: ref(14) },
+            ExtGState: { G0: { CA: 1 } },
+          },
+        }),
+        form(11, `${pay(240)}${name(240, "Nora")}`),
+        cell(12, "BT /F1 12 Tf 5 5 Td (Nora) Tj ET\n", { Font: FONTS }),
+        form(13, name(240, "Nora"), { Group: { S: "/Transparency", CS: "/DeviceGray" } }),
+        cell(14, "0.8 g 0 0 30 10 re f\n", {}),
       ],
     },
   );

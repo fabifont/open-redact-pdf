@@ -1542,3 +1542,47 @@ fn an_image_drawn_many_times_is_looked_at_once() {
         assert!(taken.as_secs() < 20, "{taken:?}");
     }
 }
+
+/// A file can name the fonts or the resources of one page as something that
+/// belongs to another.
+#[test]
+fn references_a_page_without_a_target_lost_its_resources() {
+    let page = ObjectRef::new(4, 0);
+    let run = |fault: &dyn Fn(&mut PdfFile, &mut [PageInfo])| {
+        let mut document = parse_pdf(&two_pages("")).expect("opens");
+        let sizes: Vec<_> = document.pages.iter().map(|p| p.page_box.size()).collect();
+        let targets = vec![common::rect(0, 21.0, 100.0, 50.0, 8.0)];
+        let plan = RedactionPlan {
+            targets,
+            ..RedactionPlan::default()
+        };
+        let plan = normalize_plan(plan, &sizes).expect("a plan");
+        assert_eq!(document.pages[1].page_ref, page);
+        apply_with_fault(
+            &mut document.file,
+            &mut document.pages,
+            &plan,
+            &plan,
+            |file, pages| fault(file, pages),
+        )
+    };
+    run(&|_, _| {}).expect("applies without a fault");
+    let refused = |fault: &dyn Fn(&mut PdfFile, &mut [PageInfo])| match run(fault) {
+        Err(PdfError::VerificationFailed { check, .. }) => assert_eq!(check, "references"),
+        other => panic!("{other:?}"),
+    };
+    // Out of the file alone, out of both, and only one font of them.
+    refused(&|file, _| _ = dictionary(file, page).remove("Resources"));
+    refused(&|file, pages| {
+        dictionary(file, page).insert(
+            "Resources".to_string(),
+            PdfValue::Dictionary(Default::default()),
+        );
+        pages[1].resources = Default::default();
+    });
+    refused(&|file, _| {
+        let fonts = PdfValue::Dictionary(Default::default());
+        let resources = [("Font".to_string(), fonts)].into();
+        dictionary(file, page).insert("Resources".to_string(), PdfValue::Dictionary(resources));
+    });
+}

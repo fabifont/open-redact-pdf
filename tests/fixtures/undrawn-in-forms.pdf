@@ -1,0 +1,75 @@
+%PDF-1.4
+%ÿÿÿÿ
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /X1 10 0 R >> /Pattern << /P0 12 0 R >> /ExtGState << /G0 << /SMask << /Type /Mask /S /Luminosity /G 13 0 R >> >> >> >> >>
+endobj
+4 0 obj
+<< /Length 81 >>
+stream
+BT /F1 20 Tf 40 240 Td (Pay) Tj ET
+BT /F1 20 Tf 80.02 240 Td (Nora) Tj ET
+/X1 Do
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 611 278 278 278 469 556 333 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 278 556 500 722 500 500 500 334 260 334 584] >>
+endobj
+10 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 400 300] /Resources << /XObject << /Old 11 0 R >> /Pattern << /P0 14 0 R >> /ExtGState << /G0 << /CA 1 >> >> >> /Length 45 >>
+stream
+/G0 gs /Pattern cs /P0 scn 40 60 120 40 re f
+endstream
+endobj
+11 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 400 300] /Resources << /Font << /F1 5 0 R >> >> /Length 74 >>
+stream
+BT /F1 20 Tf 40 240 Td (Pay) Tj ET
+BT /F1 20 Tf 80.02 240 Td (Nora) Tj ET
+endstream
+endobj
+12 0 obj
+<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 60 20] /XStep 60 /YStep 20 /Resources << /Font << /F1 5 0 R >> >> /Length 33 >>
+stream
+BT /F1 12 Tf 5 5 Td (Nora) Tj ET
+endstream
+endobj
+13 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 400 300] /Resources << /Font << /F1 5 0 R >> >> /Group << /S /Transparency /CS /DeviceGray >> /Length 39 >>
+stream
+BT /F1 20 Tf 80.02 240 Td (Nora) Tj ET
+endstream
+endobj
+14 0 obj
+<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 60 20] /XStep 60 /YStep 20 /Resources <<  >> /Length 21 >>
+stream
+0.8 g 0 0 30 10 re f
+endstream
+endobj
+xref
+0 15
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000376 00000 n 
+0000000506 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000001022 00000 n 
+0000001270 00000 n 
+0000001483 00000 n 
+0000001700 00000 n 
+0000001924 00000 n 
+trailer
+<< /Size 15 /Root 1 0 R >>
+startxref
+2108
+%%EOF

@@ -1580,3 +1580,304 @@ fn a_picture_in_a_soft_mask_goes_with_what_is_painted_through_it() {
     let (_, saved) = apply(&original, plan);
     assert!(!has_object(&parse_pdf(&saved).unwrap(), PHOTO));
 }
+
+/// The picture can be a step further away: in a pattern or a mask that the
+/// mask is painted with.
+#[test]
+fn a_picture_behind_a_soft_mask_goes_like_one_in_it() {
+    // The objects that have to go with it.
+    for (x, numbers) in [(40.0, [10, 16]), (140.0, [11, 13]), (240.0, [12, 17])] {
+        let run = |target, removes| {
+            let (_, plan) = pictures(target, removes);
+            (fixture("pictures-behind-masks.pdf"), plan)
+        };
+        let is_gone = |saved: &[u8]| {
+            let parsed = parse_pdf(saved).unwrap();
+            !numbers.iter().any(|number| has_object(&parsed, *number))
+        };
+        let (original, plan) = run(rect(0, x - 1.0, 139.0, 62.0, 42.0), false);
+        let (report, saved) = apply(&original, plan);
+        assert_eq!(report.warnings, Vec::<String>::new(), "{x}");
+        assert!(is_gone(&saved), "{x}");
+        let part = rect(0, x + 5.0, 145.0, 30.0, 20.0);
+        let (original, plan) = run(part.clone(), false);
+        let error = refusal(&original, plan);
+        assert!(error.contains("a picture in the soft mask"), "{error}");
+        let (original, plan) = run(part, true);
+        let (report, saved) = apply(&original, plan);
+        assert!(warns(&report, "is not shown any more"));
+        assert!(is_gone(&saved), "{x}");
+        // Beside it nothing happens to it.
+        let (original, plan) = run(rect(0, 40.0, 40.0, 35.0, 14.0), false);
+        let (_, saved) = apply(&original, plan);
+        let parsed = parse_pdf(&saved).unwrap();
+        assert!(numbers.iter().all(|number| has_object(&parsed, *number)));
+    }
+}
+
+/// Appearances, soft masks and glyph procedures without resources of their own
+/// use those of the page, and then the page does not draw what they name.
+#[test]
+fn what_only_inheriting_content_names_is_in_use() {
+    let original = fixture("inherited-resources.pdf");
+    let (report, saved) = apply(&original, plan(vec![over_name(0, 240.0)]));
+    assert_eq!(report.warnings, Vec::<String>::new());
+    let parsed = parse_pdf(&saved).unwrap();
+    for page in &parsed.pages {
+        let named = |category: &str| {
+            let entries = page.resources.get(category);
+            let entries = entries.and_then(|entries| parsed.file.resolve_dict(entries).ok());
+            entries.map_or(0, PdfDictionary::len)
+        };
+        let counts = ["XObject", "Pattern", "ExtGState"].map(named);
+        assert_eq!(counts, [1, 1, 1]);
+    }
+    for number in [12, 15, 16, 17] {
+        assert!(has_object(&parsed, number), "{number}");
+    }
+}
+
+/// What a Form that is drawn lists and does not draw, and what the page lists
+/// under a name that only the Form uses, for something else.
+#[test]
+fn a_copy_goes_wherever_it_is_listed() {
+    let original = fixture("undrawn-in-forms.pdf");
+    let (report, saved) = apply(&original, plan(vec![over_name(0, 240.0)]));
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert_absent_from_bytes(&saved, "Nora");
+    let parsed = parse_pdf(&saved).unwrap();
+    let left: Vec<bool> = (10..15).map(|number| has_object(&parsed, number)).collect();
+    assert_eq!(left, [true, false, false, false, true]);
+}
+
+/// A layer that no content of the page uses is still one a reader can switch,
+/// here a comment.
+#[test]
+fn a_layer_stays_in_the_list_of_layers() {
+    let layers = "/OCProperties << /OCGs [10 0 R 11 0 R] /D << /Order [10 0 R 11 0 R] >> >>";
+    let sheet = Sheet {
+        catalog: layers,
+        page: "/Annots [12 0 R]",
+        resources: "/Properties << /L0 10 0 R /L1 11 0 R >>",
+        content: &nora(240),
+        objects: vec![
+            (10, "<< /Type /OCG /Name (Notes) >>".to_string()),
+            (11, "<< /Type /OCG /Name (Grid) >>".to_string()),
+            (
+                12,
+                "<< /Type /Annot /Subtype /Square /Rect [9 9 29 29] /OC 10 0 R >>".to_string(),
+            ),
+        ],
+        ..Sheet::default()
+    };
+    let (report, parsed) = without_nora(&sheet, plan(vec![over_name(0, 240.0)]));
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert!(has_object(&parsed, 10) && has_object(&parsed, 11));
+    assert!(dictionary(&parsed, 12).contains_key("OC"));
+}
+
+/// Any array can be an object of its own, and so can each one in it.
+#[test]
+fn a_string_is_found_behind_references_to_arrays() {
+    let widget = "/Type /Annot /Rect [9 9 29 29] /Subtype /Widget /FT /Ch /T (a) /V (Otto)";
+    let form = "/AcroForm << /Fields [10 0 R] >>";
+    let direct = "[(Otto) [(b) (Nora Quill)]]";
+    for (catalog, first, second, kind) in [
+        (
+            form,
+            format!("<< {widget} /Opt 11 0 R >>"),
+            direct.to_string(),
+            "choices of form fields",
+        ),
+        (
+            form,
+            format!("<< {widget} /Opt {direct} >>"),
+            "null".to_string(),
+            "choices of form fields",
+        ),
+        (
+            "/Names << /JavaScript 10 0 R >>",
+            "<< /Names 11 0 R >>".to_string(),
+            "[(Nora Quill) << /S /JavaScript /JS () >>]".to_string(),
+            "scripts and files",
+        ),
+        (
+            "/Private [10 0 R]",
+            "[11 0 R]".to_string(),
+            "[1 (Nora Quill)]".to_string(),
+            "other entries",
+        ),
+    ] {
+        let annotations = if catalog == form {
+            "/Annots [10 0 R]"
+        } else {
+            ""
+        };
+        let content = "BT /F1 20 Tf 80.02 240 Td (Nora Quill) Tj ET";
+        let build = |first: &str, second: &str| {
+            Sheet {
+                catalog,
+                page: annotations,
+                content,
+                objects: vec![(10, first.to_string()), (11, second.to_string())],
+                ..Sheet::default()
+            }
+            .build()
+        };
+        let (report, _) = apply(&build(&first, &second), over_both());
+        let [warning] = &report.warnings[..] else {
+            panic!("{kind}: {:?}", report.warnings);
+        };
+        assert!(warning.contains(kind), "{warning}");
+        let other = [&first, &second].map(|text| text.replace("Nora Quill", "Otto Vale"));
+        let (report, _) = apply(&build(&other[0], &other[1]), over_both());
+        assert_eq!(report.warnings, Vec::<String>::new(), "{kind}");
+    }
+}
+
+/// The document information should be an object of its own and need not be.
+#[test]
+fn a_direct_document_information_is_searched() {
+    let sheet = said_again("", "", "null");
+    let built = String::from_utf8(sheet).unwrap();
+    let info = "/Root 1 0 R /Info << /Title (Letter to Nora Quill) >>";
+    let changed = built.replacen("/Root 1 0 R", info, 1);
+    let (report, _) = apply(changed.as_bytes(), over_both());
+    assert!(
+        warns(&report, "document information"),
+        "{:?}",
+        report.warnings
+    );
+}
+
+/// A script can have the name of a destination.
+#[test]
+fn a_destination_does_not_hide_a_script_of_the_same_name() {
+    let names = "/Names << /Dests << /Names [(Nora Quill) [3 0 R /Fit]] >> \
+                 /JavaScript << /Names [(Nora Quill) << /S /JavaScript /JS () >>] >> >>";
+    let (report, _) = apply(&said_again("", names, "null"), over_both());
+    assert!(warns(&report, "destination names"), "{:?}", report.warnings);
+    assert!(warns(&report, "scripts and files"), "{:?}", report.warnings);
+}
+
+/// A mark beside the target can say the name under any key.
+#[test]
+fn every_string_of_a_mark_is_cleaned() {
+    let content = format!(
+        "{}/Artifact << /Type /Pagination /Contents (To Nora) >> BDC 40 40 20 20 re f EMC",
+        nora(240)
+    );
+    let sheet = Sheet {
+        content: &content,
+        ..Sheet::default()
+    };
+    let (report, parsed) = without_nora(&sheet, plan(vec![over_name(0, 240.0)]));
+    assert_eq!(report.warnings, Vec::<String>::new());
+    let marks = page_operations(&parsed);
+    assert!(marks.iter().any(|mark| mark.operator == "BDC"));
+}
+
+/// What a file calls an annotation can be the resources of another page, and
+/// the parent of a widget can be its page.
+#[test]
+fn what_is_no_annotation_and_no_field_stays() {
+    let font = "<< /Font << /F1 5 0 R >> >>";
+    let widget = |parent: u32| {
+        format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [80 240 100 250] \
+             /Parent {parent} 0 R >>"
+        )
+    };
+    let form = "/AcroForm 12 0 R";
+    for (listed, field) in [
+        ("[11 0 R]", widget(10)),
+        ("[12 0 R 5 0 R 10 0 R]", widget(10)),
+        ("[13 0 R]", widget(3)),
+        ("[13 0 R]", widget(11)),
+        ("[13 0 R]", widget(1)),
+    ] {
+        let page = format!("/Annots {listed}");
+        let sheet = Sheet {
+            catalog: form,
+            page: &page,
+            content: &nora(240),
+            objects: vec![
+                (
+                    10,
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+                     /Resources 11 0 R >>"
+                        .to_string(),
+                ),
+                (11, font.to_string()),
+                (12, "<< /Fields [13 0 R] /DA (/F1 9 Tf) >>".to_string()),
+                (13, field.clone()),
+            ],
+            ..Sheet::default()
+        };
+        let built = String::from_utf8(sheet.build()).unwrap();
+        let built = built.replacen("/Count 1 /Kids [3 0 R]", "/Count 2 /Kids [3 0 R 10 0 R]", 1);
+        let (_, saved) = apply(&with_new_offsets(&built), plan(vec![over_name(0, 240.0)]));
+        let parsed = parse_pdf(&saved).unwrap_or_else(|error| panic!("{listed} {field}: {error}"));
+        let resources = &parsed.pages[1].resources;
+        let fonts = parsed.file.resolve_dict(&resources["Font"]).unwrap();
+        assert!(fonts.contains_key("F1"), "{listed} {field}");
+        assert!(dictionary(&parsed, 12).contains_key("DA"));
+        let is_listed = listed.contains("13 0 R");
+        assert_eq!(has_object(&parsed, 13), !is_listed, "{listed} {field}");
+    }
+}
+
+/// Chromium puts whatever has an `opacity` into a Form, with the repeating
+/// background behind its text. What clips the Form decides whether a whole tile
+/// is seen.
+#[test]
+fn a_texture_in_a_form_stays_where_a_whole_tile_of_it_is_seen() {
+    let photo = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 \
+         /ColorSpace /DeviceGray",
+        "@Pp@",
+    );
+    let cell = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 40 40] /XStep 40 \
+         /YStep 40 /Resources << /XObject << /Im1 12 0 R >> >>",
+        "q 40 0 0 40 0 0 cm /Im1 Do Q",
+    );
+    let run = |entries: &str, before: &str| {
+        let drawn = format!("/Pattern cs /P1 scn 0 200 400 100 re f 0 g {}", nora(240));
+        let resources = "/Resources << /Font << /F1 5 0 R >> /Pattern << /P1 11 0 R >> >>";
+        let form = format!("/Type /XObject /Subtype /Form {entries} {resources}");
+        Sheet {
+            resources: "/XObject << /X1 10 0 R >>",
+            content: &format!("q {before} /X1 Do Q"),
+            objects: vec![
+                (10, stream(&form, &drawn)),
+                (11, cell.clone()),
+                (12, photo.clone()),
+            ],
+            ..Sheet::default()
+        }
+        .build()
+    };
+    let whole = "/BBox [0 0 400 300]";
+    let over = || plan(vec![over_name(0, 240.0)]);
+    for (entries, before) in [
+        (whole, ""),
+        (whole, "0 200 200 100 re W n"),
+        ("/BBox [0 200 200 300]", ""),
+    ] {
+        let (report, saved) = apply(&run(entries, before), over());
+        assert_eq!(report.warnings, Vec::<String>::new(), "{entries} {before}");
+        assert_absent_from_bytes(&saved, "Nora");
+        assert!(has_object(&parse_pdf(&saved).unwrap(), 11));
+    }
+    // Only the tiles under the name are seen, or nothing says which are.
+    for (entries, before) in [
+        (whole, "82 236 38 24 re W n"),
+        ("/BBox [82 236 120 260]", ""),
+        (whole, "0 200 m 400 200 l 200 300 l h W n"),
+        (whole, "BT 7 Tr /F1 20 Tf 40 40 Td (Otto) Tj ET"),
+    ] {
+        let error = refusal(&run(entries, before), over());
+        assert!(error.contains("such as a whole background"), "{error}");
+    }
+}

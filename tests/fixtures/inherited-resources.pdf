@@ -1,0 +1,107 @@
+%PDF-1.4
+%ÿÿÿÿ
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 2 /Kids [3 0 R 6 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources 20 0 R /Annots [13 0 R 14 0 R] >>
+endobj
+4 0 obj
+<< /Length 107 >>
+stream
+BT /F1 20 Tf 40 240 Td (Pay) Tj ET
+BT /F1 20 Tf 80.02 240 Td (Nora) Tj ET
+q /G1 gs 0 g 240 60 60 40 re f Q
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 611 278 278 278 469 556 333 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 278 556 500 722 500 500 500 334 260 334 584] >>
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 7 0 R /Resources 20 0 R >>
+endobj
+7 0 obj
+<< /Length 32 >>
+stream
+BT /T3 40 Tf 40 60 Td (a) Tj ET
+endstream
+endobj
+10 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 60 40] /Length 29 >>
+stream
+q 60 0 0 40 0 0 cm /Im1 Do Q
+endstream
+endobj
+11 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 60 40] /Length 35 >>
+stream
+/Pattern cs /P1 scn 0 0 60 40 re f
+endstream
+endobj
+12 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 400 300] /Group << /S /Transparency /CS /DeviceGray >> /Length 32 >>
+stream
+q 60 0 0 40 240 60 cm /Im1 Do Q
+endstream
+endobj
+13 0 obj
+<< /Type /Annot /Subtype /Stamp /Rect [40 60 100 100] /F 4 /AP << /N 10 0 R >> >>
+endobj
+14 0 obj
+<< /Type /Annot /Subtype /Stamp /Rect [140 60 200 100] /F 4 /AP << /N 11 0 R >> >>
+endobj
+15 0 obj
+<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 16 >>
+stream
+@Pp@pP@@@@Pppp@P
+endstream
+endobj
+16 0 obj
+<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 60 40] /XStep 60 /YStep 40 /Matrix [1 0 0 1 0 0] /Resources << /XObject << /Im1 15 0 R >> >> /Length 21 >>
+stream
+0.5 g 0 0 30 40 re f
+endstream
+endobj
+17 0 obj
+<< /Length 41 >>
+stream
+1000 0 d0 q 900 0 0 900 0 0 cm /Im1 Do Q
+endstream
+endobj
+18 0 obj
+<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 17 0 R >> /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>
+endobj
+20 0 obj
+<< /Font << /F1 5 0 R /T3 18 0 R >> /XObject << /Im1 15 0 R >> /Pattern << /P1 16 0 R >> /ExtGState << /G1 << /SMask << /Type /Mask /S /Luminosity /G 12 0 R >> >> >> >>
+endobj
+xref
+0 21
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000127 00000 n 
+0000000256 00000 n 
+0000000413 00000 n 
+0000000929 00000 n 
+0000001034 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000001115 00000 n 
+0000001242 00000 n 
+0000001375 00000 n 
+0000001553 00000 n 
+0000001651 00000 n 
+0000001750 00000 n 
+0000001911 00000 n 
+0000002143 00000 n 
+0000002234 00000 n 
+0000000000 00000 f 
+0000002466 00000 n 
+trailer
+<< /Size 21 /Root 1 0 R >>
+startxref
+2651
+%%EOF
