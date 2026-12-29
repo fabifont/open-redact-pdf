@@ -13,7 +13,7 @@ use crate::content::serialize_operations;
 use crate::needles::{Needles, REPLACEMENT_TEXT};
 use crate::objects::{
     DictLocation, catalog_ref, dict_at, dict_at_mut, prune_unreachable_objects, push_direct_refs,
-    remove_ref_from_array, write_page_resources_inline,
+    reach, remove_ref_from_array, write_page_resources_inline,
 };
 use crate::removed::{PageRemovals, RemovedContent};
 use marks::{ChangedStream, clean_stream, is_same_draw};
@@ -362,7 +362,7 @@ fn clean_forms(
 
 fn clean_page_content(
     file: &mut PdfFile,
-    page: &PageInfo,
+    page: &mut PageInfo,
     before: &[Operation],
     removals: &PageRemovals,
     forms: &[ChangedForm],
@@ -390,6 +390,7 @@ fn clean_page_content(
         detached,
     );
     if edited {
+        page.resources = resources.clone().into();
         write_page_resources_inline(file, page.page_ref, resources)?;
         // The page's step wrote one stream; see `write_page_contents_without_removal`.
         if let [content_ref] = page.content_refs[..] {
@@ -631,7 +632,9 @@ pub(crate) fn dropped_lists(removed: &RemovedContent) -> Vec<ObjectRef> {
     let streams = changes.flat_map(PageChanges::streams);
     let lists = streams.flat_map(|stream| stream.dropped_lists.values());
     let mut found = Vec::new();
-    lists.for_each(|list| push_direct_refs(list, &mut found));
+    for list in lists {
+        push_direct_refs(list, &mut found);
+    }
     found
 }
 
@@ -750,26 +753,10 @@ pub(crate) fn each_dictionary(file: &mut PdfFile, visit: &mut dyn FnMut(&mut Pdf
 /// Deletes what only the `detached` values led to. An object the document
 /// still reaches some other way is shared, and stays.
 fn drop_detached<'a>(file: &mut PdfFile, detached: impl IntoIterator<Item = &'a PdfValue>) {
-    let mut queue = Vec::new();
-    for value in detached {
-        push_direct_refs(value, &mut queue);
-    }
-    if queue.is_empty() {
-        return;
-    }
     let mut candidates = BTreeSet::new();
-    while let Some(object_ref) = queue.pop() {
-        if !candidates.insert(object_ref) {
-            continue;
-        }
-        match file.objects.get(&object_ref) {
-            Some(PdfObject::Value(value)) => push_direct_refs(value, &mut queue),
-            Some(PdfObject::Stream(stream)) => stream
-                .dict
-                .values()
-                .for_each(|value| push_direct_refs(value, &mut queue)),
-            None => {}
-        }
+    reach(file, detached.into_iter(), &mut candidates);
+    if candidates.is_empty() {
+        return;
     }
     prune_unreachable_objects(file, Some(&candidates));
 }

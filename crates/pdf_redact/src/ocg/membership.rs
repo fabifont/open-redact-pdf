@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::{optional_content, resolved};
-use crate::objects::reach;
+use crate::objects::LeadingTo;
 use pdf_objects::limits::spend;
 use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfValue};
 
@@ -29,6 +29,8 @@ pub(crate) struct Layers {
     off_on_screen: BTreeSet<ObjectRef>,
     /// Some membership dictionary hides content though no group is off.
     has_hiding_membership: bool,
+    /// What leads to one of `off_on_screen`, in the file they are from.
+    leading: LeadingTo,
 }
 
 impl Layers {
@@ -70,8 +72,11 @@ impl Layers {
         // Without a group, viewers do not look at marks at all.
         layers.has_hiding_membership = has_groups
             && each_membership(file, &mut |dict| {
-                layers.hide(file, &PdfValue::Dictionary(dict.clone()))
+                hides(file, dict, &layers.off) || hides(file, dict, &layers.off_on_screen)
             });
+        if !layers.has_hiding_membership {
+            layers.leading = LeadingTo::new(file, layers.off_on_screen.iter().copied());
+        }
         layers
     }
 
@@ -80,18 +85,10 @@ impl Layers {
         !self.off_on_screen.is_empty() || self.has_hiding_membership
     }
 
-    /// Whether `values` lead to a layer that hides something.
-    pub(crate) fn are_reached_from<'v>(
-        &self,
-        file: &PdfFile,
-        values: impl Iterator<Item = &'v PdfValue>,
-    ) -> bool {
-        if !self.hide_something() {
-            return false;
-        }
-        let mut reached = BTreeSet::new();
-        reach(file, values, &mut reached);
-        self.has_hiding_membership || !self.off_on_screen.is_disjoint(&reached)
+    /// Whether `values`, from the file the layers are from, lead to a layer
+    /// that hides something.
+    pub(crate) fn are_reached_from<'v>(&self, values: impl Iterator<Item = &'v PdfValue>) -> bool {
+        self.has_hiding_membership || self.leading.is_reached_from(values)
     }
 
     pub(super) fn groups(&self) -> &BTreeSet<ObjectRef> {
@@ -119,6 +116,10 @@ fn is_off(file: &PdfFile, value: &PdfValue, off: &BTreeSet<ObjectRef>) -> bool {
     let Ok(Some(dict)) = file.resolve(value).map(PdfValue::as_dictionary) else {
         return false;
     };
+    hides(file, dict, off)
+}
+
+fn hides(file: &PdfFile, dict: &PdfDictionary, off: &BTreeSet<ObjectRef>) -> bool {
     is_membership(file, dict) && !shows(file, dict, off)
 }
 

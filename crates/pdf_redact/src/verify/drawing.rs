@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Document, LAYERS, failure};
-use crate::objects::reach;
+use crate::objects::{LeadingTo, reach};
 use crate::ocg::{Layers, Reader, Step, Steps, Visit, address, image_parts, number_of, visit_of};
 use pdf_content::parse_page_contents;
 use pdf_graphics::set_of;
@@ -41,7 +41,7 @@ pub(super) fn is_left(before: Document<'_>, after: Document<'_>, layers: &Layers
         hidden_xobjects(before.file, layers),
     );
     for page in before.pages {
-        if layers.are_reached_from(before.file, page.resources.values()) {
+        if layers.are_reached_from(page.resources.values()) {
             old.page(page)?;
         }
         for annotation in &page.annotation_refs {
@@ -159,10 +159,9 @@ impl<'a> Drawing<'a> {
         if wanted.is_empty() {
             return Ok(());
         }
+        let near = LeadingTo::new(self.file, wanted.iter().copied());
         for page in pages {
-            let mut near = BTreeSet::new();
-            reach(self.file, page.resources.values(), &mut near);
-            if !near.is_disjoint(wanted) {
+            if near.is_reached_from(page.resources.values()) {
                 self.page(page)?;
             }
             for annotation in &page.annotation_refs {

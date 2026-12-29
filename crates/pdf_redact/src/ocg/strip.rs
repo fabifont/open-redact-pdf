@@ -385,7 +385,7 @@ fn look_at_other_pages(
             continue;
         }
         survey.other_page(page);
-        if layers.are_reached_from(file, page.get("Resources").into_iter()) {
+        if layers.are_reached_from(page.get("Resources").into_iter()) {
             return Err(PdfError::Unsupported(
                 "a page outside the page tree, such as a template, has a hidden layer".to_string(),
             ));
