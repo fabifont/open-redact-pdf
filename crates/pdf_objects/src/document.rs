@@ -107,7 +107,11 @@ fn build_within(mut file: PdfFile) -> PdfResult<ParsedDocument> {
             parts.insert(*part);
         }
     };
-    file.get_dictionary(root_ref)?.values().for_each(&mut add);
+    let catalog_entries = file.get_dictionary(root_ref)?;
+    let named = CATALOG_PARTS.iter();
+    named
+        .filter_map(|key| catalog_entries.get(*key))
+        .for_each(&mut add);
     for node in &tree {
         let entries = file.get_dictionary(*node)?;
         let keys = ["Resources", "Contents"].iter();
@@ -124,6 +128,37 @@ fn build_within(mut file: PdfFile) -> PdfResult<ParsedDocument> {
         pages,
     })
 }
+
+/// What the catalog is made of (ISO 32000-2 table 29). A program can name a
+/// widget under a key of its own there, and that one is still an annotation.
+const CATALOG_PARTS: &[&str] = &[
+    "Pages",
+    "PageLabels",
+    "Names",
+    "Dests",
+    "ViewerPreferences",
+    "Outlines",
+    "Threads",
+    "OpenAction",
+    "AA",
+    "URI",
+    "AcroForm",
+    "Metadata",
+    "StructTreeRoot",
+    "MarkInfo",
+    "SpiderInfo",
+    "OutputIntents",
+    "PieceInfo",
+    "OCProperties",
+    "Perms",
+    "Legal",
+    "Requirements",
+    "Collection",
+    "DSS",
+    "AF",
+    "DPartRoot",
+    "Extensions",
+];
 
 /// The pages below a node of the page tree, without their annotations, and all
 /// nodes of the tree. This is how a document is opened, so whatever fails here
