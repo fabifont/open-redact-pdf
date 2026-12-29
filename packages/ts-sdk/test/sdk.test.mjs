@@ -260,6 +260,43 @@ describe("with the module loaded", () => {
     });
   });
 
+  describe("what no target touches", () => {
+    const targets = [{ kind: "rect", pageIndex: 0, x: 80.5, y: 240, width: 42, height: 14 }];
+
+    test("a layer keeps its name and its content", () => {
+      const { report, raw } = redact(fixture("layers-named-like-text.pdf"), { targets });
+      assert.match(report.warnings.join(), /in the names of layers/);
+      assert.equal(report.warnings.length, 1);
+      assert.match(raw, /\/OC \/L0 BDC/);
+    });
+
+    test("a mark in a Form beside the target is warned of", () => {
+      const { report, after } = redact(fixture("marks-in-forms.pdf"), { targets });
+      assert.match(report.warnings.join(), /in a Form XObject that no target touches/);
+      assert.doesNotMatch(report.warnings.join(), /Nora/);
+      assert.doesNotMatch(text(after), /Nora/);
+    });
+
+    test("a copy that the page lists and does not show is warned of", () => {
+      const { report } = redact(fixture("undrawn-resources.pdf"), { targets });
+      assert.match(report.warnings.join(), /list and the page does not show/);
+      assert.doesNotMatch(report.warnings.join(), /Nora/);
+    });
+
+    test("a pattern that a stamp borrows stays, and the report says so", () => {
+      const over = [{ kind: "rect", pageIndex: 0, x: 59, y: 159, width: 62, height: 42 }];
+      const { report } = redact(fixture("borrowed-paint.pdf"), { targets: over });
+      assert.match(report.warnings.join(), /tiling pattern: a picture in it .* remains referenced/);
+    });
+
+    test("a page that names metadata, files and destinations can be stripped of them", () => {
+      for (const option of ["stripMetadata", "stripAttachments", "stripNavigation"]) {
+        const { after } = redact(fixture("strip-everything.pdf"), { targets, [option]: true });
+        assert.equal(sdk.getPageCount(after), 2, option);
+      }
+    });
+  });
+
   describe("errors", () => {
     /** Checks what holds for every refusal, and the class of this one. */
     function refusal(run, PdfErrorClass, kind) {
@@ -449,6 +486,18 @@ describe("with the module loaded", () => {
         const report = sdk.applyRedactions(handle, { targets, [error.remedy]: "remove" });
         assert.match(report.warnings.join(), /soft mask .* is not shown any more/);
       }
+    });
+
+    test("a mask that a stamp borrows is refused, whatever the option says", () => {
+      const targets = [{ kind: "rect", pageIndex: 0, x: 185, y: 165, width: 20, height: 20 }];
+      const handle = sdk.openPdf(fixture("borrowed-paint.pdf"));
+      const error = refusal(
+        () => sdk.applyRedactions(handle, { targets, unsupportedImageFallback: "remove" }),
+        sdk.PdfUnsupportedError,
+        "unsupported"
+      );
+      assert.match(error.feature, /other content is drawn with it as well/);
+      assert.equal(error.remedy, undefined);
     });
 
     test("a tree that leads to itself ends, and a name shared too often is refused", () => {
