@@ -312,8 +312,9 @@ impl<'a> Search<'a> {
 }
 
 /// Warns of removed text in a Form, a pattern or a soft mask that the resources
-/// of a changed page list and the page does not show. Another page may draw it,
-/// or nobody: it is not looked for who does, and nothing is taken out.
+/// of a changed page list and that the apply did not change. It can be seen
+/// beside the targets, on another page, or nowhere: that is not looked for, and
+/// nothing is taken out. A Form that the page draws has been checked with it.
 ///
 /// `originals` are the Forms the page drew before. The report has said so when
 /// one of them is still there.
@@ -326,7 +327,7 @@ pub(super) fn beside_the_pages(
 ) -> PdfResult<()> {
     /// The search ends after this many steps. The stream that takes it there
     /// can take as many as one page more.
-    const MOST_STEPS: u64 = 20_000_000;
+    const MOST_STEPS: u64 = 3_000_000;
     if needles.is_empty() {
         return Ok(());
     }
@@ -334,7 +335,6 @@ pub(super) fn beside_the_pages(
     allow_pages(1);
     let steps = left(Limit::Steps);
     let mut searched: BTreeSet<ObjectRef> = originals.clone();
-    let mut followed: BTreeSet<ObjectRef> = BTreeSet::new();
     // Copies of the resources to read text with, by the address of the original:
     // any number of streams can share one.
     let mut copies: BTreeMap<*const PdfDictionary, SharedDictionary> = BTreeMap::new();
@@ -343,21 +343,26 @@ pub(super) fn beside_the_pages(
         let mut queue: Vec<&PdfDictionary> = vec![&touched.page.resources];
         copies.insert(std::ptr::from_ref(queue[0]), touched.page.resources.clone());
         let mut says_it = false;
+        // Thousands of Forms can share one dictionary, which lists them all.
+        let mut gone_through: BTreeSet<*const PdfDictionary> = BTreeSet::new();
         while let Some(resources) = queue.pop() {
+            if says_it || is_cut_short {
+                break;
+            }
+            if !gone_through.insert(std::ptr::from_ref(resources)) {
+                continue;
+            }
             for stream_ref in listed_streams(file, resources)? {
                 let Some(PdfObject::Stream(stream)) = file.objects.get(&stream_ref) else {
                     continue;
                 };
+                is_cut_short |= steps - left(Limit::Steps) > MOST_STEPS;
+                if says_it || is_cut_short {
+                    break;
+                }
                 let own = form_resources(file, &stream.dict).ok().flatten();
-                if followed.insert(stream_ref) {
-                    queue.extend(own);
-                }
-                if says_it || touched.drawn.contains(&stream_ref) || searched.contains(&stream_ref)
-                {
-                    continue;
-                }
-                if steps - left(Limit::Steps) > MOST_STEPS {
-                    is_cut_short = true;
+                queue.extend(own);
+                if touched.drawn.contains(&stream_ref) || searched.contains(&stream_ref) {
                     continue;
                 }
                 searched.insert(stream_ref);
@@ -377,16 +382,16 @@ pub(super) fn beside_the_pages(
         if says_it {
             warnings.push(format!(
                 "page {}: removed text is still said by a Form XObject, a pattern or a soft mask \
-                 that the resources of the page list and the page does not show; it is not \
-                 removed from the file",
+                 that the resources of the page list; it is not removed from the file and may be \
+                 seen beside the targets",
                 touched.index
             ));
         }
     }
     if is_cut_short {
         warnings.push(
-            "the Forms, patterns and soft masks that changed pages list and do not show are too \
-             many to be searched for removed text"
+            "the Forms, patterns and soft masks that changed pages list are too many to be \
+             searched for removed text"
                 .to_string(),
         );
     }
@@ -402,7 +407,7 @@ fn listed_streams(file: &PdfFile, resources: &PdfDictionary) -> PdfResult<Vec<Ob
         let Some(entries) = entries.and_then(|entries| file.resolve_dict(entries).ok()) else {
             continue;
         };
-        charge(Limit::Steps, entries.len())?;
+        charge(Limit::Steps, 4 * entries.len())?;
         found.extend(entries.values().filter_map(|value| {
             let value = match category {
                 "ExtGState" => {

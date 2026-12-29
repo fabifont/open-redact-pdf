@@ -1216,7 +1216,8 @@ fn a_shared_description_of_removed_content_is_told_of() {
 }
 
 const LISTED: &str = "removed text is still said by a Form XObject, a pattern or a soft mask that \
-                      the resources of the page list and the page does not show";
+                      the resources of the page list; it is not removed from the file and may \
+                      be seen beside the targets";
 
 /// Who draws it cannot be said for sure, so it stays, with a warning. That is
 /// so for what a Form of the page lists as well.

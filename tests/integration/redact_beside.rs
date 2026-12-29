@@ -287,3 +287,150 @@ fn a_widget_that_the_catalog_names_is_an_annotation() {
         assert_eq!(report.annotations_removed, 1, "{entries}");
     }
 }
+
+const OVER: &str = "lies under a redaction target and is not removed from the file; nothing that a \
+                    target touches is painted through the mask";
+
+fn has_object(document: &ParsedDocument, number: u32) -> bool {
+    let objects = &document.file.objects;
+    objects.contains_key(&ObjectRef::new(number, 0))
+}
+
+/// The word lies over a part of a masked drawing where nothing is painted. The
+/// mask shows nothing there, so the Form keeps it, whatever the plan says of
+/// pictures.
+#[test]
+fn a_masked_drawing_with_nothing_under_the_target_stays() {
+    use UnsupportedImageFallback::{Error, Remove};
+    let original = parse_pdf(&fixture("masked-drawings.pdf")).unwrap();
+    for (page, fallback) in [(0, Error), (0, Remove), (1, Error), (1, Remove)] {
+        let plan = RedactionPlan {
+            unsupported_image_fallback: Some(fallback),
+            ..plan(vec![rect(page, 80.5, 240.0, 42.0, 14.0)])
+        };
+        let (report, document, _) = apply("masked-drawings.pdf", plan);
+        let [warning] = &report.warnings[..] else {
+            panic!("{page}: {:?}", report.warnings);
+        };
+        assert!(warning.contains(OVER), "{warning}");
+        assert_eq!(report.text_glyphs_removed, 4);
+        assert_eq!(
+            document.pages[page].resources["XObject"],
+            original.pages[page].resources["XObject"]
+        );
+        for number in 10..21 {
+            assert_eq!(
+                document.file.objects.get(&ObjectRef::new(number, 0)),
+                original.file.objects.get(&ObjectRef::new(number, 0)),
+                "{page}: {number}"
+            );
+        }
+    }
+}
+
+/// Where something is painted through the mask under the target, the picture
+/// was to be seen there: it is refused, or goes.
+#[test]
+fn a_mask_that_shows_a_picture_under_the_target_does_not_stay() {
+    let plan = |fallback| RedactionPlan {
+        unsupported_image_fallback: Some(fallback),
+        ..plan(vec![rect(2, 80.5, 240.0, 42.0, 14.0)])
+    };
+    let mut document = PdfDocument::open(&fixture("masked-drawings.pdf")).unwrap();
+    let error = document.apply_redactions(plan(UnsupportedImageFallback::Error));
+    let error = error.expect_err("a refusal").to_string();
+    assert!(error.contains("a picture in the soft mask"), "{error}");
+    let plan = plan(UnsupportedImageFallback::Remove);
+    let (report, document, _) = apply("masked-drawings.pdf", plan);
+    assert!(report.warnings.join(" ").contains("is not shown any more"));
+    assert!(!has_object(&document, 19) && !has_object(&document, 20));
+}
+
+/// One page with a font, a Form /X1 and what else is in `more`.
+fn page_with(entries: &str, content: &str, more: &[(u32, String)]) -> Vec<u8> {
+    let page = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R {entries} >>"
+    );
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let mut objects = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+        (2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_string()),
+        (3, page),
+        (4, common::stream_body("", content)),
+        (5, font.to_string()),
+    ];
+    objects.extend_from_slice(more);
+    common::numbered_pdf(&objects)
+}
+
+const NORA: &str = "BT /F1 20 Tf 80 240 Td (Nora) Tj ET\n";
+const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 400 300]";
+const PHOTO_ENTRIES: &str = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 \
+                             /ColorSpace /DeviceGray";
+
+/// A list written in the content is no layer, whatever it calls itself.
+#[test]
+fn a_mark_that_calls_itself_a_layer_loses_its_replacement_text() {
+    let plan = plan(vec![over_name()]);
+    let (report, document, saved) = apply("mark-like-a-layer.pdf", plan);
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert_absent_from_bytes(&saved, "Nora");
+    let page = page_content(&document, 0);
+    let [[_, PdfValue::Dictionary(list)]] = layer_marks(&page)[..] else {
+        panic!("the page has one mark with a list");
+    };
+    assert!(!list.contains_key("ActualText"));
+}
+
+/// The report does not say that a word cannot be seen which can.
+#[test]
+fn a_pattern_painted_beside_the_target_is_told_of_as_it_is() {
+    let cell = "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 200 100] /XStep 200 \
+                /YStep 100 /Resources << /Font << /F1 5 0 R >> >>";
+    let original = page_with(
+        "/Resources << /Font << /F1 5 0 R >> /Pattern << /P1 6 0 R >> >>",
+        &format!("{NORA}/Pattern cs /P1 scn 200 0 200 100 re f"),
+        &[(
+            6,
+            common::stream_body(cell, "BT /F1 9 Tf 9 9 Td (Nora) Tj ET"),
+        )],
+    );
+    let mut document = PdfDocument::open(&original).unwrap();
+    let report = document.apply_redactions(plan(vec![over_name()])).unwrap();
+    let [warning] = &report.warnings[..] else {
+        panic!("{:?}", report.warnings);
+    };
+    assert!(
+        warning.ends_with("may be seen beside the targets"),
+        "{warning}"
+    );
+}
+
+/// A stamp that cannot be read may draw anything by a name of the page.
+#[test]
+fn an_original_kept_for_a_stamp_that_cannot_be_read_is_explained() {
+    let stamp = "<< /Type /Annot /Subtype /Stamp /Rect [9 9 20 20] /AP << /N 8 0 R >> >>";
+    let entries = "/Annots [7 0 R] /Resources << /Font << /F1 5 0 R >> /XObject << /Im 6 0 R >> >>";
+    let explained = "could not be read, so an original that they may use by its name was kept";
+    for (filter, is_read) in [("", true), ("/Filter /NoSuchFilter", false)] {
+        let original = page_with(
+            entries,
+            "q 60 0 0 40 200 100 cm /Im Do Q",
+            &[
+                (6, common::stream_body(PHOTO_ENTRIES, "0")),
+                (7, stamp.to_string()),
+                (
+                    8,
+                    common::stream_body(&format!("{FORM} {filter}"), "0 0 9 9 re f"),
+                ),
+            ],
+        );
+        let mut document = PdfDocument::open(&original).unwrap();
+        let whole = rect(0, 199.0, 99.0, 62.0, 42.0);
+        let report = document.apply_redactions(plan(vec![whole])).unwrap();
+        let said = report.warnings.join(" ");
+        assert_eq!(said.contains(explained), !is_read, "{said}");
+        let saved = parse_pdf(&document.save().unwrap()).unwrap();
+        assert_eq!(has_object(&saved, 6), !is_read, "{filter}");
+    }
+}
