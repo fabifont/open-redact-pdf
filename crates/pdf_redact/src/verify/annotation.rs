@@ -3,12 +3,14 @@
 //! Where it is comes from the file and not from what the step that removes
 //! annotations found out.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::paint::smaller;
 use crate::needles::Needles;
 use crate::other_text::glyphs_of_stream;
 use pdf_graphics::{Point, Quad, Rect};
+use pdf_objects::document::is_annotation;
+use pdf_objects::limits::{dictionary_memory, spend};
 use pdf_objects::{ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfValue};
 use pdf_targets::NormalizedPageTarget;
 
@@ -25,13 +27,13 @@ pub(super) fn of_page<'a>(
     let listed = listed.and_then(PdfValue::as_array).unwrap_or(&[]);
     // A page can list anything. What the document is made of is no annotation,
     // and opening it does not count it as one either.
-    let is_annotation = |entries: &&PdfDictionary| {
+    let is_one = |entries: &&PdfDictionary| {
         let kind = entries.get("Type").and_then(PdfValue::as_name);
-        !matches!(kind, Some("Page" | "Pages" | "Catalog"))
+        is_annotation(entries) && !matches!(kind, Some("Page" | "Pages" | "Catalog"))
     };
     let listed = listed.iter();
     let listed = listed.filter_map(|item| file.resolve_dict(item).ok());
-    listed.filter(is_annotation)
+    listed.filter(is_one)
 }
 
 /// The first annotation the apply should have taken off the page, with where
@@ -82,6 +84,8 @@ pub(super) fn kept_under(
     needles: &Needles,
 ) -> Kept {
     let mut kept = Kept::default();
+    // Any number of annotations can share an appearance.
+    let mut known: BTreeMap<ObjectRef, bool> = BTreeMap::new();
     let quads = targets.iter().flat_map(|target| &target.quads);
     let targets: Vec<Quad> = quads.map(smaller).collect();
     for annotation in of_page(file, page) {
@@ -97,13 +101,20 @@ pub(super) fn kept_under(
             continue;
         };
         kept.count += 1;
-        let mut shown = BTreeSet::new();
+        let (mut shown, mut met) = (BTreeSet::new(), BTreeSet::new());
         // The states of a check box are a level further down.
         let mut queue = vec![(appearance, 0)];
         while let Some((value, depth)) = queue.pop() {
+            if !spend(1) {
+                return kept;
+            }
             if let PdfValue::Reference(object_ref) = value {
                 if let Some(PdfObject::Stream(_)) = file.objects.get(object_ref) {
                     shown.insert(*object_ref);
+                    continue;
+                }
+                // At another depth, more of it can be in reach.
+                if !met.insert((*object_ref, depth)) {
                     continue;
                 }
             }
@@ -116,21 +127,35 @@ pub(super) fn kept_under(
                 );
             }
         }
-        let says = |stream_ref: &ObjectRef| {
+        let mut says = |stream_ref: &ObjectRef| {
+            if let Some(answer) = known.get(stream_ref) {
+                return *answer;
+            }
             let Some(PdfObject::Stream(stream)) = file.objects.get(stream_ref) else {
                 return false;
             };
             let resources = stream.dict.get("Resources");
             let resources = resources.and_then(|value| file.resolve_dict(value).ok());
-            let resources = resources.cloned().unwrap_or_default();
+            let resources = resources.map(copied).unwrap_or_default();
             let glyphs = glyphs_of_stream(file, *stream_ref, resources);
-            glyphs.is_ok_and(|glyphs| needles.are_shown_by(&glyphs))
+            let answer = glyphs.is_ok_and(|glyphs| needles.are_shown_by(&glyphs));
+            known.insert(*stream_ref, answer);
+            answer
         };
-        if kept.says_removed_text.is_none() && shown.iter().any(says) {
+        if kept.says_removed_text.is_none() && shown.iter().any(&mut says) {
             kept.says_removed_text = Some(places.map(|places| places[1].bounding_rect()));
         }
     }
     kept
+}
+
+/// A copy of resources that the file may name any number of times.
+pub(super) fn copied(resources: &PdfDictionary) -> PdfDictionary {
+    if spend(dictionary_memory(resources) / 32) {
+        resources.clone()
+    } else {
+        PdfDictionary::new()
+    }
 }
 
 /// Where an annotation is on the page. One that stays upright is where the

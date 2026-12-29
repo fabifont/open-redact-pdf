@@ -92,8 +92,9 @@ pub(crate) fn remove_annotations(
             pairs.push((*popup, *annotation_ref));
         }
     }
+    let listed = set_of(page.annotation_refs.iter().copied());
     for (popup, note) in &pairs {
-        if open_under_target.contains(popup) && page.annotation_refs.contains(note) {
+        if open_under_target.contains(popup) && listed.contains(note) {
             removed.insert(*note);
             let by = touched.get(popup).cloned().unwrap_or_default();
             touched.entry(*note).or_default().extend(by);
@@ -197,9 +198,10 @@ pub(crate) fn fields_without_widgets(
             continue;
         };
         let is_field = dict.contains_key("T");
-        let mut parents: Vec<ObjectRef> = listed
+        let from = listed.partition_point(|(kid, _)| *kid < child);
+        let mut parents: Vec<ObjectRef> = listed[from..]
             .iter()
-            .filter(|(kid, _)| *kid == child)
+            .take_while(|(kid, _)| *kid == child)
             .map(|(_, field)| *field)
             .collect();
         if let Some(PdfValue::Reference(parent)) = dict.get("Parent") {
@@ -212,6 +214,9 @@ pub(crate) fn fields_without_widgets(
             let Ok(parent_dict) = file.get_dictionary(parent) else {
                 continue;
             };
+            if !is_field_of(file, parent_dict, child) {
+                continue;
+            }
             let has_other_kids = kids(file, parent_dict)
                 .any(|kid| !dead.contains(&kid) && file.objects.contains_key(&kid));
             if has_other_kids {
@@ -230,6 +235,15 @@ pub(crate) fn fields_without_widgets(
     }
 }
 
+/// Whether the object a widget names as its `/Parent` is a form field. It can
+/// be anything in a damaged file: some name the page.
+fn is_field_of(file: &PdfFile, parent: &PdfDictionary, child: ObjectRef) -> bool {
+    let kind = entry(file, parent, "Type").and_then(PdfValue::as_name);
+    let has = |key: &&str| parent.contains_key(*key);
+    !matches!(kind, Some("Page" | "Pages" | "Catalog"))
+        && (["T", "FT", "V"].iter().any(has) || kids(file, parent).any(|kid| kid == child))
+}
+
 fn kids<'a>(file: &'a PdfFile, field: &'a PdfDictionary) -> impl Iterator<Item = ObjectRef> + 'a {
     let kids = entry(file, field, "Kids").and_then(PdfValue::as_array);
     kids.into_iter().flatten().filter_map(|kid| match kid {
@@ -238,7 +252,7 @@ fn kids<'a>(file: &'a PdfFile, field: &'a PdfDictionary) -> impl Iterator<Item =
     })
 }
 
-/// Each kid of a field of the form, with that field. The way down is
+/// Each kid of a field of the form, with that field, sorted. The way down is
 /// the one a viewer starts from (ISO 32000-1 12.7.2); a widget whose
 /// `/Parent` is missing or wrong is found by it alone.
 fn fields_by_kid(file: &PdfFile) -> Vec<(ObjectRef, ObjectRef)> {
@@ -269,6 +283,7 @@ fn fields_by_kid(file: &PdfFile) -> Vec<(ObjectRef, ObjectRef)> {
             queue.push(kid);
         }
     }
+    fields.sort_unstable();
     fields
 }
 

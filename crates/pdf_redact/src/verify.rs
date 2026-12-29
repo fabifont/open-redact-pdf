@@ -10,7 +10,8 @@
 //! 3. *emptiness*: does a code, an edge of a path, an image or an annotation
 //!    that stays reach into a target?
 //! 4. *mark*: is the mark painted on every target, and last?
-//! 5. *references*: does a reference lead nowhere that led somewhere?
+//! 5. *references*: does a reference lead nowhere that led somewhere? Can the
+//!    pages be read again, with what they are drawn with?
 //! 6. *residue*: does the document say removed text in another place, or
 //!    does the file still hold what was replaced?
 //!
@@ -35,16 +36,19 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use crate::needles::{Needles, Prose};
+use crate::objects::{BY_NAME, catalog_ref};
 use crate::ocg::{Layers, Stripped};
 use crate::overlay_label::encode_overlay_label;
 use crate::redact::{ApplyReport, group_targets};
 use crate::removed::{PageRemovals, RemovedContent};
 use crate::text_ops::GlyphRemovalMap;
 use paint::{Drawn, Places, is_masked, is_reached, path_meets, smaller, targets_near};
-use pdf_graphics::{Matrix, Point, Quad, Rect};
-use pdf_objects::document::page_refs;
+use pdf_graphics::{Matrix, Point, Quad, Rect, set_of};
+use pdf_objects::document::{page_refs, pages_below};
 use pdf_objects::limits::{Limit, charge, for_step, page_scope};
-use pdf_objects::{ObjectRef, PageInfo, PdfError, PdfFile, PdfObject, PdfResult, PdfValue};
+use pdf_objects::{
+    ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
+};
 use pdf_targets::{
     NormalizedPageTarget, NormalizedRedactionPlan, RedactionMode, targets_select_glyph,
 };
@@ -89,6 +93,7 @@ pub(crate) fn verify_output(
     };
     // First, because whatever draws a lost object draws nothing.
     check_objects(before.file, after)?;
+    for_step(|| check_pages(before, after, plan))?;
     if layers.hide_something() {
         for_step(|| layers::are_forgotten(before, after, &layers))?;
     }
@@ -304,6 +309,67 @@ fn check_objects(before: &PdfFile, after: Document<'_>) -> PdfResult<()> {
         return Err(failure(None, RESIDUE, reason));
     }
     Ok(())
+}
+
+/// The pages have to be in the file as the apply left them, so that it opens
+/// again, and a page without a target still has what it is drawn with: a file
+/// can name the fonts of one page as the annotation of another.
+fn check_pages(
+    before: Document<'_>,
+    after: Document<'_>,
+    plan: &NormalizedRedactionPlan,
+) -> PdfResult<()> {
+    let unreadable = "the pages cannot be read again";
+    let catalog = catalog_ref(after.file).and_then(|catalog| after.file.get_dictionary(catalog));
+    let Ok(Some(PdfValue::Reference(root))) = catalog.map(|catalog| catalog.get("Pages")) else {
+        return Err(failure(None, REFERENCES, unreadable));
+    };
+    let Ok((written, _)) = pages_below(after.file, *root) else {
+        // Unless it is a limit that ended it.
+        charge(Limit::Steps, 0)?;
+        return Err(failure(None, REFERENCES, unreadable));
+    };
+    let targeted = set_of(plan.targets.iter().map(|target| target.page_index));
+    // Thousands of pages can share one dictionary.
+    let mut same: BTreeSet<[*const PdfDictionary; 2]> = BTreeSet::new();
+    for (index, ((old, new), written)) in before
+        .pages
+        .iter()
+        .zip(after.pages)
+        .zip(&written)
+        .enumerate()
+    {
+        let address = |page: &PageInfo| std::ptr::from_ref::<PdfDictionary>(&page.resources);
+        let is_kept = written.content_refs == new.content_refs
+            && (same.contains(&[address(written), address(new)])
+                || *written.resources == *new.resources);
+        same.insert([address(written), address(new)]);
+        let is_untouched = !targeted.contains(&index);
+        if !is_kept
+            || (is_untouched
+                && !same.contains(&[address(old), address(new)])
+                && lost_a_resource(before.file, old, after.file, new))
+        {
+            let reason = "the page lost what it is drawn with";
+            return Err(failure(Some(index), REFERENCES, reason));
+        }
+        same.insert([address(old), address(new)]);
+    }
+    Ok(())
+}
+
+/// Whether something of the resources that no step takes out, such as a font,
+/// is gone from a page.
+fn lost_a_resource(old_file: &PdfFile, old: &PageInfo, file: &PdfFile, new: &PageInfo) -> bool {
+    let count = |file: &PdfFile, value: Option<&PdfValue>| {
+        let entries = value.and_then(|value| file.resolve_dict(value).ok());
+        entries.map_or(0, PdfDictionary::len)
+    };
+    let mut categories = old.resources.iter();
+    categories.any(|(category, value)| {
+        !BY_NAME.contains(&category.as_str())
+            && count(old_file, Some(value)) > count(file, new.resources.get(category))
+    })
 }
 
 /// The page may not keep a picture or a private copy of how it was.
