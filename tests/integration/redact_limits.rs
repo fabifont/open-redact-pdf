@@ -1894,7 +1894,23 @@ fn what_leads_to_a_name_is_followed_once() {
         page_with(HELVETICA, &resources, partly.as_bytes(), more)
     };
     type Build<'a> = &'a dyn Fn(usize) -> Vec<u8>;
-    let shapes: [(&str, Build<'_>); 3] = [("masks", &masks), ("cells", &cells), ("fonts", &fonts)];
+    // Forms that share the dictionary which lists them all.
+    let listed = |count: usize| {
+        let form = format!("{MASK} /Resources 6 0 R");
+        let entries: String = (0..count)
+            .map(|name| format!("/n{name} {} 0 R ", name + 7))
+            .collect();
+        let mut more =
+            vec![format!("<< /Font << /F1 5 0 R >> /XObject << {entries} >> >>").into_bytes()];
+        more.resize(1 + count, packed(&form, b"BT /F1 9 Tf (Otto) Tj ET"));
+        page_with(HELVETICA, "/XObject << /n0 7 0 R >>", LINE.as_bytes(), more)
+    };
+    let shapes: [(&str, Build<'_>); 4] = [
+        ("masks", &masks),
+        ("cells", &cells),
+        ("fonts", &fonts),
+        ("listed", &listed),
+    ];
     for (what, build) in shapes {
         let (few, many) = (
             steps_of(&build(100), secret()),
@@ -1949,4 +1965,150 @@ fn a_shared_text_ends_the_call_at_the_limit() {
     );
     let (error, _) = refusal(original, limits);
     assert_eq!(error.as_ref().map(limit_of), Some("steps"));
+}
+
+/// Names of 60,000 bytes: `count` of them from the number `first` on.
+fn long_names(first: usize, count: usize, after: &str) -> String {
+    let names = (first..first + count).map(|name| format!("/{name:l>60000}{after}"));
+    names.collect()
+}
+
+/// A long name is held once, however many streams and Forms have it in reach.
+#[test]
+fn long_names_are_not_copied_for_each_that_can_use_them() {
+    // Glyph procedures that use the same names.
+    let font = |glyphs: usize, each: usize| {
+        let entries: String = (0..glyphs)
+            .map(|glyph| format!("/g{glyph} {} 0 R ", 7 + glyph))
+            .collect();
+        let mut more =
+            vec![format!("<< /CharProcs << {entries} >> /Resources << >> >>").into_bytes()];
+        for glyph in 0..glyphs {
+            let names = long_names(0, each, " Do ");
+            more.push(packed("", format!("9 0 d0 {names} {glyph} w").as_bytes()));
+        }
+        let resources = "/Keep 6 0 R /Properties << /P0 << /ActualText (x) >> >>";
+        page_with(HELVETICA, resources, LINE.as_bytes(), more)
+    };
+    let (error, most) = refusal(font(30, 100), ResourceLimits::default());
+    assert_eq!(error.map(|error| error.to_string()), None);
+    assert!(most < 80 * MB, "glyphs: held {} MB", most / MB);
+
+    // Forms with one name of their own, on a page with many.
+    let forms = 40;
+    let entries: String = (0..forms)
+        .map(|form| format!("/f{form} {} 0 R ", 8 + form))
+        .collect();
+    let mut more = vec![
+        packed(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 \
+             /ColorSpace /DeviceGray",
+            b"0",
+        ),
+        format!("<< /I 6 0 R {entries} {} >>", long_names(0, 200, " 6 0 R ")).into_bytes(),
+    ];
+    more.extend((0..forms).map(|form| {
+        let own = format!("{MASK} /Resources << /XObject << /q{form} 6 0 R >> >>");
+        packed(&own, b"q Q")
+    }));
+    let draws: String = (0..forms).map(|form| format!("/f{form} Do ")).collect();
+    let content = format!("{LINE}{draws} q 90 0 0 30 72 590 cm /I Do Q");
+    let original = page_with(HELVETICA, "/XObject 7 0 R", content.as_bytes(), more);
+    let limits = ResourceLimits {
+        memory: 200 * MB as u64,
+        ..ResourceLimits::default()
+    };
+    let (error, most) = refusal(original, limits);
+    assert_eq!(error.as_ref().map(limit_of), Some("memory"));
+    assert!(most < 300 * MB, "forms: held {} MB", most / MB);
+}
+
+/// Each Form in a Form holds a copy of its resources until it is written.
+#[test]
+fn the_resources_of_nested_forms_are_paid_for_while_they_are_held() {
+    let depth = 8;
+    let entries: String = (0..depth)
+        .map(|form| format!("/X{form} {} 0 R ", 7 + form))
+        .collect();
+    let long = "y".repeat(20 * MB);
+    let mut more = vec![
+        format!("<< /Font << /F1 5 0 R >> /Z ({long}) /XObject << {entries} >> >>").into_bytes(),
+    ];
+    for form in 1..=depth {
+        let content = match form {
+            8 => LINE.to_string(),
+            _ => format!("/X{form} Do"),
+        };
+        more.push(packed(
+            &format!("{MASK} /Resources 6 0 R"),
+            content.as_bytes(),
+        ));
+    }
+    let original = page_with(HELVETICA, "/XObject << /X0 7 0 R >>", b"/X0 Do", more);
+    let limits = ResourceLimits {
+        memory: 120 * MB as u64,
+        ..ResourceLimits::default()
+    };
+    let (error, most) = refusal(original, limits);
+    assert_eq!(error.as_ref().map(limit_of), Some("memory"));
+    assert!(most < 160 * MB, "held {} MB", most / MB);
+}
+
+/// 20,000 marks that name one property list with a million numbers. Reading it
+/// for each takes many minutes, and then the call does not end in time.
+#[test]
+fn a_property_list_is_read_once_for_all_its_marks() {
+    let content = format!("{LINE}{}", "/Span /P0 BDC EMC ".repeat(20_000));
+    for key in ["A", "Alt"] {
+        let list = format!("<< /{key} [{}] >>", "0 ".repeat(1_000_000)).into_bytes();
+        let resources = "/Properties << /P0 6 0 R >>";
+        let original = page_with(HELVETICA, resources, content.as_bytes(), vec![list]);
+        let (error, _) = refusal(original, ResourceLimits::default());
+        assert_eq!(error.map(|error| error.to_string()), None, "{key}");
+    }
+}
+
+/// Who else uses a name of the page is asked of the Forms that the page leads
+/// to, and not of those of a whole atlas.
+#[test]
+fn the_forms_of_other_pages_are_not_read() {
+    let atlas = |pages: usize| {
+        let kids: String = (0..pages)
+            .map(|page| format!("{} 0 R ", 4 + 3 * page))
+            .collect();
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Count {pages} /Kids [{kids}] >>").into_bytes(),
+            HELVETICA.as_bytes().to_vec(),
+        ];
+        let drawing = "0 0 m 9 9 l S ".repeat(2_000);
+        for page in 0..pages {
+            let at = 4 + 3 * page;
+            let resources = format!(
+                "/Font << /F1 3 0 R >> /XObject << /X1 {} 0 R >> \
+                 /Properties << /MC0 << /ActualText (Secret Alpha) >> >>",
+                at + 2
+            );
+            objects.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R \
+                     /Resources << {resources} >> >>",
+                    at + 1
+                )
+                .into_bytes(),
+            );
+            let content = format!("/Span /MC0 BDC {LINE} EMC /X1 Do");
+            objects.push(packed("", content.as_bytes()));
+            objects.push(packed(
+                &format!("{MASK} /Resources << >>"),
+                drawing.as_bytes(),
+            ));
+        }
+        assemble(&objects)
+    };
+    let (few, many) = (
+        steps_of(&atlas(2), secret()),
+        steps_of(&atlas(20), secret()),
+    );
+    assert!(many < 2 * few, "{few} and {many} steps");
 }

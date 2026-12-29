@@ -286,8 +286,14 @@ impl StrippedLayers {
         let left = parse_page_contents(file, page)?.operations;
         let detached = &mut self.detached;
         let mut resources = PdfDictionary::clone(&page.resources);
-        let (_, is_dropped) =
-            marks::drop_unused_lists(file, &left, &mut resources, borrowed, detached);
+        let (_, is_dropped) = marks::drop_unused_lists(
+            file,
+            &left,
+            &mut resources,
+            borrowed,
+            &[&page.resources],
+            detached,
+        );
         if is_dropped {
             page.resources = resources.clone().into();
             write_page_resources_inline(file, page.page_ref, resources)?;
@@ -349,6 +355,7 @@ fn clean_forms(
             removed_text,
             &removals.needles,
             borrowed,
+            &[draws, &page.resources],
             detached,
         );
         let edited_resources = own.filter(|_| edited).map(|own| {
@@ -417,6 +424,7 @@ fn clean_page_content(
         removed_text,
         &removals.needles,
         borrowed,
+        &[&page.resources],
         detached,
     );
     if edited {

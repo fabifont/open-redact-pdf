@@ -208,10 +208,13 @@ impl Needles {
         }
         match value.map(|value| file.resolve(value)) {
             Some(Ok(PdfValue::String(string))) => self.are_in_string(string),
-            Some(Ok(PdfValue::Array(items))) => items.iter().any(|item| {
-                matches!(file.resolve(item), Ok(PdfValue::String(string))
-                    if self.are_in_string(string))
-            }),
+            Some(Ok(PdfValue::Array(items))) => {
+                spend(items.len() / 16)
+                    && items.iter().any(|item| {
+                        matches!(file.resolve(item), Ok(PdfValue::String(string))
+                            if self.are_in_string(string))
+                    })
+            }
             _ => false,
         }
     }
@@ -226,6 +229,14 @@ impl Needles {
     /// it the replacement text or what a program wrote there under a key of its
     /// own, however deep in arrays and dictionaries.
     pub(crate) fn are_in_entry(&self, file: &PdfFile, value: &PdfValue) -> bool {
+        let items = match value {
+            PdfValue::Array(items) => items.len(),
+            PdfValue::Dictionary(list) => 16 + list.len(),
+            _ => 0,
+        };
+        if !spend(items / 16) {
+            return false;
+        }
         match value {
             PdfValue::Array(items) => items.iter().any(|item| self.are_in_entry(file, item)),
             PdfValue::Dictionary(list) => self.are_in_mark(file, list),
@@ -233,12 +244,13 @@ impl Needles {
         }
     }
 
-    /// The same for a whole property list. A layer is none: its name is what
-    /// the reader switches it by (ISO 32000-1 8.11.2).
+    /// The same for a whole property list. Of a layer only the replacement text
+    /// counts: its name is what the reader switches it by (ISO 32000-1 8.11.2).
     pub(crate) fn are_in_mark(&self, file: &PdfFile, list: &PdfDictionary) -> bool {
-        !self.is_empty()
-            && !is_layer(file, list)
-            && list.values().any(|value| self.are_in_entry(file, value))
+        if self.is_empty() || is_layer(file, list) {
+            return self.are_in_list(file, list);
+        }
+        list.values().any(|value| self.are_in_entry(file, value))
     }
 
     /// The comment of an annotation, plain and as rich text.

@@ -12,7 +12,7 @@ use crate::content::{
 use crate::images::neutralize_image_operations;
 use crate::objects::{
     Displaced, DisplacedKind, DisplacedOriginal, XObjectNames, drawn_objects, drawn_with,
-    names_as_text, write_page_resources_inline,
+    hold_names, names_as_text, write_page_resources_inline,
 };
 use crate::other_text::refuse_text_behind_paint;
 use crate::redact::ApplyReport;
@@ -21,7 +21,7 @@ use crate::text_ops::{collect_glyph_removals, count_removed_glyphs, rewrite_text
 use crate::vector::{PaintState, PaintWalk, neutralize_vector_operations, upright_area};
 use pdf_content::Operation;
 use pdf_graphics::{Matrix, Rect};
-use pdf_objects::limits::{Limit, charge, dictionary_cost, spend};
+use pdf_objects::limits::{Limit, charge, charge_values, dictionary_cost, for_step, keep, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue,
@@ -251,7 +251,8 @@ impl FormPass<'_> {
                 let mut state = walk.state.clone();
                 let to_page = form_ctm.multiply(self.page_transform);
                 state.enter_form(form_ctm, bbox.and_then(|area| upright_area(area, to_page)));
-                self.redact_form(*object_ref, state, scopes, xobjects)?
+                // What it copies is held while the Forms inside it are read.
+                for_step(|| self.redact_form(*object_ref, state, scopes, xobjects))?
             } else {
                 None
             };
@@ -305,7 +306,9 @@ impl FormPass<'_> {
         xobjects: &BTreeMap<String, XObjectKind>,
     ) -> bool {
         // The call fails when they are used up, whatever this answers.
-        let _ = spend(NAME_STEPS * xobjects.len());
+        if !hold_names(xobjects.keys(), NAME_STEPS) {
+            return true;
+        }
         let mut names = XObjectNames::new();
         for (name, kind) in xobjects {
             if let Some(object_ref) = kind.object_ref() {
@@ -313,6 +316,7 @@ impl FormPass<'_> {
             }
         }
         let text = names_as_text(&names);
+        let _ = spend(self.draws_itself.len() * (1 + text.len() / 1024));
         let known = self
             .draws_itself
             .iter()
@@ -322,6 +326,7 @@ impl FormPass<'_> {
         }
         let answer = drawn_objects(self.file, operations, names)
             .is_none_or(|drawn| drawn.contains(&form_ref));
+        let _ = keep(text.len());
         self.draws_itself.push((form_ref, text, answer));
         answer
     }
@@ -365,17 +370,17 @@ impl FormPass<'_> {
             }
         };
         let own_resources = form_resources(self.file, &original.dict)?;
-        charge(
-            Limit::Steps,
-            own_resources.map_or(0, dictionary_cost) + FORM_COPY_STEPS,
-        )?;
+        let cost = own_resources.map_or(0, dictionary_cost);
+        charge(Limit::Steps, cost + FORM_COPY_STEPS)?;
+        charge_values(cost)?;
         let own_resources = own_resources.cloned();
         // Most Forms name none of their own. The page can name ten thousand.
         let mut xobjects = Cow::Borrowed(caller_xobjects);
         if let Some(own) = &own_resources {
-            let entries = xobject_entries(self.file, own)?.map_or(0, PdfDictionary::len);
-            if entries > 0 {
-                charge(Limit::Steps, NAME_STEPS * (entries + caller_xobjects.len()))?;
+            let entries = xobject_entries(self.file, own)?;
+            if let Some(entries) = entries.filter(|entries| !entries.is_empty()) {
+                hold_names(entries.keys().chain(caller_xobjects.keys()), NAME_STEPS);
+                charge(Limit::Steps, 0)?;
                 add_xobjects(self.file, own, xobjects.to_mut())?;
             }
         }

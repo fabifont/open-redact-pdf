@@ -10,7 +10,7 @@ use crate::borrowed_names::{BorrowedNames, Named, is_form};
 use crate::ocg::allow_all_pages;
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::set_of;
-use pdf_objects::limits::{Limit, charge, for_step, memory_of, spend};
+use pdf_objects::limits::{Limit, charge, for_step, keep, memory_of, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue, SharedDictionary, decode_stream,
@@ -107,19 +107,24 @@ impl Displaced {
                 // Whether another page draws them is a question to all pages.
                 allow_all_pages(file);
             }
-            let used = DrawnObjects::of(file, pages, &candidates, borrowed);
-            let mut dead = BTreeSet::new();
-            for candidate in candidates {
-                if !used.contains(candidate) {
-                    dead.insert(candidate);
-                }
-            }
+            let mut dead = for_step(|| {
+                let used = DrawnObjects::of(file, pages, &candidates, borrowed);
+                candidates.retain(|candidate| !used.contains(*candidate));
+                set_of(candidates)
+            });
             fields_without_widgets(file, &mut dead, warnings);
             unlink_objects(file, pages, dead, &self.originals);
             prune_unreachable_objects(file, None);
         }
 
-        report_surviving_originals(file, &self.originals, warnings);
+        if report_surviving_originals(file, &self.originals, warnings) && borrowed.are_incomplete()
+        {
+            warnings.push(
+                "what some stamps, patterns, soft masks or glyphs are drawn with could not be \
+                 read, so an original that they may use by its name was kept"
+                    .to_string(),
+            );
+        }
         let stays = |content: &ObjectRef| file.objects.contains_key(content);
         if self.content_removals.iter().any(stays) {
             warnings.push(
@@ -144,12 +149,12 @@ impl Displaced {
 }
 
 /// Reports every displaced image and Form that is still in the file, because
-/// a page draws it at a place that was not redacted.
+/// a page draws it at a place that was not redacted. Says whether there is one.
 fn report_surviving_originals(
     file: &PdfFile,
     displaced: &[DisplacedOriginal],
     warnings: &mut Vec<String>,
-) {
+) -> bool {
     let mut reported: BTreeSet<ObjectRef> = BTreeSet::new();
     for entry in displaced {
         let original_ref = entry.original_ref;
@@ -178,6 +183,7 @@ fn report_surviving_originals(
             entry.page_index
         ));
     }
+    !reported.is_empty()
 }
 
 /// The objects the pages of a document use to draw themselves.
@@ -331,12 +337,15 @@ impl<'a> DrawnObjects<'a> {
     }
 
     fn scope(&mut self, names: XObjectNames) -> Scope {
-        // The call fails when they are used up, whatever this answers.
+        // The call fails when they are used up, whatever this answers. The
+        // text of new ones stays.
         let _ = spend(16 * names.len());
         let text = names_as_text(&names);
+        let length = text.len();
         let next = self.scopes.len();
         let number = *self.scopes.entry(text).or_insert(next);
         if number == next {
+            let _ = keep(length);
             self.names_held += names.len() + 1;
         }
         Scope {
@@ -393,23 +402,27 @@ impl<'a> DrawnObjects<'a> {
         let content = decode_stream(stream).and_then(|data| parse_content_stream(&data));
         match (content, form_resources(self.file, dict)) {
             (Ok(content), Ok(own)) if depth < MAX_DEPTH && self.names_held < MAX_NAMES => {
-                let scope = match own {
-                    Some(own) => {
-                        self.use_resources(own);
-                        let entries = own.get("XObject");
-                        let entries = entries.and_then(|value| self.file.resolve_dict(value).ok());
-                        if entries.is_none_or(PdfDictionary::is_empty) {
-                            // The names of the caller, which can be as many
-                            // as the page draws Forms.
-                            caller.clone()
-                        } else {
-                            self.scope(names_with(self.file, own, &caller.names))
+                // The names in force there are held until it is walked.
+                for_step(|| {
+                    let scope = match own {
+                        Some(own) => {
+                            self.use_resources(own);
+                            let entries = own.get("XObject");
+                            let entries =
+                                entries.and_then(|value| self.file.resolve_dict(value).ok());
+                            if entries.is_none_or(PdfDictionary::is_empty) {
+                                // The names of the caller, which can be as many
+                                // as the page draws Forms.
+                                caller.clone()
+                            } else {
+                                self.scope(names_with(self.file, own, &caller.names))
+                            }
                         }
-                    }
-                    // The caller's, which count already.
-                    None => caller.clone(),
-                };
-                self.walk(&content.operations, &scope, depth + 1);
+                        // The caller's, which count already.
+                        None => caller.clone(),
+                    };
+                    self.walk(&content.operations, &scope, depth + 1);
+                });
             }
             _ => {
                 self.is_incomplete = true;
@@ -425,7 +438,8 @@ impl<'a> DrawnObjects<'a> {
     }
 }
 
-/// A text that only equal sets of names have in common.
+/// A text that only equal sets of names have in common. It has been paid for
+/// with the names, see [`names_with`].
 pub(crate) fn names_as_text(names: &XObjectNames) -> String {
     let mut text = String::new();
     for (name, object) in names {
@@ -439,6 +453,17 @@ pub(crate) fn names_as_text(names: &XObjectNames) -> String {
     text
 }
 
+/// Pays for a map of `names` and for [`names_as_text`] of it, with `steps` for
+/// each name. Says whether there is as much.
+pub(crate) fn hold_names<'n>(names: impl Iterator<Item = &'n String>, steps: usize) -> bool {
+    /// An entry of the map, and the numbers in the text.
+    const ENTRY: usize = 128;
+    let (count, bytes) = names.fold((0, 0), |(count, bytes), name| {
+        (count + 1, bytes + name.len())
+    });
+    spend(steps * count + bytes / 32) && charge(Limit::Memory, 2 * bytes + ENTRY * count).is_ok()
+}
+
 /// The names in force in a stream that has `resources` and is drawn where
 /// `callers` are. An entry with nothing behind it hides none of them.
 pub(crate) fn names_with(
@@ -449,7 +474,10 @@ pub(crate) fn names_with(
     let entries = resources
         .get("XObject")
         .and_then(|value| file.resolve_dict(value).ok());
-    if !spend(4 * (callers.len() + entries.map_or(0, PdfDictionary::len))) {
+    let all = callers
+        .keys()
+        .chain(entries.into_iter().flat_map(|own| own.keys()));
+    if !hold_names(all, 4) {
         return XObjectNames::new();
     }
     let mut names = callers.clone();
@@ -945,8 +973,9 @@ pub(crate) fn drop_retellings(dict: &mut PdfDictionary) {
 pub(crate) fn drawn_with(dict: &PdfDictionary) -> PdfResult<PdfDictionary> {
     let entries = DRAWN_WITH.iter();
     let entries = entries.filter_map(|key| Some((*key, dict.get(*key)?)));
-    let cost = entries.clone().map(|(_, value)| memory_of(value) / 32);
-    charge(Limit::Steps, cost.sum())?;
+    let memory = entries.clone().map(|(_, value)| memory_of(value)).sum();
+    charge(Limit::Steps, memory / 32)?;
+    charge(Limit::Memory, memory)?;
     Ok(entries
         .map(|(key, value)| (key.to_string(), value.clone()))
         .collect())

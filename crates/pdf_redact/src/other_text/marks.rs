@@ -4,7 +4,7 @@
 //! not matter which step took something out: a glyph, a path, an image, or
 //! anything inside a Form that is drawn there.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::removed_text::RemovedText;
 use super::{REPLACEMENT_TEXT, detach};
@@ -34,7 +34,8 @@ pub(crate) struct ChangedStream {
 /// `resources`. Says whether it edited `after` or `resources`.
 ///
 /// `draws_the_same` answers for a `Do` whether what it draws now, by its new
-/// name, is what it drew by its old one.
+/// name, is what it drew by its old one. `in_reach` are the resources that
+/// lead to the Forms which can use the lists as well.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn clean_stream(
     file: &PdfFile,
@@ -45,6 +46,7 @@ pub(super) fn clean_stream(
     removed_text: &RemovedText,
     needles: &Needles,
     borrowed: &BorrowedNames,
+    in_reach: &[&PdfDictionary],
     detached: &mut Vec<PdfValue>,
 ) -> (ChangedStream, bool) {
     let (changed, marks) = changed_marks(before, after, draws_the_same);
@@ -79,12 +81,17 @@ pub(super) fn clean_stream(
         let gone: Vec<usize> = gone.map(|(index, _)| index).collect();
         speaking.extend(gone);
     }
+    // Any number of marks can use one list.
+    let mut known: BTreeMap<*const PdfDictionary, bool> = BTreeMap::new();
     for (index, operation) in after.iter().enumerate() {
-        let list = spoken_list(file, &lists, operation);
-        if matches!(operation.operator.as_str(), "BDC" | "DP")
-            && list.is_some_and(|list| needles.are_in_mark(file, list))
-        {
-            speaking.insert(index);
+        if !matches!(operation.operator.as_str(), "BDC" | "DP") {
+            continue;
+        }
+        if let Some(list) = spoken_list(file, &lists, operation) {
+            let answer = known.entry(std::ptr::from_ref(list));
+            if *answer.or_insert_with(|| needles.are_in_mark(file, list)) {
+                speaking.insert(index);
+            }
         }
     }
     let silenced = silence_marks(
@@ -96,7 +103,8 @@ pub(super) fn clean_stream(
         needles,
         detached,
     );
-    let (mut dropped, is_dropped) = drop_unused_lists(file, after, resources, borrowed, detached);
+    let (mut dropped, is_dropped) =
+        drop_unused_lists(file, after, resources, borrowed, in_reach, detached);
     let edited = silenced || is_dropped;
     // The others are for content of another page.
     let used = used_lists(before);
@@ -181,8 +189,8 @@ fn property_list<'a>(
     }
 }
 
-/// The same, unless it is a layer. That has no text about the content but a
-/// name, and a mark with anything else in its place is in no layer any more.
+/// The same, unless it is the layer that the content belongs to. A mark with
+/// anything else in its place is in no layer any more.
 fn spoken_list<'a>(
     file: &'a PdfFile,
     lists: &'a PdfDictionary,
@@ -192,7 +200,7 @@ fn spoken_list<'a>(
     if is_named && operation.operands[0].as_name() == Some("OC") {
         return None;
     }
-    property_list(file, lists, operation).filter(|list| !is_layer(file, list))
+    property_list(file, lists, operation)
 }
 
 /// Takes the replacement text out of the property lists of the operations
@@ -220,7 +228,9 @@ fn silence_marks(
         let quotes = |value: &PdfValue| {
             removed_text.is_quoted_by_value(file, value) || needles.are_in_entry(file, value)
         };
-        let quoting = list.iter().filter(|(_, value)| quotes(value));
+        // The name of a layer is not about the content.
+        let is_layer = is_layer(file, &list);
+        let quoting = list.iter().filter(|(_, value)| !is_layer && quotes(value));
         let quoting: Vec<String> = quoting.map(|(key, _)| key.clone()).collect();
         let quoting: Vec<&str> = quoting.iter().map(String::as_str).collect();
         let quoted = detach(&mut list, &quoting, detached);
@@ -245,6 +255,7 @@ pub(super) fn drop_unused_lists(
     operations: &[Operation],
     resources: &mut PdfDictionary,
     borrowed: &BorrowedNames,
+    in_reach: &[&PdfDictionary],
     detached: &mut Vec<PdfValue>,
 ) -> (PdfDictionary, bool) {
     let mut kept = named_lists(file, resources);
@@ -258,9 +269,16 @@ pub(super) fn drop_unused_lists(
             dropped.insert(name.clone(), value.clone());
         }
     }
+    if dropped.is_empty() {
+        return (dropped, false);
+    }
     let count = kept.len();
+    let by_forms = borrowed.by_forms_in(file, in_reach);
+    let kind = Named::Properties;
     kept.retain(|name, _| {
-        !dropped.contains_key(name) || borrowed.has_in_any_form(file, Named::Properties, name)
+        !dropped.contains_key(name)
+            || borrowed.has(file, kind, name)
+            || borrowed.is_in(&by_forms, kind, name)
     });
     let is_dropped = kept.len() < count;
     if is_dropped {

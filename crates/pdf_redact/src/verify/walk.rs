@@ -6,6 +6,7 @@
 //! the image step each have a walker of their own, and a fault in one of
 //! them must not be a fault here.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::ocg::{Layers, Stripped};
@@ -27,7 +28,7 @@ pub(super) enum Event<'e> {
     Path(Path<'e>),
     Image(Image<'e>),
     /// The property list of a mark or point, with the Form it is in. A layer is
-    /// none.
+    /// none. One that has a name comes once for each Form that uses it.
     List(&'e PdfDictionary, Option<ObjectRef>),
     /// A Form that is about to be drawn.
     Form(ObjectRef),
@@ -285,6 +286,7 @@ impl<'a> PageView<'a> {
             to_page: self.page.page_box.normalized_transform(),
             scopes: vec![self.resources],
             fonts: Vec::new(),
+            lists: BTreeSet::new(),
             path: Vec::new(),
             placements: 0,
             drawing: Vec::new(),
@@ -317,6 +319,8 @@ struct Walker<'a, 'v> {
     scopes: Vec<&'a PdfDictionary>,
     /// By where the dictionary is in the file, in that order.
     fonts: Vec<(*const PdfDictionary, Font)>,
+    /// The named property lists met, by the same, and the Forms they are in.
+    lists: BTreeSet<(*const PdfDictionary, Option<ObjectRef>)>,
     path: Vec<usize>,
     placements: u32,
     drawing: Vec<ObjectRef>,
@@ -529,7 +533,12 @@ impl<'a> Walker<'a, '_> {
                     if let Some(Ok(PdfValue::Dictionary(list))) = list
                         && !is_layer
                     {
-                        (self.visit)(Event::List(list, self.drawing.last().copied()))?;
+                        let form = self.drawing.last().copied();
+                        // Any number of marks can name one list.
+                        let address = std::ptr::from_ref(list);
+                        if named.is_none() || self.lists.insert((address, form)) {
+                            (self.visit)(Event::List(list, form))?;
+                        }
                     }
                 }
                 "EMC" => hidden_marks -= usize::from(marks.pop() == Some(true)),
