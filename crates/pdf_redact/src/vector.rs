@@ -949,7 +949,14 @@ impl PaintJob<'_> {
         .normalize();
         let (x_step, y_step) = (x_step.abs(), y_step.abs());
         let seen = common_area(&clip, &area);
-        let reach = from_page.transform_rect(seen);
+        // Programs write a tile a rounding error outside the area it begins at.
+        let slack = 1e-6 * (seen.width + seen.height);
+        let reach = from_page.transform_rect(Rect {
+            x: seen.x - slack,
+            y: seen.y - slack,
+            width: seen.width + 2.0 * slack,
+            height: seen.height + 2.0 * slack,
+        });
         // The numbers of the steps at which a tile lies in `reach`.
         let steps = |from: f64, to: f64, start: f64, end: f64, step: f64| {
             let (first, last) = (((from - start) / step).ceil(), ((to - end) / step).floor());
@@ -972,7 +979,6 @@ impl PaintJob<'_> {
             };
             let place = place.to_quad().transform(to_page);
             let around = place.bounding_rect();
-            let slack = 1e-6 * (seen.width + seen.height);
             let is_seen = around.x >= seen.x - slack
                 && around.y >= seen.y - slack
                 && around.max_x() <= seen.max_x() + slack
@@ -980,7 +986,21 @@ impl PaintJob<'_> {
             if !is_seen || near.iter().any(|target| target.intersects_quad(&place)) {
                 continue;
             }
-            let (tile, _) = Blade::pair(&place, to_path);
+            // The outline can lie on the edge of the tile, or that much inside.
+            let share = (slack / around.width.min(around.height)).min(0.01);
+            let middle = Point::new(
+                around.x + around.width / 2.0,
+                around.y + around.height / 2.0,
+            );
+            let inner = Quad {
+                points: place.points.map(|corner| {
+                    Point::new(
+                        corner.x + (middle.x - corner.x) * share,
+                        corner.y + (middle.y - corner.y) * share,
+                    )
+                }),
+            };
+            let (tile, _) = Blade::pair(&inner, to_path);
             let (mut has_edge, mut turns) = (false, 0);
             for outline in outlines {
                 let (edge, around) = tile.probe(outline);
