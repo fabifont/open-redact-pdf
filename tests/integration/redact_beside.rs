@@ -382,6 +382,30 @@ fn a_mark_that_calls_itself_a_layer_loses_its_replacement_text() {
     assert!(!list.contains_key("ActualText"));
 }
 
+/// The page and its Form each call a list of their own /MC0. Both lose content
+/// and so both lists go: that the Form used the name before it was cleaned does
+/// not count.
+#[test]
+fn two_lists_of_the_same_name_both_go() {
+    let form = format!(
+        "{FORM} /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 << /Alt (Otto) >> >> >>"
+    );
+    let original = page_with(
+        "/Resources << /XObject << /X1 6 0 R >> /Properties << /MC0 << /Alt (Vera) >> >> >>",
+        "/Figure /MC0 BDC /X1 Do EMC",
+        &[(
+            6,
+            common::stream_body(&form, &format!("/Span /MC0 BDC {NORA} EMC")),
+        )],
+    );
+    let mut document = PdfDocument::open(&original).unwrap();
+    let report = document.apply_redactions(plan(vec![over_name()])).unwrap();
+    assert_eq!(report.warnings, Vec::<String>::new());
+    let saved = document.save().unwrap();
+    assert_absent_from_bytes(&saved, "Vera");
+    assert_absent_from_bytes(&saved, "Otto");
+}
+
 /// The report does not say that a word cannot be seen which can.
 #[test]
 fn a_pattern_painted_beside_the_target_is_told_of_as_it_is() {

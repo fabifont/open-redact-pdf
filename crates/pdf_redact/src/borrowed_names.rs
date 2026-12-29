@@ -14,7 +14,7 @@ use crate::objects::reach;
 use pdf_content::{Operation, parse_content_stream};
 use pdf_objects::limits::{Limit, for_page, keep, left, spend};
 use pdf_objects::{
-    ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfStream, PdfValue, decode_stream,
+    ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfStream, PdfValue, StreamData, decode_stream,
 };
 use pdf_text::form_resources;
 
@@ -95,8 +95,9 @@ type Used = Rc<[(Named, u32)]>;
 struct Known {
     numbers: BTreeMap<Rc<str>, u32>,
     names: Vec<Rc<str>>,
-    /// `None` for a stream that cannot be read.
-    streams: BTreeMap<ObjectRef, Option<Used>>,
+    /// With the data that was read: a step can have written the stream anew
+    /// since. `None` for one that cannot be read.
+    streams: BTreeMap<ObjectRef, (StreamData, Option<Used>)>,
     steps: u64,
 }
 
@@ -113,7 +114,9 @@ impl Known {
         /// there can take as many as a page. Whoever asks can do with not
         /// knowing, and the work on one page must not grow with the document.
         const MOST_STEPS: u64 = 8_000_000;
-        if let Some(known) = self.streams.get(&stream_ref) {
+        if let Some((data, known)) = self.streams.get(&stream_ref)
+            && std::ptr::eq(&**data, &*stream.data)
+        {
             return known.clone();
         }
         if self.steps > MOST_STEPS {
@@ -129,7 +132,8 @@ impl Known {
             keep(used.len() * size_of::<(Named, u32)>()).then(|| used.into_iter().collect())
         });
         self.steps += before.saturating_sub(left(Limit::Steps)) + 1;
-        self.streams.insert(stream_ref, used.clone());
+        let known = (stream.data.clone(), used.clone());
+        self.streams.insert(stream_ref, known);
         used
     }
 
