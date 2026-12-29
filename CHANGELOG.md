@@ -6,7 +6,7 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 and this project adheres to pre-1.0 [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 under `0.x.y`, every minor bump may include behavioural changes that callers should review.
 
-## [0.12.0] — 2026-12-28
+## [0.12.0] — 2026-12-29
 
 **Redact again what matters.** Versions up to 0.11.0, with 0.6.0 the last one published before this, could draw a box and leave the text under it in the file, where anyone who copies or extracts the text can read it. There was no warning. It happened:
 
@@ -32,13 +32,13 @@ They could also damage what nobody asked for: table lines and fills went whole, 
 - **Removed along**: the form field and value behind a widget, descriptions of what goes, the thumbnail and private data of a changed page, and what no page draws.
 - **Rust types**: new fields in `Glyph`, `ApplyReport`, `RedactionPlan`, `NormalizedRedactionPlan` and `PageBox`; `PdfFile::objects`, `PdfStream::data` and `PageInfo::resources` are shared types; `save_document` returns a `Result`; `ContentStream::decoded` and `ParsedPageContent::bytes` are gone.
 
-**What is refused now**, always with a reason: a comment or form field that still says removed text (the error has its place, so you can offer to redact it too); fonts whose widths the file does not give, vertical writing and unmapped codes; text or pictures in a tiling pattern or soft mask under a target; layers hidden in ways 0.11 did not notice; numbers PDF does not have; and documents beyond the limits.
+**What is refused now**, always with a reason: a comment or form field that still says removed text, or a kept annotation on a target that shows it (the error has its place, so you can offer to redact it too); fonts whose widths the file does not give, vertical writing and unmapped codes; text or pictures in a tiling pattern or soft mask under a target; layers hidden in ways 0.11 did not notice; numbers PDF does not have; and documents beyond the limits, or whose redacted file would be.
 
 **New options.** `minGlyphOverlap` (0 to 0.2, default 0) spares letters that a loose box only touches from the row above or below. `stripNavigation` removes the outline, named destinations and page labels. `openPdfWithLimits` and `open_with_limits` change the [limits on memory and work](docs/reference/supported-subset.md#limits); one that is passed is a `PdfLimitError`.
 
 **What it still cannot do**: text in Type3 fonts and images inside Forms under a target are refused, and scans cannot be searched. Text on other pages, in attached files and in the names of tags and fonts is not looked at. [Known limitations](docs/internals/13-limitations.md) has the full list.
 
-**The browser bundle grew** from 572,096 to about 643,000 bytes gzipped. The fixes, the check of every result and the limits cost more than that; a better build took the rest back.
+**The browser bundle grew** from 572,096 to about 651,000 bytes gzipped. The fixes, the check of every result and the limits cost more than that; a better build took the rest back.
 
 A `fix` below can also be about something that no released version had.
 
@@ -173,6 +173,12 @@ A `fix` below can also be about something that no released version had.
 - **ts-sdk**: Optional fields may be undefined, as they arrive
 - **redact**: Pay for the search in long strings, and for saving what an apply returns
 - **redact**: Take no memory for strings that are too long to name a destination
+- **objects**: Pay for what a reference leads to, each time it is followed
+- **redact**: Find the picture that a soft mask shows through a pattern or another mask
+- **redact**: Read a name or number tree once, and pay for each string that is compared
+- **redact**: Search arrays of their own, a direct document information and every string of a mark
+- **redact**: Keep what appearances, masks and glyphs find in the resources of the page
+- **redact**: Take no resources of another page for an annotation or a form field
 
 ### Performance
 
@@ -194,6 +200,7 @@ A `fix` below can also be about something that no released version had.
 - **wasm**: Put functions that resemble each other side by side
 - **wasm**: Drop the messages of panics, which nobody can read
 - **redact**: Find a page outside the page tree without going through all pages
+- **redact**: Ask once what the resources that all pages share lead to
 
 ### Changed
 
@@ -265,6 +272,7 @@ A `fix` below can also be about something that no released version had.
 - Ship the licence texts and third-party notices with the packages
 - **release**: The changelog says what breaks, and a tag needs it
 - Run all tests although one fails
+- **release**: Check the npm token first, and publish the crates after the package
 
 ## [0.11.0] — 2026-08-04
 
