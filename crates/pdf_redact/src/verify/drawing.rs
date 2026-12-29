@@ -41,7 +41,7 @@ pub(super) fn is_left(before: Document<'_>, after: Document<'_>, layers: &Layers
         hidden_xobjects(before.file, layers),
     );
     for page in before.pages {
-        if layers.are_reached_from(page.resources.values()) {
+        if layers.are_reached_from_page(page) {
             old.page(page)?;
         }
         for annotation in &page.annotation_refs {
@@ -161,7 +161,7 @@ impl<'a> Drawing<'a> {
         }
         let near = LeadingTo::new(self.file, wanted.iter().copied());
         for page in pages {
-            if near.is_reached_from(page.resources.values()) {
+            if near.is_reached_from_page(page) {
                 self.page(page)?;
             }
             for annotation in &page.annotation_refs {

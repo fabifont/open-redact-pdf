@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use super::{optional_content, resolved};
 use crate::objects::LeadingTo;
 use pdf_objects::limits::spend;
-use pdf_objects::{ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfValue};
+use pdf_objects::{ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfValue};
 
 /// How many steps a visibility expression may take. Its arrays can be shared,
 /// so a short one can be endless.
@@ -89,6 +89,11 @@ impl Layers {
     /// that hides something.
     pub(crate) fn are_reached_from<'v>(&self, values: impl Iterator<Item = &'v PdfValue>) -> bool {
         self.has_hiding_membership || self.leading.is_reached_from(values)
+    }
+
+    /// The same for a page, which has to be there as long as the layers are.
+    pub(crate) fn are_reached_from_page(&self, page: &PageInfo) -> bool {
+        self.has_hiding_membership || self.leading.is_reached_from_page(page)
     }
 
     pub(super) fn groups(&self) -> &BTreeSet<ObjectRef> {

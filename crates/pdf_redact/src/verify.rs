@@ -103,7 +103,7 @@ pub(crate) fn verify_output(
     let mut all_needles = Needles::default();
     for (index, (old, new)) in before.pages.iter().zip(after.pages).enumerate() {
         let targets = page_targets.get(&index).map_or(&[][..], Vec::as_slice);
-        let has_layer = layers.are_reached_from(old.resources.values());
+        let has_layer = layers.are_reached_from_page(old);
         if targets.is_empty() && !has_layer {
             continue;
         }

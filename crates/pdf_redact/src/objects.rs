@@ -1,6 +1,7 @@
 //! The object graph: what a rewrite displaced, what still reaches it, and
 //! the sweep that drops the rest.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -356,7 +357,7 @@ impl<'a> DrawnObjects<'a> {
             // Most pages cannot reach a candidate at all, and their content
             // need not be read.
             let key = std::ptr::from_ref::<PdfDictionary>(&page.resources);
-            if read.contains_key(&key) || near.is_reached_from(page.resources.values()) {
+            if near.is_reached_from_page(page) {
                 found.read_page(page, read.entry(key).or_default());
             }
         }
@@ -1054,7 +1055,12 @@ fn push_refs_of(object: &PdfObject, queue: &mut Vec<ObjectRef>) -> usize {
 /// found from the far end, once for a document: every page of a long one can
 /// have resources of its own that lead to the same large objects.
 #[derive(Default)]
-pub(crate) struct LeadingTo(BTreeSet<ObjectRef>);
+pub(crate) struct LeadingTo {
+    objects: BTreeSet<ObjectRef>,
+    /// The answers for the resources of pages, by their address: thousands of
+    /// pages can share the resources of the whole document.
+    pages: RefCell<BTreeMap<*const PdfDictionary, bool>>,
+}
 
 impl LeadingTo {
     pub(crate) fn new(file: &PdfFile, wanted: impl Iterator<Item = ObjectRef>) -> Self {
@@ -1090,15 +1096,32 @@ impl LeadingTo {
                 }
             }
         });
-        Self(leading)
+        Self {
+            objects: leading,
+            pages: RefCell::default(),
+        }
+    }
+
+    /// Whether the resources of a page do. Every page this is asked about has
+    /// to be there as long as this is.
+    pub(crate) fn is_reached_from_page(&self, page: &PageInfo) -> bool {
+        let key = std::ptr::from_ref::<PdfDictionary>(&page.resources);
+        let mut pages = self.pages.borrow_mut();
+        *pages
+            .entry(key)
+            .or_insert_with(|| self.is_reached_from(page.resources.values()))
     }
 
     pub(crate) fn is_reached_from<'v>(&self, values: impl Iterator<Item = &'v PdfValue>) -> bool {
+        if self.objects.is_empty() {
+            return false;
+        }
         let mut refs = Vec::new();
         let looked_at = values.map(|value| push_direct_refs(value, &mut refs));
         // The call fails when they are used up, whatever this answers.
-        let _ = spend(looked_at.sum::<usize>() / 32);
-        refs.iter().any(|object_ref| self.0.contains(object_ref))
+        let _ = spend(looked_at.sum::<usize>() / 4);
+        refs.iter()
+            .any(|object_ref| self.objects.contains(object_ref))
     }
 }
 
