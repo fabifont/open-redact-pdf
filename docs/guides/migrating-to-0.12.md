@@ -110,7 +110,7 @@ Other changes in what goes and what stays:
 
 A small file could ask for all the memory of a tab, which ended it, or keep it busy for minutes. **Now** every call has [limits](../reference/supported-subset.md#limits) on memory and work, and a document that passes one is refused with a `PdfLimitError` that names it. The defaults are far above what the real documents we measured need. One page with more than 1,000,000 operators or 500,000 glyphs, more than 2,000,000 objects, and files above 384 MiB pass them.
 
-**Do:** handle `PdfLimitError` like any other refusal: the document of the handle is unchanged. If your documents are larger, or your devices smaller, set limits of your own. A file made for it can still take several seconds until it is refused, so run the engine [in a worker](browser-integration.md#in-a-worker) that you can end:
+**Do:** handle `PdfLimitError` like any other refusal: the document of the handle is unchanged. If your documents are larger, or your devices smaller, set limits of your own. A file made for it can still take many seconds until it is refused, so run the engine [in a worker](browser-integration.md#in-a-worker) that you can end:
 
 ```ts
 const handle = openPdfWithLimits(bytes, { glyphs: 2_000_000 })
