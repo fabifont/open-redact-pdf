@@ -22,6 +22,20 @@ const args = [
 if (cachedBindgenDir) {
   args.push("--mode", "no-install");
 }
+// The paths of this machine are not for the bundle. Cargo adds these flags to
+// those in .cargo/config.toml, where RUSTFLAGS would replace them.
+const cargoHome = process.env.CARGO_HOME ?? join(homedir(), ".cargo");
+const rustc = (...query) => spawnSync("rustc", query, { cwd: repoRoot, encoding: "utf8" }).stdout;
+// The sources of the standard library, where they are installed, get the name
+// that they have elsewhere.
+const library = join(rustc("--print", "sysroot").trim(), "lib/rustlib/src/rust");
+const commit = /^commit-hash: (.*)$/m.exec(rustc("-vV"))[1];
+const remap = [
+  `${repoRoot}=.`,
+  `${cargoHome}=cargo`,
+  `${library}=/rustc/${commit}`,
+].map((paths) => `--remap-path-prefix=${paths}`);
+args.push("--", "--config", `target.wasm32-unknown-unknown.rustflags=${JSON.stringify(remap)}`);
 
 const env = { ...process.env };
 if (cachedBindgenDir) {
@@ -36,7 +50,7 @@ if (result.status === 0) {
 
 const stderr = `${result.stderr ?? ""}`;
 if (stderr.includes("Read-only file system")) {
-  const retry = run([...args, "--no-opt"], env);
+  const retry = run([args[0], "--no-opt", ...args.slice(1)], env);
   if (retry.status === 0) {
     normalizeWasmOutput();
   }
