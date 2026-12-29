@@ -36,7 +36,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use crate::needles::{Needles, Prose};
-use crate::objects::{BY_NAME, catalog_ref};
+use crate::objects::catalog_ref;
 use crate::ocg::{Layers, Stripped};
 use crate::overlay_label::encode_overlay_label;
 use crate::redact::{ApplyReport, group_targets};
@@ -134,8 +134,15 @@ pub(crate) fn verify_output(
         };
         charge(Limit::Memory, expected.memory())?;
         let words = expected.needles.by_word();
-        if check.compare(after.file, new, &expected, &words)? {
+        let found = check.compare(after.file, new, &expected, &words)?;
+        if found.says_a_word {
             report.warnings.push(residue::description_warning(index));
+        }
+        if found.a_form_says_it {
+            report.warnings.push(format!(
+                "page {index}: removed text is still said by the description or a property of \
+                 marked content in a Form XObject that no target touches"
+            ));
         }
         if plan.remove_intersecting_annotations {
             if let Some((reason, area)) = annotation::left_under(after.file, new, targets) {
@@ -163,6 +170,7 @@ pub(crate) fn verify_output(
             page: new,
             needles: expected.needles,
             words,
+            drawn: found.forms,
         });
         if !targets.is_empty() {
             check_originals(after.file, old, &check, &expected.images, report)?;
@@ -179,6 +187,12 @@ pub(crate) fn verify_output(
                 .to_string(),
         );
     }
+    let originals = removed.values().flat_map(|page| page.forms.iter());
+    let originals = set_of(originals.map(|form| form.original_ref));
+    for_step(|| {
+        let warnings = &mut report.warnings;
+        residue::beside_the_pages(after.file, &touched, &originals, &all_needles, warnings)
+    })?;
     let names_more = residue::names_scripts_or_files(after.file);
     // The report has already said so about these.
     let is_known = |kind: &str| {
@@ -239,6 +253,8 @@ struct TouchedPage<'a> {
     needles: Needles,
     /// The same by single words.
     words: Needles,
+    /// The Forms it draws.
+    drawn: BTreeSet<ObjectRef>,
 }
 
 /// Nothing may lead nowhere that led somewhere before, and nothing may be in
@@ -311,9 +327,9 @@ fn check_objects(before: &PdfFile, after: Document<'_>) -> PdfResult<()> {
     Ok(())
 }
 
-/// The pages have to be in the file as the apply left them, so that it opens
-/// again, and a page without a target still has what it is drawn with: a file
-/// can name the fonts of one page as the annotation of another.
+/// The pages have to be readable in the file as the apply left it, so that it
+/// opens again, and a page without a target still has what it is drawn with: a
+/// file can name the fonts of one page as the annotation of another.
 fn check_pages(
     before: Document<'_>,
     after: Document<'_>,
@@ -332,43 +348,35 @@ fn check_pages(
     let targeted = set_of(plan.targets.iter().map(|target| target.page_index));
     // Thousands of pages can share one dictionary.
     let mut same: BTreeSet<[*const PdfDictionary; 2]> = BTreeSet::new();
-    for (index, ((old, new), written)) in before
-        .pages
-        .iter()
-        .zip(after.pages)
-        .zip(&written)
-        .enumerate()
-    {
+    let pages = before.pages.iter().zip(after.pages).zip(&written);
+    for (index, ((old, new), written)) in pages.enumerate() {
         let address = |page: &PageInfo| std::ptr::from_ref::<PdfDictionary>(&page.resources);
-        let is_kept = written.content_refs == new.content_refs
-            && (same.contains(&[address(written), address(new)])
-                || *written.resources == *new.resources);
-        same.insert([address(written), address(new)]);
-        let is_untouched = !targeted.contains(&index);
-        if !is_kept
-            || (is_untouched
-                && !same.contains(&[address(old), address(new)])
-                && lost_a_resource(before.file, old, after.file, new))
-        {
+        let is_kept = targeted.contains(&index)
+            || !same.insert([address(old), address(written)])
+            || !lost_a_resource(before.file, old, after.file, written);
+        if !is_kept || written.content_refs != new.content_refs {
             let reason = "the page lost what it is drawn with";
             return Err(failure(Some(index), REFERENCES, reason));
         }
-        same.insert([address(old), address(new)]);
     }
     Ok(())
 }
 
-/// Whether something of the resources that no step takes out, such as a font,
-/// is gone from a page.
+/// Whether a font, a colour space or a shading is gone from a page. No step
+/// takes one out. What else a file writes into the resources, such as metadata,
+/// can be what the plan asks to be stripped.
 fn lost_a_resource(old_file: &PdfFile, old: &PageInfo, file: &PdfFile, new: &PageInfo) -> bool {
-    let count = |file: &PdfFile, value: Option<&PdfValue>| {
-        let entries = value.and_then(|value| file.resolve_dict(value).ok());
-        entries.map_or(0, PdfDictionary::len)
-    };
-    let mut categories = old.resources.iter();
-    categories.any(|(category, value)| {
-        !BY_NAME.contains(&category.as_str())
-            && count(old_file, Some(value)) > count(file, new.resources.get(category))
+    ["Font", "ColorSpace", "Shading"].iter().any(|category| {
+        let entries = |file, page: &PageInfo| -> Option<usize> {
+            let entries = PdfFile::resolve_dict(file, page.resources.get(*category)?).ok()?;
+            let names = entries.keys();
+            Some(
+                names
+                    .filter(|name| !matches!(&***name, "Metadata" | "AF"))
+                    .count(),
+            )
+        };
+        entries(old_file, old) > entries(file, new)
     })
 }
 
@@ -477,6 +485,17 @@ impl Expected {
     }
 }
 
+/// What the walk through the page after the apply found out beside the checks.
+#[derive(Default)]
+struct Compared {
+    /// The replacement text of a mark has a word of the removed text.
+    says_a_word: bool,
+    /// A mark in a Form that is not a redacted copy says removed text.
+    a_form_says_it: bool,
+    /// The Forms the page draws.
+    forms: BTreeSet<ObjectRef>,
+}
+
 struct PageCheck<'a> {
     page_index: usize,
     plan: &'a NormalizedRedactionPlan,
@@ -544,7 +563,7 @@ impl PageCheck<'_> {
                         }
                         return Ok(true);
                     }
-                    Event::List(_) => return Ok(true),
+                    Event::List(..) | Event::Form(_) => return Ok(true),
                 };
                 let is_removed = ledger.holds(&text);
                 if !closes_gaps {
@@ -625,16 +644,15 @@ impl PageCheck<'_> {
         is_selected(self.targets, text, scale, min_glyph_overlap)
     }
 
-    /// Walks the page as it is now. Says whether the replacement text of a
-    /// mark has one of `words`.
+    /// Walks the page as it is now.
     fn compare(
         &self,
         file: &PdfFile,
         page: &PageInfo,
         expected: &Expected,
         words: &Needles,
-    ) -> PdfResult<bool> {
-        let mut has_word = false;
+    ) -> PdfResult<Compared> {
+        let mut found = Compared::default();
         let unreadable = |_| {
             let reason = "the page can no longer be read";
             failure(Some(self.page_index), LEDGER, reason)
@@ -715,13 +733,23 @@ impl PageCheck<'_> {
                         }
                     }
                 }
-                Event::List(list) => {
-                    if expected.needles.are_in_mark(file, list) {
+                Event::Form(form) => {
+                    found.forms.insert(form);
+                    Ok(())
+                }
+                Event::List(list, form) => {
+                    // A Form that is not one of the copies is not the apply's
+                    // to change: what is in it stays, and the report says so.
+                    let is_untouched = form.is_some_and(|form| !self.is_new(form));
+                    if !expected.needles.are_in_mark(file, list) {
+                        found.says_a_word = found.says_a_word || words.are_in_list(file, list);
+                        Ok(())
+                    } else if is_untouched {
+                        found.a_form_says_it = true;
+                        Ok(())
+                    } else {
                         let reason = "removed text is still in the property list of a mark";
                         self.fail(RESIDUE, reason)
-                    } else {
-                        has_word = has_word || words.are_in_list(file, list);
-                        Ok(())
                     }
                 }
             };
@@ -762,7 +790,7 @@ impl PageCheck<'_> {
                 return self.fail(EMPTINESS, "an image is not masked under a target");
             }
         }
-        Ok(has_word)
+        Ok(found)
     }
 
     /// Whether the apply made this object. The numbers go on where those of

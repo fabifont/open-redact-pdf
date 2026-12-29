@@ -6,20 +6,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use crate::borrowed_names::{BorrowedNames, Named, is_form};
 use crate::content::matrix_from_operands;
 use crate::objects::{Displaced, DisplacedKind, DisplacedOriginal, write_page_resources_inline};
 use crate::removed::FormRemovals;
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::{Matrix, PageBox, Point, Quad, Rect, StateStack};
-use pdf_objects::limits::{Limit, charge, spend};
+use pdf_objects::limits::{Limit, charge, dictionary_memory, memory_of, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
-    PdfValue, decode_stream,
+    PdfValue, SharedDictionary, decode_stream,
 };
 use pdf_targets::{NormalizedPageTarget, UnsupportedImageFallback, targets_select_glyph};
 use pdf_text::{Glyph, InvocationPath, analyze_page_text};
 
 const MAX_DEPTH: usize = 16;
+
+/// What setting a mask inside a mask costs before its content is looked at.
+const GROUP_STEPS: usize = 32;
 
 /// What the cell of a pattern or the group of a mask has in it that a target
 /// can be about.
@@ -109,7 +113,20 @@ struct Painted {
     pictures: BTreeMap<ObjectRef, String>,
     /// The mask being walked.
     mask: Option<(ObjectRef, String)>,
+    /// The groups met inside masks. One that is met in the same way again
+    /// shows the same again.
+    met: BTreeSet<Meeting>,
 }
+
+/// How a mask inside a mask is met: the group, the matrix, the resources in
+/// reach, and what is being drawn around it, the outer mask first. None of
+/// that is drawn a second time inside itself.
+type Meeting = (
+    ObjectRef,
+    [u64; 6],
+    Vec<*const PdfDictionary>,
+    Vec<ObjectRef>,
+);
 
 impl Painted {
     fn by(
@@ -163,7 +180,11 @@ impl Painted {
 /// taken off the page. The operator that sets one is still in the content, and
 /// with it the cell or group would stay in the file, with a photograph or a
 /// signature that nobody sees any more. The page and the redacted copies of its
-/// Forms get an empty one under the same name.
+/// Forms get an empty one under the same name, in resources that only they have.
+///
+/// A name that content without resources of its own borrows keeps its meaning:
+/// a stamp beside the target is drawn with it. The report says then that the
+/// picture stays.
 ///
 /// A mask that is still in use and has a picture under a target cannot be cut.
 /// It refuses the apply, or, when the plan says that images may go as a whole,
@@ -178,6 +199,7 @@ pub(crate) fn settle_paint_sources(
     targets: &[&NormalizedPageTarget],
     fallback: UnsupportedImageFallback,
     forms: &[FormRemovals],
+    borrowed: &BorrowedNames,
     displaced: &mut Displaced,
     warnings: &mut Vec<String>,
 ) -> PdfResult<()> {
@@ -234,13 +256,15 @@ pub(crate) fn settle_paint_sources(
     let mut empty_copies: BTreeMap<ObjectRef, ObjectRef> = BTreeMap::new();
     for source in emptied {
         if let Some(PdfObject::Stream(stream)) = file.objects.get(&source) {
+            charge(Limit::Memory, dictionary_memory(&stream.dict))?;
             let copy = PdfObject::Stream(empty_copy(stream));
             let copy_ref = file.allocate_object_ref();
             file.insert_object(copy_ref, copy);
             empty_copies.insert(source, copy_ref);
         }
     }
-    if let Some(resources) = with_empty_sources(file, &page.resources, &empty_copies) {
+    let page_resources = page.resources.clone();
+    if let Some(resources) = with_empty_sources(file, &page_resources, &empty_copies, borrowed)? {
         page.resources = resources.clone().into();
         write_page_resources_inline(file, page.page_ref, resources)?;
     }
@@ -248,11 +272,28 @@ pub(crate) fn settle_paint_sources(
         let Some(PdfObject::Stream(stream)) = file.objects.get(&form.copy_ref) else {
             continue;
         };
-        let own = own_resources(file, stream)?;
-        let new = own.and_then(|own| with_empty_sources(file, own, &empty_copies));
+        let Some(own) = own_resources(file, stream)? else {
+            continue;
+        };
+        charge(Limit::Memory, dictionary_memory(own))?;
+        let own = own.clone();
+        let new = with_empty_sources(file, &own, &empty_copies, borrowed)?;
         if let (Some(new), PdfObject::Stream(stream)) = (new, file.get_object_mut(form.copy_ref)?) {
             let new = PdfValue::Dictionary(new);
             stream.dict.insert("Resources".to_string(), new);
+        }
+    }
+    // The mask can also be set where it was not replaced.
+    if !after.pictures.is_empty() {
+        let operations = parse_page_contents(file, page)?.operations;
+        let left = Painted::by(file, page, &operations, targets)?;
+        let mut pictures = left.pictures.iter();
+        if let Some((_, name)) = pictures.find(|(mask, _)| left.masks.contains_key(mask)) {
+            return Err(PdfError::Unsupported(format!(
+                "page {page_index}: a picture in the soft mask of graphics state /{name} lies \
+                 under a redaction target, and the mask cannot be let go of, because other \
+                 content is drawn with it as well; move the target off the picture"
+            )));
         }
     }
     Ok(())
@@ -294,49 +335,84 @@ fn empty_copy(stream: &PdfStream) -> PdfStream {
 }
 
 /// `resources` with the empty copies in place of their originals, or `None`
-/// when it names none of them.
+/// when it names none of them but by a borrowed name.
 fn with_empty_sources(
-    file: &PdfFile,
+    file: &mut PdfFile,
     resources: &PdfDictionary,
     copies: &BTreeMap<ObjectRef, ObjectRef>,
-) -> Option<PdfDictionary> {
-    let entries = |category| {
+    borrowed: &BorrowedNames,
+) -> PdfResult<Option<PdfDictionary>> {
+    let mut new: Option<PdfDictionary> = None;
+    for (category, kind) in [("Pattern", Named::Pattern), ("ExtGState", Named::ExtGState)] {
         let entries = resources.get(category);
-        entries.and_then(|entries| file.resolve_dict(entries).ok())
-    };
-    let mut new = resources.clone();
-    let mut is_changed = false;
-    if let Some(mut patterns) = entries("Pattern").cloned() {
-        for value in patterns.values_mut() {
-            if let PdfValue::Reference(cell) = value {
-                if let Some(copy) = copies.get(cell) {
-                    *cell = *copy;
-                    is_changed = true;
-                }
+        let Some(entries) = entries.and_then(|entries| file.resolve_dict(entries).ok()) else {
+            continue;
+        };
+        charge(Limit::Steps, entries.len())?;
+        // The names, with the copy each gets.
+        let mut found: Vec<(String, ObjectRef)> = Vec::new();
+        for (name, value) in entries {
+            let source = match (kind, value) {
+                (Named::Pattern, PdfValue::Reference(cell)) => Some(*cell),
+                (Named::Pattern, _) => None,
+                _ => soft_mask_group(file, value).map(|(group, _)| group),
+            };
+            let copy = source.and_then(|source| copies.get(&source));
+            if let Some(copy) = copy.filter(|_| !borrowed.has(file, kind, name)) {
+                found.push((name.clone(), *copy));
             }
         }
-        new.insert("Pattern".to_string(), PdfValue::Dictionary(patterns));
-    }
-    if let Some(mut states) = entries("ExtGState").cloned() {
-        for value in states.values_mut() {
-            let group = soft_mask_group(file, value).and_then(|(group, _)| copies.get(&group));
-            let (Some(group), Ok(state)) = (group, file.resolve_dict(value)) else {
-                continue;
-            };
-            // Nothing is opaque in an empty group. By its luminosity it could
-            // be, through a backdrop or a transfer function.
-            let mask = PdfDictionary::from([
-                ("S".to_string(), PdfValue::Name("Alpha".to_string())),
-                ("G".to_string(), PdfValue::Reference(*group)),
-            ]);
-            let mut state = state.clone();
-            state.insert("SMask".to_string(), PdfValue::Dictionary(mask));
-            *value = PdfValue::Dictionary(state);
-            is_changed = true;
+        if found.is_empty() {
+            continue;
         }
-        new.insert("ExtGState".to_string(), PdfValue::Dictionary(states));
+        charge(Limit::Memory, dictionary_memory(entries))?;
+        let mut entries = entries.clone();
+        // Any number of names can stand for one graphics state.
+        let mut states: BTreeMap<ObjectRef, ObjectRef> = BTreeMap::new();
+        for (name, copy) in found {
+            let value = match entries.get(&name) {
+                Some(PdfValue::Reference(state)) if kind == Named::ExtGState => {
+                    let known = states.get(state).copied();
+                    let state_ref = match known {
+                        Some(known) => known,
+                        None => {
+                            let (state, state_ref) =
+                                (masked_by(file, &entries[&name], copy)?, *state);
+                            let new = file.allocate_object_ref();
+                            file.insert_object(new, PdfObject::Value(state));
+                            states.insert(state_ref, new);
+                            new
+                        }
+                    };
+                    PdfValue::Reference(state_ref)
+                }
+                Some(state) if kind == Named::ExtGState => masked_by(file, state, copy)?,
+                _ => PdfValue::Reference(copy),
+            };
+            entries.insert(name, value);
+        }
+        if new.is_none() {
+            charge(Limit::Memory, dictionary_memory(resources))?;
+        }
+        let new = new.get_or_insert_with(|| resources.clone());
+        new.insert(category.to_string(), PdfValue::Dictionary(entries));
     }
-    is_changed.then_some(new)
+    Ok(new)
+}
+
+/// The graphics state `state` with the empty `group` as its mask. Nothing is
+/// opaque in there. By its luminosity it could be, through a backdrop or a
+/// transfer function.
+fn masked_by(file: &PdfFile, state: &PdfValue, group: ObjectRef) -> PdfResult<PdfValue> {
+    let state = file.resolve_dict(state)?;
+    charge(Limit::Memory, dictionary_memory(state))?;
+    let mask = PdfDictionary::from([
+        ("S".to_string(), PdfValue::Name("Alpha".to_string())),
+        ("G".to_string(), PdfValue::Reference(group)),
+    ]);
+    let mut state = state.clone();
+    state.insert("SMask".to_string(), PdfValue::Dictionary(mask));
+    Ok(PdfValue::Dictionary(state))
 }
 
 /// Whether a pattern cell or a soft mask can be reached from `resources` at
@@ -702,18 +778,17 @@ impl<'a> PaintWalk<'a, '_> {
             let to_page = state.ctm.multiply(self.page_transform);
             let quad = UNIT_SQUARE.to_quad().transform(to_page);
             let is_met = state.in_reach && self.meets_quad(&quad);
+            let is_stencil = stream.dict.get("ImageMask");
+            let is_stencil = is_stencil.map(|value| self.file.resolve(value));
+            let is_stencil = matches!(is_stencil, Some(Ok(PdfValue::Bool(true))));
             if let Some(painted) = &mut self.painted {
-                painted.count(state, true, false);
+                painted.count(state, is_stencil, false);
                 if is_met {
                     painted.found_picture();
                 }
                 return Ok(());
             }
-            let is_stencil = stream
-                .dict
-                .get("ImageMask")
-                .map(|value| self.file.resolve(value));
-            if matches!(is_stencil, Some(Ok(PdfValue::Bool(true)))) && is_met {
+            if is_stencil && is_met {
                 self.refuse_tiles(state.fill.as_deref())?;
             }
             return Ok(());
@@ -825,6 +900,18 @@ impl<'a> PaintWalk<'a, '_> {
             return Ok(());
         }
         let outer = self.painted.as_ref().and_then(|p| p.mask.clone());
+        if let Some(painted) = self.painted.as_mut().filter(|_| outer.is_some()) {
+            charge(Limit::Steps, GROUP_STEPS + self.targets.len())?;
+            let Matrix { a, b, c, d, e, f } = ctm;
+            let place = [a, b, c, d, e, f].map(f64::to_bits);
+            let addresses = scopes.iter().map(|scope| std::ptr::from_ref(*scope));
+            let meeting: Meeting = (group.0, place, addresses.collect(), self.drawing.clone());
+            let memory = size_of::<Meeting>() + 8 * (meeting.2.len() + meeting.3.len());
+            charge(Limit::Memory, memory)?;
+            if !painted.met.insert(meeting) {
+                return Ok(());
+            }
+        }
         if let Some(painted) = &mut self.painted {
             let mask = || (group.0, name.to_string());
             painted.mask = Some(outer.clone().unwrap_or_else(mask));
@@ -953,7 +1040,9 @@ fn box_corners(file: &PdfFile, stream: &PdfStream) -> Option<Rect> {
 
 fn numbers(file: &PdfFile, stream: &PdfStream, key: &str) -> Option<Vec<PdfValue>> {
     let values = file.resolve(stream.dict.get(key)?).ok()?.as_array()?;
-    let values = values.iter().map(|value| file.resolve(value).ok().cloned());
+    // A longer array is no box and no matrix, and could be any size.
+    let values = values.iter().take(7);
+    let values = values.map(|value| file.resolve(value).ok()?.as_number().map(PdfValue::Number));
     values.collect()
 }
 
@@ -967,8 +1056,12 @@ fn glyphs_of(
     // Extraction starts from one dictionary.
     let mut resources = PdfDictionary::new();
     for (category, value) in callers.iter().copied().chain(own).flatten() {
+        let entries = file.resolve_dict(value);
+        let memory = entries.as_ref();
+        let memory = memory.map_or_else(|_| memory_of(value), |entries| dictionary_memory(entries));
+        charge(Limit::Steps, memory / 32)?;
         let known = resources.get_mut(category);
-        match (known, file.resolve_dict(value)) {
+        match (known, entries) {
             (Some(PdfValue::Dictionary(known)), Ok(entries)) => known.extend(entries.clone()),
             (_, Ok(entries)) => {
                 resources.insert(category.clone(), PdfValue::Dictionary(entries.clone()));
@@ -987,7 +1080,7 @@ fn glyphs_of(
 pub(crate) fn glyphs_of_stream(
     file: &PdfFile,
     stream_ref: ObjectRef,
-    resources: PdfDictionary,
+    resources: impl Into<SharedDictionary>,
 ) -> PdfResult<Vec<Glyph>> {
     glyphs_of_content(file, vec![stream_ref], resources)
 }
@@ -996,7 +1089,7 @@ pub(crate) fn glyphs_of_stream(
 pub(crate) fn glyphs_of_content(
     file: &PdfFile,
     content_refs: Vec<ObjectRef>,
-    resources: PdfDictionary,
+    resources: impl Into<SharedDictionary>,
 ) -> PdfResult<Vec<Glyph>> {
     let area = Rect {
         x: 0.0,
@@ -1020,11 +1113,6 @@ pub(crate) fn glyphs_of_content(
         annotation_refs: Vec::new(),
     };
     Ok(analyze_page_text(file, 0, &page)?.glyphs)
-}
-
-fn is_form(file: &PdfFile, stream: &PdfStream) -> bool {
-    let subtype = stream.dict.get("Subtype").map(|value| file.resolve(value));
-    matches!(subtype, Some(Ok(PdfValue::Name(name))) if name == "Form")
 }
 
 fn refusal(what: &str, name: &str, error: &PdfError) -> PdfError {

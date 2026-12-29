@@ -7,13 +7,14 @@ use super::reduce::{Reduced, needs_codes, reduce};
 use super::survey::{Plan, Survey};
 use super::{resolved, show_all_layers};
 use crate::annotations::unlist_annotations;
+use crate::borrowed_names::BorrowedNames;
 use crate::content::{serialize_operations, set_flate_data, write_page_contents_without_removal};
 use crate::objects::{Displaced, prune_unreachable_objects, unlink_objects};
 use crate::other_text::{StrippedForm, StrippedLayers, each_dictionary, glyphs_of_stream};
 use crate::text_ops::{GlyphByteRef, GlyphRemovalMap};
 use pdf_content::{parse_content_stream, parse_page_contents};
 use pdf_graphics::set_of;
-use pdf_objects::limits::{Limit, allow_pages, charge, for_step, keep};
+use pdf_objects::limits::{Limit, allow_pages, charge, dictionary_memory, for_step, keep};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfValue,
     decode_stream, document::get_stream, serialize_value,
@@ -82,6 +83,7 @@ type MarkedContent = (BTreeSet<usize>, BTreeSet<usize>);
 pub(crate) fn sanitize_hidden_optional_content(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
+    borrowed: &BorrowedNames,
     displaced: &mut Displaced,
     warnings: &mut Vec<String>,
 ) -> PdfResult<Stripped> {
@@ -92,7 +94,7 @@ pub(crate) fn sanitize_hidden_optional_content(
     // All pages are read, and not only those with targets. A long document has
     // more of them, but also more content.
     allow_all_pages(file);
-    for_step(|| take_layers_out(file, pages, layers, displaced, warnings))
+    for_step(|| take_layers_out(file, pages, layers, borrowed, displaced, warnings))
 }
 
 /// Allows the steps of a pass over all pages.
@@ -122,6 +124,7 @@ fn take_layers_out(
     file: &mut PdfFile,
     pages: &mut [PageInfo],
     layers: Layers,
+    borrowed: &BorrowedNames,
     displaced: &mut Displaced,
     warnings: &mut Vec<String>,
 ) -> PdfResult<Stripped> {
@@ -215,6 +218,8 @@ fn take_layers_out(
         work.mcids = texts.clean_marks(file, &mut operations, &dropped, resources);
         // One that no page draws by a `Do` is read by itself.
         if work.needs_codes && !work.is_on_a_page {
+            // Any number of streams can share one dictionary.
+            charge(Limit::Steps, dictionary_memory(resources) / 32)?;
             let glyphs = glyphs_of_stream(file, *stream, resources.clone())?;
             note_codes(&mut work.codes, &hidden_glyphs(&glyphs, plan))?;
         }
@@ -288,7 +293,8 @@ fn take_layers_out(
             let page_ref = pages[index].page_ref;
             stripped.origins.insert(page_ref, content.origins);
         }
-        texts.finish_page(file, &mut pages[index], page.mcids, page.forms)?;
+        let page_info = &mut pages[index];
+        texts.finish_page(file, page_info, page.mcids, page.forms, borrowed)?;
     }
     texts.finish(file, warnings);
     empty_appearances(file, &hidden_looks);

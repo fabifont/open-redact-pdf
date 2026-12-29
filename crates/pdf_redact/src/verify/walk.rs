@@ -26,8 +26,11 @@ pub(super) enum Event<'e> {
     Text(Text<'e>),
     Path(Path<'e>),
     Image(Image<'e>),
-    /// The property list of a mark or point.
-    List(&'e PdfDictionary),
+    /// The property list of a mark or point, with the Form it is in. A layer is
+    /// none.
+    List(&'e PdfDictionary, Option<ObjectRef>),
+    /// A Form that is about to be drawn.
+    Form(ObjectRef),
 }
 
 pub(super) struct Text<'e> {
@@ -522,8 +525,11 @@ impl<'a> Walker<'a, '_> {
                         hidden_marks += usize::from(hides);
                     }
                     let list = named.or(list).map(|list| self.file.resolve(list));
-                    if let Some(Ok(PdfValue::Dictionary(list))) = list {
-                        (self.visit)(Event::List(list))?;
+                    let is_layer = named.is_some() && name(0) == Some("OC");
+                    if let Some(Ok(PdfValue::Dictionary(list))) = list
+                        && !is_layer
+                    {
+                        (self.visit)(Event::List(list, self.drawing.last().copied()))?;
                     }
                 }
                 "EMC" => hidden_marks -= usize::from(marks.pop() == Some(true)),
@@ -659,6 +665,7 @@ impl<'a> Walker<'a, '_> {
             return Err(PdfError::Unsupported("Forms are nested too deep".into()));
         }
         charge(Limit::FormDraws, 1)?;
+        (self.visit)(Event::Form(object_ref))?;
         let mut state = state.clone();
         state.ctm = form_matrix(file, &stream.dict)?.multiply(state.ctm);
         let operations = parse_content_stream(&decode_stream(stream)?)?.operations;

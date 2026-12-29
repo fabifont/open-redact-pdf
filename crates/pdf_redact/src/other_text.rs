@@ -9,17 +9,19 @@ mod structure;
 
 use std::collections::BTreeSet;
 
+use crate::borrowed_names::BorrowedNames;
 use crate::content::serialize_operations;
 use crate::needles::{Needles, REPLACEMENT_TEXT};
 use crate::objects::{
-    DictLocation, catalog_ref, dict_at, dict_at_mut, prune_unreachable_objects, push_direct_refs,
-    reach, remove_ref_from_array, write_page_resources_inline,
+    DictLocation, catalog_ref, dict_at, dict_at_mut, prune_unreachable_objects, reach,
+    remove_ref_from_array, write_page_resources_inline,
 };
 use crate::removed::{PageRemovals, RemovedContent};
 use marks::{ChangedStream, clean_stream, is_same_draw};
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::{Rect, set_of};
-use pdf_objects::limits::{Limit, charge, memory_of, spend};
+use pdf_objects::document::pages_below;
+use pdf_objects::limits::{Limit, charge, dictionary_memory, memory_of, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfStream, PdfValue,
     decode_stream, document::get_stream, flate_encode,
@@ -122,11 +124,29 @@ pub(crate) fn strip_attachments(file: &mut PdfFile) -> PdfResult<()> {
     Ok(())
 }
 
+/// Reads the resources of the pages again, after a step that changed them in
+/// the file: a page can name metadata, attached files or destinations there.
+pub(crate) fn reread_resources(file: &PdfFile, pages: &mut [PageInfo]) -> PdfResult<()> {
+    let catalog = file.get_dictionary(catalog_ref(file)?)?;
+    let Some(PdfValue::Reference(root)) = catalog.get("Pages") else {
+        return Ok(());
+    };
+    let (written, _) = pages_below(file, *root)?;
+    for (page, written) in pages.iter_mut().zip(written) {
+        if page.page_ref == written.page_ref && *page.resources != *written.resources {
+            page.resources = written.resources;
+        }
+    }
+    Ok(())
+}
+
 /// Removes from a touched page what repeats the content the apply took out:
 ///
-/// - the replacement text of marked content that changed, on the page and in
-///   its Forms, and of any other mark there that says a removed run of text
-///   the page does not show any more;
+/// - the replacement text of marked content that changed, in the content of the
+///   page and in the redacted copies of its Forms, and any string of another
+///   mark there that says a removed run of text the page does not show any
+///   more. A Form that no target touches is left as it is, and a warning says
+///   when such a string is in one;
 /// - the text of annotations that lie on removed glyphs, when the plan keeps
 ///   them;
 /// - `/Thumb`, a picture of the page as it was, and `/PieceInfo`, the
@@ -141,10 +161,11 @@ pub(crate) fn clean_page(
     original_operations: &[Operation],
     targets: &[&NormalizedPageTarget],
     removals: &PageRemovals,
+    borrowed: &BorrowedNames,
 ) -> PdfResult<()> {
     let mut detached = Vec::new();
     let removed_text = RemovedText::of([removals]);
-    let forms = clean_forms(file, page, removals, &removed_text, &mut detached)?;
+    let forms = clean_forms(file, page, removals, &removed_text, borrowed, &mut detached)?;
     let changed = clean_page_content(
         file,
         page,
@@ -152,6 +173,7 @@ pub(crate) fn clean_page(
         removals,
         &forms,
         &removed_text,
+        borrowed,
         &mut detached,
     )?;
     drop_page_extras(file, page.page_ref, &["Thumb", "PieceInfo"], &mut detached);
@@ -237,6 +259,7 @@ impl StrippedLayers {
         page: &mut PageInfo,
         (mcids, defined): (BTreeSet<usize>, BTreeSet<usize>),
         forms: Vec<StrippedForm>,
+        borrowed: &BorrowedNames,
     ) -> PdfResult<()> {
         let stream = |mcids, defined| ChangedStream {
             changed: true,
@@ -260,9 +283,11 @@ impl StrippedLayers {
         });
         let left = parse_page_contents(file, page)?.operations;
         let detached = &mut self.detached;
-        let dropped = marks::drop_unused_lists(file, &left, &mut page.resources, detached);
-        if !dropped.is_empty() {
-            let resources = PdfDictionary::clone(&page.resources);
+        let mut resources = PdfDictionary::clone(&page.resources);
+        let (_, is_dropped) =
+            marks::drop_unused_lists(file, &left, &mut resources, borrowed, detached);
+        if is_dropped {
+            page.resources = resources.clone().into();
             write_page_resources_inline(file, page.page_ref, resources)?;
         }
         // An authoring program keeps its layers there.
@@ -288,21 +313,20 @@ fn clean_forms(
     page: &PageInfo,
     removals: &PageRemovals,
     removed_text: &RemovedText,
+    borrowed: &BorrowedNames,
     detached: &mut Vec<PdfValue>,
 ) -> PdfResult<Vec<ChangedForm>> {
     let mut copies = Vec::new();
     let mut forms: Vec<ChangedForm> = Vec::new();
     let last_object_before = removals.forms.last_object_before;
     for form in removals.forms.iter() {
-        let parse = |form_ref| {
-            let stream = get_stream(file, form_ref)?;
-            Ok((
-                stream.dict.clone(),
-                parse_content_stream(&decode_stream(stream)?)?.operations,
-            ))
-        };
-        let (_, before) = parse(form.original_ref)?;
-        let (mut dict, mut after) = parse(form.copy_ref)?;
+        let parse =
+            |stream| PdfResult::Ok(parse_content_stream(&decode_stream(stream)?)?.operations);
+        let before = parse(get_stream(file, form.original_ref)?)?;
+        let copy = get_stream(file, form.copy_ref)?;
+        let mut after = parse(copy)?;
+        charge(Limit::Steps, dictionary_memory(&copy.dict) / 32)?;
+        let mut dict = copy.dict.clone();
         let own = dict.get("Resources").map(|value| file.resolve_dict(value));
         let own = own.transpose()?;
         let draws = own.unwrap_or(&page.resources);
@@ -322,6 +346,7 @@ fn clean_forms(
             &|old, new| is_same_draw(file, draws, &copies, last_object_before, old, new),
             removed_text,
             &removals.needles,
+            borrowed,
             detached,
         );
         let edited_resources = own.filter(|_| edited).map(|own| {
@@ -360,6 +385,7 @@ fn clean_forms(
     Ok(forms)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn clean_page_content(
     file: &mut PdfFile,
     page: &mut PageInfo,
@@ -367,6 +393,7 @@ fn clean_page_content(
     removals: &PageRemovals,
     forms: &[ChangedForm],
     removed_text: &RemovedText,
+    borrowed: &BorrowedNames,
     detached: &mut Vec<PdfValue>,
 ) -> PdfResult<ChangedStream> {
     let mut after = parse_page_contents(file, page)?.operations;
@@ -387,6 +414,7 @@ fn clean_page_content(
         },
         removed_text,
         &removals.needles,
+        borrowed,
         detached,
     );
     if edited {
@@ -625,26 +653,14 @@ pub(crate) fn clean_navigation(
     Ok(())
 }
 
-/// The property lists with replacement text of removed content that are
-/// objects of their own.
-pub(crate) fn dropped_lists(removed: &RemovedContent) -> Vec<ObjectRef> {
-    let changes = removed.values().filter_map(|page| page.changes.get());
-    let streams = changes.flat_map(PageChanges::streams);
-    let lists = streams.flat_map(|stream| stream.dropped_lists.values());
-    let mut found = Vec::new();
-    for list in lists {
-        push_direct_refs(list, &mut found);
-    }
-    found
-}
-
 /// Whether a property list with the replacement text of content that was
 /// removed is still in the resources of another page or Form. That one can use
 /// it for content of its own, so it stays, like an original image or Form in
 /// the same place. What the text says is not asked: the name behind initials,
 /// or the description of a picture, has no letter in common with them.
 ///
-/// Called after the sweep, which takes out the lists nobody uses.
+/// It stays as well when nobody uses it: whose it is cannot be said, and the
+/// resources that list it are not this page's alone. Called after the sweep.
 pub(crate) fn warn_of_dropped_lists(
     file: &PdfFile,
     removed: &RemovedContent,

@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 
 use super::removed_text::RemovedText;
 use super::{REPLACEMENT_TEXT, detach};
-use crate::needles::Needles;
+use crate::borrowed_names::{BorrowedNames, Named};
+use crate::needles::{Needles, is_layer};
 use pdf_content::Operation;
 use pdf_graphics::set_of;
 use pdf_objects::limits::{Limit, charge, dictionary_memory, spend};
@@ -24,7 +25,7 @@ pub(crate) struct ChangedStream {
     /// Every `/MCID` the stream uses.
     pub(super) defined: BTreeSet<usize>,
     /// The named property lists with replacement text that the stream used and
-    /// that were dropped from its resources. Others can share those.
+    /// does not use any more. Others can share those.
     pub(super) dropped_lists: PdfDictionary,
 }
 
@@ -43,6 +44,7 @@ pub(super) fn clean_stream(
     draws_the_same: &dyn Fn(&str, &str) -> bool,
     removed_text: &RemovedText,
     needles: &Needles,
+    borrowed: &BorrowedNames,
     detached: &mut Vec<PdfValue>,
 ) -> (ChangedStream, bool) {
     let (changed, marks) = changed_marks(before, after, draws_the_same);
@@ -65,7 +67,7 @@ pub(super) fn clean_stream(
     if changed {
         // Nothing says what an empty mark stood for but its own text.
         let quotes = |index: usize| {
-            property_list(file, &lists, &after[index]).is_some_and(|list| {
+            spoken_list(file, &lists, &after[index]).is_some_and(|list| {
                 let mut texts = REPLACEMENT_TEXT.iter().filter_map(|key| list.get(*key));
                 texts.any(|text| removed_text.is_quoted_by_value(file, text))
             })
@@ -78,7 +80,7 @@ pub(super) fn clean_stream(
         speaking.extend(gone);
     }
     for (index, operation) in after.iter().enumerate() {
-        let list = property_list(file, &lists, operation);
+        let list = spoken_list(file, &lists, operation);
         if matches!(operation.operator.as_str(), "BDC" | "DP")
             && list.is_some_and(|list| needles.are_in_mark(file, list))
         {
@@ -94,8 +96,8 @@ pub(super) fn clean_stream(
         needles,
         detached,
     );
-    let mut dropped = drop_unused_lists(file, after, resources, detached);
-    let edited = silenced || !dropped.is_empty();
+    let (mut dropped, is_dropped) = drop_unused_lists(file, after, resources, borrowed, detached);
+    let edited = silenced || is_dropped;
     // The others are for content of another page.
     let used = used_lists(before);
     dropped.retain(|name, _| used.contains(name.as_str()));
@@ -161,6 +163,8 @@ pub(super) fn clean_dropped(
 fn named_lists(file: &PdfFile, resources: &PdfDictionary) -> PdfDictionary {
     let lists = resources.get("Properties");
     let lists = lists.and_then(|value| file.resolve_dict(value).ok());
+    // The call fails when it cannot be paid for, whatever this answers.
+    let lists = lists.filter(|lists| spend(dictionary_memory(lists) / 32));
     lists.cloned().unwrap_or_default()
 }
 
@@ -177,6 +181,20 @@ fn property_list<'a>(
     }
 }
 
+/// The same, unless it is a layer. That has no text about the content but a
+/// name, and a mark with anything else in its place is in no layer any more.
+fn spoken_list<'a>(
+    file: &'a PdfFile,
+    lists: &'a PdfDictionary,
+    operation: &'a Operation,
+) -> Option<&'a PdfDictionary> {
+    let is_named = matches!(operation.operands.get(1), Some(PdfValue::Name(_)));
+    if is_named && operation.operands[0].as_name() == Some("OC") {
+        return None;
+    }
+    property_list(file, lists, operation).filter(|list| !is_layer(file, list))
+}
+
 /// Takes the replacement text out of the property lists of the operations
 /// `indices`, and any other string in them that quotes what was removed.
 fn silence_marks(
@@ -191,8 +209,8 @@ fn silence_marks(
     let lists = named_lists(file, resources);
     let mut edited = false;
     for index in indices {
-        let Some(list) = property_list(file, &lists, &operations[index]) else {
-            continue; // BMC
+        let Some(list) = spoken_list(file, &lists, &operations[index]) else {
+            continue; // BMC, or a layer
         };
         // Any number of marks can use one list, and each gets its own.
         if charge(Limit::Memory, dictionary_memory(list)).is_err() {
@@ -200,7 +218,7 @@ fn silence_marks(
         }
         let mut list = list.clone();
         let quotes = |value: &PdfValue| {
-            removed_text.is_quoted_by_value(file, value) || needles.are_in(file, Some(value))
+            removed_text.is_quoted_by_value(file, value) || needles.are_in_entry(file, value)
         };
         let quoting = list.iter().filter(|(_, value)| quotes(value));
         let quoting: Vec<String> = quoting.map(|(key, _)| key.clone()).collect();
@@ -220,29 +238,35 @@ fn silence_marks(
 
 /// Takes the named property lists with replacement text that no mark of
 /// `operations`, the whole content the names belong to, uses any more out of
-/// `resources`, and returns them.
+/// `resources`, and returns them, with whether any was taken out. One whose
+/// name other content borrows stays, and is among those returned.
 pub(super) fn drop_unused_lists(
     file: &PdfFile,
     operations: &[Operation],
     resources: &mut PdfDictionary,
+    borrowed: &BorrowedNames,
     detached: &mut Vec<PdfValue>,
-) -> PdfDictionary {
+) -> (PdfDictionary, bool) {
     let mut kept = named_lists(file, resources);
     let mut dropped = PdfDictionary::new();
     let used = used_lists(operations);
     for (name, value) in &kept {
-        let speaks = file
-            .resolve_dict(value)
-            .is_ok_and(|list| REPLACEMENT_TEXT.iter().any(|key| list.contains_key(*key)));
+        let speaks = file.resolve_dict(value).is_ok_and(|list| {
+            !is_layer(file, list) && REPLACEMENT_TEXT.iter().any(|key| list.contains_key(*key))
+        });
         if speaks && !used.contains(name.as_str()) {
             dropped.insert(name.clone(), value.clone());
         }
     }
-    if !dropped.is_empty() {
-        kept.retain(|name, _| !dropped.contains_key(name));
+    let count = kept.len();
+    kept.retain(|name, _| {
+        !dropped.contains_key(name) || borrowed.has_in_any_form(file, Named::Properties, name)
+    });
+    let is_dropped = kept.len() < count;
+    if is_dropped {
         detached.extend(resources.insert("Properties".to_string(), PdfValue::Dictionary(kept)));
     }
-    dropped
+    (dropped, is_dropped)
 }
 
 /// The names of the property lists that marks and points use.

@@ -222,10 +222,23 @@ impl Needles {
             .any(|key| self.are_in(file, list.get(*key)))
     }
 
-    /// The property list of a mark: its replacement text, and what a program
-    /// wrote there under a key of its own.
+    /// Whether an entry of the property list of a mark says removed text, be
+    /// it the replacement text or what a program wrote there under a key of its
+    /// own, however deep in arrays and dictionaries.
+    pub(crate) fn are_in_entry(&self, file: &PdfFile, value: &PdfValue) -> bool {
+        match value {
+            PdfValue::Array(items) => items.iter().any(|item| self.are_in_entry(file, item)),
+            PdfValue::Dictionary(list) => self.are_in_mark(file, list),
+            _ => self.are_in(file, Some(value)),
+        }
+    }
+
+    /// The same for a whole property list. A layer is none: its name is what
+    /// the reader switches it by (ISO 32000-1 8.11.2).
     pub(crate) fn are_in_mark(&self, file: &PdfFile, list: &PdfDictionary) -> bool {
-        list.values().any(|value| self.are_in(file, Some(value)))
+        !self.is_empty()
+            && !is_layer(file, list)
+            && list.values().any(|value| self.are_in_entry(file, value))
     }
 
     /// The comment of an annotation, plain and as rich text.
@@ -248,21 +261,24 @@ impl Needles {
         let Some(value) = value.filter(|_| !self.is_empty()) else {
             return false;
         };
-        let text = match value {
-            PdfValue::Reference(object_ref) => match file.objects.get(object_ref) {
-                Some(PdfObject::Stream(stream)) => decode_stream(stream).ok().map(PdfString),
-                Some(PdfObject::Value(PdfValue::String(text))) => Some(text.clone()),
-                _ => None,
-            },
-            PdfValue::String(text) => Some(text.clone()),
-            _ => None,
-        };
-        text.is_some_and(|text| {
+        let is_said = |text: &PdfString| {
             paid(2 * text.0.len(), || {
-                let text = text_string(&text);
+                let text = text_string(text);
                 self.are_in_text(&text) || self.are_in_text(&without_tags(&text))
             })
-        })
+        };
+        match value {
+            PdfValue::Reference(object_ref) => match file.objects.get(object_ref) {
+                Some(PdfObject::Stream(stream)) => {
+                    let text = decode_stream(stream).ok().map(PdfString);
+                    text.is_some_and(|text| is_said(&text))
+                }
+                Some(PdfObject::Value(PdfValue::String(text))) => is_said(text),
+                _ => false,
+            },
+            PdfValue::String(text) => is_said(text),
+            _ => false,
+        }
     }
 
     /// Whether an annotation or the field it shows says removed text, and
@@ -325,6 +341,12 @@ impl Needles {
                     .any(|option| !spend(1) || is_said(option))
         })
     }
+}
+
+/// Whether the property list of a mark is a layer, or a group of layers.
+pub(crate) fn is_layer(file: &PdfFile, list: &PdfDictionary) -> bool {
+    let kind = list.get("Type").and_then(|kind| file.resolve(kind).ok());
+    matches!(kind.and_then(PdfValue::as_name), Some("OCG" | "OCMD"))
 }
 
 /// Runs `work`, which looks at a string of `length` bytes, when the budget

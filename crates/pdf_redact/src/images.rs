@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::borrowed_names::{BorrowedNames, Named};
 use crate::content::{matrix_from_operands, operand_name};
 use crate::forms::{XObjectKind, load_xobjects, unused_name, with_xobjects};
 use crate::image_mask::ImagePixelRect;
@@ -14,6 +15,8 @@ use crate::redact::ApplyReport;
 use crate::target_report::credit;
 use pdf_content::{Operation, parse_page_contents};
 use pdf_graphics::{Color, Matrix, Point, Rect, StateStack};
+use pdf_objects::document::get_stream;
+use pdf_objects::limits::{Limit, charge, dictionary_memory};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue,
@@ -88,7 +91,10 @@ fn resolve_supported_alpha(
     alpha_ref: ObjectRef,
 ) -> PdfResult<(PdfStream, crate::image_spec::ImageSpec)> {
     let stream = match file.get_object(alpha_ref)? {
-        PdfObject::Stream(stream) => stream.clone(),
+        PdfObject::Stream(stream) => {
+            charge(Limit::Steps, dictionary_memory(&stream.dict) / 32)?;
+            stream.clone()
+        }
         _ => {
             return Err(PdfError::Corrupt(format!(
                 "image alpha {} {} did not resolve to a stream",
@@ -282,7 +288,10 @@ fn mask_image(
     warnings: &mut Vec<String>,
 ) -> PdfResult<ObjectRef> {
     let stream = match file.get_object(original_ref)? {
-        PdfObject::Stream(stream) => stream.clone(),
+        PdfObject::Stream(stream) => {
+            charge(Limit::Steps, dictionary_memory(&stream.dict) / 32)?;
+            stream.clone()
+        }
         _ => {
             return Err(PdfError::Corrupt(format!(
                 "Image XObject {} {} did not resolve to a stream",
@@ -450,7 +459,6 @@ enum DoEvent<'a> {
         op_index: usize,
         name: &'a str,
         object_ref: ObjectRef,
-        dict: &'a PdfDictionary,
         overlap: ImageOverlap,
         met_by: Vec<usize>,
     },
@@ -493,7 +501,7 @@ fn walk_image_invocations<'a>(
             "Do" => {
                 let name = operand_name(operation, 0)?;
                 match xobjects.get(name) {
-                    Some(XObjectKind::Image { object_ref, dict }) => {
+                    Some(XObjectKind::Image { object_ref, size }) => {
                         let total_transform = ctm.multiply(page_transform);
                         let image_quad = Rect {
                             x: 0.0,
@@ -519,8 +527,7 @@ fn walk_image_invocations<'a>(
                             op_index,
                             name,
                             object_ref: *object_ref,
-                            dict,
-                            overlap: compute_image_pixel_rect(dict, total_transform, targets),
+                            overlap: compute_image_pixel_rect(*size, total_transform, targets),
                             met_by,
                         })?;
                     }
@@ -610,10 +617,11 @@ pub(crate) fn preflight_image_support(
             &mut |event| match event {
                 DoEvent::Image {
                     name,
-                    dict,
+                    object_ref,
                     overlap: ImageOverlap::Partial(_),
                     ..
                 } => {
+                    let dict = &get_stream(file, object_ref)?.dict;
                     check_partial_mask_support(file, &page.resources, dict).map_err(|err| match err
                     {
                         PdfError::Unsupported(reason) => PdfError::Unsupported(format!(
@@ -655,14 +663,11 @@ enum ImageOverlap {
 }
 
 fn compute_image_pixel_rect(
-    dict: &PdfDictionary,
+    size: Option<(i64, i64)>,
     total_transform: Matrix,
     targets: &[&NormalizedPageTarget],
 ) -> ImageOverlap {
-    let Some(width) = dict.get("Width").and_then(PdfValue::as_integer) else {
-        return ImageOverlap::Unsupported;
-    };
-    let Some(height) = dict.get("Height").and_then(PdfValue::as_integer) else {
+    let Some((width, height)) = size else {
         return ImageOverlap::Unsupported;
     };
     if width <= 0 || height <= 0 {
@@ -915,6 +920,7 @@ pub(crate) fn redact_page_images(
     page_transform: Matrix,
     xobjects: &BTreeMap<String, XObjectKind>,
     plan: &NormalizedRedactionPlan,
+    borrowed: &BorrowedNames,
     report: &mut ApplyReport,
     displaced: &mut Displaced,
 ) -> PdfResult<()> {
@@ -1023,7 +1029,8 @@ pub(crate) fn redact_page_images(
         displaced_uses.extend(image.copies.into_iter().flat_map(|copy| copy.uses));
     }
     if !copies.is_empty() {
-        draw_copies(file, &mut pages[page_index], operations, xobjects, &copies)?;
+        let page = &mut pages[page_index];
+        draw_copies(file, page, operations, xobjects, borrowed, &copies)?;
     }
 
     for image in displaced_uses {
@@ -1133,13 +1140,14 @@ fn declared_pixels(file: &PdfFile, image: ObjectRef) -> u64 {
 ///
 /// A name keeps its place for one copy when what else the page draws has no
 /// use for the original. Otherwise the copy gets a new name and that one
-/// keeps the original: for a place without a target, or for a Form, which
-/// may look up a name that it does not define itself.
+/// keeps the original: for a place without a target, or for a Form or a stamp,
+/// which may look up a name that it does not define itself.
 fn draw_copies(
     file: &mut PdfFile,
     page: &mut PageInfo,
     operations: &mut [Operation],
     xobjects: &BTreeMap<String, XObjectKind>,
+    borrowed: &BorrowedNames,
     copies: &[(Vec<ImageUse>, ObjectRef)],
 ) -> PdfResult<()> {
     let names = names_with(file, &page.resources, &XObjectNames::new());
@@ -1149,7 +1157,9 @@ fn draw_copies(
     }
     let drawn_besides = drawn_objects(file, &others, names.clone());
     let is_free = |name: &str| match (&drawn_besides, names.get(name)) {
-        (Some(drawn), Some(original)) => !drawn.contains(original),
+        (Some(drawn), Some(original)) => {
+            !drawn.contains(original) && !borrowed.has(file, Named::XObject, name)
+        }
         _ => false,
     };
     let mut rebound: BTreeSet<String> = BTreeSet::new();
@@ -1209,12 +1219,8 @@ mod tests {
         }
     }
 
-    fn image_dimensions(width: i64, height: i64) -> PdfDictionary {
-        let mut dict = PdfDictionary::default();
-        dict.insert("Subtype".to_string(), PdfValue::Name("Image".to_string()));
-        dict.insert("Width".to_string(), PdfValue::Integer(width));
-        dict.insert("Height".to_string(), PdfValue::Integer(height));
-        dict
+    fn image_dimensions(width: i64, height: i64) -> Option<(i64, i64)> {
+        Some((width, height))
     }
 
     #[test]
@@ -1236,7 +1242,7 @@ mod tests {
 
         assert!(
             matches!(
-                compute_image_pixel_rect(&image_dimensions(32, 32), image_placement(), &targets),
+                compute_image_pixel_rect(image_dimensions(32, 32), image_placement(), &targets),
                 ImageOverlap::Partial(_)
             ),
             "the same placement is an ordinary partial overlap at a representable size"
@@ -1246,7 +1252,7 @@ mod tests {
             let dict = image_dimensions(width, height);
             assert!(
                 matches!(
-                    compute_image_pixel_rect(&dict, image_placement(), &targets),
+                    compute_image_pixel_rect(dict, image_placement(), &targets),
                     ImageOverlap::Unsupported
                 ),
                 "{width}x{height} must not reach the pixel grid"
@@ -1325,7 +1331,7 @@ mod tests {
         for (rect, expected) in cases {
             let hit = target(vec![rect.to_quad()]);
             let dict = image_dimensions(32, 32);
-            match compute_image_pixel_rect(&dict, image_placement(), &[&hit]) {
+            match compute_image_pixel_rect(dict, image_placement(), &[&hit]) {
                 ImageOverlap::Partial(actual) => {
                     assert_eq!(pixel_rects(&actual), [expected], "graze {rect:?}")
                 }
@@ -1362,7 +1368,7 @@ mod tests {
             .to_quad(),
         ]);
 
-        match compute_image_pixel_rect(&image_dimensions(32, 32), rotated, &[&hit]) {
+        match compute_image_pixel_rect(image_dimensions(32, 32), rotated, &[&hit]) {
             ImageOverlap::Partial(parts) => {
                 let rects = pixel_rects(&parts);
                 let [rect] = rects[..] else {
@@ -1415,7 +1421,7 @@ mod tests {
         let low = target(vec![page_rect(72.0, 600.0, 9.9, 9.9).to_quad()]);
         let high = target(vec![page_rect(222.1, 750.1, 9.9, 9.9).to_quad()]);
         let overlap =
-            compute_image_pixel_rect(&image_dimensions(32, 32), image_placement(), &[&low, &high]);
+            compute_image_pixel_rect(image_dimensions(32, 32), image_placement(), &[&low, &high]);
         let expected = [
             (30, 0),
             (31, 0),
@@ -1435,12 +1441,12 @@ mod tests {
         let low = target(vec![page_rect(70.0, 590.0, 170.0, 110.0).to_quad()]);
         let high = target(vec![page_rect(70.0, 700.0, 170.0, 70.0).to_quad()]);
         let dimensions = image_dimensions(32, 32);
-        let both = compute_image_pixel_rect(&dimensions, image_placement(), &[&low, &high]);
+        let both = compute_image_pixel_rect(dimensions, image_placement(), &[&low, &high]);
         assert!(matches!(both, ImageOverlap::Full), "{both:?}");
-        let one = compute_image_pixel_rect(&dimensions, image_placement(), &[&low]);
+        let one = compute_image_pixel_rect(dimensions, image_placement(), &[&low]);
         assert_eq!(masked_pixels(one).len(), 32 * 20);
         // One sample is masked, not dropped, when a part of it is covered.
-        let one = compute_image_pixel_rect(&image_dimensions(1, 1), image_placement(), &[&low]);
+        let one = compute_image_pixel_rect(image_dimensions(1, 1), image_placement(), &[&low]);
         assert!(matches!(one, ImageOverlap::Partial(_)), "{one:?}");
     }
 
@@ -1461,7 +1467,7 @@ mod tests {
         };
         let hit = target(vec![diamond]);
         let overlap =
-            compute_image_pixel_rect(&image_dimensions(32, 32), image_placement(), &[&hit]);
+            compute_image_pixel_rect(image_dimensions(32, 32), image_placement(), &[&hit]);
         let expected: Vec<(u32, u32)> = (8..24)
             .flat_map(|row: u32| {
                 let half = if row < 16 { row - 7 } else { 24 - row };
@@ -1475,10 +1481,13 @@ mod tests {
     fn a_big_image_shares_its_last_copy_and_a_small_one_has_one_each() {
         // 2^26 pixels fit twice into what the copies of an image may hold.
         for (side, expected) in [(8192, vec![1, 3]), (8, vec![1, 1, 2])] {
-            let dict = image_dimensions(side, side);
+            let size = image_dimensions(side, side);
             let image = ObjectRef::new(1, 0);
             let stream = PdfStream {
-                dict: dict.clone(),
+                dict: PdfDictionary::from([
+                    ("Width".to_string(), PdfValue::Integer(side)),
+                    ("Height".to_string(), PdfValue::Integer(side)),
+                ]),
                 data: Vec::new().into(),
             };
             let file = PdfFile {
@@ -1493,7 +1502,7 @@ mod tests {
             // last once more.
             for (op_index, width) in [40.0, 80.0, 120.0, 120.0].into_iter().enumerate() {
                 let hit = target(vec![page_rect(72.0, 590.0, width, 180.0).to_quad()]);
-                let overlap = compute_image_pixel_rect(&dict, image_placement(), &[&hit]);
+                let overlap = compute_image_pixel_rect(size, image_placement(), &[&hit]);
                 let ImageOverlap::Partial(parts) = overlap else {
                     panic!("expected a partial overlap, got {overlap:?}");
                 };

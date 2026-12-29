@@ -69,6 +69,10 @@ name = "redact_other_text"
 path = "../../tests/integration/redact_other_text.rs"
 
 [[test]]
+name = "redact_beside"
+path = "../../tests/integration/redact_beside.rs"
+
+[[test]]
 name = "redact_search"
 path = "../../tests/integration/redact_search.rs"
 

@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::annotations::{fields_without_widgets, remove_xfa};
+use crate::borrowed_names::{BorrowedNames, Named, is_form};
 use crate::ocg::allow_all_pages;
 use pdf_content::{Operation, parse_content_stream, parse_page_contents};
 use pdf_graphics::set_of;
-use pdf_objects::limits::{Limit, charge, for_step, spend};
+use pdf_objects::limits::{Limit, charge, for_step, memory_of, spend};
 use pdf_objects::{
     ObjectRef, PageInfo, PdfDictionary, PdfError, PdfFile, PdfObject, PdfResult, PdfStream,
     PdfValue, SharedDictionary, decode_stream,
@@ -31,10 +32,6 @@ pub(crate) struct Displaced {
     pub(crate) annotations: Vec<(ObjectRef, ObjectRef)>,
     /// Whether a form field widget is among them.
     pub(crate) form_values: bool,
-    /// Property lists with replacement text of removed content.
-    pub(crate) lists: Vec<ObjectRef>,
-    /// The indices of the rewritten pages.
-    pub(crate) touched: Vec<usize>,
 }
 
 /// One image or Form a page was redacted away from, recorded so the sweep's
@@ -81,6 +78,7 @@ impl Displaced {
         self,
         file: &mut PdfFile,
         pages: &mut [PageInfo],
+        borrowed: &BorrowedNames,
         warnings: &mut Vec<String>,
     ) -> PdfResult<()> {
         // Those of one page follow each other.
@@ -101,24 +99,15 @@ impl Displaced {
         let mut candidates = self.content_removals.clone();
         candidates.extend(self.originals.iter().map(|original| original.original_ref));
         candidates.extend(self.annotations.iter().map(|(_, annotation)| *annotation));
-        candidates.extend(&self.lists);
-        // A copy of what was removed can also be in something the resources of
-        // the page name and no page draws.
-        let mut idle = Vec::new();
-        for index in &self.touched {
-            idle.extend(idle_objects(file, &pages[*index])?);
-        }
-        let by_name = !(idle.is_empty() && self.originals.is_empty() && self.lists.is_empty());
-        if by_name {
-            // Whether another page draws them is a question to all pages.
-            allow_all_pages(file);
-            candidates.append(&mut idle);
-        }
         candidates.sort_unstable();
         candidates.dedup();
         candidates.retain(|candidate| file.objects.contains_key(candidate));
         if !candidates.is_empty() {
-            let used = DrawnObjects::of(file, pages, &candidates, by_name);
+            if !self.originals.is_empty() {
+                // Whether another page draws them is a question to all pages.
+                allow_all_pages(file);
+            }
+            let used = DrawnObjects::of(file, pages, &candidates, borrowed);
             let mut dead = BTreeSet::new();
             for candidate in candidates {
                 if !used.contains(candidate) {
@@ -191,59 +180,14 @@ fn report_surviving_originals(
     }
 }
 
-/// The XObjects, the cells of patterns, the groups of soft masks and the
-/// property lists that the resources of `page`, or of a Form it draws, name and
-/// its content does not use.
-///
-/// A layer is not among them, although the property lists have its name: the
-/// reader sees it in the list of layers.
-fn idle_objects(file: &PdfFile, page: &PageInfo) -> PdfResult<Vec<ObjectRef>> {
-    let mut used = DrawnObjects::none(file);
-    used.add_parts(page);
-    used.read_page(page, &mut None);
-    used.settle(true);
-    let mut idle = Vec::new();
-    for (category, entries) in used.named.values() {
-        charge(Limit::Steps, entries.len())?;
-        for value in entries.values() {
-            let named = match *category {
-                EXT_G_STATE => {
-                    let mask = file.resolve_dict(value).ok();
-                    let mask = mask.and_then(|state| state.get("SMask"));
-                    mask.and_then(|mask| file.resolve_dict(mask).ok()?.get("G"))
-                }
-                PROPERTIES if is_layer(file, value) => None,
-                _ => Some(value),
-            };
-            if let Some(PdfValue::Reference(object_ref)) = named {
-                if file.objects.contains_key(object_ref) && !used.contains(*object_ref) {
-                    idle.push(*object_ref);
-                }
-            }
-        }
-    }
-    Ok(idle)
-}
-
-fn is_layer(file: &PdfFile, value: &PdfValue) -> bool {
-    let list = file.resolve_dict(value).ok();
-    let kind = list.and_then(|list| file.resolve(list.get("Type")?).ok());
-    matches!(kind.and_then(PdfValue::as_name), Some("OCG" | "OCMD"))
-}
-
 /// The objects the pages of a document use to draw themselves.
 ///
 /// A resource dictionary often names far more than a page draws, so of the
-/// `/XObject` entries only those a `Do` operator asks for count, and of the
-/// patterns, graphics states and property lists those that some content names.
-/// For everything else the answer errs on the side of "used": what a font or
+/// `/XObject` entries only those a `Do` operator asks for count, and those with
+/// a name that something borrows ([`BorrowedNames`]). For everything else the
+/// answer errs on the side of "used": what a font, a pattern, a soft mask or
 /// an annotation's appearance reaches is taken whole, and so are the resources
 /// of content that cannot be read.
-///
-/// A name that content uses and its own resources do not define can mean an
-/// entry of whoever draws it: a page, for an appearance, a glyph procedure or a
-/// Form without resources. Whose is not worked out, so every entry of that name
-/// counts as used.
 struct DrawnObjects<'a> {
     file: &'a PdfFile,
     /// Objects used with everything they reach.
@@ -260,54 +204,8 @@ struct DrawnObjects<'a> {
     /// Whether some content was not followed, so that `drawn` can lack
     /// something.
     is_incomplete: bool,
-    /// The categories of [`BY_NAME`] in the resources met, by their address.
-    named: BTreeMap<*const PdfDictionary, (usize, &'a PdfDictionary)>,
-    /// The names of them that the content with these resources uses.
-    used_names: BTreeSet<(*const PdfDictionary, String)>,
-    /// The names, by category, that content uses without defining them.
-    open_names: BTreeSet<(usize, String)>,
-    /// The objects of `whole` whose content was looked at for such names.
-    examined: BTreeSet<ObjectRef>,
-    /// The same for glyph procedures, with the resources of their font.
-    glyphs: BTreeSet<(ObjectRef, *const PdfDictionary)>,
-}
-
-/// The categories of resources that an operator names. The others are taken
-/// whole.
-pub(crate) const BY_NAME: [&str; 4] = ["XObject", "Pattern", "ExtGState", "Properties"];
-const X_OBJECT: usize = 0;
-const PATTERN: usize = 1;
-const EXT_G_STATE: usize = 2;
-const PROPERTIES: usize = 3;
-
-/// The resource that an operation uses by its name.
-fn name_in(operation: &Operation) -> Option<(usize, &str)> {
-    let category = match operation.operator.as_str() {
-        "Do" => X_OBJECT,
-        "scn" | "SCN" => PATTERN,
-        "gs" => EXT_G_STATE,
-        "BDC" | "DP" => PROPERTIES,
-        _ => return None,
-    };
-    Some((category, operation.operands.last()?.as_name()?))
-}
-
-/// The categories of [`BY_NAME`] in the resources of one stream.
-type Own<'a> = [Option<&'a PdfDictionary>; BY_NAME.len()];
-
-fn own_names<'a>(file: &'a PdfFile, resources: Option<&'a PdfDictionary>) -> Own<'a> {
-    BY_NAME.map(|category| file.resolve_dict(resources?.get(category)?).ok())
-}
-
-/// Whether there is something behind an entry.
-fn is_there(file: &PdfFile, value: &PdfValue) -> bool {
-    match value {
-        PdfValue::Reference(object_ref) => !matches!(
-            file.objects.get(object_ref),
-            None | Some(PdfObject::Value(PdfValue::Null))
-        ),
-        value => *value != PdfValue::Null,
-    }
+    /// `None` when only what is drawn is asked for.
+    borrowed: Option<&'a BorrowedNames>,
 }
 
 /// What each `/XObject` name draws where a content stream runs: its own
@@ -322,7 +220,7 @@ struct Scope {
 }
 
 impl<'a> DrawnObjects<'a> {
-    fn none(file: &'a PdfFile) -> Self {
+    fn none(file: &'a PdfFile, borrowed: Option<&'a BorrowedNames>) -> Self {
         Self {
             file,
             whole: BTreeSet::new(),
@@ -331,24 +229,19 @@ impl<'a> DrawnObjects<'a> {
             scopes: BTreeMap::new(),
             names_held: 0,
             is_incomplete: false,
-            named: BTreeMap::new(),
-            used_names: BTreeSet::new(),
-            open_names: BTreeSet::new(),
-            examined: BTreeSet::new(),
-            glyphs: BTreeSet::new(),
+            borrowed,
         }
     }
 
     /// Finds which of `candidates` are used; about other objects the result
-    /// says nothing. `by_name` when some of them can be in the resources of a
-    /// page, and content of any kind can name them.
+    /// says nothing.
     fn of(
         file: &'a PdfFile,
         pages: &'a [PageInfo],
         candidates: &[ObjectRef],
-        by_name: bool,
+        borrowed: &'a BorrowedNames,
     ) -> Self {
-        let mut found = Self::none(file);
+        let mut found = Self::none(file, Some(borrowed));
         let near = LeadingTo::new(file, candidates.iter().copied());
         // Thousands of pages can share the resources of the whole document.
         let mut read: BTreeMap<*const PdfDictionary, Option<Scope>> = BTreeMap::new();
@@ -381,7 +274,6 @@ impl<'a> DrawnObjects<'a> {
                 );
             }
         }
-        found.settle(by_name);
         found
     }
 
@@ -409,117 +301,7 @@ impl<'a> DrawnObjects<'a> {
             self.use_resources(&page.resources);
             self.scope(names_with(file, &page.resources, &XObjectNames::new()))
         });
-        let own = own_names(file, Some(&page.resources));
-        self.walk(&parsed.operations, scope, own, 0);
-    }
-
-    /// Goes on until nothing more is found: uses the patterns, graphics states
-    /// and property lists that some content names, and then, for `by_name`,
-    /// looks for names in what is used whole, which is content as well.
-    fn settle(&mut self, by_name: bool) {
-        loop {
-            let before = (self.whole.len(), self.open_names.len(), self.is_incomplete);
-            for (at, (category, entries)) in self.named.clone() {
-                if !spend(1 + entries.len()) {
-                    return;
-                }
-                // Content that was not read can use any of them.
-                let used = entries.iter().filter(|(name, _)| {
-                    self.is_incomplete
-                        || self.used_names.contains(&(at, name.to_string()))
-                        || self.open_names.contains(&(category, name.to_string()))
-                });
-                let used: Vec<&PdfValue> = used.map(|(_, value)| value).collect();
-                self.use_whole(used.into_iter());
-            }
-            if by_name {
-                if !spend(self.whole.len() / 8) {
-                    return;
-                }
-                let new = self.whole.difference(&self.examined).copied();
-                for object_ref in new.collect::<Vec<_>>() {
-                    self.examined.insert(object_ref);
-                    self.examine(object_ref);
-                }
-            }
-            if before == (self.whole.len(), self.open_names.len(), self.is_incomplete) {
-                return;
-            }
-        }
-    }
-
-    /// Looks for names without a definition in the content of an object that is
-    /// used whole, if it has any.
-    fn examine(&mut self, object_ref: ObjectRef) {
-        let file = self.file;
-        match file.objects.get(&object_ref) {
-            Some(PdfObject::Stream(stream)) => {
-                let has = |key: &str| stream.dict.contains_key(key);
-                if has("BBox") && !has("ShadingType") {
-                    match form_resources(file, &stream.dict) {
-                        Ok(own) => self.look_for_names(stream, own),
-                        Err(_) => self.is_incomplete = true,
-                    }
-                }
-            }
-            Some(PdfObject::Value(value)) => self.look_at_glyphs(value),
-            None => {}
-        }
-    }
-
-    /// The same for the glyph procedures of the Type3 fonts in `value`, which
-    /// need not be objects of their own.
-    fn look_at_glyphs(&mut self, value: &'a PdfValue) {
-        let file = self.file;
-        match value {
-            PdfValue::Array(items) => items.iter().for_each(|item| self.look_at_glyphs(item)),
-            PdfValue::Dictionary(font) => {
-                let glyphs = font.get("CharProcs");
-                let glyphs = glyphs.and_then(|glyphs| file.resolve_dict(glyphs).ok());
-                let own = font.get("Resources");
-                let own = own.and_then(|own| file.resolve_dict(own).ok());
-                for glyph in glyphs.into_iter().flat_map(PdfDictionary::values) {
-                    let PdfValue::Reference(glyph) = glyph else {
-                        continue;
-                    };
-                    let key = (*glyph, own.map_or(std::ptr::null(), std::ptr::from_ref));
-                    if !spend(1) || !self.glyphs.insert(key) {
-                        continue;
-                    }
-                    if let Some(PdfObject::Stream(stream)) = file.objects.get(glyph) {
-                        self.look_for_names(stream, own);
-                    }
-                }
-                font.values().for_each(|entry| self.look_at_glyphs(entry));
-            }
-            _ => {}
-        }
-    }
-
-    fn look_for_names(&mut self, stream: &PdfStream, own: Option<&'a PdfDictionary>) {
-        let content = decode_stream(stream).and_then(|data| parse_content_stream(&data));
-        let Ok(content) = content else {
-            self.is_incomplete = true;
-            return;
-        };
-        let own = own_names(self.file, own);
-        for (category, name) in content.operations.iter().filter_map(name_in) {
-            self.use_name(&own, category, name);
-        }
-    }
-
-    fn use_name(&mut self, own: &Own<'a>, category: usize, name: &str) {
-        let defined = own[category].filter(|entries| {
-            let entry = entries.get(name);
-            entry.is_some_and(|value| is_there(self.file, value))
-        });
-        match defined {
-            Some(entries) => {
-                self.used_names
-                    .insert((std::ptr::from_ref(entries), name.to_string()));
-            }
-            None => _ = self.open_names.insert((category, name.to_string())),
-        }
+        self.walk(&parsed.operations, scope, 0);
     }
 
     fn contains(&self, object_ref: ObjectRef) -> bool {
@@ -530,20 +312,21 @@ impl<'a> DrawnObjects<'a> {
         reach(self.file, values, &mut self.whole);
     }
 
-    fn use_resources(&mut self, resources: &'a PdfDictionary) {
+    fn use_resources(&mut self, resources: &PdfDictionary) {
         for (category, value) in resources {
-            match BY_NAME.iter().position(|known| known == category) {
-                Some(category) => {
-                    if let Ok(entries) = self.file.resolve_dict(value) {
-                        self.named
-                            .insert(std::ptr::from_ref(entries), (category, entries));
-                    }
-                }
-                None => {
-                    self.use_whole([value].into_iter());
-                    self.look_at_glyphs(value);
-                }
+            if category != "XObject" {
+                self.use_whole([value].into_iter());
+                continue;
             }
+            let entries = self.file.resolve_dict(value).ok();
+            let (Some(entries), Some(borrowed)) = (entries, self.borrowed) else {
+                continue;
+            };
+            let _ = spend(entries.len());
+            let used = entries
+                .iter()
+                .filter(|(name, _)| borrowed.has(self.file, Named::XObject, name));
+            self.use_whole(used.map(|(_, value)| value));
         }
     }
 
@@ -567,14 +350,10 @@ impl<'a> DrawnObjects<'a> {
         &mut self,
         operations: impl IntoIterator<Item = &'o Operation>,
         scope: &Scope,
-        own: Own<'a>,
         depth: usize,
     ) {
         for operation in operations {
             if operation.operator != "Do" {
-                if let Some((category, name)) = name_in(operation) {
-                    self.use_name(&own, category, name);
-                }
                 continue;
             }
             let Some(object_ref) = operation
@@ -596,7 +375,7 @@ impl<'a> DrawnObjects<'a> {
         }
     }
 
-    fn draw(&mut self, stream: &'a PdfStream, caller: &Scope, depth: usize) {
+    fn draw(&mut self, stream: &PdfStream, caller: &Scope, depth: usize) {
         /// Beyond these the content is not followed but taken whole. Forms
         /// that each hide a name of their callers can make as many scopes as
         /// there are ways through them.
@@ -608,10 +387,7 @@ impl<'a> DrawnObjects<'a> {
                 .filter(|(key, _)| *key != "Resources")
                 .map(|(_, value)| value),
         );
-        let subtype = dict
-            .get("Subtype")
-            .and_then(|value| self.file.resolve(value).ok());
-        if subtype.and_then(PdfValue::as_name) != Some("Form") {
+        if !is_form(self.file, stream) {
             return;
         }
         let content = decode_stream(stream).and_then(|data| parse_content_stream(&data));
@@ -633,8 +409,7 @@ impl<'a> DrawnObjects<'a> {
                     // The caller's, which count already.
                     None => caller.clone(),
                 };
-                let own = own_names(self.file, own);
-                self.walk(&content.operations, &scope, own, depth + 1);
+                self.walk(&content.operations, &scope, depth + 1);
             }
             _ => {
                 self.is_incomplete = true;
@@ -696,9 +471,9 @@ pub(crate) fn drawn_objects<'o>(
     operations: impl IntoIterator<Item = &'o Operation>,
     names: XObjectNames,
 ) -> Option<BTreeSet<ObjectRef>> {
-    let mut found = DrawnObjects::none(file);
+    let mut found = DrawnObjects::none(file, None);
     let scope = found.scope(names);
-    found.walk(operations, &scope, Own::default(), 0);
+    found.walk(operations, &scope, 0);
     (!found.is_incomplete).then_some(found.drawn)
 }
 
@@ -1125,44 +900,56 @@ impl LeadingTo {
     }
 }
 
-/// Leaves in the dictionary of a redacted copy only what ISO 32000-1 says an
+/// What is left in the dictionary of a redacted copy: only what ISO 32000-1 says an
 /// image (table 89) or a Form (table 95) is drawn with. The rest can show or
 /// describe the original once more: other versions of an image (`/Alternates`),
 /// the file or picture a stream stands for (`/Ref`, `/OPI`), metadata, private
 /// data (`/PieceInfo`), and what programs add on their own, such as the title
 /// and author of an included document in pdfTeX's `/PTEX.InfoDict`.
+const DRAWN_WITH: &[&str] = &[
+    "Type",
+    "Subtype",
+    "Length",
+    "Filter",
+    "DecodeParms",
+    "Name",
+    "OC",
+    "StructParent",
+    // An image.
+    "Width",
+    "Height",
+    "ColorSpace",
+    "BitsPerComponent",
+    "Intent",
+    "ImageMask",
+    "Mask",
+    "Decode",
+    "Interpolate",
+    "SMask",
+    "SMaskInData",
+    "Matte",
+    // A Form.
+    "FormType",
+    "BBox",
+    "Matrix",
+    "Resources",
+    "Group",
+    "StructParents",
+];
+
 pub(crate) fn drop_retellings(dict: &mut PdfDictionary) {
-    const DRAWN_WITH: &[&str] = &[
-        "Type",
-        "Subtype",
-        "Length",
-        "Filter",
-        "DecodeParms",
-        "Name",
-        "OC",
-        "StructParent",
-        // An image.
-        "Width",
-        "Height",
-        "ColorSpace",
-        "BitsPerComponent",
-        "Intent",
-        "ImageMask",
-        "Mask",
-        "Decode",
-        "Interpolate",
-        "SMask",
-        "SMaskInData",
-        "Matte",
-        // A Form.
-        "FormType",
-        "BBox",
-        "Matrix",
-        "Resources",
-        "Group",
-        "StructParents",
-    ];
     dict.retain(|key, _| DRAWN_WITH.contains(&key.as_str()));
+}
+
+/// A copy of `dict` with only those entries, which is paid for.
+pub(crate) fn drawn_with(dict: &PdfDictionary) -> PdfResult<PdfDictionary> {
+    let entries = DRAWN_WITH.iter();
+    let entries = entries.filter_map(|key| Some((*key, dict.get(*key)?)));
+    let cost = entries.clone().map(|(_, value)| memory_of(value) / 32);
+    charge(Limit::Steps, cost.sum())?;
+    Ok(entries
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect())
 }
 
 pub(crate) fn catalog_ref(file: &PdfFile) -> PdfResult<ObjectRef> {

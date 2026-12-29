@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::annotations::remove_annotations;
+use crate::borrowed_names::BorrowedNames;
 use crate::content::{
     ContentScope, ensure_supported_operators, write_page_contents_without_removal,
 };
@@ -12,7 +13,7 @@ use crate::images::{preflight_image_support, redact_page_images};
 use crate::objects::Displaced;
 use crate::ocg::{Stripped, reject_hidden_optional_content, sanitize_hidden_optional_content};
 use crate::other_text::{
-    clean_navigation, clean_page, dropped_lists, settle_paint_sources, strip_attachments,
+    clean_navigation, clean_page, reread_resources, settle_paint_sources, strip_attachments,
     strip_metadata, warn_of_dropped_lists,
 };
 use crate::overlay::{compose_page_content, validate_overlay_labels};
@@ -256,10 +257,16 @@ fn rewrite_document(
     }
 
     let mut displaced = Displaced::default();
+    let borrowed = BorrowedNames::default();
     let mut stripped = Stripped::default();
     if plan.sanitize_hidden_ocgs {
-        stripped =
-            sanitize_hidden_optional_content(file, pages, &mut displaced, &mut report.warnings)?;
+        stripped = sanitize_hidden_optional_content(
+            file,
+            pages,
+            &borrowed,
+            &mut displaced,
+            &mut report.warnings,
+        )?;
     } else {
         reject_hidden_optional_content(file)?;
     }
@@ -276,6 +283,9 @@ fn rewrite_document(
     }
     if plan.strip_attachments {
         strip_attachments(file)?;
+    }
+    if plan.strip_metadata || plan.strip_attachments {
+        reread_resources(file, pages)?;
     }
 
     let mut removed = RemovedContent::new();
@@ -377,6 +387,7 @@ fn rewrite_document(
             page_transform,
             &xobjects,
             plan,
+            &borrowed,
             &mut report,
             &mut displaced,
         )?;
@@ -434,6 +445,7 @@ fn rewrite_document(
                 &targets,
                 plan.unsupported_image_fallback,
                 &page_removals.forms,
+                &borrowed,
                 &mut displaced,
                 &mut report.warnings,
             )
@@ -445,6 +457,7 @@ fn rewrite_document(
                 &parsed.operations,
                 &targets,
                 &page_removals,
+                &borrowed,
             )
         })?;
         drop(scope);
@@ -470,9 +483,10 @@ fn rewrite_document(
     }
 
     clean_navigation(file, plan.strip_navigation, &removed, &mut report.warnings)?;
-    displaced.lists = dropped_lists(&removed);
-    displaced.touched = removed.keys().copied().collect();
-    displaced.sweep(file, pages, &mut report.warnings)?;
+    if plan.strip_navigation {
+        reread_resources(file, pages)?;
+    }
+    displaced.sweep(file, pages, &borrowed, &mut report.warnings)?;
     warn_of_dropped_lists(file, &removed, &mut report.warnings);
     Ok((report, removed, stripped))
 }

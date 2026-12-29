@@ -1,16 +1,20 @@
 //! Removed text that the document still says in another place than the
 //! content of its pages.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{TouchedPage, annotation, rounded};
+use crate::borrowed_names::is_form;
 use crate::needles::{Needles, REPLACEMENT_TEXT};
 use crate::objects::catalog_ref;
-use crate::other_text::glyphs_of_content;
+use crate::other_text::{glyphs_of_content, glyphs_of_stream};
 use pdf_graphics::{Rect, set_of};
-use pdf_objects::limits::{Limit, charge};
-use pdf_objects::{ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfValue};
+use pdf_objects::limits::{Limit, allow_pages, charge, dictionary_memory, for_page, left};
+use pdf_objects::{
+    ObjectRef, PageInfo, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfValue, SharedDictionary,
+};
+use pdf_text::form_resources;
 
 /// The first place of a touched page that still says removed text: the index
 /// of the page, what it is, and where when it is an annotation. What only has
@@ -288,11 +292,137 @@ impl<'a> Search<'a> {
                 }
                 _ => {}
             },
-            PdfValue::Array(items) => items.iter().for_each(|item| self.look(item, key)),
+            PdfValue::Array(items) => items.iter().for_each(|item| {
+                // Under a key that is looked at by itself, that goes as far as
+                // the strings of one array.
+                let is_deeper = match item {
+                    PdfValue::Array(_) => true,
+                    PdfValue::Reference(array) => matches!(
+                        self.file.objects.get(array),
+                        Some(PdfObject::Value(PdfValue::Array(_)))
+                    ),
+                    _ => false,
+                };
+                self.look(item, if is_deeper { key.or(Some(OTHER)) } else { key });
+            }),
             PdfValue::Dictionary(entries) => self.look_in(entries, key),
             _ => {}
         }
     }
+}
+
+/// Warns of removed text in a Form, a pattern or a soft mask that the resources
+/// of a changed page list and the page does not show. Another page may draw it,
+/// or nobody: it is not looked for who does, and nothing is taken out.
+///
+/// `originals` are the Forms the page drew before. The report has said so when
+/// one of them is still there.
+pub(super) fn beside_the_pages(
+    file: &PdfFile,
+    pages: &[TouchedPage<'_>],
+    originals: &BTreeSet<ObjectRef>,
+    needles: &Needles,
+    warnings: &mut Vec<String>,
+) -> PdfResult<()> {
+    /// The search ends after this many steps. The stream that takes it there
+    /// can take as many as one page more.
+    const MOST_STEPS: u64 = 20_000_000;
+    if needles.is_empty() {
+        return Ok(());
+    }
+    // What a page lists can be all that the document draws.
+    allow_pages(1);
+    let steps = left(Limit::Steps);
+    let mut searched: BTreeSet<ObjectRef> = originals.clone();
+    let mut followed: BTreeSet<ObjectRef> = BTreeSet::new();
+    // Copies of the resources to read text with, by the address of the original:
+    // any number of streams can share one.
+    let mut copies: BTreeMap<*const PdfDictionary, SharedDictionary> = BTreeMap::new();
+    let mut is_cut_short = false;
+    for touched in pages {
+        let mut queue: Vec<&PdfDictionary> = vec![&touched.page.resources];
+        copies.insert(std::ptr::from_ref(queue[0]), touched.page.resources.clone());
+        let mut says_it = false;
+        while let Some(resources) = queue.pop() {
+            for stream_ref in listed_streams(file, resources)? {
+                let Some(PdfObject::Stream(stream)) = file.objects.get(&stream_ref) else {
+                    continue;
+                };
+                let own = form_resources(file, &stream.dict).ok().flatten();
+                if followed.insert(stream_ref) {
+                    queue.extend(own);
+                }
+                if says_it || touched.drawn.contains(&stream_ref) || searched.contains(&stream_ref)
+                {
+                    continue;
+                }
+                if steps - left(Limit::Steps) > MOST_STEPS {
+                    is_cut_short = true;
+                    continue;
+                }
+                searched.insert(stream_ref);
+                let resources = own.unwrap_or(resources);
+                let resources = match copies.entry(std::ptr::from_ref(resources)) {
+                    Entry::Occupied(known) => known.get().clone(),
+                    Entry::Vacant(new) => {
+                        charge(Limit::Memory, dictionary_memory(resources))?;
+                        new.insert(resources.clone().into()).clone()
+                    }
+                };
+                let glyphs = for_page(|| glyphs_of_stream(file, stream_ref, resources));
+                says_it = glyphs.is_ok_and(|glyphs| needles.are_shown_by(&glyphs));
+                charge(Limit::Steps, 0)?;
+            }
+        }
+        if says_it {
+            warnings.push(format!(
+                "page {}: removed text is still said by a Form XObject, a pattern or a soft mask \
+                 that the resources of the page list and the page does not show; it is not \
+                 removed from the file",
+                touched.index
+            ));
+        }
+    }
+    if is_cut_short {
+        warnings.push(
+            "the Forms, patterns and soft masks that changed pages list and do not show are too \
+             many to be searched for removed text"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// The content streams that resources name: Forms, the cells of patterns and
+/// the groups of soft masks.
+fn listed_streams(file: &PdfFile, resources: &PdfDictionary) -> PdfResult<Vec<ObjectRef>> {
+    let mut found = Vec::new();
+    for category in ["XObject", "Pattern", "ExtGState"] {
+        let entries = resources.get(category);
+        let Some(entries) = entries.and_then(|entries| file.resolve_dict(entries).ok()) else {
+            continue;
+        };
+        charge(Limit::Steps, entries.len())?;
+        found.extend(entries.values().filter_map(|value| {
+            let value = match category {
+                "ExtGState" => {
+                    let mask = file.resolve_dict(value).ok()?.get("SMask")?;
+                    file.resolve_dict(mask).ok()?.get("G")?
+                }
+                _ => value,
+            };
+            let PdfValue::Reference(stream_ref) = value else {
+                return None;
+            };
+            match file.objects.get(stream_ref)? {
+                PdfObject::Stream(stream) if category != "XObject" || is_form(file, stream) => {
+                    Some(*stream_ref)
+                }
+                _ => None,
+            }
+        }));
+    }
+    Ok(found)
 }
 
 /// Whether the document has names for scripts or attached files.

@@ -11,7 +11,7 @@ use crate::content::{
 };
 use crate::images::neutralize_image_operations;
 use crate::objects::{
-    Displaced, DisplacedKind, DisplacedOriginal, XObjectNames, drawn_objects, drop_retellings,
+    Displaced, DisplacedKind, DisplacedOriginal, XObjectNames, drawn_objects, drawn_with,
     names_as_text, write_page_resources_inline,
 };
 use crate::other_text::refuse_text_behind_paint;
@@ -35,7 +35,8 @@ use pdf_text::{Glyph, InvocationPath, form_matrix, form_resources};
 pub(crate) enum XObjectKind {
     Image {
         object_ref: ObjectRef,
-        dict: PdfDictionary,
+        /// `/Width` and `/Height`, when they are whole numbers.
+        size: Option<(i64, i64)>,
     },
     Form {
         object_ref: ObjectRef,
@@ -121,13 +122,11 @@ fn xobject_kind(
         .unwrap_or("")
     {
         "Image" => {
-            let mut dict = dict.clone();
-            for key in ["Width", "Height"] {
-                if let Some(value) = resolved_entry(file, &dict, key).cloned() {
-                    dict.insert(key.to_string(), value);
-                }
-            }
-            Ok(XObjectKind::Image { object_ref, dict })
+            // A page can name one image any number of times, so nothing of it
+            // is copied.
+            let side = |key| resolved_entry(file, dict, key)?.as_integer();
+            let size = side("Width").zip(side("Height"));
+            Ok(XObjectKind::Image { object_ref, size })
         }
         "Form" => Ok(XObjectKind::Form {
             object_ref,
@@ -351,8 +350,13 @@ impl FormPass<'_> {
                  {MAX_FORM_REDACTION_DEPTH}"
             )));
         }
+        // The copy keeps only what it is drawn with. The rest is not even read:
+        // a page can draw one Form thousands of times.
         let original = match self.file.get_object(form_ref)? {
-            PdfObject::Stream(stream) => stream.clone(),
+            PdfObject::Stream(stream) => PdfStream {
+                dict: drawn_with(&stream.dict)?,
+                data: stream.data.clone(),
+            },
             PdfObject::Value(_) => {
                 return Err(PdfError::Corrupt(format!(
                     "Form XObject {} {} is not a stream",
@@ -443,7 +447,6 @@ impl FormPass<'_> {
         for key in ["Length", "Filter", "DecodeParms"] {
             dict.remove(key);
         }
-        drop_retellings(&mut dict);
         if let Some(resources) = new_resources {
             dict.insert("Resources".to_string(), PdfValue::Dictionary(resources));
         }

@@ -1,4 +1,5 @@
 mod annotations;
+mod borrowed_names;
 mod content;
 mod forms;
 mod image_mask;
