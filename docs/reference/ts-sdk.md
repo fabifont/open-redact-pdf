@@ -512,10 +512,13 @@ What lies under two targets counts for both, so the sums can be larger than the 
 | comments, fields or a description have a word in common with the removed text | they stay; the first one's place is given |
 | an annotation that no viewer shows said removed text and was removed | |
 | a form field keeps its value | another widget of it was not redacted |
-| ... remains referenced by content that was not redacted | an original image, Form or pattern is still drawn at another place and is still in the file |
+| ... remains referenced by content that was not redacted | an original image, Form, pattern or soft mask is still drawn at another place, a stamp for example, and is still in the file |
 | the original content of a redacted page is also drawn by another page | **the removed text is still in the file**, on that page |
 | a removed annotation is also shown on another page | it is still there |
 | replacement text of removed content is still in a property list | the file still describes it, where only extraction finds it |
+| removed text is still said by the description or a property of marked content in a Form that no target touches | the same, in a header or a logo for example: a target over something the Form draws takes it out |
+| removed text is still said by a Form, a pattern or a soft mask that the resources of the page list and the page does not show | a copy that another page draws, or nobody: whoever takes the file apart can read it |
+| Forms, patterns and soft masks are too many to be searched | there may be such a copy |
 | the structure tree does not say which element owns some of the removed content | descriptions of other content were removed to be safe |
 | intersecting images were removed at invocation level | they were covered whole |
 | image(s) removed entirely, or colour-key `/Mask` dropped, or nearest palette entry used | the picture lost more, or looks different, than asked |

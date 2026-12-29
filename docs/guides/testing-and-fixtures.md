@@ -59,6 +59,7 @@ The corpus under `tests/fixtures/` exercises every supported path of the engine.
 - **xref-object-stream.pdf** — PDF 1.5+ xref stream + object streams
 - **ocg-hidden-layer.pdf** / **ocg-hidden-content.pdf** / **ocg-base-state-off.pdf** — Optional Content Group handling (rejection and `sanitizeHiddenOcgs` opt-in)
 - **contents-divided.pdf**, **layers-divided.pdf**, **layers-state.pdf**, **layers-drawn.pdf**, **layers-listed.pdf**, **layers-membership.pdf**: page content divided over several streams at places where one construct goes on in the next, and hidden layers that do so, that set state for visible content, that are in Forms, patterns, masks, images and annotations, that draw objects the page lists as well, and that membership dictionaries hide. Described in `tests/fixtures/specs/layers.mjs`, tested in `tests/integration/redact_layers.rs`
+- **layers-named-like-text.pdf**, **borrowed-paint.pdf**, **borrowed-by-glyphs.pdf**, **strip-everything.pdf**, **marks-in-forms.pdf**: what no target touches and has to stay as it is: a layer with the name of a word, paint and pictures that stamps, a mask and another page share with the page, resources that name metadata, files and destinations, and a Form with marks. Described in `tests/fixtures/specs/beside.mjs`, tested in `tests/integration/redact_beside.rs`
 - **lzw-content.pdf** — `/Filter /LZWDecode` content stream with default `/EarlyChange 1`
 - **run-length-content.pdf** — `/Filter /RunLengthDecode` content stream
 - **bx-ex-compat.pdf** — BX/EX compatibility section enclosing an unrecognized operator
@@ -199,6 +200,23 @@ The committed corpus used to be unable to detect the word-break defect at all: e
 
 - **positional-word-gaps.pdf** places each word with its own `Td`. `Mario` occupies 72 to 108 and `Rossi` starts at 112, a 4pt gap that must break; the control line has `Pa` ending at 86.4 and `olo` starting at 86.9, a 0.5pt gap below the 1.152pt threshold that must stay one token. Each line is anchored with `Tm` rather than an absolute `Td` on purpose: a `Td` with a non-zero `ty` raises the content-order line-break flag, and that break would supply a token boundary the extractor never actually inferred, hiding the defect the fixture exists to reproduce.
 - **tj-kerned-words.pdf** expresses the same gap as a `TJ` adjustment, `-900` at 12pt, or 10.8pt of pen movement. Its control is a `-20` intra-word kern worth 0.24pt, which is what stops a fix from treating every `TJ` adjustment as a word break.
+
+### Gate D: what else changed
+
+Gate R asks whether a word is gone. Gate D asks what else happened. It takes words the engine's own search finds, whole spots of paint and a few boxes anywhere, applies each of the three modes with each option that strips something, and fails when
+
+- a page looks different outside the targets, for poppler and, for one plan of each kind, for Ghostscript;
+- a word that no target touches is gone, or more than 0.05 pt from its place;
+- `qpdf --check` has something to say that it did not say about the original;
+- a reference build applies the plan and this one refuses it (`ORP_REFERENCE_DEVTOOL=PATH`, or `--reference PATH` by hand).
+
+It runs with the suite. `damage.py` grades any files with any build:
+
+```bash
+python3 tests/differential/damage.py --devtool PATH --reference PATH FILE_OR_DIR...
+```
+
+It does not see: anything a reader does not see and `qpdf` does not check, such as a property list, a link or a script; more than 30 pages of a document; a layer that is switched off; a change that the report announces, on the page it names; what an annotation under a target covered; words that touch a target, which gate R grades; the rows of a target in strip mode, which move; a picture that is masked more than it had to be; pages whose crop box is larger than the page. Six fixtures whose words poppler places otherwise than they are drawn are graded for structure and refusals only.
 
 ### Gate status
 

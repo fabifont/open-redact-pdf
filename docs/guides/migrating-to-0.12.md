@@ -110,7 +110,7 @@ Other changes in what goes and what stays:
 
 A small file could ask for all the memory of a tab, which ended it, or keep it busy for minutes. **Now** every call has [limits](../reference/supported-subset.md#limits) on memory and work, and a document that passes one is refused with a `PdfLimitError` that names it. The defaults are far above what the real documents we measured need. One page with more than 1,000,000 operators or 500,000 glyphs, more than 2,000,000 objects, and files above 384 MiB pass them.
 
-**Do:** handle `PdfLimitError` like any other refusal: the document of the handle is unchanged. If your documents are larger, or your devices smaller, set limits of your own:
+**Do:** handle `PdfLimitError` like any other refusal: the document of the handle is unchanged. If your documents are larger, or your devices smaller, set limits of your own. A file made for it can still take several seconds until it is refused, so run the engine [in a worker](browser-integration.md#in-a-worker) that you can end:
 
 ```ts
 const handle = openPdfWithLimits(bytes, { glyphs: 2_000_000 })
@@ -135,6 +135,7 @@ A document that 0.11 took may be refused now. In every case 0.11 gave a wrong or
 | text in a font whose widths the file does not give; vertical writing; Type3 or unmapped codes | `PdfUnsupportedError` when the page is read or redacted | none; other pages work |
 | text in a tiling pattern or soft mask under a target | `PdfUnsupportedError` | a target elsewhere |
 | a picture in a tiling pattern under a target that covers only a part of the paint, unless a whole tile is seen beside it; a picture in a soft mask under a target, also one that the mask shows through a pattern or a mask of its own, as Chromium prints `mask-image` | `PdfUnsupportedError`, remedy `"unsupportedImageFallback"` | a target over all of it, or ask, then set the option: all of that paint goes, a whole background too |
+| the same picture in a soft mask, when an annotation, a pattern or a glyph without resources of its own is drawn with the graphics state of the page | `PdfUnsupportedError`, no remedy | a target over all that is painted through the mask, or beside the picture |
 | with `removeIntersectingAnnotations: false`: a kept annotation on a target shows removed text | `PdfVerificationError`, check `"residue"`, with `area` | let it be removed |
 | an image inside a Form under a target, at any place it is drawn; a Form that draws itself | `PdfUnsupportedError` | a target elsewhere |
 | Forms nested more than 16 deep; soft masks or patterns nested more than 32 deep on a page with a target, in the mode `"redact"` | `PdfUnsupportedError` | none |
@@ -174,7 +175,7 @@ Some documents work now that did not: unusual fonts that no page shows, targets 
 
 ## Warnings
 
-There are more of them, and they matter more: removed text that is still said in the outline, or in a comment or form field of another page, a box that removed nothing, text outside the visible page. They never quote what was removed. **The text of other pages is not searched**: look for a name on every page. The warning "fell back to strip mode" is gone, because no apply does that any more.
+There are more of them, and they matter more: removed text that is still said in the outline, in a comment or form field of another page, in the description of a Form beside the box, or in something the page lists and does not show; a box that removed nothing; text outside the visible page. The apply does not change what no box touches, so it can only tell you of these. They never quote what was removed. **The text of other pages is not searched**: look for a name on every page. The warning "fell back to strip mode" is gone, because no apply does that any more.
 
 **Do:** show `report.warnings` to the person who redacts. Do not treat a warning as a failure, and do not match on its words. All of them are [listed here](../reference/ts-sdk.md#warnings). For the outline there is a new option, `stripNavigation: true`, which removes the outline, named destinations and page labels.
 
