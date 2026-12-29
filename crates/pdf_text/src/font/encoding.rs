@@ -282,6 +282,7 @@ fn identity_byte_to_char(byte: u8) -> Option<char> {
 /// the WinAnsi repertoire plus common additions (Latin supplement, Latin
 /// Extended-A, a few math and punctuation glyphs) and every Latin glyph of
 /// the standard 14 fonts. Names not present here fall through to `U+FFFD` — the caller handles that.
+/// The notice of the list is in THIRD-PARTY-NOTICES.md.
 pub(crate) fn glyph_name_to_char(name: &str) -> Option<char> {
     let mapped = match name {
         "space" => ' ',

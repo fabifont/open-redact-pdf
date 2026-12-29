@@ -10,6 +10,14 @@ The advance widths of the standard 14 fonts, and the vertical extents of Helveti
 >
 > This file and the 14 PostScript(R) AFM files it accompanies may be used, copied, and distributed for any purpose and without charge, with or without modification, provided that all copyright notices are retained; that the AFM files are not distributed without this file; that all modifications to this file or any of the AFM files are prominently noted in the modified file(s); and that this paragraph is not modified. Adobe Systems has no responsibility or obligation to support the use of the AFM files.
 
+The names of glyphs and the characters they stand for are a part of the Adobe Glyph List (`glyphlist.txt`, table version 2.0), written as tables of this program. Some letters, such as small capitals, are read as the plain ones. The notice of that file:
+
+> Copyright 2002, 2010, 2015 Adobe Systems Incorporated.
+>
+> Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.html
+>
+> Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
+
 This software is based in part on the work of the Independent JPEG Group (`jpeg-encoder`).
 
 ## Used under the Apache License 2.0
