@@ -480,6 +480,7 @@ fn a_composite_font_whose_codes_cannot_be_read_is_refused() {
                 ),
                 "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /DemoCID /DW 500 >>",
                 &stream("/Type /CMap", cmap),
+                &stream("/Type /CMap /UseCMap /Identity-H", cmap),
             ],
         ))
     };
@@ -495,7 +496,12 @@ fn a_composite_font_whose_codes_cannot_be_read_is_refused() {
         (
             "/Encoding 7 0 R",
             "/GBK-EUC-H usecmap".to_string(),
-            "other than Identity-H",
+            "unless it says `/Identity-H usecmap` itself",
+        ),
+        (
+            "/Encoding 8 0 R",
+            String::new(),
+            "unless it says `/Identity-H usecmap` itself",
         ),
         (
             "/Encoding 7 0 R",

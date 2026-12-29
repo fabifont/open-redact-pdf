@@ -176,9 +176,10 @@ fn read_encoding_cmap(file: &PdfFile, stream: &PdfStream) -> PdfResult<CodeMap> 
     match based_on {
         Some(Token::Word(b"/Identity-H")) => Ok(map),
         None if !stream.dict.contains_key("UseCMap") => Ok(map),
-        _ => {
-            unsupported("an /Encoding CMap based on a CMap other than Identity-H is not supported")
-        }
+        _ => unsupported(
+            "an /Encoding CMap based on another CMap is not supported, unless it says \
+             `/Identity-H usecmap` itself",
+        ),
     }
 }
 

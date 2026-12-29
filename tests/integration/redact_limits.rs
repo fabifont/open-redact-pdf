@@ -2112,3 +2112,23 @@ fn the_forms_of_other_pages_are_not_read() {
     );
     assert!(many < 2 * few, "{few} and {many} steps");
 }
+
+/// What the Forms say that the page lists and does not draw is worth a
+/// million steps, and then a warning that they were not all read.
+#[test]
+fn the_search_beside_the_page_ends_early() {
+    let forms = 100;
+    let names: String = (0..forms)
+        .map(|form| format!("/X{form} {} 0 R ", 6 + form))
+        .collect();
+    let drawing = "0 0 m 9 9 l S ".repeat(5_000);
+    let form = packed(&format!("{MASK} /Resources << >>"), drawing.as_bytes());
+    let resources = format!("/XObject << {names} >>");
+    let original = page_with(HELVETICA, &resources, LINE.as_bytes(), vec![form; forms]);
+    let steps = steps_of(&original, secret());
+    assert!(steps < 1_200_000, "{steps} steps");
+    let mut document = PdfDocument::open(&original).expect("opens");
+    let report = document.apply_redactions(secret()).expect("applies");
+    let says = |warning: &String| warning.contains("too many to be searched");
+    assert!(report.warnings.iter().any(says), "{:?}", report.warnings);
+}

@@ -327,7 +327,7 @@ pub(super) fn beside_the_pages(
 ) -> PdfResult<()> {
     /// The search ends after this many steps. The stream that takes it there
     /// can take as many as one page more.
-    const MOST_STEPS: u64 = 3_000_000;
+    const MOST_STEPS: u64 = 1_000_000;
     if needles.is_empty() {
         return Ok(());
     }
