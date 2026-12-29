@@ -292,7 +292,8 @@ pub(crate) fn settle_paint_sources(
             return Err(PdfError::Unsupported(format!(
                 "page {page_index}: a picture in the soft mask of graphics state /{name} lies \
                  under a redaction target, and the mask cannot be let go of, because other \
-                 content is drawn with it as well; move the target off the picture"
+                 content is drawn with it as well; move the target off the picture, or over all \
+                 that is painted through the mask"
             )));
         }
     }
