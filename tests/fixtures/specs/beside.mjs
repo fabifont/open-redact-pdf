@@ -24,8 +24,8 @@
 //   of its own. On page 1 the mask is a rounded rectangle, as Figma exports one,
 //   and the drawing has nothing where the name is. On page 2 the mask is two
 //   Forms deep and shows a photo through a pattern, as Chromium prints
-//   mask-image, with the same drawing. On page 3 the Form paints a field under
-//   the name through a photo.
+//   mask-image, with the same drawing. On page 3 the Form paints a field at
+//   (70, 60) through a photo.
 // - mark-like-a-layer.pdf: a mark around the name, with a property list written
 //   in the content that calls itself a layer and has the name as a replacement
 //   text.
@@ -297,7 +297,7 @@ export default function ({ writeFixture }) {
     G2: { SMask: "/None" },
   });
   const drawing =
-    "0.2 g 30 215 40 60 re f\n" +
+    "0.2 g 160 215 40 60 re f\n" +
     "280 245 m 280 256 271 265 260 265 c 249 265 240 256 240 245 c\n" +
     "240 234 249 225 260 225 c 271 225 280 234 280 245 c f\n";
   const rounded =
@@ -327,11 +327,11 @@ export default function ({ writeFixture }) {
       }),
       cell(16, drawPhoto(0, 0), { XObject: { Im1: ref(17) } }),
       photo(17),
-      form(18, "q /G1 gs 0.5 g 70 230 80 30 re f Q\n", {
+      form(18, "q /G1 gs 0.5 g 70 60 80 30 re f Q\n", {
         ...transparent,
         Resources: { ExtGState: alpha(19) },
       }),
-      form(19, "q 80 0 0 30 70 230 cm /Im1 Do Q\n", {
+      form(19, "q 80 0 0 30 70 60 cm /Im1 Do Q\n", {
         ...transparent,
         Resources: { XObject: { Im1: ref(20) } },
       }),

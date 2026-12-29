@@ -334,7 +334,7 @@ fn a_masked_drawing_with_nothing_under_the_target_stays() {
 fn a_mask_that_shows_a_picture_under_the_target_does_not_stay() {
     let plan = |fallback| RedactionPlan {
         unsupported_image_fallback: Some(fallback),
-        ..plan(vec![rect(2, 80.5, 240.0, 42.0, 14.0)])
+        ..plan(vec![rect(2, 80.0, 65.0, 42.0, 14.0)])
     };
     let mut document = PdfDocument::open(&fixture("masked-drawings.pdf")).unwrap();
     let error = document.apply_redactions(plan(UnsupportedImageFallback::Error));
