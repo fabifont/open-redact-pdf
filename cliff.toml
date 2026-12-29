@@ -45,7 +45,7 @@ They could also damage what nobody asked for: table lines and fills went whole, 
 - **Names** in a plan, a target or options that do not exist are refused. Keep an `id` of your own out of the targets.
 - **The report** has the removed text of each target in `targets`. Show it to the person who redacts, and never log it.
 - **New warnings** say where removed text is still quoted, which box removed nothing, and what was kept. Show them, and do not match on their words.
-- **Removed along**: the form field and value behind a widget, descriptions of what goes, the thumbnail and private data of a changed page.
+- **Removed along**: the form field and value behind a widget, descriptions of what goes, and the thumbnail and private data of a changed page.
 - **Left alone**: what no box touches. A copy of the removed text in a Form beside the box, in something a page lists and does not show, or in the name of a layer gives a warning and stays.
 - **Rust types**: new fields in `Glyph`, `ApplyReport`, `RedactionPlan`, `NormalizedRedactionPlan` and `PageBox`; `PdfFile::objects`, `PdfStream::data` and `PageInfo::resources` are shared types; `save_document` returns a `Result`; `ContentStream::decoded` and `ParsedPageContent::bytes` are gone.
 
@@ -55,7 +55,7 @@ They could also damage what nobody asked for: table lines and fills went whole, 
 
 **What it still cannot do**: text in Type3 fonts and images inside Forms under a target are refused, and scans cannot be searched. Text on other pages, in attached files and in the names of tags and fonts is not looked at. [Known limitations](docs/internals/13-limitations.md) has the full list.
 
-**The browser bundle grew** from 572,096 to about 651,000 bytes gzipped. The fixes, the check of every result and the limits cost more than that; a better build took the rest back.
+**The browser bundle grew** from 572,096 to about 657,000 bytes gzipped. The fixes, the check of every result and the limits cost more than that; a better build took the rest back.
 
 A `fix` below can also be about something that no released version had.
 {% endif %}\
