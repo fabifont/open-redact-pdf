@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use super::each_dictionary;
 use super::removed_text::RemovedText;
 use crate::objects::{DictLocation, catalog_ref, dict_at, dict_at_mut};
-use pdf_objects::limits::{Limit, charge, memory_of};
+use pdf_objects::limits::{Limit, charge, memory_of, spend};
 use pdf_objects::{
     ObjectRef, PdfDictionary, PdfFile, PdfObject, PdfResult, PdfString, PdfValue, decode_name,
 };
@@ -122,13 +122,16 @@ pub(super) fn remove_navigation(file: &mut PdfFile, detached: &mut Vec<PdfValue>
 
 /// The name a destination is given by, when it is not given by itself. Of one
 /// longer than any name the beginning will do: it is there to be compared, and
-/// each byte takes four.
+/// each byte takes four. Many places can give the same one, so it is paid for;
+/// when it cannot be, there is none, and the call fails.
 fn destination_name(value: &PdfValue) -> Option<String> {
+    const LONGEST: usize = 1 << 16;
+    let paid = |length: usize| charge(Limit::Memory, length).ok();
     match value {
-        PdfValue::Name(name) => Some(name.clone()),
+        PdfValue::Name(name) => paid(name.len()).map(|()| name.clone()),
         PdfValue::String(PdfString(bytes)) => {
-            const LONGEST: usize = 1 << 16;
-            Some(decode_name(&bytes[..bytes.len().min(LONGEST)]))
+            let bytes = &bytes[..bytes.len().min(LONGEST)];
+            paid(4 * bytes.len()).map(|()| decode_name(bytes))
         }
         _ => None,
     }
@@ -157,7 +160,11 @@ fn named_destinations(file: &PdfFile, catalog: &PdfDictionary) -> PdfDictionary 
             other => Some(other),
         };
         let destination = match destination {
-            Some(Ok(array @ PdfValue::Array(parts))) if is_destination(parts) => array.clone(),
+            Some(Ok(array @ PdfValue::Array(parts)))
+                if is_destination(parts) && charge(Limit::Memory, memory_of(array)).is_ok() =>
+            {
+                array.clone()
+            }
             _ => PdfValue::Null,
         };
         destinations.insert(name, destination);
@@ -228,6 +235,7 @@ fn threads<'a>(
 }
 
 /// The pairs of a name tree (`leaves` is `Names`) or a number tree (`Nums`).
+/// When a limit is passed they are not all there, and the call fails.
 pub(super) fn tree_pairs<'a>(
     file: &'a PdfFile,
     tree: &'a PdfValue,
@@ -236,19 +244,31 @@ pub(super) fn tree_pairs<'a>(
     let mut pairs = Vec::new();
     let mut nodes = vec![tree];
     let mut visited = BTreeSet::new();
+    // A node, or one of its arrays. Each can be named again, also from inside
+    // itself.
+    let mut is_new = |value: &PdfValue| match value {
+        PdfValue::Reference(object_ref) => visited.insert(*object_ref),
+        _ => true,
+    };
     while let Some(node) = nodes.pop() {
-        if let PdfValue::Reference(node_ref) = node {
-            if !visited.insert(*node_ref) {
-                continue;
-            }
+        if !spend(1) {
+            break;
         }
-        let Ok(node) = file.resolve_dict(node) else {
+        let Some(node) = is_new(node).then(|| file.resolve_dict(node).ok()).flatten() else {
             continue;
         };
-        let array = |name| file.resolve(node.get(name)?).ok()?.as_array();
-        let entries = array(leaves).unwrap_or_default().chunks_exact(2);
-        pairs.extend(entries.map(|pair| (&pair[0], &pair[1])));
-        nodes.extend(array("Kids").unwrap_or_default());
+        let mut array = |name| {
+            let array = node.get(name).filter(|array| is_new(array));
+            let array = array.and_then(|array| file.resolve(array).ok()?.as_array());
+            array.unwrap_or_default()
+        };
+        let (entries, kids) = (array(leaves), array("Kids"));
+        let memory = (entries.len() + kids.len()) * size_of::<&PdfValue>();
+        if charge(Limit::Memory, 2 * memory).is_err() {
+            break;
+        }
+        pairs.extend(entries.chunks_exact(2).map(|pair| (&pair[0], &pair[1])));
+        nodes.extend(kids);
     }
     pairs
 }

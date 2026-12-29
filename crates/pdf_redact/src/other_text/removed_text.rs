@@ -90,7 +90,7 @@ impl RemovedText {
     pub(super) fn is_quoted_by(&self, text: &str) -> bool {
         // Each piece is looked for in the whole text.
         let pieces = self.words.len() + self.lines.len();
-        if !spend(pieces.saturating_mul(1 + text.len() / 64) / 2) {
+        if !spend(pieces.saturating_mul(1 + text.len() / 64) / 2 + text.len()) {
             return false;
         }
         let mut folded = String::new();

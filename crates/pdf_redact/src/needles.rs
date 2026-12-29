@@ -222,6 +222,12 @@ impl Needles {
             .any(|key| self.are_in(file, list.get(*key)))
     }
 
+    /// The property list of a mark: its replacement text, and what a program
+    /// wrote there under a key of its own.
+    pub(crate) fn are_in_mark(&self, file: &PdfFile, list: &PdfDictionary) -> bool {
+        list.values().any(|value| self.are_in(file, Some(value)))
+    }
+
     /// The comment of an annotation, plain and as rich text.
     pub(crate) fn are_in_comment(&self, file: &PdfFile, annotation: &PdfDictionary) -> bool {
         self.are_in(file, annotation.get("Contents"))
@@ -289,25 +295,35 @@ impl Needles {
     /// The value of a list can be a code, and what the reader sees is the text
     /// that `/Opt` has beside it (ISO 32000-1 12.7.4.4).
     fn are_in_choice(&self, file: &PdfFile, value: &PdfValue, options: &PdfValue) -> bool {
-        let array = |value: &PdfValue| match file.resolve(value) {
-            Ok(PdfValue::Array(items)) => items.clone(),
-            Ok(other) => vec![other.clone()],
-            Err(_) => Vec::new(),
-        };
+        fn items<'a>(file: &'a PdfFile, value: &'a PdfValue) -> &'a [PdfValue] {
+            match file.resolve(value) {
+                Ok(PdfValue::Array(items)) => items,
+                Ok(other) => std::slice::from_ref(other),
+                Err(_) => &[],
+            }
+        }
+        // One string can stand in any number of places.
         let string = |value: &PdfValue| match file.resolve(value) {
-            Ok(PdfValue::String(string)) => Some(text_string(string)),
+            Ok(PdfValue::String(string)) if spend(1) => {
+                charge(Limit::Memory, 3 * string.0.len()).ok()?;
+                Some(text_string(string))
+            }
             _ => None,
         };
-        let chosen: Vec<_> = array(value).iter().filter_map(string).collect();
-        array(options)
-            .iter()
-            .any(|option| match &array(option)[..] {
+        for_step(|| {
+            let chosen: BTreeSet<_> = items(file, value).iter().filter_map(string).collect();
+            let is_said = |option: &PdfValue| match items(file, option) {
                 [code, shown] => {
                     string(code).is_some_and(|code| chosen.contains(&code))
                         && self.are_in(file, Some(shown))
                 }
                 _ => false,
-            })
+            };
+            !chosen.is_empty()
+                && items(file, options)
+                    .iter()
+                    .any(|option| !spend(1) || is_said(option))
+        })
     }
 }
 
@@ -316,14 +332,16 @@ impl Needles {
 /// byte can take three. The call fails when that is too much, whatever this
 /// says.
 pub(crate) fn paid(length: usize, work: impl FnOnce() -> bool) -> bool {
-    /// An ordinary string is not worth the question.
+    /// What an ordinary string takes is not worth the question. Its steps
+    /// are: a file can name one any number of times.
     const LONG: usize = 1 << 12;
+    if !spend(1 + length) {
+        return false;
+    }
     if length < LONG {
         return work();
     }
-    for_step(|| {
-        spend(length / 4) && charge(Limit::Memory, length.saturating_mul(6)).is_ok() && work()
-    })
+    for_step(|| charge(Limit::Memory, length.saturating_mul(6)).is_ok() && work())
 }
 
 /// XHTML without its tags. The end of a block separates words.
