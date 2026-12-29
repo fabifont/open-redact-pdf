@@ -21,7 +21,10 @@ MISPLACED = {
     "deep-font.pdf": "poppler takes the height of a word from the descriptor",
     "diagonal-text.pdf": "poppler cuts slanted text into upright boxes",
     "slanted-lines.pdf": "poppler cuts slanted text into upright boxes",
+    "tounicode-empty-entry.pdf": "Ghostscript replaces a font that is not embedded",
     "tounicode-layouts.pdf": "a font that is not embedded is replaced by another",
+    "type0-embedded-cmap.pdf": "Ghostscript replaces a font that is not embedded",
+    "type0-indirect-widths.pdf": "Ghostscript replaces a font that is not embedded",
     "zero-advance.pdf": "a glyph without a width is selected half an em to each side",
 }
 
@@ -84,6 +87,11 @@ def test_control_an_engine_that_damages_something_fails(devtool_bin, tmp_path):
         return {found[0] for found in findings}
 
     paint = "borrowed-paint.pdf"
+    both = damage.Document(devtool_bin, FIXTURES / paint)
+    sizes = [[page[:2] for page in pages] for pages in (both.pictures, both.pictures_gs)]
+    # They round the size of a page in different ways.
+    assert len(sizes[0]) == len(sizes[1]) == 2, "both renderers draw it"
+    assert all(abs(p - q) <= 1 for a, b in zip(*sizes) for p, q in zip(a, b))
     assert kinds(devtool_bin, paint) == set()
     assert kinds(engine("empties", (b"/Pattern <<", b"/Pattexn <<")), paint) == {damage.PICTURE}
     moves = engine("moves", (b"200 Td", b"200.2 Td"))

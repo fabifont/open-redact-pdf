@@ -11,6 +11,9 @@ text, and to a few boxes anywhere, and
 - `structure`: `qpdf --check` has something to say that it did not say before;
 - `refused`: a reference build applies the plan and this one refuses it.
 
+Where a path was cut, a change has to be seen by both renderers: poppler draws
+what is left of a thin rule lighter than the whole one.
+
 An image is masked by whole pixels of its own, and those can reach far beyond the
 target, so where one was masked a spot that became black is no finding.
 
@@ -61,6 +64,9 @@ PIXELS = DPI / 72
 # further: the edge of a shape that was cut can be rounded to the next one.
 LEVEL = 48
 MAX_PIXELS = 3
+# Ghostscript sets each letter on whole pixels, so one that is a hundredth of a
+# point further can be drawn a pixel further. Its place is checked by `word`.
+MAX_PIXELS_GS = 20
 # As in the gates for the engine itself, in points.
 TOLERANCE = 0.05
 
@@ -80,7 +86,7 @@ TOLD = (
     "more is masked than",
 )
 _WORD = re.compile(r"[^\W_]{4,}")
-_PPM = re.compile(rb"P6\s+(\d+)\s+(\d+)\s+255\s")
+_PPM = re.compile(rb"P6\s+(?:#[^\n]*\n\s*)*(\d+)\s+(\d+)\s+255\s")
 
 
 def _pictures(pdf, device):
@@ -171,7 +177,11 @@ class Document:
 
     @functools.cached_property
     def pictures_gs(self):
-        return _pictures(self.pdf, "gs")
+        """None when Ghostscript cannot draw the original."""
+        try:
+            return _pictures(self.pdf, "gs")
+        except OracleError:
+            return None
 
     @functools.cached_property
     def _annotations(self):
@@ -329,11 +339,14 @@ def _is_whole(pdf, page):
     )
 
 
+def _scaled(box, scale):
+    return Box(*(edge * scale for edge in (box.x0, box.y0, box.x1, box.y1)))
+
+
 def _grown_by_height(box):
     """The box of a word in pixels, with room for accents and tails."""
     size = min(box.width, box.height) * 0.3
-    box = box.grown(size)
-    return Box(*(edge * PIXELS for edge in (box.x0, box.y0, box.x1, box.y1)))
+    return _scaled(box.grown(size), PIXELS)
 
 
 def _shown(corners, boxes):
@@ -373,10 +386,10 @@ def grade(document, plan, asks_ghostscript, reference=None):
         found = []
         areas = document.areas(plan)
         is_told = any(said in text for text in report["warnings"] for said in TOLD)
+        cuts_paths = report["path_paints_removed"] > 0
         devices = [("poppler", document.pictures)]
-        with contextlib.suppress(OracleError):
-            if asks_ghostscript:
-                devices.append(("gs", document.pictures_gs))
+        if (asks_ghostscript or cuts_paths) and document.pictures_gs:
+            devices.append(("gs", document.pictures_gs))
         for device, before in devices:
             try:
                 after = _pictures(saved, device)
@@ -387,14 +400,25 @@ def grade(document, plan, asks_ghostscript, reference=None):
                 found.append((PICTURE, f"{device} draws {len(after)} pages, not {len(before)}"))
             for page, (old, new) in enumerate(zip(before, after)):
                 is_masked = page in areas and report["image_draws_masked"] > 0
-                count = _changed(old, new, areas.get(page, []), is_masked)
-                if count > MAX_PIXELS and not (is_told and page in areas):
+                # Ghostscript draws a page with a /UserUnit larger.
+                scale = old[0] / document.pictures[page][0]
+                near = [_scaled(area, scale) for area in areas.get(page, [])]
+                count = _changed(old, new, near, is_masked)
+                most = MAX_PIXELS if device == "poppler" else MAX_PIXELS_GS
+                if count > most and not (is_told and page in areas):
                     found.append((PICTURE, f"{device}, page {page}: {count} pixels"))
-        for page, (old, new) in enumerate(zip(document.words, document._words(saved))):
-            boxes = [
-                Box(*(edge / PIXELS for edge in (box.x0, box.y0, box.x1, box.y1)))
-                for box in areas.get(page, [])
+        # Poppler fits a whole rectangle to the pixels and smooths one that was
+        # cut, so a thin rule looks lighter all along. That has to be seen by
+        # Ghostscript as well.
+        if cuts_paths and len(devices) == 2:
+            seen = [text.split(":")[0].split(", ")[1:] for _, text in found if "gs" in text]
+            found = [
+                (what, text)
+                for what, text in found
+                if not text.startswith("poppler, ") or text.split(":")[0].split(", ")[1:] in seen
             ]
+        for page, (old, new) in enumerate(zip(document.words, document._words(saved))):
+            boxes = [_scaled(box, 1 / PIXELS) for box in areas.get(page, [])]
             kept = [word for word in old if not any(_overlaps(word.box, box) for box in boxes)]
             lost, moved, _ = compare_words(kept, new, TOLERANCE)
             if lost or moved:
@@ -448,9 +472,9 @@ def main():
                 totals["unreadable files"] += 1
                 continue
             applied, refused, findings = result
-            totals["files"] += 1
-            totals["applied"] += applied
-            totals["refused"] += refused
+            totals["files graded"] += 1
+            totals["plans applied"] += applied
+            totals["plans refused"] += refused
             for what, plan, text in findings:
                 totals[what] += 1
                 print(f"{what}: {pdf.name}: {plan}: {text}", flush=True)

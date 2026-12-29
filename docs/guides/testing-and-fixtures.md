@@ -216,7 +216,7 @@ It runs with the suite. `damage.py` grades any files with any build:
 python3 tests/differential/damage.py --devtool PATH --reference PATH FILE_OR_DIR...
 ```
 
-It does not see: anything a reader does not see and `qpdf` does not check, such as a property list, a link or a script; more than 30 pages of a document; a layer that is switched off; a change that the report announces, on the page it names; what an annotation under a target covered; words that touch a target, which gate R grades; the rows of a target in strip mode, which move; a picture that is masked more than it had to be; pages whose crop box is larger than the page. Six fixtures whose words poppler places otherwise than they are drawn are graded for structure and refusals only.
+It does not see: anything a reader does not see and `qpdf` does not check, such as a property list, a link or a script; more than 30 pages of a document; a layer that is switched off; a change that the report announces, on the page it names; what an annotation under a target covered; words that touch a target, which gate R grades; the rows of a target in strip mode, which move; a picture that is masked more than it had to be; pages whose crop box is larger than the page. Where a path was cut a change has to be seen by both renderers, because poppler draws what is left of a thin rule lighter than the whole one. Nine fixtures whose words a renderer places or draws otherwise than the file says are graded for structure and refusals only.
 
 ### Gate status
 
