@@ -277,9 +277,9 @@ describe("with the module loaded", () => {
       assert.doesNotMatch(text(after), /Nora/);
     });
 
-    test("a copy that the page lists and does not show is warned of", () => {
+    test("a copy that the page lists is warned of", () => {
       const { report } = redact(fixture("undrawn-resources.pdf"), { targets });
-      assert.match(report.warnings.join(), /list and the page does not show/);
+      assert.match(report.warnings.join(), /that the resources of the page list;/);
       assert.doesNotMatch(report.warnings.join(), /Nora/);
     });
 
@@ -287,6 +287,29 @@ describe("with the module loaded", () => {
       const over = [{ kind: "rect", pageIndex: 0, x: 59, y: 159, width: 62, height: 42 }];
       const { report } = redact(fixture("borrowed-paint.pdf"), { targets: over });
       assert.match(report.warnings.join(), /tiling pattern: a picture in it .* remains referenced/);
+    });
+
+    test("a masked drawing stays when it shows nothing under the target", () => {
+      for (const pageIndex of [0, 1]) {
+        for (const unsupportedImageFallback of ["error", "remove"]) {
+          const over = [{ ...targets[0], pageIndex }];
+          const plan = { targets: over, unsupportedImageFallback };
+          const { report } = redact(fixture("masked-drawings.pdf"), plan);
+          assert.equal(report.textGlyphsRemoved, 4);
+          assert.equal(report.warnings.length, 1);
+          assert.match(report.warnings[0], /a picture in the soft mask .* is not removed/);
+        }
+      }
+    });
+
+    test("an original kept for a stamp that cannot be read is explained", () => {
+      const over = [{ kind: "rect", pageIndex: 0, x: 299, y: 159, width: 62, height: 42 }];
+      const source = Buffer.from(fixture("borrowed-by-glyphs.pdf")).toString("latin1");
+      const stamp = "BT /T3 40 Tf 0 0 Td ( ) Tj ET";
+      assert.ok(source.includes(stamp));
+      const broken = Buffer.from(source.replace(stamp, stamp.replace("( )", "( (")), "latin1");
+      const { report } = redact(broken, { targets: over });
+      assert.match(report.warnings.join(), /are drawn with could not be read/);
     });
 
     test("a page that names metadata, files and destinations can be stripped of them", () => {
