@@ -1185,9 +1185,10 @@ fn warns(report: &ApplyReport, words: &str) -> bool {
 
 const SHARED_LIST: &str = "is still in a property list of shared or inherited resources";
 
-/// The description of what was removed need not repeat a letter of it.
+/// The description of what was removed need not repeat a letter of it. The
+/// lists are in resources that both pages have, so they stay and are told of.
 #[test]
-fn a_shared_description_goes_when_only_the_removed_content_used_it() {
+fn a_shared_description_of_removed_content_is_told_of() {
     let original = fixture("shared-descriptions.pdf");
     let (initials, first, second) = (
         over_name(0, 240.0),
@@ -1195,9 +1196,14 @@ fn a_shared_description_goes_when_only_the_removed_content_used_it() {
         rect(0, 75.0, 75.0, 60.0, 45.0),
     );
     let (report, saved) = apply(&original, plan(vec![initials, first.clone()]));
-    assert_eq!(report.warnings, Vec::<String>::new());
-    assert_absent_from_bytes(&saved, "Nora");
-    assert_absent_from_bytes(&saved, "Otto");
+    assert!(warns(&report, SHARED_LIST), "{:?}", report.warnings);
+    // The page has resources of its own now, without them.
+    let parsed = parse_pdf(&saved).unwrap();
+    let lists = parsed.pages[0].resources["Properties"].as_dictionary();
+    assert_eq!(lists.unwrap().keys().collect::<Vec<_>>(), ["M2"]);
+    for list in &property_lists(&saved)[..2] {
+        assert_eq!(keys(list), Vec::<&str>::new());
+    }
     // The other page draws the third by the same list.
     let (report, saved) = apply(&original, plan(vec![second]));
     assert!(warns(&report, SHARED_LIST), "{:?}", report.warnings);
@@ -1209,15 +1215,53 @@ fn a_shared_description_goes_when_only_the_removed_content_used_it() {
     assert!(has_object(&parse_pdf(&saved).unwrap(), 10));
 }
 
+const LISTED: &str = "removed text is still said by a Form XObject, a pattern or a soft mask that \
+                      the resources of the page list and the page does not show";
+
+/// Who draws it cannot be said for sure, so it stays, with a warning. That is
+/// so for what a Form of the page lists as well.
 #[test]
-fn a_copy_that_no_page_draws_goes_with_the_text() {
-    let original = fixture("undrawn-resources.pdf");
-    let (report, saved) = apply(&original, plan(vec![over_name(0, 240.0)]));
-    assert_eq!(report.warnings, Vec::<String>::new());
-    assert_absent_from_bytes(&saved, "Nora");
-    let parsed = parse_pdf(&saved).unwrap();
-    let left: Vec<bool> = (10..14).map(|number| has_object(&parsed, number)).collect();
-    assert_eq!(left, [true, false, false, false]);
+fn a_copy_that_the_page_lists_and_does_not_show_is_told_of() {
+    for name in ["undrawn-resources.pdf", "undrawn-in-forms.pdf"] {
+        let original = fixture(name);
+        let (report, saved) = apply(&original, plan(vec![over_name(0, 240.0)]));
+        let [warning] = &report.warnings[..] else {
+            panic!("{name}: {:?}", report.warnings);
+        };
+        assert!(warning.contains(LISTED), "{warning}");
+        let (old, new) = (parse_pdf(&original).unwrap(), parse_pdf(&saved).unwrap());
+        for number in 10..14 {
+            assert!(has_object(&new, number), "{name}: {number}");
+        }
+        assert_eq!(old.pages[0].resources, new.pages[0].resources, "{name}");
+        // About another text there is nothing to say.
+        let (report, _) = apply(&original, plan(vec![rect(0, 40.0, 240.0, 30.0, 14.0)]));
+        assert_eq!(report.warnings, Vec::<String>::new(), "{name}");
+    }
+    // Each kind by itself.
+    let listed = |resources: &str, entries: &str| {
+        Sheet {
+            resources,
+            content: &nora(240),
+            objects: vec![(10, stream(&format!("{entries} {FONT}"), &nora(200)))],
+            ..Sheet::default()
+        }
+        .build()
+    };
+    let cell = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 400 300] \
+                /XStep 400 /YStep 300";
+    for (resources, entries) in [
+        ("/XObject << /Old 10 0 R >>", FORM),
+        ("/Pattern << /Old 10 0 R >>", cell),
+        (MASK, FORM),
+    ] {
+        let (report, _) = apply(&listed(resources, entries), plan(vec![over_name(0, 240.0)]));
+        assert!(warns(&report, LISTED), "{resources}: {:?}", report.warnings);
+        let otto = String::from_utf8(listed(resources, entries)).unwrap();
+        let otto = otto.replacen("200 Td (Nora)", "200 Td (Otto)", 1);
+        let (report, _) = apply(otto.as_bytes(), plan(vec![over_name(0, 240.0)]));
+        assert_eq!(report.warnings, Vec::<String>::new(), "{resources}");
+    }
 }
 
 /// The places a removed name can be repeated in, each with the name in
@@ -1684,19 +1728,6 @@ fn what_only_a_glyph_draws_is_in_use() {
     assert!(parsed.file.resolve_dict(named).unwrap().contains_key("Im1"));
 }
 
-/// What a Form that is drawn lists and does not draw, and what the page lists
-/// under a name that only the Form uses, for something else.
-#[test]
-fn a_copy_goes_wherever_it_is_listed() {
-    let original = fixture("undrawn-in-forms.pdf");
-    let (report, saved) = apply(&original, plan(vec![over_name(0, 240.0)]));
-    assert_eq!(report.warnings, Vec::<String>::new());
-    assert_absent_from_bytes(&saved, "Nora");
-    let parsed = parse_pdf(&saved).unwrap();
-    let left: Vec<bool> = (10..15).map(|number| has_object(&parsed, number)).collect();
-    assert_eq!(left, [true, false, false, false, true]);
-}
-
 /// A layer that no content of the page uses is still one a reader can switch,
 /// here a comment.
 #[test]
@@ -1779,6 +1810,23 @@ fn a_string_is_found_behind_references_to_arrays() {
         let other = [&first, &second].map(|text| text.replace("Nora Quill", "Otto Vale"));
         let (report, _) = apply(&build(&other[0], &other[1]), over_both());
         assert_eq!(report.warnings, Vec::<String>::new(), "{kind}");
+    }
+}
+
+/// An array in the value of a field is no value a list can have, and is told of
+/// like any other string.
+#[test]
+fn a_string_in_an_array_of_a_value_is_told_of() {
+    for value in ["[[(Nora Quill)]]", "[11 0 R]"] {
+        let field = format!("<< /FT /Ch /T (a) /V {value} >>");
+        let sheet = Sheet {
+            catalog: "/AcroForm << /Fields [10 0 R] >>",
+            content: "BT /F1 20 Tf 80.02 240 Td (Nora Quill) Tj ET",
+            objects: vec![(10, field), (11, "[(Nora Quill)]".to_string())],
+            ..Sheet::default()
+        };
+        let (report, _) = apply(&sheet.build(), over_both());
+        assert!(warns(&report, "other entries"), "{:?}", report.warnings);
     }
 }
 
@@ -1915,6 +1963,18 @@ fn a_texture_in_a_form_stays_where_a_whole_tile_of_it_is_seen() {
         let (report, saved) = apply(&run(entries, before), over());
         assert_eq!(report.warnings, Vec::<String>::new(), "{entries} {before}");
         assert_absent_from_bytes(&saved, "Nora");
+        assert!(has_object(&parse_pdf(&saved).unwrap(), 11));
+    }
+    // One row of tiles, which begins a rounding error outside the path.
+    let built = String::from_utf8(run(whole, "")).unwrap();
+    for (from, to) in [
+        ("0 200 400 100 re f", "0 200 400 60 re f "),
+        ("/BBox [0 0 40 40]", "/BBox [0 -.0000001 40 39.9999999]"),
+    ] {
+        assert!(built.contains(from));
+        let built = built.replace("0 200 400 100 re f", "0 200 400 60 re f ");
+        let (report, saved) = apply(&with_new_offsets(&built.replace(from, to)), over());
+        assert_eq!(report.warnings, Vec::<String>::new(), "{to}");
         assert!(has_object(&parse_pdf(&saved).unwrap(), 11));
     }
     // Only the tiles under the name are seen, or nothing says which are.

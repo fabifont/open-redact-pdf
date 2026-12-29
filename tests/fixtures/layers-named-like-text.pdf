@@ -1,0 +1,55 @@
+%PDF-1.4
+%ÿÿÿÿ
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [10 0 R] /D << /Order [10 0 R] /ON [10 0 R] >> >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /L0 10 0 R >> /XObject << /X1 11 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 126 >>
+stream
+0 g BT /F1 20 Tf 40 240 Td (Pay) Tj ET
+BT /F1 20 Tf 80.02 240 Td (Nora) Tj ET
+/OC /L0 BDC
+0.5 g 200 160 40 40 re f
+EMC
+/X1 Do
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+10 0 obj
+<< /Type /OCG /Name (Nora) >>
+endobj
+11 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 400 300] /Resources << /Properties << /L0 10 0 R >> >> /Length 41 >>
+stream
+/OC /L0 BDC
+0.5 g 300 160 40 40 re f
+EMC
+endstream
+endobj
+xref
+0 12
+0000000000 65535 f 
+0000000015 00000 n 
+0000000137 00000 n 
+0000000194 00000 n 
+0000000375 00000 n 
+0000000551 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000648 00000 n 
+0000000694 00000 n 
+trailer
+<< /Size 12 /Root 1 0 R >>
+startxref
+881
+%%EOF

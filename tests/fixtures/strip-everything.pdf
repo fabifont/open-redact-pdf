@@ -1,0 +1,91 @@
+%PDF-1.4
+%ÿÿÿÿ
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Metadata 10 0 R /Outlines 14 0 R /Names << /Dests << /Names [(second) [6 0 R /Fit]] >> /EmbeddedFiles << /Names [(notes.txt) 12 0 R] >> >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 2 /Kids [3 0 R 6 0 R] /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 << /Metadata 11 0 R >> /MC1 << /AF [12 0 R] >> /MC2 << /Dest (second) >> >> /ExtGState << /G0 << /CA 1 /Metadata 11 0 R >> >> >> >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Annots [<< /Type /Annot /Subtype /Link /Rect [200 160 240 200] /Border [0 0 0] /Dest (second) >>] >>
+endobj
+4 0 obj
+<< /Length 148 >>
+stream
+/G0 gs /Span /MC0 BDC
+0 g BT /F1 20 Tf 40 240 Td (Pay) Tj ET
+BT /F1 20 Tf 80.02 240 Td (Nora) Tj ET
+EMC
+/Span /MC1 BDC
+0.5 g 200 160 40 40 re f
+EMC
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 49 >>
+stream
+/G0 gs /Span /MC2 BDC
+0.5 g 60 60 40 40 re f
+EMC
+endstream
+endobj
+10 0 obj
+<< /Type /Metadata /Subtype /XML /Length 12 >>
+stream
+<x:xmpmeta/>
+endstream
+endobj
+11 0 obj
+<< /Type /Metadata /Subtype /XML /Length 29 >>
+stream
+<x:xmpmeta>a part</x:xmpmeta>
+endstream
+endobj
+12 0 obj
+<< /Type /Filespec /F (notes.txt) /UF (notes.txt) /EF << /F 13 0 R >> >>
+endobj
+13 0 obj
+<< /Type /EmbeddedFile /Length 11 >>
+stream
+Some notes.
+endstream
+endobj
+14 0 obj
+<< /Type /Outlines /First 15 0 R /Last 15 0 R /Count 1 >>
+endobj
+15 0 obj
+<< /Title (Second) /Parent 14 0 R /Dest (second) >>
+endobj
+16 0 obj
+<< /Title (A letter) >>
+endobj
+xref
+0 17
+0000000000 65535 f 
+0000000015 00000 n 
+0000000204 00000 n 
+0000000452 00000 n 
+0000000638 00000 n 
+0000000836 00000 n 
+0000000933 00000 n 
+0000001020 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000001118 00000 n 
+0000001211 00000 n 
+0000001321 00000 n 
+0000001410 00000 n 
+0000001492 00000 n 
+0000001566 00000 n 
+0000001634 00000 n 
+trailer
+<< /Size 17 /Root 1 0 R /Info 16 0 R >>
+startxref
+1674
+%%EOF

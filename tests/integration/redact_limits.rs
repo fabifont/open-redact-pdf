@@ -1698,3 +1698,223 @@ fn a_message_shows_the_beginning_of_a_name() {
     assert!(message.contains("Zz") && message.chars().count() < 1_300);
     assert!(feature.chars().count() < 1_300);
 }
+
+/// `count` names, each with the value `entry`.
+fn names(count: usize, entry: &str) -> String {
+    let names = (0..count).map(|name| format!("/n{name} {entry} "));
+    names.collect()
+}
+
+const THROUGH_G: &str = "q /n0 gs 72 600 60 10 re f Q ";
+const MASK: &str = "/Type /XObject /Subtype /Form /BBox [0 0 612 792]";
+
+/// One long object behind many names is read where it is. The sizes are such
+/// that a copy for each name would take gigabytes.
+#[test]
+fn one_object_with_many_names_is_not_copied_for_each() {
+    let masked = |state: &str, more: Vec<Vec<u8>>| {
+        let resources = format!("/ExtGState << {state} >> /XObject << /X1 8 0 R >>");
+        page_with(
+            HELVETICA,
+            &resources,
+            format!("{THROUGH_G}{LINE}").as_bytes(),
+            more,
+        )
+    };
+    let numbers = |count: usize| format!("[{}]", "0 ".repeat(count)).into_bytes();
+    let photo = "/Type /XObject /Subtype /Image /BitsPerComponent 8 /ColorSpace /DeviceGray";
+    let images = |entries: &str, more: Vec<u8>| {
+        let resources = format!("/XObject << {} >>", names(3_000, "6 0 R"));
+        let image = packed(&format!("{photo} {entries}"), b"0");
+        page_with(HELVETICA, &resources, LINE.as_bytes(), vec![image, more])
+    };
+    let state = "<< /SMask << /S /Luminosity /G 7 0 R >> /X 9 0 R >>";
+    let direct = format!(
+        "<< /SMask << /S /Luminosity /G 7 0 R >> /X [{}] >>",
+        "0 ".repeat(50_000)
+    );
+    let form = |entries: &str| packed(&format!("{MASK} {entries}"), b"0 0 9 9 re f");
+    let nested = packed(
+        &format!("{MASK} /Resources << /XObject << /X1 6 0 R >> >>"),
+        b"q 60 0 0 10 72 600 cm /X1 Do Q",
+    );
+    let image = packed(&format!("{photo} /Width 1 /Height 1"), b"0");
+    let long_box = format!("/BBox [{}]", "9 0 R ".repeat(100));
+    for (what, original) in [
+        (
+            "a box of long arrays",
+            masked(
+                &format!("/n0 {state}"),
+                vec![
+                    image.clone(),
+                    nested.clone(),
+                    form(&long_box),
+                    numbers(300_000),
+                ],
+            ),
+        ),
+        (
+            "a graphics state",
+            masked(
+                &names(3_000, "10 0 R"),
+                vec![
+                    image,
+                    nested,
+                    form(""),
+                    b"null".to_vec(),
+                    direct.into_bytes(),
+                ],
+            ),
+        ),
+        (
+            "an image",
+            images(
+                &format!("/Width 1 /Height 1 /X [{}]", "0 ".repeat(50_000)),
+                b"null".to_vec(),
+            ),
+        ),
+        (
+            "the width of an image",
+            images("/Width 7 0 R /Height 1", numbers(100_000)),
+        ),
+    ] {
+        let (_, most) = refusal(original, ResourceLimits::default());
+        assert!(most < 100 * MB, "{what}: held {} MB", most / MB);
+    }
+}
+
+/// What a name or a mask means is asked once and not for each way to it.
+#[test]
+fn what_leads_to_a_name_is_followed_once() {
+    // Masks that each set the next one many times.
+    let masks = |count: usize| {
+        let mut more = vec![packed(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 \
+             /ColorSpace /DeviceGray",
+            b"0",
+        )];
+        for next in 8..11 {
+            let entries = format!(
+                "{MASK} /Resources << /ExtGState << /n0 << /SMask << /S /Alpha /G {next} 0 R >> \
+                 >> >> >>"
+            );
+            more.push(packed(&entries, "/n0 gs ".repeat(count).as_bytes()));
+        }
+        let entries = format!("{MASK} /Resources << /XObject << /X1 6 0 R >> >>");
+        more.push(packed(&entries, b"q 9 0 0 9 9 9 cm /X1 Do Q"));
+        let resources = "/ExtGState << /n0 << /SMask << /S /Alpha /G 7 0 R >> >> >>";
+        page_with(
+            HELVETICA,
+            resources,
+            format!("{THROUGH_G}{LINE}").as_bytes(),
+            more,
+        )
+    };
+    // An image that is masked in part, so that the names others use matter.
+    let partly = format!("q 90 0 0 30 72 590 cm /Im1 Do Q {LINE}");
+    let photo = packed(
+        "/Type /XObject /Subtype /Image /Width 4 /Height 1 /BitsPerComponent 8 \
+         /ColorSpace /DeviceGray",
+        b"0123",
+    );
+    // Cells without resources, each with the name of the next, from a stamp.
+    let cells = |count: usize| {
+        let cell = |next: usize| {
+            packed(
+                "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1",
+                format!("/Pattern cs /n{next} scn").as_bytes(),
+            )
+        };
+        let entries: String = (0..count)
+            .map(|name| format!("/n{name} {} 0 R ", name + 9))
+            .collect();
+        let page = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+             /Annots [6 0 R] /Resources << /Font << /F1 5 0 R >> /Pattern << {entries} >> \
+             /XObject << /Im1 8 0 R >> >> >>"
+        );
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+            page.into_bytes(),
+            packed("", partly.as_bytes()),
+            HELVETICA.as_bytes().to_vec(),
+            b"<< /Type /Annot /Subtype /Stamp /Rect [0 0 9 9] /AP << /N 7 0 R >> >>".to_vec(),
+            packed(MASK, b"/Pattern cs /n0 scn"),
+            photo.clone(),
+        ];
+        objects.extend((1..=count).map(cell));
+        assemble(&objects)
+    };
+    // Fonts that share their glyph procedures.
+    let fonts = |count: usize| {
+        let entries: String = (0..count).map(|name| format!("/g{name} 7 0 R ")).collect();
+        let font = "<< /Type /Font /Subtype /Type3 /CharProcs 6 0 R /Resources << >> >>";
+        let resources = format!(
+            "/Other << {} >> /XObject << /Im1 8 0 R >>",
+            names(count, font)
+        );
+        let more = vec![
+            format!("<< {entries} >>").into_bytes(),
+            packed("", b"9 0 d0 /Im1 Do"),
+            photo.clone(),
+        ];
+        page_with(HELVETICA, &resources, partly.as_bytes(), more)
+    };
+    type Build<'a> = &'a dyn Fn(usize) -> Vec<u8>;
+    let shapes: [(&str, Build<'_>); 3] = [("masks", &masks), ("cells", &cells), ("fonts", &fonts)];
+    for (what, build) in shapes {
+        let (few, many) = (
+            steps_of(&build(100), secret()),
+            steps_of(&build(400), secret()),
+        );
+        assert!(many < 6 * few, "{what}: {few} and {many} steps");
+        assert!(many < 1_000_000, "{what}: {many} steps");
+    }
+}
+
+/// A long text that many fields and comments share is paid for before it is
+/// read, and so are fonts that many masks would have to be read with.
+#[test]
+fn a_shared_text_ends_the_call_at_the_limit() {
+    let defaults = ResourceLimits::default();
+    let limits = ResourceLimits {
+        steps: defaults.steps / 16,
+        page_steps: defaults.page_steps / 16,
+        ..defaults
+    };
+    let text = [b"(".to_vec(), vec![b'a'; MB], b")".to_vec()].concat();
+    for entry in ["/RC 7 0 R /Subtype /Text", "/V 7 0 R /T (a)"] {
+        let more = vec![
+            format!("[{}]", format!("<< {entry} >> ").repeat(4_000)).into_bytes(),
+            text.clone(),
+        ];
+        let original = document_with("/X 6 0 R", "", more);
+        let (error, most) = refusal(original, limits);
+        assert_eq!(error.as_ref().map(limit_of), Some("steps"), "{entry}");
+        assert!(most < 80 * MB, "{entry}: held {} MB", most / MB);
+    }
+    let masks = 3_000;
+    let states: String = (0..masks)
+        .map(|mask| {
+            let group = 7 + mask;
+            format!("/n{mask} << /SMask << /S /Alpha /G {group} 0 R >> >> ")
+        })
+        .collect();
+    let content: String = (0..masks).map(|mask| format!("/n{mask} gs ")).collect();
+    let resources = format!(
+        "/ExtGState << {states} >> /Properties << {} >>",
+        names(100_000, "6 0 R")
+    );
+    let mut more = vec![b"<< >>".to_vec()];
+    let group = packed(MASK, b"BT /F1 9 Tf 300 300 Td (Otto) Tj ET");
+    more.resize(1 + masks, group);
+    let original = page_with(
+        HELVETICA,
+        &resources,
+        format!("{content}{LINE}").as_bytes(),
+        more,
+    );
+    let (error, _) = refusal(original, limits);
+    assert_eq!(error.as_ref().map(limit_of), Some("steps"));
+}

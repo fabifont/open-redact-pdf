@@ -1,0 +1,64 @@
+%PDF-1.4
+%ÿÿÿÿ
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 10 0 R >> >> /Annots [13 0 R] >>
+endobj
+4 0 obj
+<< /Length 111 >>
+stream
+0 g BT /F1 20 Tf 40 240 Td (Pay) Tj ET
+BT /F1 20 Tf 80.02 240 Td (Nora) Tj ET
+q 60 0 0 40 300 160 cm /Im1 Do Q
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+10 0 obj
+<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 16 >>
+stream
+@Pp@pP@@@@Pppp@P
+endstream
+endobj
+11 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 60 40] /Resources << /Font << /T3 << /Type /Font /Subtype /Type3 /FontBBox [0 0 1500 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 12 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1500] >> >> >> /Length 30 >>
+stream
+BT /T3 40 Tf 0 0 Td (a) Tj ET
+endstream
+endobj
+12 0 obj
+<< /Length 42 >>
+stream
+1500 0 d0 q 1500 0 0 1000 0 0 cm /Im1 Do Q
+endstream
+endobj
+13 0 obj
+<< /Type /Annot /Subtype /Stamp /Rect [60 20 120 60] /F 4 /AP << /N 11 0 R >> >>
+endobj
+xref
+0 14
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000291 00000 n 
+0000000452 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000549 00000 n 
+0000000710 00000 n 
+0000001071 00000 n 
+0000001164 00000 n 
+trailer
+<< /Size 14 /Root 1 0 R >>
+startxref
+1261
+%%EOF
