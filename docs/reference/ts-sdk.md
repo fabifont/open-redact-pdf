@@ -119,7 +119,7 @@ Saving invalidates every digital signature the document carries, even when nothi
 Every function throws a subclass of `PdfError` when the engine refuses. Branch on the class or on `kind`, both of which are stable. `message` is for people and can change with any release.
 
 ```ts
-import { PdfPasswordError, PdfUnsupportedError, PdfVerificationError } from "@fabifont/open-redact-pdf"
+import { applyRedactions, PdfPasswordError, PdfUnsupportedError, PdfVerificationError } from "@fabifont/open-redact-pdf"
 
 try {
   return applyRedactions(handle, plan)

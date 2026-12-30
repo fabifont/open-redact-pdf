@@ -55,7 +55,7 @@ They could also damage what nobody asked for: table lines and fills went whole, 
 
 **What it still cannot do**: text in Type3 fonts and images inside Forms under a target are refused, and scans cannot be searched. Text on other pages, in attached files and in the names of tags and fonts is not looked at. [Known limitations](docs/internals/13-limitations.md) has the full list.
 
-**The browser bundle grew** from 572,096 to about 659,000 bytes gzipped. The fixes, the check of every result and the limits cost more than that; a better build took the rest back.
+**The browser bundle grew** from 572,096 to about 658,000 bytes gzipped. The fixes, the check of every result and the limits cost more than that; a better build took the rest back.
 
 A `fix` below can also be about something that no released version had.
 {% endif %}\
