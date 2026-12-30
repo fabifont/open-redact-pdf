@@ -22,9 +22,11 @@ if (!Number.isInteger(budget.gzipBytes) || budget.gzipBytes <= 0) {
 
 const bundle = readFileSync(wasmPath);
 const rawBytes = bundle.byteLength;
-// node zlib at level 9 is the one compressor this budget is expressed in. GNU
-// gzip -9 on the same input lands ~200 bytes away, so mixing implementations
-// would make the number drift for no reason. Brotli is informational only.
+// node zlib at level 9 is the one compressor this budget is expressed in. The
+// zlib differs between Node versions: Node 26 compresses this bundle about 2%
+// smaller than Node 22 and 24 do. The budget is set for the Node that CI runs,
+// so a newer Node at a desk shows more room than there is. Brotli is the same
+// on every version and is informational only.
 const gzipBytes = gzipSync(bundle, { level: 9 }).byteLength;
 const brotliBytes = brotliCompressSync(bundle, {
   params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
@@ -36,7 +38,7 @@ const usedPct = (gzipBytes / budget.gzipBytes) * 100;
 // against the budget headroom; do not chase it.
 const report = [
   `raw     ${format(rawBytes)} bytes`,
-  `gzip    ${format(gzipBytes)} bytes (node zlib level 9, the gated number)`,
+  `gzip    ${format(gzipBytes)} bytes (node zlib level 9 on Node ${process.versions.node}, the gated number)`,
   `brotli  ${format(brotliBytes)} bytes (informational)`,
   `budget  ${format(budget.gzipBytes)} bytes gzip, ${usedPct.toFixed(1)}% used`,
 ];
