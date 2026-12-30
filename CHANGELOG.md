@@ -6,7 +6,7 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 and this project adheres to pre-1.0 [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 under `0.x.y`, every minor bump may include behavioural changes that callers should review.
 
-## [0.12.0] — 2026-12-29
+## [0.12.0] — 2026-12-30
 
 **Redact again what matters.** Versions up to 0.11.0, with 0.6.0 the last one published before this, could draw a box and leave the text under it in the file, where anyone who copies or extracts the text can read it. There was no warning. It happened:
 
@@ -39,7 +39,7 @@ They could also damage what nobody asked for: table lines and fills went whole, 
 
 **What it still cannot do**: text in Type3 fonts and images inside Forms under a target are refused, and scans cannot be searched. Text on other pages, in attached files and in the names of tags and fonts is not looked at. [Known limitations](docs/internals/13-limitations.md) has the full list.
 
-**The browser bundle grew** from 572,096 to about 659,000 bytes gzipped. The fixes, the check of every result and the limits cost more than that; a better build took the rest back.
+**The browser bundle grew** from 572,096 to about 658,000 bytes gzipped. The fixes, the check of every result and the limits cost more than that; a better build took the rest back.
 
 A `fix` below can also be about something that no released version had.
 
